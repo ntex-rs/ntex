@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering::Relaxed};
-use std::{cell::RefCell, io, marker::PhantomData};
+use std::{cell::RefCell, io, marker::PhantomData, time::Duration};
 
 use ntex_bytes::{BytePageSize, BytePages, Bytes, BytesMut};
 use ntex_codec::BytesCodec;
@@ -2582,6 +2582,139 @@ async fn keepalive_timer_kept_during_frame_handling() {
     assert_eq!(handles.borrow().len(), 2);
     assert!(handles.borrow().iter().all(ntex_io::TimerHandle::is_set));
     assert!(!client.is_closed());
+}
+
+/// STATEMENT: Keep-alive is re-armed after a frame handler stops the transport timer.
+///
+/// HOW:
+/// - Keep a timer of another transport registered so the timer clock does not restart, the keep-alive
+///   timer then covers frames that end within its second.
+/// - Echo two one-byte frames 10 ms apart with a one-second keep-alive, stopping the transport timer
+///   with `IoRef::stop_timer` in every frame handler.
+/// - Verify the idle connection still closes with a keep-alive stop.
+#[ntex::test]
+async fn keepalive_rearmed_after_external_timer_stop() {
+    let (_idle_client, idle_server) = IoTest::create();
+    let idle = Io::new(idle_server, SharedCfg::new("IDLE"));
+    idle.start_timer(Seconds(60));
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+
+    let io = keepalive_io(server);
+    let ioref = io.get_ref();
+    let stopped = Rc::new(Cell::new(false));
+    let stopped2 = stopped.clone();
+    let disp = Dispatcher::new(
+        io,
+        BCodec(1),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let ioref = ioref.clone();
+                let stopped = stopped2.clone();
+                async move {
+                    match msg {
+                        DispatchItem::Item(bytes) => {
+                            ioref.stop_timer();
+                            return Ok::<_, ()>(Some(bytes));
+                        }
+                        DispatchItem::Stop(Reason::KeepAlive) => stopped.set(true),
+                        _ => (),
+                    }
+                    Ok(None)
+                }
+            }),
+        ),
+    );
+    spawn(async move {
+        let _ = disp.await;
+    });
+
+    for frame in ["1", "2"] {
+        sleep(Millis(10)).await;
+        client.write(frame);
+        let buf = client.read().await.unwrap();
+        assert_eq!(buf, Bytes::from(frame));
+    }
+
+    wait_closed(&client, Millis(3000)).await;
+    assert!(client.is_closed());
+    assert!(stopped.get());
+}
+
+/// Self-wakes until the runtime starts a new turn, returns the turn's cached time.
+async fn next_turn() -> Instant {
+    let start = ntex_util::time::now();
+    std::future::poll_fn(|cx| {
+        let now = ntex_util::time::now();
+        if now == start {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(now)
+        }
+    })
+    .await
+}
+
+/// STATEMENT: A keep-alive timer that expired during a blocked turn is not kept, although the
+/// cached turn time is still in its window.
+///
+/// HOW:
+/// - Keep a timer of another transport registered so the timer clock does not restart.
+/// - Block past the next clock tick and wait for a new turn, the tick task then runs after the
+///   test task in that turn.
+/// - Arm a one-second keep-alive timer and check it is current, block for 2.1 s and yield until the
+///   tick task expires it.
+/// - Check the turn did not change, the timer is reported expired with its handle still set, and
+///   it is no longer current.
+#[ntex::test]
+async fn keepalive_timer_expired_in_blocked_turn_is_not_current() {
+    // a runtime without a cached turn time cannot keep a stale time
+    let start = ntex_util::time::now();
+    std::thread::sleep(Duration::from_millis(5));
+    if ntex_util::time::now() != start {
+        return;
+    }
+    // compio polls the test future outside of its task queue
+    spawn(keepalive_timer_expired_in_blocked_turn())
+        .await
+        .unwrap();
+}
+
+async fn keepalive_timer_expired_in_blocked_turn() {
+    let (_idle_client, idle_server) = IoTest::create();
+    let idle = Io::new(idle_server, SharedCfg::new("IDLE"));
+    idle.start_timer(Seconds(60));
+    let (_client, server) = IoTest::create();
+    let io = IoBoxed::from(Io::new(server, SharedCfg::new("TEST")));
+
+    // the clock tick task waits for its first tick
+    sleep(Millis(10)).await;
+    std::thread::sleep(Duration::from_millis(1500));
+    let turn = next_turn().await;
+
+    let hnd = io.start_timer(Seconds(1));
+    let ka = KeepAliveTimer::new(hnd, Seconds(1));
+    assert!(ka.is_current(&io));
+
+    std::thread::sleep(Duration::from_millis(2100));
+    // the tick task and the timer driver run after this task
+    std::future::poll_fn(|cx| {
+        if io.is_timer_expired() || ntex_util::time::now() != turn {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+
+    assert_eq!(ntex_util::time::now(), turn);
+    assert!(io.is_timer_expired());
+    assert_eq!(io.timer_handle(), hnd);
+    assert!(!ka.is_current(&io));
 }
 
 /// STATEMENT: An external timeout can stop partial-frame reading even while keep-alive expiry is suspended.

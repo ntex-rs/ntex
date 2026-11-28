@@ -1,9 +1,9 @@
 //! Timer and rate-tracking state for keep-alive, frame read-rate, and write
 //! timeout handling.
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ntex_io::{IoBoxed, cfg::IoConfig};
-use ntex_util::time::Seconds;
+use ntex_io::{IoBoxed, TimerHandle, cfg::IoConfig};
+use ntex_util::time::{Seconds, now};
 
 /// Dispatcher timer and frame read state.
 ///
@@ -13,8 +13,18 @@ use ntex_util::time::Seconds;
 pub(crate) struct Timers {
     pub(crate) active: Timer,
     pub(crate) read: ReadPhase,
-    /// Expiry of the armed keep-alive timer.
-    pub(crate) keepalive: Option<Instant>,
+    /// The armed keep-alive timer.
+    pub(crate) keepalive: Option<KeepAliveTimer>,
+}
+
+/// An armed keep-alive timer.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KeepAliveTimer {
+    hnd: TimerHandle,
+    pub(crate) expiry: Instant,
+    /// An idle period starting in `(from, to]` expires with this timer.
+    from: Instant,
+    to: Instant,
 }
 
 /// Progress of frame decoding on the connection.
@@ -160,6 +170,39 @@ impl Timers {
                 }
             }
         }
+    }
+}
+
+impl KeepAliveTimer {
+    /// Records the keep-alive timer armed with `timeout`.
+    pub(crate) fn new(hnd: TimerHandle, timeout: Seconds) -> Self {
+        let expiry = hnd.instant();
+        // while the timer is registered the timer clock keeps its base, a
+        // timer started in `(expiry - timeout - 1s, expiry - timeout]` gets
+        // the same deadline. If the cached time lags the timer clock a restart
+        // picks a later deadline, the kept one still expires at least `timeout`
+        // after the start
+        let to = expiry
+            .checked_sub(Duration::from_secs(u64::from(timeout.0)))
+            .unwrap_or(expiry);
+        let from = to.checked_sub(Duration::from_secs(1)).unwrap_or(to);
+        KeepAliveTimer {
+            hnd,
+            expiry,
+            from,
+            to,
+        }
+    }
+
+    /// Returns `true` if the timer is still armed and a keep-alive timer
+    /// started now would get the same deadline.
+    pub(crate) fn is_current(&self, io: &IoBoxed) -> bool {
+        let now = now();
+        // the handle changes if the timer was stopped or restarted externally.
+        // After a long blocked turn the timer clock can expire the timer while
+        // the cached time is still in the window, the expiry flag covers a
+        // timeout that was consumed without stopping the timer
+        self.from < now && now <= self.to && io.timer_handle() == self.hnd && !io.is_timer_expired()
     }
 }
 
