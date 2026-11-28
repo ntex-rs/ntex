@@ -1,4 +1,4 @@
-use std::{borrow, fmt, io, ops::DerefMut, ptr};
+use std::{borrow, fmt, io, mem::MaybeUninit, ops::DerefMut, ptr};
 
 use crate::{Buf, BufMut, BytePageSize, Bytes, SpareWriter, buf::UninitSlice, stvec::StorageVec};
 
@@ -1051,10 +1051,30 @@ impl Extend<u8> for BytesMut {
     where
         T: IntoIterator<Item = u8>,
     {
-        let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0);
-        for b in iter {
-            self.put_u8(b);
+        let mut iter = iter.into_iter();
+        let mut w = self.spare_writer(iter.size_hint().0);
+        loop {
+            // the loop has no capacity check per byte, a slice iterator
+            // is copied in bulk
+            let spare = w.spare_capacity_mut();
+            let (ptr, cap) = (spare.as_mut_ptr(), spare.len());
+            let mut n = 0;
+            for (_, b) in (0..cap).zip(&mut iter) {
+                // SAFETY: `n < cap`, the byte is in the spare capacity. It is
+                // added right away, so it is kept if the iterator panics.
+                unsafe {
+                    ptr.add(n).write(MaybeUninit::new(b));
+                    w.advance(1);
+                }
+                n += 1;
+            }
+            if n < cap {
+                break;
+            }
+            match iter.next() {
+                Some(b) => w.push(b),
+                None => break,
+            }
         }
     }
 }
