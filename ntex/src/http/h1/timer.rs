@@ -1,7 +1,9 @@
 //! Timer and rate-tracking state for keep-alive, request-head read-rate, and
 //! request-payload read-rate handling.
-use crate::io::{IoRef, cfg::FrameReadRate};
-use crate::time::Seconds;
+use std::time::{Duration, Instant};
+
+use crate::io::{IoRef, TimerHandle, cfg::FrameReadRate};
+use crate::time::{Seconds, now};
 
 /// Dispatcher timer and read-rate state.
 ///
@@ -16,6 +18,17 @@ pub(super) struct Timers {
     pub(super) suspended: Option<Seconds>,
     /// The write timer is not armed while the filter chain is paused.
     pub(super) write_suspended: bool,
+    /// The last armed keep-alive timer.
+    keepalive: Option<KeepAliveTimer>,
+}
+
+/// An armed keep-alive timer and the window in which restarting it would
+/// keep its deadline.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct KeepAliveTimer {
+    hnd: TimerHandle,
+    from: Instant,
+    to: Instant,
 }
 
 /// The purpose of the armed dispatcher timer.
@@ -104,6 +117,7 @@ impl Timers {
             progress: ReadProgress::EMPTY,
             suspended: None,
             write_suspended: false,
+            keepalive: None,
         }
     }
 
@@ -161,14 +175,23 @@ impl Timers {
     /// Starts the keep-alive timer for an idle connection, a running
     /// keep-alive timer keeps running.
     ///
-    /// A keep-alive timer left armed is updated, it must not have a pending
-    /// expiry.
+    /// A keep-alive timer left armed is kept if restarting it would keep its
+    /// deadline, otherwise it is updated. It must not have a pending expiry.
     pub(super) fn start_keepalive(&mut self, io: &IoRef, timeout: Seconds) {
-        if self.active != Timer::KeepAlive {
-            log::debug!("{}: Start keep-alive timer {:?}", io.tag(), timeout);
-            self.active = Timer::KeepAlive;
-            self.suspended = None;
-            io.start_timer(timeout);
+        match self.active {
+            Timer::KeepAlive => (),
+            // the armed timer covers the idle period starting now
+            Timer::Idle if self.keepalive.is_some_and(|ka| ka.is_current(io)) => {
+                self.active = Timer::KeepAlive;
+                self.suspended = None;
+            }
+            _ => {
+                log::debug!("{}: Start keep-alive timer {:?}", io.tag(), timeout);
+                self.active = Timer::KeepAlive;
+                self.suspended = None;
+                let hnd = io.start_timer(timeout);
+                self.keepalive = Some(KeepAliveTimer::new(hnd, timeout));
+            }
         }
     }
 
@@ -387,6 +410,34 @@ impl Timers {
     }
 }
 
+impl KeepAliveTimer {
+    /// Records the keep-alive timer armed with `timeout`.
+    fn new(hnd: TimerHandle, timeout: Seconds) -> Self {
+        // while the timer is registered the timer clock keeps its base, a
+        // timer started in `(expiry - timeout - 1s, expiry - timeout]` gets
+        // the same deadline. If the cached time lags the timer clock a restart
+        // picks a later deadline, the kept one still expires at least `timeout`
+        // after the start
+        let expiry = hnd.instant();
+        let to = expiry
+            .checked_sub(Duration::from_secs(u64::from(timeout.0)))
+            .unwrap_or(expiry);
+        let from = to.checked_sub(Duration::from_secs(1)).unwrap_or(to);
+        KeepAliveTimer { hnd, from, to }
+    }
+
+    /// Returns `true` if the timer is still armed and a keep-alive timer
+    /// started now would get the same deadline.
+    fn is_current(&self, io: &IoRef) -> bool {
+        let now = now();
+        // the handle changes if the timer was stopped or restarted. After a
+        // long blocked turn the timer clock can expire the timer while the
+        // cached time is still in the window, its expiry is ignored while a
+        // request is processed
+        self.from < now && now <= self.to && io.timer_handle() == self.hnd && !io.is_timer_expired()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +554,145 @@ mod tests {
                 .await
                 .is_pending()
         );
+    }
+
+    /// STATEMENT: A keep-alive timer left armed is restarted if it was stopped externally while a
+    /// request was processed.
+    ///
+    /// HOW:
+    /// - Keep a timer of another transport registered so the timer clock does not restart, the
+    ///   armed keep-alive timer then covers keep-alive waits that start within its second.
+    /// - Start keep-alive, start a request, and stop the transport timer with `IoRef::stop_timer`.
+    /// - Start keep-alive again and verify the transport timer is armed.
+    #[crate::rt_test]
+    async fn test_keepalive_timer_restarted_after_external_stop() {
+        let (_idle_client, idle_server) = IoTest::create();
+        let idle = Io::from(idle_server);
+        idle.start_timer(Seconds(60));
+
+        let (_client, server) = IoTest::create();
+        let io = Io::from(server);
+        let ioref = io.get_ref();
+        let mut timers = Timers::new(&ioref, None);
+
+        timers.start_keepalive(&ioref, Seconds(5));
+        assert!(ioref.timer_handle().is_set());
+        timers.reset(&ioref);
+        assert!(timers.keepalive.is_some_and(|ka| ka.is_current(&ioref)));
+
+        ioref.stop_timer();
+        timers.start_keepalive(&ioref, Seconds(5));
+        assert_eq!(timers.active, Timer::KeepAlive);
+        assert!(ioref.timer_handle().is_set());
+    }
+
+    /// STATEMENT: A keep-alive timer left armed is restarted with a later deadline if a request
+    /// ends after the second in which the timer was started.
+    ///
+    /// HOW:
+    /// - Keep a timer of another transport registered so the timer clock does not restart.
+    /// - Start a two-second keep-alive, start a request, and wait 1.1 s.
+    /// - Start keep-alive again and verify the transport timer has a new, later deadline.
+    #[crate::rt_test]
+    async fn test_keepalive_timer_restarted_after_its_window() {
+        let (_idle_client, idle_server) = IoTest::create();
+        let idle = Io::from(idle_server);
+        idle.start_timer(Seconds(60));
+
+        let (_client, server) = IoTest::create();
+        let io = Io::from(server);
+        let ioref = io.get_ref();
+        let mut timers = Timers::new(&ioref, None);
+
+        timers.start_keepalive(&ioref, Seconds(2));
+        let hnd = ioref.timer_handle();
+        timers.reset(&ioref);
+
+        crate::time::sleep(crate::time::Millis(1100)).await;
+        timers.start_keepalive(&ioref, Seconds(2));
+        assert_eq!(timers.active, Timer::KeepAlive);
+        assert_ne!(ioref.timer_handle(), hnd);
+        assert!(ioref.timer_handle().instant() > hnd.instant());
+    }
+
+    /// STATEMENT: A keep-alive timer that expired during a blocked turn while a request was
+    /// processed is restarted, although the cached turn time is still in its window.
+    ///
+    /// HOW:
+    /// - Keep a timer of another transport registered so the timer clock does not restart.
+    /// - Block past the next clock tick and wait for a new turn, the tick task then runs after the
+    ///   test task in that turn.
+    /// - Start a one-second keep-alive, start a request and check the timer is current, block for
+    ///   2.1 s and yield until the tick task expires it.
+    /// - Check the turn did not change, then start keep-alive again and verify the timer is
+    ///   restarted with a new handle and is no longer reported expired.
+    #[crate::rt_test]
+    async fn test_keepalive_timer_expired_in_blocked_turn_is_restarted() {
+        // a runtime without a cached turn time cannot keep a stale time
+        let start = now();
+        std::thread::sleep(Duration::from_millis(5));
+        if now() != start {
+            return;
+        }
+        // compio polls the test future outside of its task queue
+        crate::rt::spawn(keepalive_timer_expired_in_blocked_turn())
+            .await
+            .unwrap();
+    }
+
+    /// Self-wakes until the runtime starts a new turn, returns the turn's cached time.
+    async fn next_turn() -> Instant {
+        let start = now();
+        std::future::poll_fn(|cx| {
+            let now = now();
+            if now == start {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(now)
+            }
+        })
+        .await
+    }
+
+    async fn keepalive_timer_expired_in_blocked_turn() {
+        let (_idle_client, idle_server) = IoTest::create();
+        let idle = Io::from(idle_server);
+        idle.start_timer(Seconds(60));
+        let (_client, server) = IoTest::create();
+        let io = Io::from(server);
+        let ioref = io.get_ref();
+        let mut timers = Timers::new(&ioref, None);
+
+        // the clock tick task waits for its first tick
+        crate::time::sleep(crate::time::Millis(10)).await;
+        std::thread::sleep(Duration::from_millis(1500));
+        let turn = next_turn().await;
+
+        timers.start_keepalive(&ioref, Seconds(1));
+        let hnd = ioref.timer_handle();
+        timers.reset(&ioref);
+        assert!(timers.keepalive.is_some_and(|ka| ka.is_current(&ioref)));
+
+        std::thread::sleep(Duration::from_millis(2100));
+        // the tick task and the timer driver run after this task
+        std::future::poll_fn(|cx| {
+            if ioref.is_timer_expired() || now() != turn {
+                std::task::Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!(now(), turn);
+        assert!(ioref.is_timer_expired());
+
+        timers.start_keepalive(&ioref, Seconds(1));
+        assert_eq!(timers.active, Timer::KeepAlive);
+        assert!(!ioref.is_timer_expired());
+        assert!(ioref.timer_handle().is_set());
+        assert_ne!(ioref.timer_handle(), hnd);
     }
 
     /// STATEMENT: Read timeout periods consume their remaining budget without exceeding it.

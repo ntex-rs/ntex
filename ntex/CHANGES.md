@@ -2,6 +2,11 @@
 
 ## [4.11.2] - unreleased
 
+* http: An HTTP/1 keep-alive timer left armed during a request is kept when
+  the next keep-alive wait starts within the timer second in which a restarted
+  timer would get the same deadline, instead of restarting it after every
+  request
+
 * http: HTTP/1 request and client response payloads end with their last data
   or trailers item, the payload decoder is not called again with an empty
   buffer to report the end
