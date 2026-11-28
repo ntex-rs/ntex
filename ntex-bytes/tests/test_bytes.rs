@@ -708,6 +708,42 @@ fn extend_mut() {
     assert_eq!(*bytes, LONG[..]);
 }
 
+/// STATEMENT: Extending with an iterator without a size hint keeps the existing bytes and every iterator byte when the buffer grows several times, also when the buffer is shared with split off `Bytes`.
+///
+/// HOW:
+/// - Split the start of a buffer off into `Bytes`, then extend the rest with 10,000 filtered bytes.
+/// - Compare the buffer with its old contents followed by the iterator bytes, and check that the split off `Bytes` is unchanged.
+#[test]
+fn extend_mut_grows_without_size_hint() {
+    let mut bytes = BytesMut::from(LONG);
+    let head = bytes.split_to(10);
+    let items = (0..10_000u32).map(|i| (i % 251) as u8);
+    bytes.extend(items.clone().filter(|_| true));
+
+    let mut expected = LONG[10..].to_vec();
+    expected.extend(items);
+    assert_eq!(&bytes[..], &expected[..]);
+    assert_eq!(&head[..], &LONG[..10]);
+}
+
+/// STATEMENT: Bytes yielded before an iterator panics during `extend` stay in the buffer.
+///
+/// HOW:
+/// - Extend a buffer with an iterator that panics after 100 bytes, catching the panic.
+/// - Check that the buffer holds its previous bytes followed by the 100 yielded bytes.
+#[test]
+fn extend_mut_keeps_bytes_before_panic() {
+    let mut bytes = BytesMut::from(&b"abc"[..]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bytes.extend((0..200u8).inspect(|i| assert!(*i < 100, "iterator failed")));
+    }));
+    assert!(res.is_err());
+
+    let mut expected = b"abc".to_vec();
+    expected.extend(0..100u8);
+    assert_eq!(&bytes[..], &expected[..]);
+}
+
 /// STATEMENT: Consecutive slice extensions preserve byte order across short and longer first fragments.
 ///
 /// HOW:

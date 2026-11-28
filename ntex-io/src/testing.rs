@@ -301,7 +301,7 @@ impl IoTest {
             IoTestState::Ok => {
                 let cap = cmp::min(buf.len(), ch.buf_cap);
                 if cap > 0 {
-                    ch.buf.extend(&buf[..cap]);
+                    ch.buf.extend_from_slice(&buf[..cap]);
                     ch.buf_cap -= cap;
                     ch.flags.remove(IoTestFlags::FLUSHED);
                     ch.waker.wake();

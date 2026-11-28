@@ -1,5 +1,11 @@
 # Changes
 
+## [1.16.3] - 2026-11-29
+
+* `BytesMut` extends from an iterator without a capacity check per byte, so
+  bytes from a slice iterator are copied in bulk instead of one `put_u8` call
+  per byte
+
 ## [1.16.2] - 2026-11-24
 
 * Copying slices into the current page checks the spare capacity once instead
