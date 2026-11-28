@@ -2510,25 +2510,27 @@ fn poll_again_for_due_timer() {
 /// later in the turn makes the poll ask for another pass, which expires it.
 ///
 /// HOW:
-/// - Spawn a task waiting on a 20 ms timer and poll it, so the timer is armed.
+/// - Spawn a task waiting on a 20 ms timer (500 ms under Miri) and poll it, so the
+///   timer is armed.
 /// - Mark the runtime awake, then block the thread past the deadline to stand for
 ///   driver-event processing.
 /// - Check the poll returns `PollAgain` with the task still waiting, and the next poll
 ///   expires the timer and completes the task.
 #[test]
 fn timers_expire_at_turn_start() {
+    let delay = if cfg!(miri) { 500 } else { 20 };
     let rt = RuntimeBuilder::new()
         .timer_resolution(1)
         .build(Box::new(NoopNotify));
     CURRENT_RUNTIME.set(&rt, || {
-        let task = rt.spawn(async {
-            let hnd = crate::time::TimerHandle::new(20);
+        let task = rt.spawn(async move {
+            let hnd = crate::time::TimerHandle::new(delay);
             poll_fn(|cx| hnd.poll_elapsed(cx)).await;
         });
         assert!(matches!(rt.poll(), PollResult::Pending(Some(_))));
 
         rt.awake();
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(delay * 2));
         assert_eq!(rt.poll(), PollResult::PollAgain);
         assert!(!task.is_finished());
         assert!(matches!(rt.poll(), PollResult::Pending(None)));

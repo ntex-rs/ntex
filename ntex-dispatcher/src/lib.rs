@@ -439,6 +439,8 @@ const MAX_BATCH: u32 = 16;
 enum Recv<U: Encoder + Decoder> {
     /// Frames were decoded or the state changed.
     Continue,
+    /// Frames were decoded and the read buffer is empty.
+    Drained,
     /// No complete frame is buffered, the dispatcher is woken on input.
     Pending,
     /// Write backpressure is enabled.
@@ -658,7 +660,8 @@ where
                             let queued = !items.is_empty();
                             inner.items = items;
                             match next {
-                                Recv::Continue => continue,
+                                Recv::Drained if inner.wait_input(cx) => return Poll::Pending,
+                                Recv::Continue | Recv::Drained => continue,
                                 Recv::Pending => return Poll::Pending,
                                 Recv::Backpressure => {
                                     DispatchItem::Control(Control::WBackPressureEnabled)
@@ -866,6 +869,8 @@ where
                 self.update_timer(decoded);
                 if decoded.items == 0 {
                     Recv::Pending
+                } else if decoded.remains == 0 {
+                    Recv::Drained
                 } else {
                     Recv::Continue
                 }
@@ -912,6 +917,33 @@ where
         }
     }
 
+    /// Waits for input after the dispatched frames emptied the read buffer.
+    ///
+    /// The next receive would find no input, this arms the read wake-up and
+    /// the read timers as it would. Returns `false` if that receive has more
+    /// to do: the dispatcher stopped, frames are queued or the service is
+    /// not ready, the connection is closing, write backpressure is on, or
+    /// input or eof arrived. A dispatcher timeout cannot be pending,
+    /// receiving the frames cleared it.
+    fn wait_input(&mut self, cx: &mut Context<'_>) -> bool {
+        let io = &self.shared.io;
+        // `call_items()` stops the dispatcher on a call error and leaves
+        // frames queued only while no in-flight slot is free, the service is
+        // not ready or write backpressure is on
+        if matches!(self.st, DispatcherState::Processing)
+            && self.shared.inflight.get() < self.max_inflight
+            && self.shared.service.is_ready()
+            && io.is_active()
+            && !io.is_wr_backpressure()
+            && io.poll_read_more(cx).is_pending()
+        {
+            self.update_timer(DecodedItems::default());
+            true
+        } else {
+            false
+        }
+    }
+
     fn decoder_error(&self, err: <U as Decoder>::Error) -> Recv<U> {
         log::trace!(
             "{}: Decoder error, stopping dispatcher: {:?}",
@@ -936,9 +968,10 @@ where
                 items.clear();
                 break;
             }
-            if self.shared.inflight.get() >= self.max_inflight
-                || !self.shared.service.is_ready()
-                || self.shared.io.is_wr_backpressure()
+            if !items.is_empty()
+                && (self.shared.inflight.get() >= self.max_inflight
+                    || !self.shared.service.is_ready()
+                    || self.shared.io.is_wr_backpressure())
             {
                 break;
             }
@@ -1085,6 +1118,14 @@ where
 
     fn update_timer(&mut self, decoded: DecodedItems) {
         let cfg = self.shared.io.cfg();
+        // without read timers the timer stays stopped, the read phase is
+        // tracked only for the frame read rate
+        if self.timers.active == Timer::Stopped
+            && self.keepalive.is_zero()
+            && cfg.frame_read_rate().is_none()
+        {
+            return;
+        }
         if decoded.items != 0 {
             self.timers.update_read(cfg, true, 0, 0);
         }

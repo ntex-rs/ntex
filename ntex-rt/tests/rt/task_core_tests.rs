@@ -814,6 +814,9 @@ fn remote_queue_lookup_caches_without_publishing() {
 fn remote_wake_preserves_park_token() {
     use std::time::{Duration, Instant};
 
+    // A lost token parks for the whole timeout, a kept one returns at once.
+    const PARK: Duration = Duration::from_secs(if cfg!(miri) { 60 } else { 5 });
+
     let rt = runtime();
     let waker = completed_waker(&rt);
     let registry = wake::write_registry();
@@ -821,16 +824,13 @@ fn remote_wake_preserves_park_token() {
         thread::current().unpark();
         waker.wake_by_ref();
         let start = Instant::now();
-        thread::park_timeout(Duration::from_secs(5));
+        thread::park_timeout(PARK);
         start.elapsed()
     });
     thread::sleep(Duration::from_millis(100));
     drop(registry);
     let elapsed = remote.join().unwrap();
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "park token lost: {elapsed:?}"
-    );
+    assert!(elapsed < PARK / 5, "park token lost: {elapsed:?}");
     drain(&rt);
     assert_eq!(rt.queue.task_count(), 0);
 }
