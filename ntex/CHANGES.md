@@ -11,6 +11,9 @@
   or trailers item, the payload decoder is not called again with an empty
   buffer to report the end
 
+* ws: Masked frames with payloads of up to 4 KiB are masked while they are
+  copied into the write buffer, without a temporary copy of the payload
+
 ## [4.11.1] - 2026-11-27
 
 * ws: `hash_key()` computes the `Sec-WebSocket-Accept` value about 3x faster

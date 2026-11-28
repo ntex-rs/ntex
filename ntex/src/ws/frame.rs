@@ -1,8 +1,9 @@
 use super::proto::{CloseCode, CloseReason, OpCode};
-use super::{error::ProtocolError, mask::apply_mask};
+use super::{error::ProtocolError, mask::apply_mask, mask::copy_masked};
 use crate::util::{BufMut, BytePage, BytePages, Bytes, BytesMut};
 
-/// Largest unmasked payload that is copied together with the frame header.
+/// Largest payload that is copied together with the frame header, a masked
+/// payload is masked while it is copied.
 const SMALL_PAYLOAD: usize = 4096;
 
 /// Largest decoded payload that fits inline in `Bytes`.
@@ -308,10 +309,14 @@ impl Parser {
             let mask = fastrand::u32(..);
             header[1] |= 0x80;
             header[hlen..hlen + 4].copy_from_slice(&mask.to_ne_bytes());
-            let mut buf = BytesMut::from(payload);
-            apply_mask(&mut buf, mask);
             dst.put_slice(&header[..hlen + 4]);
-            dst.append::<BytesMut>(buf);
+            if payload_len <= SMALL_PAYLOAD {
+                put_masked(dst, payload.as_ref(), mask);
+            } else {
+                let mut buf = BytesMut::from(payload);
+                apply_mask(&mut buf, mask);
+                dst.append::<BytesMut>(buf);
+            }
         } else if payload_len <= SMALL_PAYLOAD {
             // copied with the header, as `append` would copy it after the header
             dst.put_slices(&[&header[..hlen], payload.as_ref()]);
@@ -352,6 +357,24 @@ impl Parser {
         };
 
         Parser::write_message(dst, payload, OpCode::Close, true, mask)
+    }
+}
+
+/// Appends `payload` to `dst`, masked with the key `mask`.
+///
+/// The payload is masked while it is copied into the spare capacity of the
+/// pages, the key is rotated when it continues on a new page.
+fn put_masked(dst: &mut BytePages, mut payload: &[u8], mask: u32) {
+    let mut mask = mask.to_ne_bytes();
+    while !payload.is_empty() {
+        // SAFETY: only initialized bytes are written to the chunk
+        let chunk = unsafe { dst.chunk_mut().as_uninit_slice_mut() };
+        let n = chunk.len().min(payload.len());
+        copy_masked(chunk, &payload[..n], u32::from_ne_bytes(mask));
+        // SAFETY: `copy_masked` initialized the first `n` bytes of the chunk
+        unsafe { dst.advance_mut(n) };
+        payload = &payload[n..];
+        mask.rotate_left(n % 4);
     }
 }
 
@@ -782,6 +805,39 @@ mod tests {
                 assert_eq!(frame.opcode, OpCode::Binary);
                 assert_eq!(frame.payload, Bytes::from(vec![byte; size]));
             }
+            assert!(buf.is_empty());
+        }
+    }
+
+    /// STATEMENT: A masked frame that continues on a new page round-trips, wherever the page boundary falls in the header, masking key or payload.
+    ///
+    /// HOW:
+    /// - Fill a 4 KiB page so that 1 to 14 bytes of it remain, then encode a masked 64-byte frame of distinct bytes.
+    /// - Check that the frame spans two pages, then parse it after the filler and compare the payload.
+    #[test]
+    fn test_masked_frame_across_pages() {
+        let payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37)).collect();
+        for left in 1..=14 {
+            let mut pages = BytePages::new(crate::util::BytePageSize::Size4);
+            let fill = pages.chunk_mut().len() - left;
+            pages.put_slice(&vec![0; fill]);
+            Parser::write_message(
+                &mut pages,
+                Bytes::from(payload.clone()),
+                OpCode::Binary,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(pages.iter().count(), 2);
+
+            let mut buf = BytesMut::from(&Bytes::from(pages)[fill..]);
+            let frame = extract(Parser::parse(&mut buf, true, 1024));
+            assert_eq!(
+                frame.payload,
+                Bytes::from(payload.clone()),
+                "{left} bytes left"
+            );
             assert!(buf.is_empty());
         }
     }

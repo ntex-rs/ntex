@@ -1,4 +1,5 @@
 //! WebSocket payload masking, RFC 6455 section 5.3.
+use std::mem::MaybeUninit;
 
 /// Applies the masking key `mask_u32`, in native byte order, to `buf`.
 ///
@@ -25,9 +26,46 @@ pub(crate) fn apply_mask(buf: &mut [u8], mask_u32: u32) {
     }
 }
 
+/// Copies `src` to the start of `dst` and applies the masking key
+/// `mask_u32`, like [`apply_mask`], in the same pass.
+///
+/// # Panics
+///
+/// Panics if `dst` is shorter than `src`.
+#[inline]
+pub(crate) fn copy_masked(dst: &mut [MaybeUninit<u8>], src: &[u8], mask_u32: u32) {
+    let mask_u64 = (u64::from(mask_u32) << 32) | u64::from(mask_u32);
+    let (dst_words, mut dst_rest) = dst[..src.len()].as_chunks_mut::<8>();
+    let (src_words, mut src_rest) = src.as_chunks::<8>();
+    for (d, s) in dst_words.iter_mut().zip(src_words) {
+        *d = (u64::from_ne_bytes(*s) ^ mask_u64)
+            .to_ne_bytes()
+            .map(MaybeUninit::new);
+    }
+
+    if src_rest.len() >= 4 {
+        let (d, d_tail) = dst_rest.split_first_chunk_mut::<4>().unwrap();
+        let (s, s_tail) = src_rest.split_first_chunk::<4>().unwrap();
+        *d = (u32::from_ne_bytes(*s) ^ mask_u32)
+            .to_ne_bytes()
+            .map(MaybeUninit::new);
+        dst_rest = d_tail;
+        src_rest = s_tail;
+    }
+    for ((d, s), m) in dst_rest
+        .iter_mut()
+        .zip(src_rest)
+        .zip(mask_u32.to_ne_bytes())
+    {
+        d.write(s ^ m);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply_mask;
+    use std::mem::MaybeUninit;
+
+    use super::{apply_mask, copy_masked};
 
     /// A safe unoptimized mask application.
     fn apply_mask_fallback(buf: &mut [u8], mask: [u8; 4]) {
@@ -98,6 +136,33 @@ mod tests {
 
                 apply_mask(&mut bytes[offset..offset + len], mask_u32);
                 assert_eq!(bytes[offset..offset + len], expected[..], "{offset}/{len}");
+            }
+        }
+    }
+
+    /// STATEMENT: Copying with the mask matches bytewise XOR for every short length and alignment, and writes only the source length.
+    ///
+    /// HOW:
+    /// - Copy sources of lengths 0 to 24 at offsets 0 to 7 into a destination with 8 spare bytes, so every 0 to 7 byte remainder occurs.
+    /// - Compare the copied bytes with the safe bytewise reference and check that the spare bytes keep their marker value.
+    #[test]
+    fn test_copy_masked() {
+        let mask = [0x6d, 0xb6, 0xb2, 0x80];
+        let mask_u32 = u32::from_ne_bytes(mask);
+        let src: Vec<u8> = (0..32).collect();
+
+        for offset in 0..8 {
+            for len in 0..=24 {
+                let src = &src[offset..offset + len];
+                let mut expected = src.to_vec();
+                apply_mask_fallback(&mut expected, mask);
+
+                let mut dst = [MaybeUninit::new(0xaa_u8); 32];
+                copy_masked(&mut dst[..len + 8], src, mask_u32);
+                // SAFETY: every byte of `dst` is initialized
+                let dst = dst.map(|b| unsafe { b.assume_init() });
+                assert_eq!(dst[..len], expected[..], "{offset}/{len}");
+                assert!(dst[len..].iter().all(|b| *b == 0xaa), "{offset}/{len}");
             }
         }
     }
