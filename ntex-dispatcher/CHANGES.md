@@ -22,6 +22,13 @@
 * Skip read timer bookkeeping while neither keep-alive nor a frame read rate
   is configured, and the readiness re-check after the last frame of a batch
 
+* Keep the armed keep-alive timer when a frame ends within the timer second in
+  which a restarted timer would get the same deadline, instead of restarting
+  it after every frame; a stopped, restarted or expired timer is restarted
+
+* Count a service call as in flight only when it does not complete on its
+  first poll, and decode frames into the frame queue in place
+
 ## [4.5.0] - 2026-11-17
 
 * Add `Dispatcher::keepalive_timeout()` to override the transport's keep-alive

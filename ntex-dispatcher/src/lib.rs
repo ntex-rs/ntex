@@ -137,7 +137,7 @@ use ntex_util::{spawn_detached, time::Seconds, time::Sleep, time::sleep};
 
 mod timer;
 
-use self::timer::{Timer, Timers};
+use self::timer::{KeepAliveTimer, Timer, Timers};
 
 type Response<U> = <U as Encoder>::Item;
 
@@ -579,15 +579,20 @@ where
     Err: 'static,
 {
     fn call(self: &Rc<Self>, item: DispatchItem<U>) -> Call<U, Err> {
+        self.track(self.service.call_static(item))
+    }
+
+    /// Counts the call as in flight until it completes or is dropped.
+    fn track(
+        self: &Rc<Self>,
+        fut: PipelineCall<DispatchItem<U>, Option<Response<U>>, Err>,
+    ) -> Call<U, Err> {
         self.inflight.set(self.inflight.get() + 1);
         let guard = CallGuard {
             shared: self.clone(),
             wake: true,
         };
-        Call {
-            fut: self.service.call_static(item),
-            guard,
-        }
+        Call { fut, guard }
     }
 
     fn handle_result(&self, item: Result<Option<Response<U>>, Err>) {
@@ -639,11 +644,10 @@ where
                 DispatcherState::Processing => {
                     let item = match ready!(inner.poll_service(cx)) {
                         PollService::Ready => {
-                            let mut items = mem::take(&mut inner.items);
-                            let next = if items.is_empty() {
-                                let next = inner.recv_items(cx, &mut items);
+                            let next = if inner.items.is_empty() {
+                                let next = inner.recv_items(cx);
                                 // calls take frames from the end
-                                items.reverse();
+                                inner.items.reverse();
                                 next
                             } else if inner.shared.io.is_wr_backpressure() {
                                 // queued frames wait until the output drains
@@ -655,10 +659,9 @@ where
                                 inner.queued_stop.take().map_or(Recv::Continue, Recv::Stop)
                             };
                             if !matches!(next, Recv::Backpressure) {
-                                inner.call_items(cx, &mut items);
+                                inner.call_items(cx);
                             }
-                            let queued = !items.is_empty();
-                            inner.items = items;
+                            let queued = !inner.items.is_empty();
                             match next {
                                 Recv::Drained if inner.wait_input(cx) => return Poll::Pending,
                                 Recv::Continue | Recv::Drained => continue,
@@ -830,13 +833,18 @@ where
     }
 
     fn call_service(&mut self, cx: &mut Context<'_>, item: DispatchItem<U>) {
-        let mut fut = self.shared.call(item);
+        let mut fut = self.shared.service.call_static(item);
 
         // frame calls are made with valid pipeline readiness and dispatched
-        // here, control calls may wait for readiness
-        if Pin::new(&mut fut).poll(cx).is_ready() {
-            drop(fut);
-        } else if self.response.is_none() {
+        // here, control calls may wait for readiness. A call that completes
+        // at once is not counted as in flight.
+        if let Poll::Ready(result) = Pin::new(&mut fut).poll(cx) {
+            self.shared.handle_result(result);
+            return;
+        }
+
+        let fut = self.shared.track(fut);
+        if self.response.is_none() {
             self.response = Some(fut);
         } else {
             let shared = self.shared.clone();
@@ -847,13 +855,9 @@ where
         }
     }
 
-    /// Decodes buffered frames into `items`, at most the free in-flight
-    /// capacity and [`MAX_BATCH`].
-    fn recv_items(
-        &mut self,
-        cx: &mut Context<'_>,
-        items: &mut Vec<<U as Decoder>::Item>,
-    ) -> Recv<U> {
+    /// Decodes buffered frames into the frame queue, at most the free
+    /// in-flight capacity and [`MAX_BATCH`].
+    fn recv_items(&mut self, cx: &mut Context<'_>) -> Recv<U> {
         // `poll_service()` admits a batch only below `max_inflight`
         let max = self
             .max_inflight
@@ -863,7 +867,7 @@ where
         match self
             .shared
             .io
-            .poll_recv_decode_items(&self.shared.codec, items, max, cx)
+            .poll_recv_decode_items(&self.shared.codec, &mut self.items, max, cx)
         {
             Ok(decoded) => {
                 self.update_timer(decoded);
@@ -878,7 +882,11 @@ where
             Err(RecvError::Timeout) if self.timers.active != Timer::Write => {
                 // input received together with a read timer wins over
                 // its expiry, the buffered input is decoded first
-                match self.shared.io.decode_items(&self.shared.codec, items, max) {
+                match self
+                    .shared
+                    .io
+                    .decode_items(&self.shared.codec, &mut self.items, max)
+                {
                     Ok(decoded) => {
                         let timer = self.timers.active;
                         self.update_timer(decoded);
@@ -961,14 +969,14 @@ where
     /// queued for the next readiness check or until the output drains. A
     /// call that fails at once stops the dispatcher and drops the queued
     /// frames.
-    fn call_items(&mut self, cx: &mut Context<'_>, items: &mut Vec<<U as Decoder>::Item>) {
-        while let Some(item) = items.pop() {
+    fn call_items(&mut self, cx: &mut Context<'_>) {
+        while let Some(item) = self.items.pop() {
             self.call_service(cx, DispatchItem::Item(item));
+            // the stop clears the queued frames
             if matches!(self.check_error(), PollService::Continue) {
-                items.clear();
                 break;
             }
-            if !items.is_empty()
+            if !self.items.is_empty()
                 && (self.shared.inflight.get() >= self.max_inflight
                     || !self.shared.service.is_ready()
                     || self.shared.io.is_wr_backpressure())
@@ -1116,16 +1124,21 @@ where
         }
     }
 
+    #[inline]
     fn update_timer(&mut self, decoded: DecodedItems) {
-        let cfg = self.shared.io.cfg();
         // without read timers the timer stays stopped, the read phase is
         // tracked only for the frame read rate
-        if self.timers.active == Timer::Stopped
-            && self.keepalive.is_zero()
-            && cfg.frame_read_rate().is_none()
+        if self.timers.active != Timer::Stopped
+            || !self.keepalive.is_zero()
+            || self.shared.io.cfg().frame_read_rate().is_some()
         {
-            return;
+            self.update_timer_slow(decoded);
         }
+    }
+
+    #[inline(never)]
+    fn update_timer_slow(&mut self, decoded: DecodedItems) {
+        let cfg = self.shared.io.cfg();
         if decoded.items != 0 {
             self.timers.update_read(cfg, true, 0, 0);
         }
@@ -1175,10 +1188,16 @@ where
         let io = &self.shared.io;
         self.timers.active = match (self.timers.active, timer) {
             (Timer::KeepAlive | Timer::Suspended, Timer::Stopped) => Timer::Suspended,
+            // the suspended timer covers the idle period starting now
+            (Timer::Suspended, Timer::KeepAlive)
+                if self.timers.keepalive.is_some_and(|ka| ka.is_current(io)) =>
+            {
+                Timer::KeepAlive
+            }
             (_, Timer::KeepAlive) => {
                 log::trace!("{}: Start keep-alive timer {:?}", io.tag(), keepalive);
                 let hnd = io.start_timer(keepalive);
-                self.timers.keepalive = Some(hnd.instant());
+                self.timers.keepalive = Some(KeepAliveTimer::new(hnd, keepalive));
                 Timer::KeepAlive
             }
             (_, Timer::FrameRead) if let Some(params) = io.cfg().frame_read_rate() => {
@@ -1258,7 +1277,7 @@ where
                 if self
                     .timers
                     .keepalive
-                    .is_none_or(|expiry| Instant::now() >= expiry) =>
+                    .is_none_or(|ka| Instant::now() >= ka.expiry) =>
             {
                 self.timers.active = Timer::Stopped;
                 Ok(())
