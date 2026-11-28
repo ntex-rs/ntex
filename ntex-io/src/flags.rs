@@ -110,6 +110,10 @@ bitflags::bitflags! {
         /// the filter chain is the base filter and no filter callbacks are
         /// registered, filter processing is a no-op
         const PLAIN_FILTER        = 1 << 16;
+
+        /// the registered dispatcher timer expired, until it is restarted or
+        /// stopped
+        const DSP_TIMER_EXPIRED   = 1 << 17;
     }
 }
 
@@ -545,6 +549,20 @@ impl Flags {
             self.insert(FlagsKind::DSP_TIMEOUT);
             true
         }
+    }
+
+    /// Records the expiry of the registered dispatcher timer.
+    pub(crate) fn set_timer_expired(&self) {
+        self.insert(FlagsKind::DSP_TIMER_EXPIRED);
+    }
+
+    /// Clears the expiry of a dispatcher timer that is restarted or stopped.
+    pub(crate) fn clear_timer_expired(&self) {
+        self.remove(FlagsKind::DSP_TIMER_EXPIRED);
+    }
+
+    pub(crate) fn is_timer_expired(&self) -> bool {
+        self.contains(FlagsKind::DSP_TIMER_EXPIRED)
     }
 }
 

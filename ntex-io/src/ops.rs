@@ -229,7 +229,7 @@ impl TimerStorage {
                         let mut items = entry.remove();
                         for id in items.drain() {
                             if let Some(io) = mgr.get(id) {
-                                io.notify_timeout();
+                                io.0.notify_timer_expired();
                             }
                         }
                         mgr.timers.recycle(items);
@@ -597,6 +597,46 @@ mod tests {
 
     fn has_manager() -> bool {
         MANAGER.with(|mgr| mgr.borrow().is_some())
+    }
+
+    /// STATEMENT: Timer expiry stays visible until the timer is restarted or stopped.
+    ///
+    /// HOW:
+    /// - Check an external `notify_timeout` does not mark the timer expired.
+    /// - Expire a one-second timer while another io holds a ten-second timer; only the
+    ///   expired io reports `is_timer_expired`, and consuming the timeout keeps the flag.
+    /// - Restart the timer and check the flag clears; expire it again and check
+    ///   `stop_timer` clears it.
+    #[ntex::test]
+    async fn timer_expiry_is_kept_until_restart_or_stop() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (_client1, server1) = IoTest::create();
+        let (_client2, server2) = IoTest::create();
+        let io1 = Io::new(server1, SharedCfg::new("T"));
+        let io2 = Io::new(server2, SharedCfg::new("T"));
+
+        io2.notify_timeout();
+        assert!(!io2.is_timer_expired());
+        wait_timeout(&io2).await;
+
+        io2.start_timer(Seconds(10));
+        let hnd = io1.start_timer(Seconds(1));
+        assert!(!io1.is_timer_expired());
+        wait_timeout(&io1).await;
+        assert!(io1.is_timer_expired());
+        assert_eq!(io1.timer_handle(), hnd);
+        assert!(!io2.is_timer_expired());
+
+        io1.start_timer(Seconds(1));
+        assert!(!io1.is_timer_expired());
+        wait_timeout(&io1).await;
+        assert!(io1.is_timer_expired());
+
+        io1.stop_timer();
+        assert!(!io1.is_timer_expired());
     }
 
     fn iops_state() -> (bool, u64, bool) {

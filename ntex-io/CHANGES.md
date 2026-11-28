@@ -2,6 +2,10 @@
 
 ## [4.10.0] - 2026-11-28
 
+* Add `IoRef::is_timer_expired()`, the expiry of the dispatcher timer is kept
+  until the timer is restarted or stopped, so a dispatcher that ignored the
+  timeout notification can tell that its timer handle is no longer armed
+
 * `IoRef::decode()`, `IoRef::decode_item()` and `IoRef::decode_items()` do not
   call the codec while the read buffer is empty before eof, a receive that
   finds no input no longer takes a read buffer from the pool. A codec must
