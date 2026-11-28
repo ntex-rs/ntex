@@ -953,6 +953,19 @@ impl IoRef {
         self.0.timeout.get()
     }
 
+    /// Reports whether the timer registered with [`start_timer`](Self::start_timer)
+    /// expired.
+    ///
+    /// The expiry is kept until the timer is restarted or stopped, so a
+    /// dispatcher that consumed the timeout notification without acting on it
+    /// can still tell that [`timer_handle`](Self::timer_handle) no longer
+    /// refers to an armed timer. [`notify_timeout`](Self::notify_timeout)
+    /// does not set it.
+    #[inline]
+    pub fn is_timer_expired(&self) -> bool {
+        self.0.flags.is_timer_expired()
+    }
+
     /// Starts or updates the dispatcher timer.
     ///
     /// The timer uses second-granularity deadlines. When it expires,
@@ -965,6 +978,7 @@ impl IoRef {
     /// clear such a notification.
     pub fn start_timer(&self, timeout: Seconds) -> TimerHandle {
         let cur_hnd = self.0.timeout.get();
+        self.0.flags.clear_timer_expired();
 
         if timeout.is_zero() {
             if cur_hnd.is_set() {
@@ -990,6 +1004,7 @@ impl IoRef {
     /// Stops the timer and clears any pending timeout notification.
     pub fn stop_timer(&self) {
         self.0.flags.check_dispatcher_timeout();
+        self.0.flags.clear_timer_expired();
 
         let hnd = self.0.timeout.get();
         if hnd.is_set() {

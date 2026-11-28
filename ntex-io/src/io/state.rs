@@ -52,6 +52,12 @@ impl IoState {
         }
     }
 
+    /// Notifies the dispatcher about the expiry of its registered timer.
+    pub(crate) fn notify_timer_expired(&self) {
+        self.flags.set_timer_expired();
+        self.notify_timeout();
+    }
+
     /// Wakes the disconnect waiters and all public waker slots.
     pub(crate) fn notify_disconnect(&self) {
         self.extensions.wake_all();
