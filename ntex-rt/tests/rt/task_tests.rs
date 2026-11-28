@@ -10,10 +10,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Barrier, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::thread;
+use std::{thread, time::Duration};
 
 use super::{Arc, Future, Location, Notify, Ordering, RunnableQueue, Runtime, io};
 use crate::rt::task::{self, Runnable, Task};
+
+/// Upper bound on cross-thread waits, only reached when the scenario hangs.
+const WAIT: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
 
 #[derive(Debug)]
 struct NoopNotify;
@@ -1416,7 +1419,7 @@ fn shutdown_second_panic_aborts() {
 #[test]
 fn shutdown_panic_waits_for_admitted_publication() {
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let rt = new_rt();
     let queue = Arc::downgrade(&rt.queue);
@@ -1449,15 +1452,12 @@ fn shutdown_panic_waits_for_admitted_publication() {
         tx.send(()).unwrap();
         let start = Instant::now();
         while !q.is_closed() {
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "admission stayed open"
-            );
+            assert!(start.elapsed() < WAIT, "admission stayed open");
             thread::yield_now();
         }
         permit.schedule(entry);
     });
-    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
     let payload = catch_unwind(AssertUnwindSafe(|| drop(rt))).unwrap_err();
     th.join().unwrap();
     assert_eq!(
@@ -1480,7 +1480,6 @@ fn shutdown_panic_waits_for_admitted_publication() {
 #[test]
 fn shutdown_with_blocked_notification() {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[derive(Debug)]
     struct BlockingNotify {
@@ -1498,7 +1497,7 @@ fn shutdown_with_blocked_notification() {
             self.release
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(WAIT)
                 .expect("shutdown waited for a notifier");
             Ok(())
         }
@@ -1550,7 +1549,7 @@ fn shutdown_with_blocked_notification() {
             drop(task);
             thread::spawn(move || w.wake())
         };
-        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        rx.recv_timeout(WAIT).unwrap();
         drop(rt);
         p.check(usize::from(path == 0), 1, 0);
         // The notifier must retain its queue after the task and runtime are gone.

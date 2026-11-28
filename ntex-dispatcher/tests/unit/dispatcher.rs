@@ -1014,6 +1014,82 @@ async fn decoder_error_waits_for_queued_frames() {
     assert_eq!(batch.io.close_reason(), Some(CloseReason::Decoder));
 }
 
+/// STATEMENT: A call that leaves the read buffer empty and the service not ready starts the
+/// readiness check without waiting for more input.
+///
+/// HOW:
+/// - Check readiness before handing the pipeline to the dispatcher, so the dispatcher finds it
+///   ready and never registers for readiness changes.
+/// - Send one frame whose call closes the readiness gate and verify it is echoed.
+/// - With no further input, verify a second readiness check starts.
+/// - Open the gate, send another frame and verify it is echoed.
+#[ntex::test]
+async fn readiness_check_starts_after_drained_input() {
+    struct Srv {
+        gate: Gate,
+        close: RefCell<Option<oneshot::Receiver<()>>>,
+        checks: Rc<Cell<usize>>,
+    }
+
+    impl Service<(), DispatchItem<BCodec>> for Srv {
+        type Res = Option<Bytes>;
+        type Error = ();
+
+        fn bind(&self, ctx: BindCtx<'_>) {
+            ctx.subscribe(self.gate.changed());
+        }
+
+        async fn ready(&self, _: Ctx<'_, Self>) -> Result<(), Self::Error> {
+            self.checks.set(self.checks.get() + 1);
+            self.gate.ready().await;
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            msg: DispatchItem<BCodec>,
+            _: Ctx<'_, Self>,
+        ) -> Result<Option<Bytes>, Self::Error> {
+            if let DispatchItem::Item(bytes) = msg {
+                if let Some(rx) = self.close.borrow_mut().take() {
+                    self.gate.close(rx);
+                }
+                return Ok(Some(bytes));
+            }
+            Ok(None)
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let (open, rx) = oneshot::channel();
+    let checks = Rc::new(Cell::new(0));
+    let srv = Pipeline::new(
+        (),
+        Srv {
+            gate: Gate::default(),
+            close: RefCell::new(Some(rx)),
+            checks: checks.clone(),
+        },
+    );
+    srv.ready().await.unwrap();
+    assert_eq!(checks.get(), 1);
+
+    let disp = Dispatcher::new(Io::from(server), BCodec(1), srv);
+    spawn(async move {
+        let _ = disp.await;
+    });
+
+    client.write("a");
+    assert_eq!(client.read().await.unwrap(), Bytes::from_static(b"a"));
+    sleep(Millis(50)).await;
+    assert_eq!(checks.get(), 2);
+
+    let _ = open.send(());
+    client.write("b");
+    assert_eq!(client.read().await.unwrap(), Bytes::from_static(b"b"));
+}
+
 /// STATEMENT: An idle connection closes with a keep-alive stop notification and close reason.
 ///
 /// HOW:

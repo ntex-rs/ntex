@@ -15,6 +15,13 @@
   stays ready and write backpressure is off; frames left wait for readiness or
   for the output to drain
 
+* Skip the receive pass after dispatched frames emptied the read buffer: the
+  dispatcher waits for input directly while the service stays ready and
+  in-flight capacity is free
+
+* Skip read timer bookkeeping while neither keep-alive nor a frame read rate
+  is configured, and the readiness re-check after the last frame of a batch
+
 ## [4.5.0] - 2026-11-17
 
 * Add `Dispatcher::keepalive_timeout()` to override the transport's keep-alive
