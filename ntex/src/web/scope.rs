@@ -1,12 +1,11 @@
 use std::{cell::RefCell, marker::PhantomData, rc::Rc};
 
 use crate::error::{Failure, IntoFailure};
-use crate::http::Response;
 use crate::router::{IntoPattern, ResourceDef, Router};
 use crate::service::{Identity, ServiceChainFactory, boxed};
 use crate::{IntoServiceFactory, Middleware, Service, ServiceFactory, factory};
 
-use super::app_service::WebServiceRouter;
+use super::app_service::{WebServiceRouter, fallback_response};
 use super::dev::{WebServiceConfig, WebServiceFactory};
 use super::error::{WebError, WebResponseError};
 use super::guard::Guard;
@@ -35,8 +34,9 @@ type Guards = Vec<Box<dyn Guard>>;
 ///
 /// Once the scope's prefix and guards match, its middleware and filters run,
 /// followed by its nested router. If no nested service matches, the scope uses
-/// its own fallback, which returns `404 Not Found` by default. It does not fall
-/// back to the surrounding application.
+/// its own fallback, which returns `404 Not Found` by default (`501 Not
+/// Implemented` for `CONNECT`). It does not fall back to the surrounding
+/// application.
 ///
 /// ```rust
 /// use ntex::web::{self, App};
@@ -275,7 +275,8 @@ where
     ///
     /// The fallback is called after the scope prefix and guards match but no
     /// nested resource matches. Without a custom fallback, the scope returns
-    /// `404 Not Found`; it does not delegate to the application's fallback.
+    /// `404 Not Found`, or `501 Not Implemented` for `CONNECT`; it does not
+    /// delegate to the application's fallback.
     /// Routing failures inside a matched resource are handled by that
     /// resource's fallback instead.
     ///
@@ -477,7 +478,8 @@ where
     ///
     /// The fallback is called after the scope prefix and guards match but no
     /// nested resource matches. Without a custom fallback, the scope returns
-    /// `404 Not Found`; it does not delegate to the application's fallback.
+    /// `404 Not Found`, or `501 Not Implemented` for `CONNECT`; it does not
+    /// delegate to the application's fallback.
     /// Routing failures inside a matched resource are handled by that
     /// resource's fallback instead.
     ///
@@ -537,7 +539,8 @@ where
         let default = self.default.unwrap_or_else(|| {
             boxed::factory(
                 factory(async move |req: WebRequest<Out>| {
-                    Ok(req.into_response(Response::NotFound().build()))
+                    let res = fallback_response(req.head());
+                    Ok(req.into_response(res))
                 })
                 .map_init_err(|_| unreachable!()),
             )

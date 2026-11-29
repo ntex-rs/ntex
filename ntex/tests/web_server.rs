@@ -1155,6 +1155,64 @@ async fn test_slow_request() {
     assert!(data.starts_with("HTTP/1.1 408 Request Timeout"), "{data:?}");
 }
 
+/// STATEMENT: Over HTTP/1, the built-in application fallback answers `OPTIONS *` with an
+/// empty `200` on a kept-alive connection and an unmatched `CONNECT` with `501`.
+///
+/// HOW:
+/// - Start an application with one route and no fallback.
+/// - Send `OPTIONS * HTTP/1.1` and require `200` with `content-length: 0`, then send
+///   `GET /` on the same connection and require its `200` body.
+/// - Send `CONNECT example.com:443 HTTP/1.1`, read until the server closes and require `501`.
+#[ntex::test]
+async fn test_options_asterisk_and_connect() {
+    use std::{net, time::Duration};
+
+    fn read_head(stream: &mut net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0; 1024];
+        while !data.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "{:?}", String::from_utf8_lossy(&data));
+            data.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(data).unwrap().to_lowercase()
+    }
+
+    let srv = test::server(async |_| App::new().route("/", web::get().to(async || "ok")));
+
+    let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut stream);
+    assert!(head.starts_with("http/1.1 200 ok\r\n"), "{head:?}");
+    assert!(head.contains("\r\ncontent-length: 0\r\n"), "{head:?}");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut data = String::new();
+    stream.read_to_string(&mut data).unwrap();
+    assert!(data.starts_with("HTTP/1.1 200 OK\r\n"), "{data:?}");
+    assert!(data.ends_with("\r\n\r\nok"), "{data:?}");
+
+    let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .unwrap();
+    let mut data = String::new();
+    stream.read_to_string(&mut data).unwrap();
+    assert!(
+        data.starts_with("HTTP/1.1 501 Not Implemented\r\n"),
+        "{data:?}"
+    );
+}
+
 /// STATEMENT: Custom web errors control the error response while successful handlers retain normal bodies.
 ///
 /// HOW:

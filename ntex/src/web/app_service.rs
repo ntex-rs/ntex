@@ -1,7 +1,7 @@
 use std::{cell::Cell, cell::RefCell, marker::PhantomData, mem, pin::pin, rc::Rc};
 
 use crate::error::Failure;
-use crate::http::{Request, Response};
+use crate::http::{Method, Request, RequestHead, Response};
 use crate::router::{Path, ResourceDef, Router};
 use crate::service::__private::map_output;
 use crate::service::cfg::{Cfg, CfgContext, Configuration};
@@ -18,6 +18,23 @@ use super::rmap::ResourceMap;
 use super::service::{AppServiceFactory, WebRoute, WebServiceConfig};
 use super::stack::{Filter, passthrough};
 use super::{HttpHandler, HttpRequest, HttpService, State, WebError, WebRequest, WebResponse};
+
+/// Response of the built-in application and scope fallbacks.
+///
+/// `OPTIONS *` addresses the server as a whole and gets `200 OK` with an empty
+/// body, see RFC 9110 section 9.3.7. Only the application fallback sees it, no
+/// scope prefix matches `*`. A `CONNECT` request that no route handles gets
+/// `501 Not Implemented`, see RFC 9110 section 9.1. Other requests get
+/// `404 Not Found`.
+pub(super) fn fallback_response(head: &RequestHead) -> Response {
+    if head.method == Method::OPTIONS && head.uri.path() == "*" {
+        Response::Ok().build()
+    } else if head.method == Method::CONNECT {
+        Response::NotImplemented().build()
+    } else {
+        Response::NotFound().build()
+    }
+}
 
 type Guards = Vec<Box<dyn Guard>>;
 
@@ -74,7 +91,8 @@ where
         let default = default.unwrap_or_else(|| {
             boxed::factory(
                 factory(async move |req: WebRequest<Out>| {
-                    Ok(req.into_response(Response::NotFound().build()))
+                    let res = fallback_response(req.head());
+                    Ok(req.into_response(res))
                 })
                 .map_init_err(|_| unreachable!()),
             )

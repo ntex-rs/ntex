@@ -236,15 +236,17 @@ async fn test_h1_request_target_normalization() {
     }
 }
 
-/// STATEMENT: HTTP/1 target and Host-header validation are independently opt-in.
+/// STATEMENT: HTTP/1 target and full Host-header validation are independently opt-in,
+/// a Host with bytes outside a host and port is always rejected.
 ///
 /// HOW:
 /// - Send malformed escapes, fragments, authorities and asterisk forms over raw TCP.
 /// - Require successful fallback responses by default and `400` with validation-only
 ///   or normalization enabled; `GET *` is always rejected with `400`.
 /// - Check rejected requests never enter application middleware.
-/// - Send an invalid Host header with either target setting and require `400` only
-///   when transport Host validation is enabled.
+/// - Send a Host with a path with every setting and require `400`.
+/// - Send a Host with a non-numeric port with either target setting and require `400`
+///   only when transport Host validation is enabled.
 #[ntex::test]
 async fn test_h1_request_target_validation() {
     use ntex::web::{App, WebRequest, middleware::DefaultHeaders};
@@ -281,6 +283,7 @@ async fn test_h1_request_target_validation() {
             ("http://host:bad/path", "localhost"),
             ("*", "localhost"),
             ("/", "invalid/host"),
+            ("/", "localhost:bad"),
         ] {
             let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
             stream.set_read_timeout(Some(TEN_SECONDS)).unwrap();
@@ -299,10 +302,10 @@ async fn test_h1_request_target_validation() {
                     "{target}: {e}"
                 );
             }
-            let rejected = if host == "invalid/host" {
-                validate_host
-            } else if target == "*" {
+            let rejected = if host == "invalid/host" || target == "*" {
                 true
+            } else if host == "localhost:bad" {
+                validate_host
             } else {
                 mode != TargetMode::Raw
             };
