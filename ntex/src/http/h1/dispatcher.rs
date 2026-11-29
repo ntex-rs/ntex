@@ -8,16 +8,16 @@ use crate::service::pipeline::{Pipeline, PipelineCall};
 use crate::util::{Bytes, clone_io_error};
 
 use crate::http::body::{Body, BodySize, MessageBody, ResponseBody};
-use crate::http::error::{DispatchError, PayloadError, ResponseError};
+use crate::http::error::{DecodeError, DispatchError, PayloadError, ResponseError};
 use crate::http::message::CurrentIo;
 use crate::http::{
     self, StatusCode, config::DispatcherConfig, request::Request, response::Response,
 };
 
 use super::control::{Control, ControlAck, ControlResult, ServiceDisconnectReason};
-use super::decoder::{PayloadDecoder, PayloadItem, PayloadType};
 use super::payload::{Payload, PayloadSender};
-use super::{Message, ProtocolError, codec::Codec, timer::Timer, timer::Timers};
+use super::{Message, ProtocolError, codec::Codec, codec::CodecMessage};
+use super::{timer::Timer, timer::Timers};
 
 /// Merged small chunks decoded in one poll before the payload reader yields.
 const PAYLOAD_MERGED_CHUNKS_PER_POLL: usize = 8 * 1024;
@@ -73,7 +73,7 @@ struct DispatcherInner<F, B, Err> {
     disconnect: Disconnect,
     service: Pipeline<Request, Response<B>, Err>,
     control: Option<Pipeline<Control<F, Err>, ControlAck<F>, DispatchError>>,
-    payload: Option<(PayloadDecoder, PayloadSender)>,
+    payload: Option<PayloadSender>,
     pending_payload_error: Option<PayloadFailure>,
     /// The response head is sent and its body is not complete
     response_started: bool,
@@ -228,7 +228,7 @@ where
 impl<F, B, Err> Drop for DispatcherInner<F, B, Err> {
     fn drop(&mut self) {
         // a detached service call must not wait for the rest of the payload
-        if let Some((_, sender)) = self.payload.take() {
+        if let Some(sender) = self.payload.take() {
             sender.set_error(PayloadError::Incomplete(None));
         }
     }
@@ -308,7 +308,7 @@ where
                         return Poll::Ready(st);
                     }
                     if let Some(item) = decoded.item {
-                        Ok((item, decoded.remains))
+                        Ok(item)
                     } else {
                         // the filter chain pauses reading, the peer is not
                         // charged for it
@@ -323,34 +323,53 @@ where
 
             // decode incoming bytes stream
             let st = match result {
-                Ok(((mut req, pl), buffered)) => {
+                Ok(CodecMessage::Request(mut req, body)) => {
                     log::trace!(
                         "{}: Http message is received: {:?} and payload {:?}",
                         self.io.tag(),
                         req,
-                        pl
+                        body.as_ref().map(Bytes::len)
                     );
                     req.head_mut().io = CurrentIo::Ref(self.io.get_ref());
 
-                    // configure request payload
-                    match pl {
-                        PayloadType::None => (),
-                        PayloadType::Payload(decoder) | PayloadType::Stream(decoder) => {
-                            if let Some(pl) = self.buffered_payload(&req, &decoder, buffered) {
-                                req.replace_payload(http::Payload::H1(pl));
-                            } else {
-                                let (ps, pl) = Payload::create();
-                                req.replace_payload(http::Payload::H1(pl));
-                                self.payload = Some((decoder, ps));
-
-                                // the client does not send the body before `100 Continue`
-                                if !req.head().expect() {
-                                    self.start_payload_timer();
-                                }
-                            }
-                        }
+                    // the complete body is passed without a payload channel, the
+                    // dispatcher does not read it and does not start the payload timer
+                    if let Some(body) = body {
+                        req.replace_payload(http::Payload::H1(bstream::empty(Some(body)).into()));
                     }
                     self.control(Control::request(req))
+                }
+                Ok(CodecMessage::RequestStreaming(mut req, chunk)) => {
+                    log::trace!(
+                        "{}: Http message is received: {:?} and streaming payload {:?}",
+                        self.io.tag(),
+                        req,
+                        chunk.as_ref().map(Bytes::len)
+                    );
+                    req.head_mut().io = CurrentIo::Ref(self.io.get_ref());
+
+                    let (ps, pl) = Payload::create();
+                    let received = chunk.as_ref().map_or(0, Bytes::len);
+                    if let Some(chunk) = chunk {
+                        ps.feed_data(chunk);
+                    }
+                    req.replace_payload(http::Payload::H1(pl));
+                    self.payload = Some(ps);
+
+                    // the client does not send the body before `100 Continue`
+                    if !req.head().expect() {
+                        self.start_payload_timer();
+                        // the body received together with the head is read
+                        self.timers.payload_consumed(received as u32);
+                    }
+                    self.control(Control::request(req))
+                }
+                Ok(CodecMessage::PayloadChunk(_) | CodecMessage::PayloadEof { .. }) => {
+                    // an abandoned request payload disconnects before the next request
+                    log::error!("{}: Request payload is not consumed", self.io.tag());
+                    self.ctl_proto_err(
+                        DecodeError::InvalidInput("Request payload is not consumed").into(),
+                    )
                 }
                 Err(RecvError::WriteBackpressure) => {
                     if let Err(err) = ready!(self.poll_flush_timed(cx)) {
@@ -418,7 +437,7 @@ where
             || self
                 .payload
                 .as_ref()
-                .is_some_and(|(_, snd)| snd.is_closed())
+                .is_some_and(|sender| sender.is_closed())
         {
             msg.head_mut()
                 .set_connection_type(http::ConnectionType::Close);
@@ -453,8 +472,8 @@ where
                 self.io
                     .encode(Message::Item((msg, size)), &self.codec)
                     .inspect_err(|_| {
-                        if let Some(ref mut payload) = self.payload {
-                            payload.1.set_error(PayloadError::Incomplete(None));
+                        if let Some(ref payload) = self.payload {
+                            payload.set_error(PayloadError::Incomplete(None));
                         }
                     })
             };
@@ -625,7 +644,7 @@ where
 
     /// Fails the request payload, the payload stream ends with `err`.
     fn set_payload_error(&mut self, err: PayloadError) {
-        if let Some((_, sender)) = self.payload.take() {
+        if let Some(sender) = self.payload.take() {
             sender.set_error(err);
         }
     }
@@ -646,7 +665,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), PayloadFailure>> {
         // check if payload data is required
-        let Some((_, sender)) = &self.payload else {
+        let Some(sender) = &self.payload else {
             return Poll::Ready(Ok(()));
         };
 
@@ -657,13 +676,11 @@ where
                 let mut pending = None;
                 let mut merged = 0;
                 self.release_write_timer();
-                while let Some((payload_codec, sender)) = self.payload.as_mut() {
+                while let Some(sender) = self.payload.as_ref() {
                     let result = if pending.is_some() {
-                        self.io
-                            .decode_item(payload_codec)
-                            .map_err(RecvError::Decoder)
+                        self.io.decode_item(&self.codec).map_err(RecvError::Decoder)
                     } else {
-                        self.io.poll_recv_decode(payload_codec, cx)
+                        self.io.poll_recv_decode(&self.codec, cx)
                     };
                     let result = match result {
                         // the request payload is read regardless of write
@@ -691,33 +708,42 @@ where
                             self.timers
                                 .payload_decoded(&self.io, decoded.consumed as u32);
                             match decoded.item {
-                                Some(PayloadItem::Chunk(chunk)) => {
+                                Some(CodecMessage::PayloadChunk(chunk)) => {
                                     updated = true;
-                                    merged += payload_codec.merged_chunks();
+                                    merged += self.codec.merged_chunks();
                                     sender.feed_data(chunk);
 
-                                    if !payload_codec.is_finished() {
-                                        // decoding of merged small chunks is bounded per
-                                        // poll, other tasks run before the rest of the
-                                        // buffered input is decoded, large chunks are
-                                        // never merged and do not yield
-                                        if merged >= PAYLOAD_MERGED_CHUNKS_PER_POLL
-                                            && decoded.remains != 0
-                                            && pending.is_none()
-                                        {
-                                            cx.waker().wake_by_ref();
-                                            return Poll::Pending;
-                                        }
-                                        continue;
+                                    // decoding of merged small chunks is bounded per
+                                    // poll, other tasks run before the rest of the
+                                    // buffered input is decoded, large chunks are
+                                    // never merged and do not yield
+                                    if merged >= PAYLOAD_MERGED_CHUNKS_PER_POLL
+                                        && decoded.remains != 0
+                                        && pending.is_none()
+                                    {
+                                        cx.waker().wake_by_ref();
+                                        return Poll::Pending;
                                     }
+                                    continue;
                                 }
-                                Some(PayloadItem::Trailers(trailers)) => {
-                                    sender.feed_trailers(trailers);
-                                    if !payload_codec.is_finished() {
-                                        continue;
+                                Some(CodecMessage::PayloadEof { chunk, trailers }) => {
+                                    // the payload ends with the call that consumes
+                                    // its last bytes
+                                    if let Some(chunk) = chunk {
+                                        sender.feed_data(chunk);
                                     }
+                                    if let Some(trailers) = trailers {
+                                        sender.feed_trailers(trailers);
+                                    }
+                                    updated = true;
+                                    sender.feed_eof();
+                                    self.timers.payload_done(&self.io);
+                                    self.payload = None;
+                                    break;
                                 }
-                                Some(PayloadItem::Eof) => (),
+                                Some(
+                                    CodecMessage::Request(..) | CodecMessage::RequestStreaming(..),
+                                ) => unreachable!("the codec decodes the request payload"),
                                 None => {
                                     // the filter chain pauses reading, the
                                     // peer is not charged for it
@@ -727,13 +753,6 @@ where
                                     break;
                                 }
                             }
-                            // the decoder is not called with an empty buffer, the
-                            // payload ends with its last item
-                            updated = true;
-                            sender.feed_eof();
-                            self.timers.payload_done(&self.io);
-                            self.payload = None;
-                            break;
                         }
                         Err(RecvError::WriteBackpressure) => match self.poll_flush_timed(cx) {
                             Poll::Ready(Ok(())) => continue,
@@ -886,10 +905,7 @@ where
     ///
     /// `decoded` is the decode attempt of the input received together with
     /// the expiry, it did not produce a request head.
-    fn headers_timeout(
-        &mut self,
-        decoded: &Decoded<(Request, PayloadType)>,
-    ) -> Result<(), State<F, B, Err>> {
+    fn headers_timeout(&mut self, decoded: &Decoded<CodecMessage>) -> Result<(), State<F, B, Err>> {
         if self.timers.active == Timer::Headers {
             self.handle_timeout().map_err(|err| {
                 log::trace!("{}: Slow request timeout", self.io.tag());
@@ -911,10 +927,7 @@ where
         }
     }
 
-    fn update_hdrs_timer(
-        &mut self,
-        decoded: &Decoded<(Request, PayloadType)>,
-    ) -> Option<State<F, B, Err>> {
+    fn update_hdrs_timer(&mut self, decoded: &Decoded<CodecMessage>) -> Option<State<F, B, Err>> {
         let partial = self.codec.is_reading_hdrs() || decoded.remains != 0;
         let remains = decoded.remains as u32;
 
@@ -958,31 +971,6 @@ where
             true
         } else {
             false
-        }
-    }
-
-    /// Decodes a `Content-Length` request body that is completely buffered
-    /// together with the request head.
-    ///
-    /// The body is passed to the request without a payload channel, so the
-    /// dispatcher does not read it and does not start the payload timer.
-    fn buffered_payload(
-        &self,
-        req: &Request,
-        decoder: &PayloadDecoder,
-        buffered: usize,
-    ) -> Option<Payload> {
-        let len = decoder.fixed_length()?;
-        // expectations and upgrades hand the following bytes to other handlers
-        if len > buffered as u64 || req.head().expect() || req.upgrade() {
-            return None;
-        }
-        match self.io.decode_item(decoder) {
-            Ok(Decoded {
-                item: Some(PayloadItem::Chunk(chunk)),
-                ..
-            }) => Some(bstream::empty(Some(chunk)).into()),
-            _ => None,
         }
     }
 
@@ -1256,7 +1244,7 @@ mod tests {
 
     use super::*;
     use crate::http::config::HttpServiceConfig;
-    use crate::http::h1::control::Reason;
+    use crate::http::h1::{PayloadDecoder, control::Reason};
     use crate::http::{KeepAlive, ResponseHead, StatusCode, body};
     use crate::io::{self as nio, Base, testing::IoTest};
     use crate::service::{
@@ -1626,7 +1614,8 @@ mod tests {
         );
 
         h1.inner.timers.stop(&h1.inner.io);
-        h1.inner.payload = Some((PayloadDecoder::length(4), Payload::create().0));
+        h1.inner.codec.set_payload(PayloadDecoder::length(4));
+        h1.inner.payload = Some(Payload::create().0);
         h1.inner.start_payload_timer();
         h1.inner.timers.payload_decoded(&h1.inner.io, 2);
         assert_eq!(h1.inner.timers.progress.max_timeout, Seconds(5));
@@ -1703,7 +1692,8 @@ mod tests {
             DispatcherConfig::default(),
         );
         let (tx, rx) = Payload::create();
-        h1.inner.payload = Some((PayloadDecoder::length(4), tx));
+        h1.inner.codec.set_payload(PayloadDecoder::length(4));
+        h1.inner.payload = Some(tx);
         h1.inner.timers.stop(&h1.inner.io);
         h1.inner.timers.active = Timer::PayloadPaused;
         h1.inner.timers.progress.max_timeout = Seconds::ZERO;
@@ -1841,7 +1831,8 @@ mod tests {
                 DispatcherConfig::default(),
             );
             let (tx, rx) = Payload::create();
-            h1.inner.payload = Some((PayloadDecoder::chunked(), tx));
+            h1.inner.codec.set_payload(PayloadDecoder::chunked());
+            h1.inner.payload = Some(tx);
 
             client.write(format!("{}0\r\n\r\n", chunk.repeat(count)));
             sleep(Millis(50)).await;
@@ -4308,10 +4299,45 @@ mod tests {
         assert_eq!(mark.load(Ordering::Relaxed), 1);
     }
 
-    /// STATEMENT: Malformed chunk framing reaches the payload consumer as a decode error.
+    /// STATEMENT: Body bytes received together with the request head count toward the payload read rate.
     ///
     /// HOW:
-    /// - Send an invalid chunk-size line, drive shutdown, and verify exactly one decode error reaches the handler.
+    /// - Configure a payload read rate and send a request head with part of its `Content-Length` body in one write.
+    /// - Poll the dispatcher while the handler waits for the rest of the body and check payload timing counts the received part.
+    #[crate::rt_test]
+    async fn test_payload_with_head_counts_toward_read_rate() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let config: SharedCfg = SharedCfg::new("SVC")
+            .add(HttpServiceConfig::new().set_payload_read_rate(Seconds(10), Seconds(20), 1))
+            .into();
+
+        let mut h1 = Dispatcher::new(
+            0,
+            nio::Io::new(server, config),
+            Pipeline::new(
+                (),
+                fn_service(async |mut req: Request| {
+                    while req.payload().recv().await.is_some() {}
+                    Ok::<_, io::Error>(Response::Ok().build())
+                }),
+            ),
+            None,
+            DispatcherConfig::default(),
+        );
+
+        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody");
+        sleep(Millis(50)).await;
+        assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+        assert_eq!(h1.inner.timers.active, Timer::Payload);
+        assert_eq!(h1.inner.timers.progress.consumed, 4);
+    }
+
+    /// STATEMENT: Malformed chunk framing received after the request head reaches the payload consumer as a decode error.
+    ///
+    /// HOW:
+    /// - Send a chunked request head, let the handler start reading the body, then send an invalid chunk-size line.
+    /// - Drive shutdown and verify exactly one decode error reaches the handler.
     #[crate::rt_test]
     async fn test_payload_decode_error_is_preserved() {
         let mark = Arc::new(AtomicUsize::new(0));
@@ -4331,12 +4357,42 @@ mod tests {
             }
         });
 
-        client.write(
-            "POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\ninvalid\r\n",
-        );
+        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
+        sleep(Millis(50)).await;
+        assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+
+        client.write("invalid\r\n");
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
         sleep(Millis(50)).await;
         assert_eq!(mark.load(Ordering::Relaxed), 1);
+    }
+
+    /// STATEMENT: Malformed chunk framing received together with the request head is answered with `400 Bad Request` without calling the service.
+    ///
+    /// HOW:
+    /// - Send a chunked request head and an invalid chunk-size line in one write.
+    /// - Check the response status, that the connection is closed, and that the handler was not called.
+    #[crate::rt_test]
+    async fn test_payload_decode_error_with_head() {
+        let calls = Rc::new(Cell::new(0));
+        let calls2 = calls.clone();
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let mut decoder = ClientCodec::new(true, SharedCfg::default().get());
+
+        spawn_h1(server, move |_: Request| {
+            calls2.set(calls2.get() + 1);
+            async { Ok::<_, io::Error>(Response::Ok().build()) }
+        });
+
+        client.write(
+            "POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\ninvalid\r\n",
+        );
+        let mut buf = BytesMut::from(&client.read().await.unwrap()[..]);
+        assert_eq!(load(&mut decoder, &mut buf).status, StatusCode::BAD_REQUEST);
+        client.close().await;
+        assert!(client.is_server_dropped());
+        assert_eq!(calls.get(), 0);
     }
 
     /// STATEMENT: Service failure returns an internal-server-error response and closes the connection.

@@ -17,7 +17,7 @@ mod timer;
 /// Connection lifecycle messages and acknowledgements.
 pub mod control;
 
-pub use self::codec::Codec;
+pub use self::codec::{Codec, CodecMessage};
 pub use self::control::{Control, ControlAck};
 pub use self::decoder::{PayloadDecoder, PayloadItem, PayloadType};
 pub use self::default::DefaultControlService;

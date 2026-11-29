@@ -14,6 +14,10 @@ const fn iters(n: usize, miri: usize) -> usize {
 /// Wall clock limit of a wait, Miri runs much slower.
 const WAIT: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
 
+/// Deadline, in milliseconds, that must not pass during the poll arming it. A Miri
+/// poll can take over 500 ms on a loaded CI runner.
+const ARM_DELAY: u64 = if cfg!(miri) { 5_000 } else { 20 };
+
 #[derive(Debug)]
 struct NoopNotify;
 
@@ -2510,15 +2514,14 @@ fn poll_again_for_due_timer() {
 /// later in the turn makes the poll ask for another pass, which expires it.
 ///
 /// HOW:
-/// - Spawn a task waiting on a 20 ms timer (500 ms under Miri) and poll it, so the
-///   timer is armed.
+/// - Spawn a task waiting on an `ARM_DELAY` timer and poll it, so the timer is armed.
 /// - Mark the runtime awake, then block the thread past the deadline to stand for
 ///   driver-event processing.
 /// - Check the poll returns `PollAgain` with the task still waiting, and the next poll
 ///   expires the timer and completes the task.
 #[test]
 fn timers_expire_at_turn_start() {
-    let delay = if cfg!(miri) { 500 } else { 20 };
+    let delay = ARM_DELAY;
     let rt = RuntimeBuilder::new()
         .timer_resolution(1)
         .build(Box::new(NoopNotify));
@@ -2636,7 +2639,7 @@ fn spawn_lazy_waiter(rt: &Runtime, delay: Duration) -> (Instant, Rc<Cell<Option<
 ///   after the deadline.
 #[test]
 fn lazy_deadline_expires_at_next_turn() {
-    let delay = Duration::from_millis(if cfg!(miri) { 500 } else { 20 });
+    let delay = Duration::from_millis(ARM_DELAY);
     let rt = Runtime::new(Box::new(NoopNotify));
     CURRENT_RUNTIME.set(&rt, || {
         let (deadline, expired) = spawn_lazy_waiter(&rt, delay);
@@ -2664,7 +2667,7 @@ fn lazy_deadline_expires_at_next_turn() {
 ///   poll expires it with the deadline itself as the effective deadline.
 #[test]
 fn lazy_deadline_in_long_turn() {
-    let delay = Duration::from_millis(if cfg!(miri) { 500 } else { 20 });
+    let delay = Duration::from_millis(ARM_DELAY);
     let rt = Runtime::new(Box::new(NoopNotify));
     CURRENT_RUNTIME.set(&rt, || {
         let (deadline, expired) = spawn_lazy_waiter(&rt, delay);

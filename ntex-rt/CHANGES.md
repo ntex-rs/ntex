@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.2] - 2026-11-28
+## [4.10.2] - 2026-11-30
 
 * Expire timers as of the start of the runtime turn, saves a clock read per
   turn

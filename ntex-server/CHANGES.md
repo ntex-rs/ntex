@@ -1,6 +1,6 @@
 # Changes
 
-## [4.6.4] - 2026-11-28
+## [4.6.4] - 2026-11-30
 
 * The blocked-worker reschedule check sleeps while no item was dispatched and
   every worker is idle with deferred or disabled latency sampling, so an idle

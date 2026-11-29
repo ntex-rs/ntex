@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.0] - 2026-11-28
+## [4.10.0] - 2026-11-30
 
 * Add `IoRef::is_timer_expired()`, the expiry of the dispatcher timer is kept
   until the timer is restarted or stopped, so a dispatcher that ignored the
