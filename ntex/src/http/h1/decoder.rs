@@ -886,13 +886,27 @@ impl PayloadDecoder {
         )
     }
 
-    /// Returns the remaining size of a `Content-Length` delimited payload.
-    pub(super) fn fixed_length(&self) -> Option<u64> {
-        if let Kind::Length(len) = self.kind.get() {
-            Some(len)
-        } else {
-            None
-        }
+    /// Returns `true` if a chunked payload stopped before its trailer section.
+    pub(super) fn is_trailers(&self) -> bool {
+        matches!(self.kind.get(), Kind::Chunked(ChunkedState::Trailers, ..))
+    }
+
+    /// Replaces the payload framing state with the state of `other`.
+    pub(super) fn replace(&self, other: PayloadDecoder) {
+        self.kind.set(other.kind.into_inner());
+        self.merged.set(0);
+    }
+
+    /// Decodes the first item of a payload received with the request head.
+    ///
+    /// Unlike [`Decoder::decode`], a chunked payload stops before its
+    /// trailer section even if no data was decoded, the trailers are
+    /// decoded by the next call.
+    pub(super) fn decode_first(
+        &self,
+        src: &mut BytesMut,
+    ) -> Result<Option<PayloadItem>, DecodeError> {
+        self.decode_with::<true>(src)
     }
 }
 
@@ -996,6 +1010,19 @@ impl Decoder for PayloadDecoder {
     type Error = DecodeError;
 
     fn decode(&self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.decode_with::<false>(src)
+    }
+}
+
+impl PayloadDecoder {
+    /// Decodes the next payload item.
+    ///
+    /// With `FIRST`, a chunked payload stops before its trailer section even
+    /// without data, so [`PayloadItem::Trailers`] is never returned.
+    fn decode_with<const FIRST: bool>(
+        &self,
+        src: &mut BytesMut,
+    ) -> Result<Option<PayloadItem>, DecodeError> {
         let mut kind = self.kind.get();
 
         match kind {
@@ -1047,7 +1074,7 @@ impl Decoder for PayloadDecoder {
                         break Ok(None);
                     }
                     // data is returned before trailers
-                    if *state == ChunkedState::Trailers && data.is_some() {
+                    if *state == ChunkedState::Trailers && (FIRST || data.is_some()) {
                         break Ok(None);
                     }
 

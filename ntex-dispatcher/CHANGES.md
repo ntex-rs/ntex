@@ -1,6 +1,6 @@
 # Changes
 
-## [4.6.0] - 2026-11-28
+## [4.6.0] - 2026-11-30
 
 * Use valid pipeline readiness without `Pipeline::poll_ready()`, which
   registered the dispatcher for readiness changes on every pass; invalidated

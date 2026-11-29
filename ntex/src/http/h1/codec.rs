@@ -7,10 +7,11 @@ use crate::http::body::BodySize;
 use crate::http::config::{DateService, HttpServiceConfig};
 use crate::http::error::{DecodeError, EncodeError};
 use crate::http::message::ConnectionType;
-use crate::http::{Method, StatusCode, Version, request::Request, response::Response};
-use crate::{Cfg, util::BytePages, util::BytesMut};
+use crate::http::{HeaderMap, Method, StatusCode, Version, request::Request, response::Response};
+use crate::{Cfg, util::BytePages, util::Bytes, util::BytesMut};
 
-use super::{Message, decoder, decoder::PayloadType, encoder};
+use super::decoder::{PayloadDecoder, PayloadItem, PayloadType};
+use super::{Message, decoder, encoder};
 
 bitflags! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -18,28 +19,68 @@ bitflags! {
         const HEAD              = 0b0000_0001;
         const STREAM            = 0b0000_0010;
         const KEEPALIVE_ENABLED = 0b0000_0100;
+        /// the request payload is decoded
+        const PAYLOAD           = 0b0000_1000;
     }
+}
+
+/// A message decoded by the HTTP/1 server [`Codec`].
+#[derive(Debug)]
+pub enum CodecMessage {
+    /// A request without following payload messages.
+    ///
+    /// Holds the complete body if the request has one, it was received
+    /// together with the request head.
+    Request(Request, Option<Bytes>),
+    /// A request whose body follows as [`CodecMessage::PayloadChunk`]
+    /// messages and ends with [`CodecMessage::PayloadEof`].
+    ///
+    /// Holds the first body chunk if it was received together with the
+    /// request head. An upgrade or `CONNECT` request without a declared body
+    /// length streams the rest of the connection, its body never ends with
+    /// [`CodecMessage::PayloadEof`].
+    RequestStreaming(Request, Option<Bytes>),
+    /// A request body chunk.
+    PayloadChunk(Bytes),
+    /// The end of the request body.
+    ///
+    /// Holds the last body chunk and the trailer fields of a chunked body
+    /// if they were decoded together with the end.
+    PayloadEof {
+        /// The last body chunk.
+        chunk: Option<Bytes>,
+        /// Trailer fields of a chunked body.
+        trailers: Option<HeaderMap>,
+    },
 }
 
 /// Stateful HTTP/1 request decoder and response encoder.
 ///
 /// The codec tracks the version, connection behavior, request method, and
-/// streaming state of the most recently decoded request.
+/// streaming and payload state of the most recently decoded request.
 ///
 /// # Decoding
 ///
-/// [`Decoder::decode`] incrementally consumes one request head and returns its
-/// [`Request`] together with a [`PayloadType`]. For
-/// [`PayloadType::Payload`], pass subsequent bytes to the returned payload
-/// decoder until framing completes before decoding another request head. Bytes
-/// for a pipelined request can already remain in the input buffer.
-/// [`PayloadType::Stream`] ends HTTP message framing; transfer the connection
-/// and any buffered bytes to the upgraded protocol instead of decoding another
+/// [`Decoder::decode`] incrementally consumes the input and returns a
+/// [`CodecMessage`]. A request head is returned as
+/// [`CodecMessage::Request`] if no body messages follow, the body received
+/// together with the head is complete. Otherwise it is returned as
+/// [`CodecMessage::RequestStreaming`] and the following calls decode its body
+/// as [`CodecMessage::PayloadChunk`] messages until
+/// [`CodecMessage::PayloadEof`], which is returned by the call that consumes
+/// the last body bytes. Bytes for a pipelined request can already remain in
+/// the input buffer.
+///
+/// The body of a request with `Expect: 100-continue` is not decoded together
+/// with its head, the client sends it after `100 Continue`. An upgrade or
+/// `CONNECT` request ends HTTP message framing; transfer the connection and
+/// any buffered bytes to the upgraded protocol instead of decoding another
 /// HTTP request.
 ///
 /// `Ok(None)` means that more bytes are required. A [`DecodeError`] indicates
-/// invalid framing or a configured request-head limit and should be treated as
-/// a connection-level protocol failure.
+/// invalid framing, including invalid framing of the body received together
+/// with the request head, or a configured request-head limit and should be
+/// treated as a connection-level protocol failure.
 ///
 /// # Encoding
 ///
@@ -56,6 +97,7 @@ bitflags! {
 pub struct Codec {
     con_id: usize,
     decoder: decoder::MessageDecoder<Request>,
+    payload: PayloadDecoder,
     version: Cell<Version>,
     ctype: Cell<ConnectionType>,
     pub(super) cfg: Cfg<HttpServiceConfig>,
@@ -66,14 +108,19 @@ pub struct Codec {
 }
 
 impl Clone for Codec {
+    /// Clones the codec, the clone does not continue decoding the current
+    /// request.
     fn clone(&self) -> Self {
+        let mut flags = self.flags.get();
+        flags.remove(Flags::PAYLOAD);
         Codec {
             con_id: self.con_id,
             decoder: self.decoder.clone(),
+            payload: PayloadDecoder::length(0),
             version: self.version.clone(),
             cfg: self.cfg.clone(),
             ctype: self.ctype.clone(),
-            flags: self.flags.clone(),
+            flags: Cell::new(flags),
             encoder: self.encoder.clone(),
         }
     }
@@ -88,6 +135,7 @@ impl fmt::Debug for Codec {
             .field("ctype", &self.ctype)
             .field("encoder", &self.encoder)
             .field("decoder", &self.decoder)
+            .field("payload", &self.payload)
             .finish()
     }
 }
@@ -114,6 +162,7 @@ impl Codec {
             cfg,
             con_id,
             decoder,
+            payload: PayloadDecoder::length(0),
             flags: Cell::new(flags),
             version: Cell::new(Version::HTTP_11),
             ctype: Cell::new(ctype),
@@ -152,21 +201,99 @@ impl Codec {
         self.flags.set(flags);
     }
 
+    fn remove_flags(&self, f: Flags) {
+        let mut flags = self.flags.get();
+        flags.remove(f);
+        self.flags.set(flags);
+    }
+
+    /// Returns the number of chunked-body chunks merged into the last decoded
+    /// body message, zero if it holds at most one chunk.
+    pub(super) fn merged_chunks(&self) -> usize {
+        self.payload.merged_chunks()
+    }
+
+    /// Continues decoding the request body with `payload`.
+    #[cfg(test)]
+    pub(super) fn set_payload(&self, payload: PayloadDecoder) {
+        self.payload.replace(payload);
+        self.insert_flags(Flags::PAYLOAD);
+    }
+
     pub(super) fn reset_upgrade(&self) {
         let mut flags = self.flags.get();
         flags.remove(Flags::STREAM);
         self.flags.set(flags);
         self.ctype.set(ConnectionType::Close);
     }
+
+    /// Returns a decoded request head with its body received together with
+    /// the head.
+    fn request(
+        &self,
+        req: Request,
+        payload: PayloadDecoder,
+        src: &mut BytesMut,
+    ) -> Result<CodecMessage, DecodeError> {
+        self.payload.replace(payload);
+
+        // expectations and upgrades hand the following bytes to other handlers
+        if !src.is_empty() && !req.head().expect() && !req.upgrade() {
+            match self.payload.decode_first(src)? {
+                Some(PayloadItem::Chunk(chunk)) => {
+                    if self.payload.is_finished() {
+                        return Ok(CodecMessage::Request(req, Some(chunk)));
+                    }
+                    self.insert_flags(Flags::PAYLOAD);
+                    return Ok(CodecMessage::RequestStreaming(req, Some(chunk)));
+                }
+                Some(PayloadItem::Eof) => return Ok(CodecMessage::Request(req, None)),
+                Some(PayloadItem::Trailers(_)) => {
+                    unreachable!("the first payload item precedes the trailer section")
+                }
+                None => (),
+            }
+        }
+        self.insert_flags(Flags::PAYLOAD);
+        Ok(CodecMessage::RequestStreaming(req, None))
+    }
+
+    /// Decodes the request body.
+    fn decode_payload(&self, src: &mut BytesMut) -> Result<Option<CodecMessage>, DecodeError> {
+        let (chunk, trailers) = match self.payload.decode(src)? {
+            None => return Ok(None),
+            Some(PayloadItem::Chunk(chunk)) => {
+                // the decoder returns the last data before the trailer section
+                let trailers = if self.payload.is_trailers() {
+                    match self.payload.decode(src)? {
+                        Some(PayloadItem::Trailers(trailers)) => Some(trailers),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if !self.payload.is_finished() {
+                    return Ok(Some(CodecMessage::PayloadChunk(chunk)));
+                }
+                (Some(chunk), trailers)
+            }
+            Some(PayloadItem::Trailers(trailers)) => (None, Some(trailers)),
+            Some(PayloadItem::Eof) => (None, None),
+        };
+        self.remove_flags(Flags::PAYLOAD);
+        Ok(Some(CodecMessage::PayloadEof { chunk, trailers }))
+    }
 }
 
 impl Decoder for Codec {
-    type Item = (Request, PayloadType);
+    type Item = CodecMessage;
     type Error = DecodeError;
 
     #[inline]
     fn decode(&self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if let Some((mut req, payload)) = self.decoder.decode(src)? {
+        if self.flags.get().contains(Flags::PAYLOAD) {
+            self.decode_payload(src)
+        } else if let Some((mut req, payload)) = self.decoder.decode(src)? {
             let head = req.head_mut();
             head.id = self.con_id;
             let mut flags = self.flags.get();
@@ -181,10 +308,15 @@ impl Decoder for Codec {
                 self.ctype.set(ctype);
             }
 
-            if let PayloadType::Stream(_) = payload {
-                self.insert_flags(Flags::STREAM);
+            match payload {
+                PayloadType::None => Ok(Some(CodecMessage::Request(req, None))),
+                PayloadType::Payload(payload) => self.request(req, payload, src).map(Some),
+                PayloadType::Stream(payload) => {
+                    self.payload.replace(payload);
+                    self.insert_flags(Flags::STREAM | Flags::PAYLOAD);
+                    Ok(Some(CodecMessage::RequestStreaming(req, None)))
+                }
             }
-            Ok(Some((req, payload)))
         } else {
             Ok(None)
         }
@@ -239,10 +371,47 @@ mod tests {
     use super::*;
     use crate::{
         SharedCfg,
-        http::{HttpMessage, KeepAlive, h1::PayloadItem},
+        http::{HttpMessage, KeepAlive},
         time::Seconds,
         util::Bytes,
     };
+
+    fn decode(codec: &Codec, buf: &mut BytesMut) -> CodecMessage {
+        codec.decode(buf).unwrap().unwrap()
+    }
+
+    /// Returns the kind of a message, its body bytes and its `x-t` trailer.
+    fn parts(msg: CodecMessage) -> (&'static str, Option<Bytes>, Option<String>) {
+        match msg {
+            CodecMessage::Request(_, body) => ("request", body, None),
+            CodecMessage::RequestStreaming(_, chunk) => ("streaming", chunk, None),
+            CodecMessage::PayloadChunk(chunk) => ("chunk", Some(chunk), None),
+            CodecMessage::PayloadEof { chunk, trailers } => (
+                "eof",
+                chunk,
+                trailers.map(|t| t.get("x-t").unwrap().to_str().unwrap().to_string()),
+            ),
+        }
+    }
+
+    /// Decodes all messages of `reads`, appending the reads in order.
+    fn decode_reads(reads: &[&str]) -> Vec<(&'static str, Option<Bytes>, Option<String>)> {
+        let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
+        let codec = Codec::new(0, cfg.get());
+        let mut buf = BytesMut::new();
+        let mut items = Vec::new();
+        for read in reads {
+            buf.extend_from_slice(read.as_bytes());
+            while !buf.is_empty()
+                && let Some(msg) = codec.decode(&mut buf).unwrap()
+            {
+                items.push(parts(msg));
+                assert!(items.len() < 16, "{items:?}");
+            }
+        }
+        assert!(buf.is_empty(), "{buf:?}");
+        items
+    }
 
     /// STATEMENT: Unknown status codes use an empty reason unless the response supplies a custom phrase.
     ///
@@ -533,9 +702,9 @@ mod tests {
             "GET /test HTTP/1.1\r\nhost: localhost\r\n\
              transfer-encoding: chunked\r\n\r\n",
         );
-        let (req, pl) = codec.decode(&mut buf).unwrap().unwrap();
-        let PayloadType::Payload(pl) = pl else { panic!() };
-
+        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
+            panic!()
+        };
         assert_eq!(req.method(), Method::GET);
         assert!(req.chunked().unwrap());
 
@@ -546,15 +715,17 @@ mod tests {
                 .iter(),
         );
 
-        // small chunks are merged
-        let msg = pl.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(msg, PayloadItem::Chunk(Bytes::from_static(b"dataline")));
-
-        let msg = pl.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(msg, PayloadItem::Eof);
+        // small chunks are merged, the end is decoded with them
+        assert_eq!(
+            parts(decode(&codec, &mut buf)),
+            ("eof", Some(Bytes::from_static(b"dataline")), None)
+        );
+        assert_eq!(codec.merged_chunks(), 2);
 
         // decode next message
-        let (req, _pl) = codec.decode(&mut buf).unwrap().unwrap();
+        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
+            panic!()
+        };
         assert_eq!(*req.method(), Method::POST);
         assert!(req.chunked().unwrap());
 
@@ -563,7 +734,9 @@ mod tests {
             "GET /test HTTP/1.1\r\nhost: localhost\r\n\
              connection: upgrade\r\nupgrade: websocket\r\n\r\n",
         );
-        let (req, _) = codec.decode(&mut buf).unwrap().unwrap();
+        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
+            panic!()
+        };
         assert!(req.upgrade());
         assert!(!codec.keepalive());
         codec.reset_upgrade();
@@ -575,12 +748,16 @@ mod tests {
             "GET /test HTTP/1.1\r\nhost: localhost\r\n\
              connection: keep-alive, Upgrade\r\nupgrade: websocket\r\n\r\n",
         );
-        let (req, _) = codec.decode(&mut buf).unwrap().unwrap();
+        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
+            panic!()
+        };
         assert!(req.upgrade());
 
         let codec = Codec::new(0, cfg.get());
         let mut buf = BytesMut::from("GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        let (req, _) = codec.decode(&mut buf).unwrap().unwrap();
+        let CodecMessage::Request(req, None) = decode(&codec, &mut buf) else {
+            panic!()
+        };
         assert!(!req.upgrade());
 
         let cfg: SharedCfg = SharedCfg::new("DBG")
@@ -616,5 +793,183 @@ mod tests {
             codec.decode(&mut buf).unwrap().unwrap();
             assert_eq!(codec.keepalive(), persistent);
         }
+    }
+
+    /// STATEMENT: The body received together with a request head is returned with the head, a request whose body is complete is not followed by body messages.
+    ///
+    /// HOW:
+    /// - Decode requests without a body, with a complete or partial `Content-Length` body, and with complete, partial and empty chunked bodies, each head and body in one read.
+    /// - Compare the message kinds and bodies, and check that a request pipelined after a complete body is decoded next.
+    #[test]
+    fn test_request_body_with_head() {
+        let b = |s: &'static str| Some(Bytes::from_static(s.as_bytes()));
+        let post = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n";
+        let chunked = "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n";
+        let get = "GET / HTTP/1.1\r\nhost: a\r\n\r\n";
+
+        assert_eq!(decode_reads(&[get]), [("request", None, None)]);
+        assert_eq!(
+            decode_reads(&[&format!("{post}hello{get}")]),
+            [("request", b("hello"), None), ("request", None, None)]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{post}hel"), "lo"]),
+            [("streaming", b("hel"), None), ("eof", b("lo"), None)]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}5\r\nhello\r\n0\r\n\r\n{get}")]),
+            [("request", b("hello"), None), ("request", None, None)]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}5\r\nhello\r\n"), "0\r\n\r\n"]),
+            [("streaming", b("hello"), None), ("eof", None, None)]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}0\r\n\r\n{get}")]),
+            [("request", None, None), ("request", None, None)]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}5\r\n"), "hello\r\n0\r\n\r\n"]),
+            [("streaming", None, None), ("eof", b("hello"), None)]
+        );
+    }
+
+    /// STATEMENT: Trailer fields received with a chunked request head end the body with a later message, never with the head.
+    ///
+    /// HOW:
+    /// - Decode chunked requests whose data and trailers, or only trailers, follow the head in the same read.
+    /// - Check the head is a streaming request and the trailers come with the body end.
+    #[test]
+    fn test_request_trailers_with_head() {
+        let chunked = "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n";
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}5\r\nhello\r\n0\r\nx-t: 1\r\n\r\n")]),
+            [
+                ("streaming", Some(Bytes::from_static(b"hello")), None),
+                ("eof", None, Some("1".to_string()))
+            ]
+        );
+        assert_eq!(
+            decode_reads(&[&format!("{chunked}0\r\nx-t: 1\r\n\r\n")]),
+            [
+                ("streaming", None, None),
+                ("eof", None, Some("1".to_string()))
+            ]
+        );
+    }
+
+    /// STATEMENT: Invalid chunked framing received together with the request head fails decoding of the head.
+    ///
+    /// HOW:
+    /// - Decode a chunked request head followed by an invalid chunk size in the same read and check for a decode error.
+    #[test]
+    fn test_request_body_error_with_head() {
+        let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
+        let codec = Codec::new(0, cfg.get());
+        let mut buf = BytesMut::from(
+            "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+        );
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    /// STATEMENT: The body of an expectation or `CONNECT` request is not decoded together with its head.
+    ///
+    /// HOW:
+    /// - Decode `Expect: 100-continue` and `CONNECT` requests with a complete `Content-Length` body in the same read.
+    /// - Check each head is a streaming request without a body and the body bytes stay in the buffer.
+    #[test]
+    fn test_request_body_not_decoded_with_head() {
+        let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
+        for head in [
+            "POST / HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\ncontent-length: 5\r\n\r\n",
+            "CONNECT a:443 HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n",
+        ] {
+            let codec = Codec::new(0, cfg.get());
+            let mut buf = BytesMut::from(format!("{head}hello").as_str());
+            assert_eq!(
+                parts(decode(&codec, &mut buf)),
+                ("streaming", None, None),
+                "{head:?}"
+            );
+            assert_eq!(&buf[..], b"hello", "{head:?}");
+        }
+    }
+
+    /// STATEMENT: The end of a request body is returned by the call that consumes its last bytes, and the next call decodes the following request head.
+    ///
+    /// HOW:
+    /// - Decode `Content-Length` and chunked bodies in separate reads after the head, including data with trailers in one read and trailers split across reads.
+    /// - Compare the body messages and check a following request head is decoded after the end.
+    #[test]
+    fn test_request_body_end() {
+        let b = |s: &'static str| Some(Bytes::from_static(s.as_bytes()));
+        let t = Some("1".to_string());
+        let chunked = "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n";
+        let get = "GET / HTTP/1.1\r\nhost: a\r\n\r\n";
+
+        assert_eq!(
+            decode_reads(&[
+                "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\n",
+                "hello",
+                "world",
+                get
+            ]),
+            [
+                ("streaming", None, None),
+                ("chunk", b("hello"), None),
+                ("eof", b("world"), None),
+                ("request", None, None)
+            ]
+        );
+        assert_eq!(
+            decode_reads(&[chunked, "5\r\nhello\r\n0\r\n\r\n", get]),
+            [
+                ("streaming", None, None),
+                ("eof", b("hello"), None),
+                ("request", None, None)
+            ]
+        );
+        assert_eq!(
+            decode_reads(&[chunked, "5\r\nhello\r\n0\r\nx-t: 1\r\n\r\n", get]),
+            [
+                ("streaming", None, None),
+                ("eof", b("hello"), t.clone()),
+                ("request", None, None)
+            ]
+        );
+        assert_eq!(
+            decode_reads(&[chunked, "5\r\nhello\r\n0\r\nx-t: ", "1\r\n\r\n", get]),
+            [
+                ("streaming", None, None),
+                ("chunk", b("hello"), None),
+                ("eof", None, t),
+                ("request", None, None)
+            ]
+        );
+        assert_eq!(
+            decode_reads(&[chunked, "5\r\nhello\r\n", "0\r\n\r\n", get]),
+            [
+                ("streaming", None, None),
+                ("chunk", b("hello"), None),
+                ("eof", None, None),
+                ("request", None, None)
+            ]
+        );
+    }
+
+    /// STATEMENT: A cloned codec decodes a new request head instead of continuing the request body of the original codec.
+    ///
+    /// HOW:
+    /// - Decode a request head whose body is not received yet, clone the codec, and decode a request head with the clone.
+    #[test]
+    fn test_clone_does_not_continue_body() {
+        let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
+        let codec = Codec::new(0, cfg.get());
+        let mut buf = BytesMut::from("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\n");
+        assert_eq!(parts(decode(&codec, &mut buf)), ("streaming", None, None));
+
+        let codec2 = codec.clone();
+        let mut buf = BytesMut::from("GET / HTTP/1.1\r\nhost: a\r\n\r\n");
+        assert_eq!(parts(decode(&codec2, &mut buf)), ("request", None, None));
     }
 }

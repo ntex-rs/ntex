@@ -1,6 +1,6 @@
 # Changes
 
-## [1.16.3] - 2026-11-29
+## [1.16.3] - 2026-11-30
 
 * `BytesMut` extends from an iterator without a capacity check per byte, so
   bytes from a slice iterator are copied in bulk instead of one `put_u8` call

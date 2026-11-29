@@ -1,6 +1,22 @@
 # Changes
 
-## [4.11.2] - unreleased
+## [4.11.2] - 2026-11-30
+
+* `h1::Codec` decodes `h1::CodecMessage` instead of `Request`. The
+  codec decodes the request body itself: a request without a body, or whose
+  complete body arrived with the head, is returned as `CodecMessage::Request`,
+  otherwise as `CodecMessage::RequestStreaming` followed by `PayloadChunk`
+  messages and a `PayloadEof` that carries the last body bytes and trailers
+
+* http: A malformed chunked request body received together with the HTTP/1
+  request head is answered with `400 Bad Request` and the connection is closed,
+  without calling the service
+
+* http: An HTTP/1 request with an empty chunked body received together with its
+  head has no payload
+
+* http: HTTP/1 request body bytes received together with the head count toward
+  the payload read rate
 
 * http: An HTTP/1 keep-alive timer left armed during a request is kept when
   the next keep-alive wait starts within the timer second in which a restarted
