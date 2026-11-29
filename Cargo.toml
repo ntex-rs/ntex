@@ -53,8 +53,8 @@ ntex-util = { path = "ntex-util" }
 urly = { path = "urly" }
 
 [workspace.dependencies]
-ntex = "4.11.0"
-ntex-bytes = "1.16.2"
+ntex = "4.12.0"
+ntex-bytes = "1.16.3"
 ntex-codec = "2.0.0"
 ntex-dispatcher = "4.6.0"
 ntex-error = "3.1.0"
@@ -65,7 +65,7 @@ ntex-macros = "4.8.0"
 ntex-net = "4.13.2"
 ntex-router = "2.3.0"
 ntex-rt = "4.10.2"
-ntex-server = "4.6.3"
+ntex-server = "4.6.4"
 ntex-service = "5.10.1"
 ntex-tls = "4.9.0"
 ntex-util = "4.11.1"

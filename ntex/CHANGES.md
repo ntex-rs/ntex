@@ -1,6 +1,16 @@
 # Changes
 
-## [4.11.2] - 2026-11-30
+## [4.12.0] - 2026-11-30
+
+* http: HTTP/1 requests whose `Host` value has bytes that cannot appear in a
+  host and port, such as userinfo (`user@host`), a path, whitespace (a list of
+  hosts) or non-ASCII bytes, are rejected with `400 Bad Request` without
+  `HttpServiceConfig::set_host_validation`, see RFC 9112 §3.2
+
+* web: The built-in application fallback answers `OPTIONS *` with `200 OK` and
+  an empty body, see RFC 9110 §9.3.7. The built-in application and scope
+  fallbacks answer an unmatched `CONNECT` with `501 Not Implemented`, see
+  RFC 9110 §9.1. Custom fallbacks are unchanged
 
 * `h1::Codec` decodes `h1::CodecMessage` instead of `Request`. The
   codec decodes the request body itself: a request without a body, or whose

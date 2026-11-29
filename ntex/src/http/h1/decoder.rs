@@ -490,11 +490,12 @@ pub(crate) trait MessageType: fmt::Debug + Sized {
                 // against the target once the request is complete
                 if value.as_bytes().trim_ascii().is_empty() {
                     st.flags.insert(Flags::EMPTY_HOST);
-                } else if st.validate_host
-                    && !matches!(
-                        value.to_str().map(urly::Authority::new),
-                        Ok(Ok(host)) if host.userinfo().is_none()
-                    )
+                } else if !is_host_bytes(value.as_bytes())
+                    || (st.validate_host
+                        && !matches!(
+                            value.to_str().map(urly::Authority::new),
+                            Ok(Ok(host)) if host.userinfo().is_none()
+                        ))
                 {
                     log::trace!("illegal Host: {value:?}");
                     return Err(DecodeError::Header);
@@ -778,6 +779,33 @@ fn transfer_codings(val: &[u8]) -> Option<(bool, bool)> {
         }
     }
     Some((chunked, other))
+}
+
+/// Bytes of `uri-host [":" port]`: unreserved, `%`, sub-delims, `:` and the
+/// IP-literal brackets, see [RFC 3986 section 3.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2).
+static HOST_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = (i as u8).is_ascii_alphanumeric();
+        i += 1;
+    }
+    let other = b"-._~%!$&'()*+,;=:[]";
+    let mut i = 0;
+    while i < other.len() {
+        table[other[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// Checks that a `Host` value only has bytes of `uri-host [":" port]`.
+///
+/// Rejects userinfo, a path, query or fragment, whitespace (a list of hosts)
+/// and non-ASCII bytes. The port and IP-literal syntax is only checked by
+/// [`HttpServiceConfig::set_host_validation`].
+fn is_host_bytes(val: &[u8]) -> bool {
+    val.iter().all(|&b| HOST_BYTES[usize::from(b)])
 }
 
 fn connection_flags(val: &[u8]) -> Flags {
@@ -2740,83 +2768,53 @@ mod tests {
     }
 
     /// STATEMENT: HTTP/1.1 requests require exactly one `Host` header, any
-    /// request rejects duplicates and an empty Host unless the target has an
-    /// authority; other value checks are opt-in and responses are not affected.
+    /// request rejects duplicates, an empty Host unless the target has an
+    /// authority and a Host with bytes outside `uri-host [":" port]`; the port
+    /// and IP-literal syntax checks are opt-in and responses are not affected.
     ///
     /// HOW:
-    /// - Enable validation and check rejection of missing, duplicate, empty and invalid Host headers.
-    /// - Check accepted Host forms with validation enabled, including an empty Host with
-    ///   absolute-form and authority-form targets.
-    /// - With validation disabled by default or explicitly, check a missing HTTP/1.1 Host,
-    ///   duplicate Host lines in HTTP/1.1 and HTTP/1.0 and an empty Host with origin-form or
-    ///   asterisk-form targets are still rejected, an HTTP/1.0
-    ///   request without Host is accepted, and an invalid Host value is preserved.
+    /// - With validation enabled, disabled by default and disabled explicitly, check that a
+    ///   missing HTTP/1.1 Host, duplicate Host lines, an empty Host with origin-form or
+    ///   asterisk-form targets and Host values with userinfo, a path, query, fragment,
+    ///   whitespace (a list of hosts), braces or non-ASCII bytes are rejected.
+    /// - Check that Host values with only host bytes but an invalid port or IP literal are
+    ///   rejected with validation enabled and kept unchanged without it.
+    /// - Check accepted Host forms in all three modes, including an empty Host with
+    ///   absolute-form and authority-form targets, a comma without whitespace, trailing
+    ///   whitespace and an HTTP/1.0 request without Host.
     /// - Decode duplicate Host headers in a response with validation enabled.
     #[test]
     fn test_host_validation() {
         let cfg: SharedCfg = SharedCfg::new("test")
             .add(HttpServiceConfig::new().set_host_validation(true))
             .into();
-        let reader = MessageDecoder::<Request>::new(cfg.get());
-        for req in [
-            "GET / HTTP/1.1\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: a\r\nhost: a\r\n\r\n",
-            "GET / HTTP/1.0\r\nhost: a\r\nhost: b\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: user@example.com\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: exa mple.com\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: example.com/path\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: example.com:port\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [::1]:x\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: a:1:2\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: @\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: example.com:99999\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: 256.0.0.1\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [::1\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [::1]]\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [1:2:3:4:5:6:7:8:9]\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: a%\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: a{b}\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: \u{e9}\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost:\r\n\r\n",
-        ] {
-            let mut buf = BytesMut::from(req);
-            assert_eq!(
-                reader.decode(&mut buf).err(),
-                Some(DecodeError::Header),
-                "{req:?}"
-            );
-        }
-
-        for req in [
-            "GET / HTTP/1.0\r\n\r\n",
-            "GET http://example.com/ HTTP/1.1\r\nhost:\r\n\r\n",
-            "CONNECT example.com:443 HTTP/1.1\r\nhost:\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: 127.0.0.1:80\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [::1]:80\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: [::1]\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: example.com:\r\n\r\n",
-            "GET / HTTP/1.1\r\nhost: a-b_c~d!$&'()*+,;=\r\n\r\n",
-            "GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\n\r\n",
-        ] {
-            let mut buf = BytesMut::from(req);
-            assert!(reader.decode(&mut buf).unwrap().is_some(), "{req:?}");
-        }
-
         let disabled_cfg: SharedCfg = SharedCfg::new("test")
             .add(HttpServiceConfig::new().set_host_validation(false))
             .into();
-        for reader in [
+        let validating = MessageDecoder::<Request>::new(cfg.get());
+        let lenient = [
             MessageDecoder::<Request>::default(),
             MessageDecoder::<Request>::new(disabled_cfg.get()),
-        ] {
+        ];
+
+        for reader in std::iter::once(&validating).chain(&lenient) {
             for req in [
                 "GET / HTTP/1.1\r\n\r\n",
                 "GET / HTTP/1.1\r\nhost: a\r\nhost: a\r\n\r\n",
                 "GET / HTTP/1.0\r\nhost: a\r\nhost: b\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost:\r\n\r\n",
                 "GET / HTTP/1.1\r\nhost: \r\n\r\n",
                 "OPTIONS * HTTP/1.0\r\nhost:\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: user@example.com\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: @\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: example.com/path\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: a?b\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: a#b\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: localhost:8080, other.example.com\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: exa mple.com\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: exa\tmple.com\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: a{b}\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: \u{e9}\r\n\r\n",
             ] {
                 let mut buf = BytesMut::from(req);
                 assert_eq!(
@@ -2825,14 +2823,52 @@ mod tests {
                     "{req:?}"
                 );
             }
+        }
 
-            let mut buf = BytesMut::from(
-                "GET / HTTP/1.0\r\n\r\n\
-                 GET / HTTP/1.1\r\nhost: user@b, c\r\n\r\n",
+        for host in [
+            "example.com:port",
+            "[::1]:x",
+            "a:1:2",
+            "example.com:99999",
+            "256.0.0.1",
+            "[::1",
+            "[::1]]",
+            "[1:2:3:4:5:6:7:8:9]",
+            "a%",
+        ] {
+            let req = format!("GET / HTTP/1.1\r\nhost: {host}\r\n\r\n");
+            let mut buf = BytesMut::from(req.as_str());
+            assert_eq!(
+                validating.decode(&mut buf).err(),
+                Some(DecodeError::Header),
+                "{req:?}"
             );
-            assert!(reader.decode(&mut buf).unwrap().is_some());
-            let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
-            assert_eq!(req.headers().get(header::HOST).unwrap(), "user@b, c");
+            for reader in &lenient {
+                let mut buf = BytesMut::from(req.as_str());
+                let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
+                assert_eq!(req.headers().get(header::HOST).unwrap(), host);
+            }
+        }
+
+        for reader in std::iter::once(&validating).chain(&lenient) {
+            for req in [
+                "GET / HTTP/1.0\r\n\r\n",
+                "GET http://example.com/ HTTP/1.1\r\nhost:\r\n\r\n",
+                "CONNECT example.com:443 HTTP/1.1\r\nhost:\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: example.com \t\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: 127.0.0.1:80\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: [::1]:80\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: [::1]\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: example.com:\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: a,b\r\n\r\n",
+                "GET / HTTP/1.1\r\nhost: a-b_c~d!$&'()*+,;=\r\n\r\n",
+                "GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\n\r\n",
+            ] {
+                let mut buf = BytesMut::from(req);
+                assert!(reader.decode(&mut buf).unwrap().is_some(), "{req:?}");
+            }
         }
 
         // responses are not affected

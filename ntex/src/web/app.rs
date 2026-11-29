@@ -21,7 +21,9 @@ use super::{HttpService, Resource, Route, State, WebRequest, WebResponse};
 ///
 /// Middleware and filters run before routing. ntex then chooses the resource
 /// or scope that matches the request. If nothing matches, the application
-/// returns `404 Not Found` unless you provide a custom fallback.
+/// returns `404 Not Found` unless you provide a custom fallback. The built-in
+/// fallback answers `OPTIONS *` with `200 OK` and `CONNECT` with
+/// `501 Not Implemented`.
 ///
 /// Add application-wide settings, such as middleware, filters,
 /// [`App::with_config()`], and case-insensitive routing, before adding the
@@ -244,7 +246,8 @@ where
     ///
     /// The fallback is called when no top-level resource or scope matches the
     /// request path and guards. Without a custom fallback, the application
-    /// returns `404 Not Found`.
+    /// returns `404 Not Found`, `200 OK` with an empty body for `OPTIONS *` and
+    /// `501 Not Implemented` for `CONNECT`.
     ///
     /// A matched resource or scope handles its own routing failures, so its
     /// requests do not fall through to this service.
@@ -554,7 +557,8 @@ where
     ///
     /// The fallback is called when no top-level resource or scope matches the
     /// request path and guards. Without a custom fallback, the application
-    /// returns `404 Not Found`.
+    /// returns `404 Not Found`, `200 OK` with an empty body for `OPTIONS *` and
+    /// `501 Not Implemented` for `CONNECT`.
     ///
     /// A matched resource or scope handles its own routing failures, so its
     /// requests do not fall through to this service.
@@ -830,6 +834,54 @@ mod tests {
             .to_request();
         let resp = srv.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    /// STATEMENT: The built-in application fallback answers `OPTIONS *` with an empty `200`
+    /// and an unmatched `CONNECT` with `501`, the scope fallback answers `CONNECT` with `501`,
+    /// and a custom fallback gets both requests.
+    ///
+    /// HOW:
+    /// - Call an application without a fallback with `OPTIONS *` and `CONNECT`; require `200`
+    ///   with an empty body and `501`, and `404` for `OPTIONS` and `GET` on unknown paths.
+    /// - Add `scope("")` and an application fallback that returns `201`; require `501` for
+    ///   `CONNECT` (empty path, matched by the scope) and `201` for `OPTIONS *` (no scope
+    ///   matches `*`).
+    /// - Install the application fallback without the scope and require `201` for both.
+    #[crate::rt_test]
+    async fn test_default_options_asterisk_and_connect() {
+        let options = || TestRequest::with_uri("*").method(Method::OPTIONS);
+        let connect = || TestRequest::with_uri("example.com:443").method(Method::CONNECT);
+        let created =
+            async |r: WebRequest<()>| Ok::<_, Infallible>(r.into_response(HttpResponse::Created()));
+
+        let srv = init_service(App::new().route("/test", web::get().to(async || "test"))).await;
+        let resp = call_service(&srv, options().to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(read_body(resp).await.is_empty());
+        let resp = call_service(&srv, connect().to_request()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        for method in [Method::OPTIONS, Method::GET] {
+            let req = TestRequest::with_uri("/blah").method(method).to_request();
+            let resp = call_service(&srv, req).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        let srv = init_service(
+            App::new()
+                .service(web::scope("").route("/test", web::get().to(async || "test")))
+                .default_service(created),
+        )
+        .await;
+        let resp = call_service(&srv, connect().to_request()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let resp = call_service(&srv, options().to_request()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let srv = init_service(App::new().default_service(created)).await;
+        for req in [options(), connect()] {
+            let resp = call_service(&srv, req.to_request()).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
     }
 
     /// STATEMENT: Application filters execute before successful route handling.

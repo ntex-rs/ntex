@@ -3003,24 +3003,31 @@ mod tests {
         );
     }
 
-    /// STATEMENT: Opt-in Host validation rejects invalid requests before calling the service.
+    /// STATEMENT: Invalid Host headers are rejected before calling the service, with and
+    /// without opt-in Host validation.
     ///
     /// HOW:
-    /// - Enable Host validation and send requests with missing, duplicate or invalid Host headers.
+    /// - With Host validation enabled and with the default configuration, send requests with
+    ///   a missing or duplicate Host and with userinfo, a path or a list of hosts in Host.
     /// - Require `400`, no service calls and a closed connection.
     #[crate::rt_test]
     async fn test_invalid_host_rejected() {
-        for req in [
+        for (req, validate) in [
             "GET /test HTTP/1.1\r\n\r\n",
             "GET /test HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n",
             "GET /test HTTP/1.1\r\nhost: user@a\r\n\r\n",
-        ] {
+            "GET /test HTTP/1.1\r\nhost: a/path\r\n\r\n",
+            "GET /test HTTP/1.1\r\nhost: a, b\r\n\r\n",
+        ]
+        .into_iter()
+        .flat_map(|req| [(req, true), (req, false)])
+        {
             let (client, server) = IoTest::create();
             client.remote_buffer_cap(4096);
             let calls = Rc::new(Cell::new(0));
             let calls2 = calls.clone();
             let cfg =
-                SharedCfg::new("TEST").add(HttpServiceConfig::new().set_host_validation(true));
+                SharedCfg::new("TEST").add(HttpServiceConfig::new().set_host_validation(validate));
             crate::rt::spawn(Dispatcher::new(
                 0,
                 nio::Io::new(server, cfg),

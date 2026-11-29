@@ -66,8 +66,8 @@ impl From<Option<usize>> for KeepAlive {
 /// line to 16 KiB and the message-head buffer to 64 KiB, applies a
 /// one-second initial request-header timeout and closes HTTP/1 connections
 /// that stay write-backpressured for ten seconds. Request-target validation,
-/// request-target normalization and HTTP/1 Host-header validation are disabled
-/// by default.
+/// request-target normalization and full HTTP/1 Host-header validation are
+/// disabled by default.
 pub struct HttpServiceConfig {
     pub(super) keep_alive: Seconds,
     pub(super) ka_enabled: bool,
@@ -321,14 +321,17 @@ impl HttpServiceConfig {
     }
 
     #[must_use]
-    /// Enables validation of the HTTP/1 `Host` request header.
+    /// Enables full validation of the HTTP/1 `Host` request header.
     ///
     /// When enabled, requests are rejected with `400 Bad Request` if a
-    /// `Host` value is not a valid host and optional port. Requests with more
-    /// than one `Host` header, HTTP/1.1 requests without a `Host` header and
-    /// requests with an empty `Host` value whose target has no authority
-    /// (origin-form or asterisk-form) are always rejected, regardless of this
-    /// setting, see
+    /// `Host` value is not a valid host and optional port, for example with a
+    /// non-numeric or out-of-range port or a malformed IP address. Requests
+    /// with more than one `Host` header, HTTP/1.1 requests without a `Host`
+    /// header, requests with an empty `Host` value whose target has no
+    /// authority (origin-form or asterisk-form) and requests whose `Host`
+    /// value has bytes that cannot appear in a host and port, such as userinfo
+    /// (`user@host`), a path, whitespace or non-ASCII bytes, are always
+    /// rejected, regardless of this setting, see
     /// [RFC 9112 section 3.2](https://www.rfc-editor.org/rfc/rfc9112#section-3.2).
     /// This setting does not affect HTTP/2. It is disabled by default.
     pub fn set_host_validation(mut self, enabled: bool) -> Self {
