@@ -14,6 +14,9 @@
 * ws: Masked frames with payloads of up to 4 KiB are masked while they are
   copied into the write buffer, without a temporary copy of the payload
 
+* http: HTTP/1 request decoding recognizes `GET`, `PUT` and `POST` methods and the
+  raw request target policy without extra function calls per request
+
 ## [4.11.1] - 2026-11-27
 
 * ws: `hash_key()` computes the `Sec-WebSocket-Accept` value about 3x faster

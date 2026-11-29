@@ -491,16 +491,17 @@ where
             failed: Cell::new(false),
             inflight: Cell::new(0),
         });
+        let timers = Timers::new(&shared.io);
 
         Dispatcher {
             inner: DispatcherInner {
-                timers: Timers::new(&shared.io),
+                timers,
                 shared,
+                keepalive,
                 response: None,
                 error: None,
                 st: DispatcherState::Processing,
                 max_inflight: u32::MAX,
-                keepalive,
                 items: Vec::new(),
                 queued_stop: None,
             },
