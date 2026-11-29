@@ -543,6 +543,8 @@ impl MessageType for Request {
         &mut self.head_mut().headers
     }
 
+    // inlined into the decode loop, the result is not passed through memory
+    #[inline]
     fn decode(
         src: &mut BytesMut,
         req: &mut httparse::Request,
@@ -551,8 +553,12 @@ impl MessageType for Request {
     ) -> Result<Poll<Self>, DecodeError> {
         match req.parse_with_state(src, st)? {
             Status::Complete(pos) => {
-                let method = Method::from_bytes(&src[req.method.start..req.method.end])
-                    .map_err(|_| DecodeError::Method)?;
+                let method = match &src[req.method.start..req.method.end] {
+                    b"GET" => Method::GET,
+                    b"PUT" => Method::PUT,
+                    b"POST" => Method::POST,
+                    m => Method::from_bytes(m).map_err(|_| DecodeError::Method)?,
+                };
                 // RFC 9112 §3.2: request-target is ASCII only, raw UTF-8
                 // must be percent-encoded
                 if !req.path_ascii {

@@ -35,6 +35,7 @@ pub(crate) enum TargetPolicy {
 }
 
 /// Validates and optionally normalizes the HTTP target according to `policy`.
+#[inline]
 pub(crate) fn process_request_target(
     policy: TargetPolicy,
     method: &super::Method,
@@ -48,9 +49,21 @@ pub(crate) fn process_request_target(
             "asterisk-form request-target is only valid for OPTIONS",
         ));
     }
+    // the default policy stays inline, it runs for every request
     if policy == TargetPolicy::Raw {
-        return Ok(());
+        Ok(())
+    } else {
+        check_request_target(policy, method, version, uri)
     }
+}
+
+#[inline(never)]
+fn check_request_target(
+    policy: TargetPolicy,
+    method: &super::Method,
+    version: super::Version,
+    uri: &mut urly::Url,
+) -> Result<(), super::error::DecodeError> {
     if !is_valid_target(method, version, uri) {
         return Err(super::error::DecodeError::InvalidInput(
             "invalid request-target",
