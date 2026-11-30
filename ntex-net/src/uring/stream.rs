@@ -113,6 +113,9 @@ bitflags::bitflags! {
     struct Flags: u16 {
         const RD_CANCELING = 0b0000_0000_0001;
         const RD_REISSUE   = 0b0000_0000_0010;
+        /// The reactor opened the socket or got it prepared: no other
+        /// descriptor refers to it and it has no linger timeout
+        const PREPARED     = 0b0000_0000_0100;
         const WR_CANCELING = 0b0000_0000_1000;
         const WR_REISSUE   = 0b0000_0001_0000;
         const NO_ZC        = 0b0000_0010_0000;
@@ -120,6 +123,12 @@ bitflags::bitflags! {
         const DROPPED_SEC  = 0b0000_1000_0000;
         /// `Close` is submitted, descriptor belongs to the kernel
         const CLOSING      = 0b0001_0000_0000;
+        /// The stream is dropped and its socket has a linger timeout, the
+        /// descriptor is closed in the blocking pool once nothing else refers
+        /// to the socket, see `StreamOpsStorage::close_lingering`
+        const LINGER       = 0b0010_0000_0000;
+        /// The socket was aborted, its linger timeout is zero
+        const NO_LINGER    = 0b0100_0000_0000;
         /// Input is streaming, receive into the connection's read buffer
         /// instead of a provided buffer
         const RD_DIRECT    = 0b1000_0000_0000;
@@ -215,8 +224,8 @@ enum Operation {
         page: BytePage,
         state: SendState,
     },
-    /// Close of the stream's slot in the file table, or of its descriptor if
-    /// it has no slot
+    /// Close of the stream's slot in the file table, its completion releases
+    /// the slot; a descriptor is closed by a detached `Close`
     Close {
         id: StreamId,
     },
@@ -500,6 +509,8 @@ struct StreamOpsStorage {
     /// 6.17), cleared on first `EINVAL`. Ring receives take one input each
     /// otherwise
     recv_multi: bool,
+    /// Dropped streams with a linger timeout whose descriptor is not closed yet
+    lingering: Vec<StreamId>,
 }
 
 /// Slots of the ring's registered file table, one per stream.
@@ -660,6 +671,7 @@ impl StreamOps {
                         files,
                         zc_report: true,
                         recv_multi: true,
+                        lingering: Vec::new(),
                     }))),
                 });
                 inner = Some(ops.clone());
@@ -670,13 +682,21 @@ impl StreamOps {
         })
     }
 
+    /// Registers a stream over `io`.
+    ///
+    /// `zc` enables zero-copy sends. `prepared` tells that no other descriptor
+    /// refers to the socket and that it has no linger timeout, as for sockets
+    /// the reactor opened and `from_prepared_*` streams. Such a stream is not
+    /// shut down after the peer's FIN, its `Close` sends the FIN.
     pub(crate) fn register(
         self,
         io: Socket,
         ctx: IoContext,
         zc: bool,
+        prepared: bool,
     ) -> (StreamCtl, WeakStreamCtl) {
-        let flags = if zc { Flags::empty() } else { Flags::NO_ZC };
+        let mut flags = if zc { Flags::empty() } else { Flags::NO_ZC };
+        flags.set(Flags::PREPARED, prepared);
 
         let id = self.0.with(|st| {
             st.streams.insert(StreamItem {
@@ -849,7 +869,9 @@ impl Handler for StreamOpsHandler {
                     if let Some(slot) = st.streams[id].slot.take() {
                         st.files.release(slot);
                     }
-                    if st.streams[id].flags.contains(Flags::DROPPED_SEC) {
+                    if st.streams[id].flags.contains(Flags::LINGER) {
+                        // the descriptor is still open, `tick` closes it
+                    } else if st.streams[id].flags.contains(Flags::DROPPED_SEC) {
                         let item = st.streams.remove(id);
                         #[cfg(feature = "trace")]
                         log::trace!("{}: Close({id})", item.ctx.tag());
@@ -892,8 +914,13 @@ impl Handler for StreamOpsHandler {
         self.inner.try_with(|v| {
             // a registered socket stays open while its slot holds it
             v.files.clear(&self.inner.api);
+            v.lingering.clear();
             for item in v.streams.drain() {
-                if item.flags.intersects(Flags::DROPPED_PRI | Flags::CLOSING) {
+                if item.flags.contains(Flags::LINGER) {
+                    // dropped, but nothing closed the descriptor yet
+                    close_in_pool(item.fd().0);
+                    mem::forget(item.io);
+                } else if item.flags.intersects(Flags::DROPPED_PRI | Flags::CLOSING) {
                     // descriptor is closed or being closed by the kernel
                     mem::forget(item.io);
                 } else {
@@ -908,6 +935,44 @@ impl Handler for StreamOpsHandler {
         });
         self.inner.delayed_feed.clear();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Linger timeouts queried by dropped streams on this thread.
+    static LINGER_QUERIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether the close of the socket waits for unsent output.
+///
+/// Only the application sets a linger timeout, before it hands the socket
+/// over. A stream that the reactor opened or got prepared has none, an aborted
+/// stream has a zero timeout and a reset connection is closed already, so
+/// these are not queried.
+fn lingers(fd: RawFd) -> bool {
+    #[cfg(test)]
+    LINGER_QUERIES.with(|queries| queries.set(queries.get() + 1));
+    // SAFETY: the stream entry owns the fd, it is not closed yet
+    unsafe {
+        crate::helpers::with_sock_ref(
+            fd,
+            |sock| matches!(sock.linger(), Ok(Some(t)) if !t.is_zero()),
+        )
+    }
+}
+
+/// Closes the descriptor of a lingering socket in the blocking pool.
+fn close_in_pool(fd: RawFd) {
+    ntex_rt::spawn_blocking(move || {
+        // SAFETY: the dropped stream owned the fd, nothing else closes it
+        if unsafe { libc::close(fd) } == -1 {
+            log::error!(
+                "Cannot close file descriptor ({fd:?}), {:?}",
+                io::Error::last_os_error()
+            );
+        }
+    })
+    .detach();
 }
 
 fn is_would_block(res: &io::Result<usize>) -> bool {
@@ -1442,28 +1507,62 @@ impl StreamOpsStorage {
         }
 
         let fd = item.fd();
-        let slot = item.slot;
-        let op_id = self.add_operation(Operation::Close { id });
-        if let Some(slot) = slot {
-            // SAFETY: the entries hold no pointers, the closes own the slot
-            // and the descriptor
+        if !item
+            .flags
+            .intersects(Flags::PREPARED | Flags::RD_RESET | Flags::NO_LINGER)
+            && lingers(fd.0)
+        {
+            // With a linger timeout the close that drops the last reference to
+            // the socket waits for unsent output, on the thread that drops it:
+            // the reactor, for a `Close` or for the completion of an operation.
+            // The descriptor is closed in the blocking pool instead, once the
+            // canceled operations completed and the slot is closed.
+            item.flags.insert(Flags::LINGER);
+            if let Some(slot) = item.slot {
+                let op_id = self.add_operation(Operation::Close { id });
+                // SAFETY: the entry holds no pointers, the close owns the slot
+                unsafe {
+                    api.submit(op_id, move |entry| {
+                        opcode::Close::new(entry, Fixed(slot));
+                    });
+                }
+            }
+            self.lingering.push(id);
+            self.close_lingering();
+            return;
+        }
+        let Some(slot) = item.slot else {
+            // Nothing waits for the close of a plain descriptor, the socket
+            // is never used again, so the stream is released right away.
+            // SAFETY: the entry holds no pointers, the close owns the
+            // descriptor, the socket is forgotten below and nothing else
+            // closes it
             unsafe {
-                api.submit(op_id, move |entry| {
-                    opcode::Close::new(entry, Fixed(slot));
-                });
-                // the slot and the descriptor each hold a reference to the
-                // socket, only the close of the slot frees a resource
                 api.submit_detached(move |entry| {
                     opcode::Close::new(entry, fd);
                 });
             }
-        } else {
-            // SAFETY: the entry holds no pointers, the close owns the descriptor
-            unsafe {
-                api.submit(op_id, move |entry| {
-                    opcode::Close::new(entry, fd);
-                });
+            if item.flags.contains(Flags::DROPPED_SEC) {
+                let item = self.streams.remove(id);
+                mem::forget(item.io);
+            } else {
+                item.flags.insert(Flags::DROPPED_PRI);
             }
+            return;
+        };
+        let op_id = self.add_operation(Operation::Close { id });
+        // SAFETY: the entries hold no pointers, the closes own the slot
+        // and the descriptor
+        unsafe {
+            api.submit(op_id, move |entry| {
+                opcode::Close::new(entry, Fixed(slot));
+            });
+            // the slot and the descriptor each hold a reference to the
+            // socket, only the close of the slot frees a resource, its
+            // completion releases the slot
+            api.submit_detached(move |entry| {
+                opcode::Close::new(entry, fd);
+            });
         }
     }
 
@@ -1479,6 +1578,33 @@ impl StreamOpsStorage {
         } else {
             item.flags.insert(Flags::DROPPED_SEC);
         }
+    }
+
+    /// Closes the descriptors of dropped streams with a linger timeout once
+    /// nothing else refers to their socket, see `drop_stream`.
+    ///
+    /// An operation holds its own reference to the socket until it completes,
+    /// the slot until its `Close` completed. A zero-copy notification holds
+    /// none. The close in the blocking pool then drops the last reference.
+    fn close_lingering(&mut self) {
+        let streams = &mut self.streams;
+        self.lingering.retain(|&id| {
+            let Some(item) = streams.get_mut(id) else {
+                return false;
+            };
+            if item.rd_op.is_some() || item.wr_op.is_some() || item.slot.is_some() {
+                return true;
+            }
+            item.flags.remove(Flags::LINGER);
+            close_in_pool(item.fd().0);
+            if item.flags.contains(Flags::DROPPED_SEC) {
+                let item = streams.remove(id);
+                mem::forget(item.io);
+            } else {
+                item.flags.insert(Flags::DROPPED_PRI);
+            }
+            false
+        });
     }
 }
 
@@ -1525,6 +1651,8 @@ impl StreamOpsInner {
         Some(result)
     }
 
+    /// Releases streams dropped while the storage was in use, and closes
+    /// lingering descriptors nothing refers to anymore.
     fn check_delayed_feed(&self) {
         self.try_with(|storage| {
             while let Some(id) = self.delayed_feed.pop() {
@@ -1532,6 +1660,9 @@ impl StreamOpsInner {
                     IdType::Stream(id) => storage.drop_stream(id, &self.api),
                     IdType::Weak(id) => storage.drop_weak_stream(id),
                 }
+            }
+            if !storage.lingering.is_empty() {
+                storage.close_lingering();
             }
         });
     }
@@ -1558,9 +1689,14 @@ impl StreamCtl {
             // releases the descriptor.
             self.inner.with(|storage| {
                 storage.pause_read(self.id, &self.inner.api);
-                let fd = storage.streams[self.id].fd().0;
+                let item = &mut storage.streams[self.id];
                 // SAFETY: the stream entry owns the fd until this handle is dropped
-                unsafe { crate::helpers::with_sock_ref(fd, crate::helpers::abort_socket) };
+                let aborted = unsafe {
+                    crate::helpers::with_sock_ref(item.fd().0, crate::helpers::abort_socket)
+                };
+                if aborted {
+                    item.flags.insert(Flags::NO_LINGER);
+                }
             });
             return Ok(());
         }
@@ -1576,6 +1712,12 @@ impl StreamCtl {
             let item = &storage.streams[self.id];
             if item.flags.contains(Flags::RD_RESET) {
                 // the socket is closed, `shutdown(2)` would only return `ENOTCONN`
+                return Ok(());
+            }
+            if item.flags.contains(Flags::RD_EOF | Flags::PREPARED) {
+                // the peer ended its output and nothing else refers to the
+                // socket, so the `Close` submitted when this handle drops sends
+                // the FIN after the queued output
                 return Ok(());
             }
             let fd = item.fd().0;
@@ -1631,14 +1773,22 @@ impl Drop for StreamCtl {
 impl WeakStreamCtl {
     /// Runs `f` with the socket.
     ///
-    /// Returns `None` if the stream is gone, or if called while the storage
-    /// is in use, from a filter that processes received data for example.
+    /// Returns `None` if the stream is closing or gone, or if called while
+    /// the storage is in use, from a filter that processes received data
+    /// for example. The descriptor of a closing stream is closed by the
+    /// kernel, its number can belong to another file already.
     pub(crate) fn with_io<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&Socket) -> R,
     {
         self.inner
-            .try_with(|storage| storage.streams.get(self.id).map(|item| f(&item.io)))
+            .try_with(|storage| {
+                storage
+                    .streams
+                    .get(self.id)
+                    .filter(|item| !item.flags.contains(Flags::CLOSING))
+                    .map(|item| f(&item.io))
+            })
             .flatten()
     }
 
@@ -1692,20 +1842,34 @@ mod tests {
     struct TestStream {
         socket: Socket,
         ops: StreamOps,
+        prepared: bool,
         ctl: Rc<Cell<Option<StreamCtl>>>,
     }
 
     struct TestHandle {
-        _ctl: WeakStreamCtl,
+        ctl: WeakStreamCtl,
     }
 
-    impl Handle for TestHandle {}
+    /// Descriptor of the stream's socket, queried through `WeakStreamCtl::with_io`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct TestFd(RawFd);
+
+    impl Handle for TestHandle {
+        fn query(&self, id: std::any::TypeId) -> Option<Box<dyn std::any::Any>> {
+            if id == std::any::TypeId::of::<TestFd>() {
+                self.ctl
+                    .with_io(|io| Box::new(TestFd(io.as_raw_fd())) as Box<dyn std::any::Any>)
+            } else {
+                None
+            }
+        }
+    }
 
     impl IoStream for TestStream {
         fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-            let (ctl, weak) = self.ops.register(self.socket, ctx, false);
+            let (ctl, weak) = self.ops.register(self.socket, ctx, false, self.prepared);
             self.ctl.set(Some(ctl));
-            Box::new(TestHandle { _ctl: weak })
+            Box::new(TestHandle { ctl: weak })
         }
     }
 
@@ -1716,15 +1880,26 @@ mod tests {
 
     /// Registers one end of a socket pair with `cfg`, returns the peer as well.
     fn register_with(ops: &StreamOps, cfg: impl Into<SharedCfg>) -> (Io, StreamCtl, UnixStream) {
+        new_stream(ops, cfg.into(), false)
+    }
+
+    /// Registers one end of a socket pair as a prepared stream, returns the peer
+    /// as well.
+    fn register_prepared(ops: &StreamOps) -> (Io, StreamCtl, UnixStream) {
+        new_stream(ops, SharedCfg::default(), true)
+    }
+
+    fn new_stream(ops: &StreamOps, cfg: SharedCfg, prepared: bool) -> (Io, StreamCtl, UnixStream) {
         let (socket, peer) = UnixStream::pair().unwrap();
         let ctl = Rc::new(Cell::new(None));
         let io = Io::new(
             TestStream {
                 socket: Socket::from(socket),
                 ops: ops.clone(),
+                prepared,
                 ctl: ctl.clone(),
             },
-            cfg.into(),
+            cfg,
         );
         (io, ctl.take().unwrap(), peer)
     }
@@ -1755,12 +1930,59 @@ mod tests {
     /// `FIXED_FILES_AFTER`, so its socket gets a slot if one is free.
     fn register_fixed(ops: &StreamOps) -> (Io, StreamCtl, UnixStream) {
         let (io, ctl, peer) = register(ops);
+        count_recvs(ops, ctl.id);
+        (io, ctl, peer)
+    }
+
+    /// Counts receives of stream `id` up to `FIXED_FILES_AFTER`, so its socket
+    /// gets a slot if one is free.
+    fn count_recvs(ops: &StreamOps, id: StreamId) {
         ops.0.with(|st| {
             for _ in 0..FIXED_FILES_AFTER {
-                st.files.count_recv(&ops.0.api, &mut st.streams[ctl.id]);
+                st.files.count_recv(&ops.0.api, &mut st.streams[id]);
             }
         });
-        (io, ctl, peer)
+    }
+
+    /// Registers a TCP stream whose socket has a 5 s linger timeout and a full
+    /// send buffer, returns the peer and the number of bytes sent.
+    fn register_lingering(ops: &StreamOps) -> (Io, StreamCtl, std::net::TcpStream, usize) {
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+        let (peer, _) = lst.accept().unwrap();
+        let sock = Socket::from(sock);
+        sock.set_nonblocking(true).unwrap();
+        sock.set_linger(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let chunk = vec![0u8; 65536];
+        let mut sent = 0;
+        loop {
+            match sock.send(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let ctl = Rc::new(Cell::new(None));
+        let io = Io::new(
+            TestStream {
+                socket: sock,
+                ops: ops.clone(),
+                prepared: false,
+                ctl: ctl.clone(),
+            },
+            SharedCfg::default(),
+        );
+        (io, ctl.take().unwrap(), peer, sent)
+    }
+
+    /// Reads `peer` to eof with a 10 s timeout, returns the number of bytes read.
+    fn read_to_eof(peer: &mut std::net::TcpStream) -> usize {
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(peer, &mut received).unwrap();
+        received.len()
     }
 
     /// Returns the id of the first stored operation that matches `f`.
@@ -1845,13 +2067,13 @@ mod tests {
     }
 
     /// STATEMENT: A stream reaching the receive threshold while the file table is full
-    /// keeps its descriptor and is closed by a single `Close`.
+    /// keeps its descriptor, which a detached `Close` closes.
     ///
     /// HOW:
     /// - Register a stream with a slot, then shrink the table to the slots handed out.
     /// - Register another stream, count its receives up to the threshold and check it
     ///   has no slot.
-    /// - Drop its control and check a `Close` was queued for it.
+    /// - Drop its control and check no `Close` operation was stored for it.
     /// - Submit and dispatch, check nothing is in flight and the peer reads eof.
     #[ntex::test]
     async fn full_table_falls_back_to_descriptor() {
@@ -1871,16 +2093,64 @@ mod tests {
         assert!(ops.0.with(|st| st.streams[id].slot.is_none()));
 
         drop(ctl2);
-        assert!(
-            find_op(
-                &ops,
-                |op| matches!(op, Operation::Close { id: c } if *c == id)
-            )
-            .is_some()
-        );
+        assert!(find_op(&ops, |op| matches!(op, Operation::Close { .. })).is_none());
         reactor.submit_and_dispatch();
         assert_eq!(ops.0.with(|st| st.ops.len()), 1);
         assert!(peer_closed(&mut peer2));
+    }
+
+    /// STATEMENT: A stream without a slot in the file table is closed by a detached
+    /// `Close`: dropping its control stores no operation, keeps the descriptor open
+    /// until the kernel closes it, hides the socket from `with_io` and removes the
+    /// stream once its control and its `Io` are both gone, in either order.
+    ///
+    /// HOW:
+    /// - For both drop orders: register a stream, resume reading so a receive is
+    ///   in flight, and check `with_io` reports its descriptor.
+    /// - Control first: drop the control, check no `Close` operation was stored,
+    ///   the stream is kept and `with_io` reports nothing, then drop the `Io`.
+    ///   `Io` first: drop the `Io`, then the control.
+    /// - Check the stream is removed and its descriptor is still open.
+    /// - Dispatch until the canceled receive completed, then check nothing is in
+    ///   flight and the peer reads eof.
+    #[ntex::test]
+    async fn dropped_stream_without_slot_closes_detached() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+
+        for ctl_first in [true, false] {
+            let (io, ctl, mut peer) = register(&ops);
+            let id = ctl.id;
+            ctl.resume_read();
+            let fd = ops.0.with(|st| {
+                assert!(st.streams[id].slot.is_none() && st.streams[id].rd_op.is_some());
+                st.streams[id].fd().0
+            });
+            assert_eq!(io.query::<TestFd>().get(), Some(TestFd(fd)));
+
+            if ctl_first {
+                drop(ctl);
+                assert!(find_op(&ops, |op| matches!(op, Operation::Close { .. })).is_none());
+                assert!(ops.0.with(|st| st.streams.get(id).is_some()));
+                assert_eq!(io.query::<TestFd>().get(), None);
+                drop(io);
+            } else {
+                drop(io);
+                drop(ctl);
+            }
+            handler.tick();
+            assert!(ops.0.with(|st| st.streams.get(id).is_none()));
+            // SAFETY: `F_GETFD` only reads the descriptor flags
+            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+
+            dispatch_until(&reactor, || ops.0.with(|st| st.ops.len()) == 1);
+            assert!(peer_closed(&mut peer));
+        }
     }
 
     /// STATEMENT: Cleanup at runtime stop closes a socket of a live stream even though
@@ -1910,6 +2180,152 @@ mod tests {
         handler.cleanup();
 
         assert!(peer_closed(&mut peer));
+    }
+
+    /// STATEMENT: The descriptor of a dropped stream whose socket has a linger timeout
+    /// is closed in the blocking pool once no receive and no slot refers to the
+    /// socket: the reactor does not wait for the unsent output, which still reaches
+    /// the peer.
+    ///
+    /// HOW:
+    /// - Register a TCP stream with a 5 s linger timeout and a full send buffer, once
+    ///   with a receive in flight and once with a slot in the file table.
+    /// - Receive: drop the control first. Slot: drop the `Io` first, then the control.
+    ///   Check the stream waits in the lingering list.
+    /// - Dispatch until nothing is in flight and the list is empty, expect it to take
+    ///   less than 1 s.
+    /// - Drop the `Io`, check the stream is removed, read the peer to eof and expect
+    ///   every byte that was sent.
+    #[ntex::test]
+    async fn lingering_close_runs_in_blocking_pool() {
+        use std::time::{Duration, Instant};
+
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        // a kernel without sparse file tables gives no slots
+        let fixed_files = ops.0.with(|st| st.files.cap) != 0;
+
+        for fixed in [false, true] {
+            if fixed && !fixed_files {
+                continue;
+            }
+            let (io, ctl, mut peer, sent) = register_lingering(&ops);
+            let id = ctl.id;
+            if fixed {
+                count_recvs(&ops, id);
+                assert!(ops.0.with(|st| st.streams[id].slot.is_some()));
+            } else {
+                ctl.resume_read();
+                assert!(ops.0.with(|st| st.streams[id].rd_op.is_some()));
+            }
+
+            let start = Instant::now();
+            let io = if fixed {
+                drop(io);
+                None
+            } else {
+                Some(io)
+            };
+            drop(ctl);
+            assert!(ops.0.with(|st| st.lingering == [id]));
+            dispatch_until(&reactor, || {
+                ops.0
+                    .with(|st| st.ops.len() == 1 && st.lingering.is_empty())
+            });
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "close waited on the reactor"
+            );
+
+            drop(io);
+            assert!(ops.0.with(|st| st.streams.get(id).is_none()));
+            assert_eq!(read_to_eof(&mut peer), sent);
+        }
+    }
+
+    /// STATEMENT: Dropping a stream queries the linger timeout of its socket only if
+    /// the application could have set one: not for a prepared stream, an aborted
+    /// stream or a reset connection.
+    ///
+    /// HOW:
+    /// - Drop the control of a registered stream and expect one query.
+    /// - Drop the control of a prepared stream and expect none.
+    /// - Abort a stream with a terminating shutdown, drop its control and expect none.
+    /// - Complete the receive of a stream with `ECONNRESET`, drop its control and
+    ///   expect none.
+    #[ntex::test]
+    async fn linger_queried_only_when_application_could_set_it() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+        let queries = || LINGER_QUERIES.with(Cell::get);
+
+        let (_io1, ctl, _peer1) = register(&ops);
+        let before = queries();
+        drop(ctl);
+        assert_eq!(queries(), before + 1);
+
+        let (_io2, ctl, _peer2) = register_prepared(&ops);
+        let before = queries();
+        drop(ctl);
+        assert_eq!(queries(), before);
+
+        let (_io3, ctl, _peer3) = register(&ops);
+        ctl.shutdown(true).unwrap();
+        let before = queries();
+        drop(ctl);
+        assert_eq!(queries(), before);
+
+        // the faked completion leaves the kernel's receive in flight, nothing is
+        // dispatched after it
+        let (_io4, ctl, _peer4) = register(&ops);
+        ctl.resume_read();
+        let rd_op = ops.0.with(|st| st.streams[ctl.id].rd_op.unwrap());
+        let res = Err(io::Error::from_raw_os_error(libc::ECONNRESET));
+        handler.completed(rd_op.get() as usize, 0, res);
+        let before = queries();
+        drop(ctl);
+        assert_eq!(queries(), before);
+    }
+
+    /// STATEMENT: Cleanup at runtime stop closes the descriptor of a dropped stream
+    /// with a linger timeout that still waits for the `Close` of its slot.
+    ///
+    /// HOW:
+    /// - Register a TCP stream with a linger timeout, a full send buffer and a slot in
+    ///   the file table.
+    /// - Drop its control and check the stream waits in the lingering list.
+    /// - Run the handler cleanup without dispatching the `Close`.
+    /// - Read the peer to eof and expect every byte that was sent.
+    #[ntex::test]
+    async fn cleanup_closes_lingering_socket() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        if ops.0.with(|st| st.files.cap) == 0 {
+            // kernel without sparse file tables
+            return;
+        }
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+
+        let (_io, ctl, mut peer, sent) = register_lingering(&ops);
+        let id = ctl.id;
+        count_recvs(&ops, id);
+        assert!(ops.0.with(|st| st.streams[id].slot.is_some()));
+        drop(ctl);
+        assert!(ops.0.with(|st| st.lingering == [id]));
+        handler.cleanup();
+
+        assert_eq!(read_to_eof(&mut peer), sent);
     }
 
     /// STATEMENT: A stream reads through its descriptor until its `FIXED_FILES_AFTER`th
@@ -2153,7 +2569,8 @@ mod tests {
     /// HOW:
     /// - Register a stream and store a `Recv` operation for it, as if the receive was
     ///   still in flight.
-    /// - Close the stream, complete its `Close` and drop the `Io`, so the slot is freed.
+    /// - Close the stream, submit its detached `Close` and drop the `Io`, so the slot
+    ///   is freed.
     /// - Register a new stream and check it reuses the slot with another generation.
     /// - Complete the stale receive with data and check the operation is released, the
     ///   new stream received nothing and no receive was issued for it.
@@ -2169,7 +2586,6 @@ mod tests {
 
         let (io, ctl, _peer) = register(&ops);
         let old = ctl.id;
-        let fd = ops.0.with(|st| st.streams[old].fd().0);
         let mut buf = BytesMut::with_capacity(64);
         buf.extend_from_slice(b"stale");
         buf.clear();
@@ -2178,21 +2594,10 @@ mod tests {
             .with(|st| st.add_operation(Operation::Recv { id: old, buf }));
 
         drop(ctl);
-        let close_op = ops.0.with(|st| {
-            st.ops
-                .iter()
-                .find_map(|(op_id, op)| {
-                    matches!(op, Some(Operation::Close { .. })).then_some(op_id)
-                })
-                .unwrap()
-        });
-        handler.completed(close_op, 0, Ok(0));
+        reactor.submit_and_dispatch();
         drop(io);
         handler.tick();
         assert!(ops.0.with(|st| st.streams.get(old).is_none()));
-        // `Close` was never submitted, the kernel did not close the descriptor
-        // SAFETY: `Close` was never submitted, so `fd` is still open and nothing else owns it.
-        unsafe { libc::close(fd) };
 
         let (io, ctl, _peer) = register(&ops);
         assert_eq!(ctl.id.idx, old.idx);
@@ -2283,6 +2688,126 @@ mod tests {
                 assert_eq!(res.unwrap_err().kind(), io::ErrorKind::WouldBlock);
             }
         }
+    }
+
+    /// STATEMENT: A prepared stream is not shut down after eof, the `Close` of its
+    /// socket ends the connection; while the peer's input is open it is shut down.
+    ///
+    /// HOW:
+    /// - Shut down the peer's output, register a prepared stream and dispatch its
+    ///   receive until it reported eof, then shut the stream down.
+    /// - Read from the peer without blocking and expect `WouldBlock`, no
+    ///   `shutdown(2)` ran.
+    /// - Drop the `Io` and the control, dispatch the `Close` and check the peer
+    ///   reads eof.
+    /// - Register another prepared stream with a receive in flight, shut it down
+    ///   and check the peer reads eof right away.
+    #[ntex::test]
+    async fn prepared_stream_skips_shutdown_after_eof() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+
+        let (io, ctl, mut peer) = register_prepared(&ops);
+        let id = ctl.id;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        ctl.resume_read();
+        dispatch_until(&reactor, || {
+            ops.0.with(|st| {
+                st.streams[id].flags.contains(Flags::RD_EOF) && st.streams[id].rd_op.is_none()
+            })
+        });
+        ctl.shutdown(false).unwrap();
+
+        peer.set_nonblocking(true).unwrap();
+        let res = std::io::Read::read(&mut peer, &mut [0; 8]);
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        drop(io);
+        drop(ctl);
+        handler.tick();
+        reactor.submit_and_dispatch();
+        peer.set_nonblocking(false).unwrap();
+        assert!(peer_closed(&mut peer));
+
+        let (_io, ctl, mut peer) = register_prepared(&ops);
+        ctl.resume_read();
+        ctl.shutdown(false).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(std::io::Read::read(&mut peer, &mut [0; 8]).unwrap(), 0);
+    }
+
+    /// STATEMENT: Streams converted with `from_prepared_tcp_stream` and
+    /// `from_prepared_unix_stream` and streams the reactor connected are registered
+    /// as prepared, streams converted with `from_tcp_stream` and `from_unix_stream`
+    /// are not.
+    ///
+    /// HOW:
+    /// - Convert a TCP and a Unix stream with `from_tcp_stream` and
+    ///   `from_unix_stream`, then two more with the prepared variants, keeping all
+    ///   of them alive so the streams occupy consecutive entries.
+    /// - Connect to a TCP and a Unix listener with `tcp_connect` and
+    ///   `unix_connect`, dispatching until each connect completed.
+    /// - Check the `PREPARED` flag of the registered streams in order.
+    #[ntex::test]
+    async fn prepared_conversion_marks_streams() {
+        use crate::Reactor as _;
+        use std::task::{Context, Waker};
+
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lst.local_addr().unwrap();
+        let path = std::env::temp_dir().join(format!("ntex-uring-prepared-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ulst = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let cfg = SharedCfg::default();
+
+        let mut ios = Vec::new();
+        let mut peers = Vec::new();
+        for prepared in [false, true] {
+            let tcp = std::net::TcpStream::connect(addr).unwrap();
+            let (uds, peer) = UnixStream::pair().unwrap();
+            peers.push(peer);
+            if prepared {
+                ios.push(reactor.from_prepared_tcp_stream(tcp, cfg.clone()).unwrap());
+                ios.push(reactor.from_prepared_unix_stream(uds, cfg.clone()).unwrap());
+            } else {
+                ios.push(reactor.from_tcp_stream(tcp, cfg.clone()).unwrap());
+                ios.push(reactor.from_unix_stream(uds, cfg.clone()).unwrap());
+            }
+        }
+        for mut rx in [
+            reactor.tcp_connect(addr, cfg.clone()),
+            reactor.unix_connect(path.clone(), cfg.clone()),
+        ] {
+            let mut res = None;
+            dispatch_until(&reactor, || {
+                let mut cx = Context::from_waker(Waker::noop());
+                if let Poll::Ready(r) = std::pin::Pin::new(&mut rx).poll(&mut cx) {
+                    res = Some(r);
+                }
+                res.is_some()
+            });
+            ios.push(res.unwrap().unwrap());
+        }
+
+        let flags: Vec<_> = ops.0.with(|st| {
+            st.streams
+                .items
+                .iter()
+                .map(|(_, item)| item.flags.contains(Flags::PREPARED))
+                .collect()
+        });
+        drop(ulst);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(flags, [false, false, true, true, true, true]);
     }
 
     /// STATEMENT: A send that does not wait for a zero-copy notification marks the turn,

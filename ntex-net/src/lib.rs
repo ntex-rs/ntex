@@ -77,6 +77,29 @@ pub trait Reactor: Driver {
     /// Converts a standard-library Unix stream into an [`Io`] value.
     fn from_unix_stream(&self, _: std::os::unix::net::UnixStream, _: SharedCfg) -> io::Result<Io>;
 
+    #[doc(hidden)]
+    /// Converts a TCP stream that is ready for the reactor, see
+    /// [`from_prepared_tcp_stream`](crate::from_prepared_tcp_stream).
+    ///
+    /// The default implementation calls [`from_tcp_stream`](Self::from_tcp_stream).
+    fn from_prepared_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.from_tcp_stream(stream, cfg)
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
+    /// Converts a Unix stream that is ready for the reactor, see
+    /// [`from_prepared_unix_stream`](crate::from_prepared_unix_stream).
+    ///
+    /// The default implementation calls [`from_unix_stream`](Self::from_unix_stream).
+    fn from_prepared_unix_stream(
+        &self,
+        stream: std::os::unix::net::UnixStream,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
+        self.from_unix_stream(stream, cfg)
+    }
+
     /// Registers a TCP listener with the reactor.
     ///
     /// The default implementation returns an [`io::ErrorKind::Unsupported`]
@@ -250,6 +273,45 @@ pub fn from_tcp_stream(stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io>
 /// `#[ntex::main]`, `#[ntex::test]`, or an ntex `System`.
 pub fn from_unix_stream(stream: std::os::unix::net::UnixStream, cfg: SharedCfg) -> io::Result<Io> {
     with_current(|driver| driver.from_unix_stream(stream, cfg))
+}
+
+#[doc(hidden)]
+#[inline]
+/// Converts a TCP stream that is ready for the reactor into an [`Io`] value.
+///
+/// Same as [`from_tcp_stream`], but the stream must already be non-blocking
+/// and close-on-exec, have `SO_NOSIGPIPE` set on Apple platforms, have no
+/// linger timeout (`SO_LINGER` off or zero), and no other descriptor may refer
+/// to its socket, for example a stream accepted with these options from a
+/// listener without a linger timeout. The polling reactor skips the system
+/// calls that would set them, and both reactors close the stream without
+/// querying its linger timeout. The io-uring reactor does not shut the stream down after
+/// the peer ended its output, closing the socket sends the FIN instead (an RST
+/// with a zero linger timeout).
+///
+/// # Panics
+///
+/// Panics if called outside an ntex runtime.
+pub fn from_prepared_tcp_stream(stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+    with_current(|driver| driver.from_prepared_tcp_stream(stream, cfg))
+}
+
+#[cfg(unix)]
+#[doc(hidden)]
+#[inline]
+/// Converts a Unix stream that is ready for the reactor into an [`Io`] value.
+///
+/// Same as [`from_unix_stream`], with the requirements of
+/// [`from_prepared_tcp_stream`].
+///
+/// # Panics
+///
+/// Panics if called outside an ntex runtime.
+pub fn from_prepared_unix_stream(
+    stream: std::os::unix::net::UnixStream,
+    cfg: SharedCfg,
+) -> io::Result<Io> {
+    with_current(|driver| driver.from_prepared_unix_stream(stream, cfg))
 }
 
 #[inline]

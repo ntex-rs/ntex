@@ -20,7 +20,7 @@ use socket2::{Protocol, SockAddr, Socket, Type};
 
 use super::{
     TcpStream, UnixStream,
-    notifier::{self, Notifier, NotifierRead},
+    notifier::{self, Notifier, NotifierPoll},
     stream::StreamOps,
 };
 use crate::channel::Receiver;
@@ -133,9 +133,14 @@ impl ReactorApi {
 
     #[inline]
     /// Attempt to cancel an already issued request.
+    ///
+    /// The cancel posts no completion of its own when it finds the request,
+    /// the request completes with `ECANCELED` or its own result.
     pub fn cancel(&self, id: u32) {
         self.submit_inner(|en| {
-            AsyncCancel::new(en, u64::from(id) | self.batch).user_data(Reactor::CANCEL);
+            AsyncCancel::new(en, u64::from(id) | self.batch)
+                .user_data(Reactor::CANCEL)
+                .sqe_flags(squeue::Flags::SKIP_SUCCESS);
         });
     }
 
@@ -273,13 +278,12 @@ impl Drop for TakenHandlers<'_> {
 }
 
 /// Opcodes the driver issues, all available since 6.1
-const REQUIRED_OPCODES: [(u8, &str); 11] = [
+const REQUIRED_OPCODES: [(u8, &str); 10] = [
     (opcode::Accept::CODE, "Accept"),
     (opcode::AsyncCancel::CODE, "AsyncCancel"),
     (opcode::Close::CODE, "Close"),
     (opcode::Connect::CODE, "Connect"),
     (opcode::PollAdd::CODE, "PollAdd"),
-    (opcode::Read::CODE, "Read"),
     (opcode::Recv::CODE, "Recv"),
     (opcode::Send::CODE, "Send"),
     (opcode::SendMsg::CODE, "SendMsg"),
@@ -306,7 +310,7 @@ struct ReactorInner {
     probe: Probe,
     ring: IoUring<SEntry, CEntry>,
     changes: UnsafeCell<VecDeque<mem::MaybeUninit<SEntry>>>,
-    notify_read: NotifierRead,
+    notify_poll: NotifierPoll,
     /// A request submitted in the current turn usually completes during the
     /// submission, see `ReactorApi::submitted_inline`
     inline: Cell<bool>,
@@ -357,12 +361,6 @@ impl ReactorInner {
             ptr::write_bytes(entry.as_mut_ptr(), 0, 1);
             f(entry.assume_init_mut());
         }
-    }
-}
-
-impl Drop for ReactorInner {
-    fn drop(&mut self) {
-        self.notify_read.stop(&self.ring);
     }
 }
 
@@ -455,7 +453,7 @@ impl Reactor {
             ring,
             probe,
             changes: UnsafeCell::new(VecDeque::with_capacity(32)),
-            notify_read: NotifierRead::new(),
+            notify_poll: NotifierPoll::new(),
             inline: Cell::new(false),
             #[cfg(debug_assertions)]
             pushing: Cell::new(false),
@@ -510,11 +508,11 @@ impl Reactor {
                 changes.pop_front();
             }
 
-            let read = &self.inner.notify_read;
+            let poll = &self.inner.notify_poll;
             if changes.is_empty() {
-                read.arm(sq, self.notifier.as_raw_fd());
+                poll.arm(sq, self.notifier.as_raw_fd());
             }
-            !changes.is_empty() || read.is_queued()
+            !changes.is_empty() || poll.is_queued()
         }
     }
 
@@ -555,17 +553,14 @@ impl Reactor {
         submitter: &Submitter<'_>,
         cq: &mut cqueue::CompletionQueue<'_, CEntry>,
     ) {
-        let ring = &self.inner.ring;
-        self.inner.notify_read.stop_arming();
+        self.inner.notify_poll.stop();
         // publish the entries consumed in the last turn before entering the kernel
         cq.sync();
         // Operations queued during the last turn (`Close` of dropped
         // streams in particular) have not reached the kernel yet.
         self.flush(sq, submitter);
 
-        let canceled = submitter.register_sync_cancel(None, CancelBuilder::any());
-        self.inner.notify_read.canceled(ring, &canceled);
-        if let Err(e) = canceled {
+        if let Err(e) = submitter.register_sync_cancel(None, CancelBuilder::any()) {
             log::error!("Cannot cancel in-flight operations: {e:?}");
         }
 
@@ -582,7 +577,11 @@ impl Reactor {
             for entry in &mut *cq {
                 match entry.user_data() {
                     Self::CANCEL => {}
-                    Self::NOTIFY => self.inner.notify_read.completed(entry.result()),
+                    Self::NOTIFY => {
+                        self.inner
+                            .notify_poll
+                            .completed(entry.result(), entry.flags());
+                    }
                     // the final completion, a zero-copy send ends with its notification
                     user_data if !more(entry.flags()) => {
                         let batch = ((user_data & Self::BATCH_MASK) >> Self::BATCH) as usize;
@@ -643,7 +642,11 @@ impl Reactor {
                 let user_data = entry.user_data();
                 match user_data {
                     Self::CANCEL => {}
-                    Self::NOTIFY => self.inner.notify_read.completed(entry.result()),
+                    Self::NOTIFY => {
+                        self.inner
+                            .notify_poll
+                            .completed(entry.result(), entry.flags());
+                    }
                     _ => {
                         let batch = ((user_data & Self::BATCH_MASK) >> Self::BATCH) as usize;
                         let user_data = (user_data & Self::DATA_MASK) as usize;
@@ -760,7 +763,7 @@ impl crate::Reactor for Reactor {
 
     fn from_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
         Ok(Io::new(
-            TcpStream(Socket::from(stream), StreamOps::get(self)),
+            TcpStream(Socket::from(stream), StreamOps::get(self), false),
             cfg,
         ))
     }
@@ -768,7 +771,22 @@ impl crate::Reactor for Reactor {
     #[cfg(unix)]
     fn from_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
         Ok(Io::new(
-            UnixStream(Socket::from(stream), StreamOps::get(self)),
+            UnixStream(Socket::from(stream), StreamOps::get(self), false),
+            cfg,
+        ))
+    }
+
+    fn from_prepared_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        Ok(Io::new(
+            TcpStream(Socket::from(stream), StreamOps::get(self), true),
+            cfg,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn from_prepared_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        Ok(Io::new(
+            UnixStream(Socket::from(stream), StreamOps::get(self), true),
             cfg,
         ))
     }
@@ -785,7 +803,6 @@ impl crate::Reactor for Reactor {
 impl ntex_rt::Driver for Reactor {
     /// Poll the driver and handle completed operations.
     fn run(&self, rt: &Runtime) -> io::Result<()> {
-        let _notifier = self.inner.notify_read.guard(&self.inner.ring);
         let ring = &self.inner.ring;
         let sq = ring.submission();
         // SAFETY: This run loop is the sole completion consumer; callbacks never borrow the CQ.
@@ -1264,6 +1281,64 @@ mod tests {
         assert_eq!(entries, [(Reactor::CANCEL, -libc::EBADF)]);
     }
 
+    /// STATEMENT: A cancel that finds its request posts no completion of its own, a
+    /// cancel that finds no request posts its failure with the user data the reactor
+    /// ignores.
+    ///
+    /// HOW:
+    /// - Submit a read of an empty pipe, a cancel of the read and a cancel of a request
+    ///   that was never submitted.
+    /// - Submit and wait for two completions.
+    /// - Expect exactly the read's `ECANCELED` and the second cancel's `ENOENT`, with
+    ///   `Reactor::CANCEL` as user data.
+    #[test]
+    fn cancel_posts_only_failures() {
+        struct Noop;
+        impl Handler for Noop {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {}
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let mut fds = [0; 2];
+        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
+        // SAFETY: `pipe` returned two fresh descriptors that nothing else owns.
+        let (rd, _wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let mut buf = [0u8; 8];
+        let (fd, buf_ptr) = (rd.as_raw_fd(), buf.as_mut_ptr());
+        let read_id = Cell::new(0);
+        reactor.register(|api| {
+            // SAFETY: `buf` and `rd` outlive the read, it completes before the test returns.
+            unsafe {
+                api.submit(1, |en| {
+                    Read::new(en, Fd(fd), buf_ptr, 8);
+                });
+            }
+            api.cancel(1);
+            api.cancel(2);
+            read_id.set(1 | api.batch);
+            Box::new(Noop)
+        });
+        let ring = &reactor.inner.ring;
+        ring.submitter().submit_and_wait(2).unwrap();
+        // SAFETY: The test is the only consumer of the completion queue.
+        let mut cq = unsafe { ring.completion_shared() };
+        cq.sync();
+        let mut entries: Vec<_> = (&mut cq).map(|e| (e.user_data(), e.result())).collect();
+        entries.sort_unstable();
+        assert_eq!(
+            entries,
+            [
+                (read_id.get(), -libc::ECANCELED),
+                (Reactor::CANCEL, -libc::ENOENT)
+            ]
+        );
+    }
+
     /// STATEMENT: A kernel that lacks an opcode the driver issues is rejected.
     ///
     /// HOW:
@@ -1617,7 +1692,7 @@ mod tests {
     fn assert_notifier_canceled(reactor: &Reactor) {
         // Run deferred cancellation completions without submitting other SQEs.
         // Only an enter with `GETEVENTS` runs deferred task work, and the
-        // canceled read posts one completion.
+        // canceled poll posts one completion.
         assert!(reactor.inner.ring.submission().is_empty());
         reactor.inner.ring.submitter().submit_and_wait(1).unwrap();
         let err = reactor
@@ -1629,46 +1704,17 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
     }
 
-    // Keep the kernel ring, but destroy the reactor before completing the read.
-    // Reclaim the deliberately retained allocation only after its CQE arrives.
-    fn complete_retained_notifier(mut reactor: Reactor) {
-        assert_eq!(
-            reactor.inner.notify_read.state.get(),
-            NotifierState::Retained
-        );
-        let buf = ptr::from_ref(reactor.inner.notify_read.buf.as_deref().unwrap()).cast_mut();
-        let notify = reactor.notifier.handle();
-        let inner = Rc::get_mut(&mut reactor.inner).unwrap();
-        let ring = mem::replace(&mut inner.ring, IoUring::new(1).unwrap());
-        let weak = Rc::downgrade(&reactor.inner);
-        drop(reactor);
-        assert!(weak.upgrade().is_none());
-
-        notify.notify().unwrap();
-        ring.submitter().submit_and_wait(1).unwrap();
-        // SAFETY: The test is the only consumer of the completion queue.
-        let mut cq = unsafe { ring.completion_shared() };
-        cq.sync();
-        let entry = cq.next().unwrap();
-        assert_eq!(entry.user_data(), Reactor::NOTIFY);
-        assert_eq!(entry.result(), 8);
-        // SAFETY: `buf` is the allocation the reactor retained; its read completed with the CQE above.
-        let buf = unsafe { Box::from_raw(buf) };
-        // SAFETY: The read completed, so the kernel no longer writes to the cell.
-        assert_eq!(unsafe { *buf.get() }, 1);
-    }
-
-    /// STATEMENT: A reactor whose notifier read was never submitted is freed when dropped.
+    /// STATEMENT: A reactor whose notifier poll was never submitted is freed when dropped.
     ///
     /// HOW:
-    /// - Create a reactor; expect the notifier read queued and the submission queue empty.
+    /// - Create a reactor; expect the notifier poll queued and the submission queue empty.
     /// - Drop the reactor; expect its inner state freed.
     #[test]
     fn notifier_unrun() {
         let Ok(reactor) = Reactor::new(8) else {
             return;
         };
-        assert_eq!(reactor.inner.notify_read.state.get(), NotifierState::Queued);
+        assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Queued);
         assert!(reactor.inner.ring.submission().is_empty());
         let weak = Rc::downgrade(&reactor.inner);
         drop(reactor);
@@ -1721,14 +1767,15 @@ mod tests {
         assert!(format!("{reactor:?}").contains("hid: Cell { value: 2 }"));
     }
 
-    /// STATEMENT: A notifier read held back by a full submission queue stops without a cancel,
-    /// and the queued changes still run.
+    /// STATEMENT: A notifier poll held back by a full submission queue stays queued, and
+    /// the flush arms it after the queued changes.
     ///
     /// HOW:
-    /// - Queue 8 changes on a ring of 4 entries; expect the read still queued and 4 changes
+    /// - Queue 8 changes on a ring of 4 entries; expect the poll still queued and 4 changes
     ///   left over.
-    /// - Stop the notifier with a cancel that panics; expect it stopped.
-    /// - Flush and submit; expect all 8 changes completed and nothing left to submit.
+    /// - Flush and submit; expect all 8 changes completed, the poll active and nothing left
+    ///   to submit.
+    /// - Notify; expect a notifier completion, so the poll was armed.
     #[test]
     fn notifier_stops_with_full_queue() {
         let Ok(reactor) = Reactor::new(4) else {
@@ -1741,145 +1788,191 @@ mod tests {
             });
         }
         assert!(reactor.apply_changes(sq));
-        assert_eq!(reactor.inner.notify_read.state.get(), NotifierState::Queued);
-        reactor
-            .inner
-            .notify_read
-            .stop_with(&reactor.inner.ring, || panic!("read was not queued"));
-        assert_eq!(
-            reactor.inner.notify_read.state.get(),
-            NotifierState::Stopped
-        );
+        assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Queued);
         assert_eq!(sq.len(), 4);
         // SAFETY: No other borrow of the change queue is live.
         assert_eq!(unsafe { &*reactor.inner.changes.get() }.len(), 4);
 
         let submitter = reactor.inner.ring.submitter();
         reactor.flush(sq, &submitter);
+        assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Active);
         submitter.submit_and_wait(8).unwrap();
         // SAFETY: The test is the only consumer of the completion queue.
         let mut cq = unsafe { reactor.inner.ring.completion_shared() };
         cq.sync();
         assert_eq!(cq.len(), 8);
         assert!(cq.all(|e| e.user_data() == Reactor::CANCEL));
+        cq.sync();
         assert!(reactor.inner.ring.submission().is_empty());
+
+        reactor.notifier.handle().notify().unwrap();
+        submitter.submit_and_wait(1).unwrap();
+        cq.sync();
+        assert_eq!(cq.next().map(|e| e.user_data()), Some(Reactor::NOTIFY));
     }
 
-    /// STATEMENT: Stopping a submitted notifier read cancels it, and its canceled completion
-    /// does not re-arm it.
+    /// STATEMENT: A notification completes the notifier poll without ending it, the poll
+    /// stays armed and is not submitted again.
     ///
     /// HOW:
-    /// - Submit the notifier read and stop it; expect it stopped and no read in the kernel.
-    /// - Poll the canceled completion and stop again with a cancel that panics.
+    /// - Submit the notifier poll, then notify twice, waiting for a completion each time.
+    /// - Expect each completion to report `POLLIN` with `F_MORE` set.
+    /// - After handling each, expect the poll still active and nothing to submit.
+    #[test]
+    fn notification_keeps_poll_armed() {
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let sq = reactor.inner.ring.submission();
+        let submitter = reactor.inner.ring.submitter();
+        assert!(!reactor.apply_changes(sq));
+        submitter.submit().unwrap();
+        let notify = reactor.notifier.handle();
+        for _ in 0..2 {
+            notify.notify().unwrap();
+            submitter.submit_and_wait(1).unwrap();
+            // SAFETY: The test is the only consumer of the completion queue.
+            let mut cq = unsafe { reactor.inner.ring.completion_shared() };
+            cq.sync();
+            let entry = cq.next().unwrap();
+            assert!(cq.next().is_none());
+            cq.sync();
+            assert_eq!(entry.user_data(), Reactor::NOTIFY);
+            assert_eq!(entry.result(), i32::from(libc::POLLIN));
+            assert!(cqueue::more(entry.flags()));
+            reactor
+                .inner
+                .notify_poll
+                .completed(entry.result(), entry.flags());
+            assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Active);
+            assert!(!reactor.apply_changes(sq));
+            assert!(sq.is_empty());
+        }
+    }
+
+    /// STATEMENT: A notifier poll ended by the kernel is armed again, and wakes the
+    /// reactor after that.
+    ///
+    /// HOW:
+    /// - Submit the notifier poll, then cancel it synchronously, as the kernel ends a poll
+    ///   that cannot post a completion.
+    /// - Handle its final completion; expect the poll queued.
+    /// - Apply changes; expect one entry and the poll active.
+    /// - Submit and notify; expect a notifier completion.
+    #[test]
+    fn ended_notifier_poll_is_rearmed() {
+        let Some(reactor) = sync_cancel_reactor() else {
+            return;
+        };
+        let sq = reactor.inner.ring.submission();
+        let submitter = reactor.inner.ring.submitter();
+        assert!(!reactor.apply_changes(sq));
+        submitter.submit().unwrap();
+        submitter
+            .register_sync_cancel(None, CancelBuilder::user_data(Reactor::NOTIFY))
+            .unwrap();
+        submitter.submit_and_wait(1).unwrap();
+
+        // SAFETY: The test is the only consumer of the completion queue.
+        let mut cq = unsafe { reactor.inner.ring.completion_shared() };
+        cq.sync();
+        assert_eq!(reactor.poll_completions(&mut cq), (1, false));
+        cq.sync();
+        assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Queued);
+        assert!(!reactor.apply_changes(sq));
+        assert_eq!(sq.len(), 1);
+        assert_eq!(reactor.inner.notify_poll.state.get(), NotifierState::Active);
+
+        submitter.submit().unwrap();
+        reactor.notifier.handle().notify().unwrap();
+        submitter.submit_and_wait(1).unwrap();
+        cq.sync();
+        assert_eq!(cq.next().map(|e| e.user_data()), Some(Reactor::NOTIFY));
+    }
+
+    /// STATEMENT: A notification still succeeds and wakes the reactor when the eventfd
+    /// counter is full.
+    ///
+    /// HOW:
+    /// - Submit the notifier poll, write the largest counter value to the eventfd and handle
+    ///   its completion.
+    /// - Notify; expect success, a notifier completion, and a counter of 1, so the counter
+    ///   was reset.
+    #[test]
+    fn notify_resets_full_counter() {
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let sq = reactor.inner.ring.submission();
+        let submitter = reactor.inner.ring.submitter();
+        assert!(!reactor.apply_changes(sq));
+        submitter.submit().unwrap();
+        let fd = reactor.notifier.as_raw_fd();
+        let full = u64::MAX - 1;
+        assert_eq!(
+            syscall!(libc::write(fd, (&raw const full).cast(), 8)).unwrap(),
+            8
+        );
+        submitter.submit_and_wait(1).unwrap();
+        // SAFETY: The test is the only consumer of the completion queue.
+        let mut cq = unsafe { reactor.inner.ring.completion_shared() };
+        cq.sync();
+        assert_eq!(cq.next().map(|e| e.user_data()), Some(Reactor::NOTIFY));
+        cq.sync();
+
+        reactor.notifier.handle().notify().unwrap();
+        submitter.submit_and_wait(1).unwrap();
+        cq.sync();
+        assert_eq!(cq.next().map(|e| e.user_data()), Some(Reactor::NOTIFY));
+        let mut count = 0u64;
+        assert_eq!(
+            syscall!(libc::read(fd, (&raw mut count).cast(), 8)).unwrap(),
+            8
+        );
+        assert_eq!(count, 1);
+    }
+
+    /// STATEMENT: Stopping the notifier keeps its canceled poll from being armed again.
+    ///
+    /// HOW:
+    /// - Submit the notifier poll, stop the notifier and cancel the poll synchronously.
+    /// - Handle the canceled completion; expect the notifier stopped.
     /// - Expect no new submissions.
     #[test]
     fn notifier_cancellation_does_not_rearm() {
         let Some(reactor) = sync_cancel_reactor() else {
             return;
         };
-        assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-        reactor.inner.ring.submitter().submit().unwrap();
-        reactor.inner.notify_read.stop(&reactor.inner.ring);
-        assert_eq!(
-            reactor.inner.notify_read.state.get(),
-            NotifierState::Stopped
-        );
-        assert_notifier_canceled(&reactor);
+        let sq = reactor.inner.ring.submission();
+        let submitter = reactor.inner.ring.submitter();
+        assert!(!reactor.apply_changes(sq));
+        submitter.submit().unwrap();
+        reactor.inner.notify_poll.stop();
+        submitter
+            .register_sync_cancel(None, CancelBuilder::user_data(Reactor::NOTIFY))
+            .unwrap();
+        submitter.submit_and_wait(1).unwrap();
 
         // SAFETY: The test is the only consumer of the completion queue.
         let mut cq = unsafe { reactor.inner.ring.completion_shared() };
         cq.sync();
-        assert!(!reactor.poll_completions(&mut cq).1);
+        assert_eq!(reactor.poll_completions(&mut cq), (1, false));
         cq.sync();
-        reactor
-            .inner
-            .notify_read
-            .stop_with(&reactor.inner.ring, || panic!("cleanup was not idempotent"));
-        assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-        assert!(reactor.inner.ring.submission().is_empty());
-    }
-
-    /// STATEMENT: Stopping a notifier whose read already completed leaves no read in the
-    /// kernel.
-    ///
-    /// HOW:
-    /// - Submit the notifier read and complete it with a notification.
-    /// - Stop the notifier; expect it stopped and no read in the kernel.
-    #[test]
-    fn notifier_completed_before_cleanup() {
-        let Some(reactor) = sync_cancel_reactor() else {
-            return;
-        };
-        assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-        reactor.notifier.handle().notify().unwrap();
-        reactor.inner.ring.submitter().submit_and_wait(1).unwrap();
-        assert_eq!(reactor.inner.notify_read.state.get(), NotifierState::Active);
-        reactor.inner.notify_read.stop(&reactor.inner.ring);
         assert_eq!(
-            reactor.inner.notify_read.state.get(),
+            reactor.inner.notify_poll.state.get(),
             NotifierState::Stopped
         );
-        assert_notifier_canceled(&reactor);
+        assert!(!reactor.apply_changes(sq));
+        assert!(sq.is_empty());
     }
 
-    /// STATEMENT: Stopping a notifier whose read is in the submission queue retains its buffer
-    /// until the read completes.
-    ///
-    /// HOW:
-    /// - Queue the notifier read without submitting it, then stop the notifier.
-    /// - Expect the read still queued and the notifier retained.
-    /// - Drop the reactor, notify, and expect the read to complete into the retained buffer.
-    #[test]
-    fn notifier_queued_read_is_retained() {
-        let Some(reactor) = sync_cancel_reactor() else {
-            return;
-        };
-        assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-        assert_eq!(reactor.inner.ring.submission().len(), 1);
-        reactor.inner.notify_read.stop(&reactor.inner.ring);
-        assert_eq!(reactor.inner.ring.submission().len(), 1);
-        complete_retained_notifier(reactor);
-    }
-
-    /// STATEMENT: When cancelling the notifier read fails, its buffer is retained until the
-    /// read completes.
-    ///
-    /// HOW:
-    /// - For `EINVAL`, `ETIME` and `EIO`, submit the read and stop it with a failing cancel.
-    /// - Stop again with a cancel that panics; expect no new submissions.
-    /// - Drop the reactor, notify, and expect the read to complete into the retained buffer.
-    #[test]
-    fn notifier_cancel_failure_is_retained() {
-        for errno in [libc::EINVAL, libc::ETIME, libc::EIO] {
-            let Some(reactor) = sync_cancel_reactor() else {
-                return;
-            };
-            assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-            reactor.inner.ring.submitter().submit().unwrap();
-            reactor
-                .inner
-                .notify_read
-                .stop_with(&reactor.inner.ring, || {
-                    Err(io::Error::from_raw_os_error(errno))
-                });
-            reactor
-                .inner
-                .notify_read
-                .stop_with(&reactor.inner.ring, || panic!("cleanup was not idempotent"));
-            assert!(!reactor.apply_changes(reactor.inner.ring.submission()));
-            assert!(reactor.inner.ring.submission().is_empty());
-            complete_retained_notifier(reactor);
-        }
-    }
-
-    /// STATEMENT: When the driver fails, the notifier read is retained and handlers are
-    /// still cleaned up and released.
+    /// STATEMENT: When the driver fails, the notifier is stopped and handlers are still
+    /// cleaned up and released.
     ///
     /// HOW:
     /// - Replace the ring with a disabled one, register a handler with nothing in flight.
     /// - Run the driver and check it fails with `EBADFD`.
-    /// - Check `cleanup` was called, the handler was dropped and the notifier is retained.
-    /// - Enable the ring and complete the retained notifier read.
+    /// - Check `cleanup` was called, the handler was dropped and the notifier is stopped.
     #[test]
     fn notifier_driver_error() {
         let Ok(mut reactor) = Reactor::new(8) else {
@@ -1903,28 +1996,19 @@ mod tests {
         assert!(events.cleanup.get());
         assert_eq!(Rc::strong_count(&events), 1);
         assert_eq!(
-            reactor.inner.notify_read.state.get(),
-            NotifierState::Retained
+            reactor.inner.notify_poll.state.get(),
+            NotifierState::Stopped
         );
-        drop(rt);
-
-        reactor
-            .inner
-            .ring
-            .submitter()
-            .register_enable_rings()
-            .unwrap();
-        complete_retained_notifier(reactor);
     }
 
-    /// STATEMENT: When a handler panics during dispatch, the notifier read is cancelled before
+    /// STATEMENT: When a handler panics during dispatch, the notifier poll is cancelled before
     /// the panic leaves the driver.
     ///
     /// HOW:
     /// - Register a handler that submits a `Nop` and panics on its second completion.
-    /// - Run the driver; expect a panic and the notifier stopped with no read in the kernel.
-    /// - Expect the notifier completion to be `ECANCELED`, and no read in the ring's `fdinfo`
-    ///   after the reactor is dropped.
+    /// - Run the driver; expect a panic and the notifier stopped with no poll in the kernel.
+    /// - Expect the final notifier completion to be `ECANCELED`, and no poll in the ring's
+    ///   `fdinfo` after the reactor is dropped.
     #[test]
     fn notifier_handler_panic() {
         struct Panicking {
@@ -1934,7 +2018,7 @@ mod tests {
 
         impl Handler for Panicking {
             fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {
-                assert!(!self.seen, "unwind with the rearmed notifier in flight");
+                assert!(!self.seen, "unwind with the notifier in flight");
                 self.seen = true;
                 // SAFETY: `Nop` entries reference no memory or descriptors.
                 unsafe {
@@ -1972,7 +2056,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            reactor.inner.notify_read.state.get(),
+            reactor.inner.notify_poll.state.get(),
             NotifierState::Stopped
         );
         assert_notifier_canceled(&reactor);
@@ -1983,16 +2067,17 @@ mod tests {
         let entry = cq.next().unwrap();
         assert_eq!(entry.user_data(), Reactor::NOTIFY);
         assert_eq!(entry.result(), -libc::ECANCELED);
+        assert!(!cqueue::more(entry.flags()));
         drop(cq);
         drop(reactor);
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", duplicate.as_raw_fd()))
             .unwrap();
-        assert!(!info.contains("op=22,"), "{info}");
+        assert!(!info.contains("op=6,"), "{info}");
         drop(notify);
         drop(duplicate);
     }
 
-    /// STATEMENT: The notifier read re-arms after each wake, so repeated wakes from another
+    /// STATEMENT: The notifier poll stays armed after each wake, so repeated wakes from another
     /// thread all reach the runtime.
     ///
     /// HOW:

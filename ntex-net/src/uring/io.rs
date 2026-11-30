@@ -7,8 +7,8 @@ use super::stream::{StreamCtl, WeakStreamCtl};
 
 impl ntex_io::IoStream for super::TcpStream {
     fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-        let Self(io, ops) = self;
-        let (ctl, ctl2) = ops.register(io, ctx.clone(), true);
+        let Self(io, ops, prepared) = self;
+        let (ctl, ctl2) = ops.register(io, ctx.clone(), true, prepared);
         spawn_detached(async move { run(ctl, ctx).await });
 
         Box::new(HandleWrapper(ctl2))
@@ -17,8 +17,8 @@ impl ntex_io::IoStream for super::TcpStream {
 
 impl ntex_io::IoStream for super::UnixStream {
     fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-        let Self(io, ops) = self;
-        let (ctl, ctl2) = ops.register(io, ctx.clone(), false);
+        let Self(io, ops, prepared) = self;
+        let (ctl, ctl2) = ops.register(io, ctx.clone(), false, prepared);
         spawn_detached(async move { run(ctl, ctx).await });
 
         Box::new(HandleWrapper(ctl2))

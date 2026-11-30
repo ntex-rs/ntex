@@ -1,6 +1,6 @@
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::{cell::Cell, cell::UnsafeCell, fmt, io, net, rc::Rc};
-use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
+use std::{collections::VecDeque, num::NonZeroUsize, time::Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as OsUnixStream;
@@ -11,7 +11,7 @@ use ntex_rt::{DriverType, Notify, PollResult, Runtime};
 use ntex_service::cfg::SharedCfg;
 use socket2::{Protocol, SockAddr, Socket, Type};
 
-use super::{TcpStream, UnixStream, stream::StreamOps};
+use super::{TcpStream, UnixStream, stream::Origin, stream::StreamOps};
 use crate::channel::Receiver;
 
 pub trait Handler {
@@ -84,6 +84,22 @@ impl ReactorApi {
     pub fn detach(&self, fd: RawFd, id: u64) {
         // SAFETY: Internal stream callers keep `fd` open until detachment returns.
         if let Err(err) = self.poll.delete(unsafe { BorrowedFd::borrow_raw(fd) }) {
+            self.change(Change::Error {
+                batch: self.id,
+                user_data: id,
+                error: err,
+            });
+        }
+    }
+
+    /// Detach an fd that is closed before the next poll.
+    ///
+    /// Closing the fd removes its kqueue filters, so kqueue only forgets it,
+    /// without a system call. Other pollers delete it as `detach` does.
+    pub fn detach_closing(&self, fd: RawFd, id: u64) {
+        // SAFETY: Internal stream callers keep `fd` open until detachment returns.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        if let Err(err) = self.poll.delete_before_close(fd) {
             self.change(Change::Error {
                 batch: self.id,
                 user_data: id,
@@ -191,6 +207,12 @@ impl Reactor {
 
     pub fn new() -> io::Result<Self> {
         Reactor::with_capacity(Self::EVENTS_CAPACITY)
+    }
+
+    /// The poller, for tests that check registrations.
+    #[cfg(test)]
+    pub(super) fn poller(&self) -> &Poller {
+        &self.poll
     }
 
     pub fn with_capacity(io_queue_capacity: u32) -> io::Result<Self> {
@@ -309,24 +331,33 @@ impl crate::Reactor for Reactor {
     }
 
     fn from_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        let sock = crate::helpers::prep_socket(Socket::from(stream))?;
         Ok(Io::new(
-            TcpStream(
-                crate::helpers::prep_socket(Socket::from(stream))?,
-                StreamOps::get(self),
-                false,
-            ),
+            TcpStream(sock, StreamOps::get(self), Origin::Converted),
             cfg,
         ))
     }
 
     #[cfg(unix)]
     fn from_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        let sock = crate::helpers::prep_socket(Socket::from(stream))?;
         Ok(Io::new(
-            UnixStream(
-                crate::helpers::prep_socket(Socket::from(stream))?,
-                StreamOps::get(self),
-                false,
-            ),
+            UnixStream(sock, StreamOps::get(self), Origin::Converted),
+            cfg,
+        ))
+    }
+
+    fn from_prepared_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        Ok(Io::new(
+            TcpStream(Socket::from(stream), StreamOps::get(self), Origin::Prepared),
+            cfg,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn from_prepared_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        Ok(Io::new(
+            UnixStream(Socket::from(stream), StreamOps::get(self), Origin::Prepared),
             cfg,
         ))
     }
@@ -350,9 +381,14 @@ impl ntex_rt::Driver for Reactor {
         };
 
         let result = loop {
-            let timeout = match rt.poll() {
-                PollResult::Pending(timeout) => timeout,
-                PollResult::PollAgain => Some(Duration::ZERO),
+            let deadline = match rt.poll() {
+                // Waits for the same runtime timer use the same deadline, so
+                // the poller does not re-arm its timer.
+                PollResult::Pending(timeout) => timeout.map(|timeout| {
+                    rt.next_deadline()
+                        .unwrap_or_else(|| Instant::now() + timeout)
+                }),
+                PollResult::PollAgain => Some(Instant::now()),
                 PollResult::Ready => break Ok(()),
             };
             // Runtime tasks can queue cleanup without receiving a stream event.
@@ -361,7 +397,10 @@ impl ntex_rt::Driver for Reactor {
             self.handlers.set(Some(handlers));
 
             events.clear();
-            self.poll.wait(&mut events, timeout)?;
+            match deadline {
+                Some(deadline) => self.poll.wait_deadline(&mut events, deadline)?,
+                None => self.poll.wait(&mut events, None)?,
+            };
             // tasks woken until the runtime is polled do not need to notify
             rt.awake();
 
@@ -547,5 +586,54 @@ mod tests {
         assert_eq!(*errors.borrow(), vec![1, 2]);
         // SAFETY: Dispatch has finished and no callback can mutate the thread-local queue.
         assert!(unsafe { (*reactor.changes.get()).is_empty() });
+    }
+
+    /// STATEMENT: Prepared streams are registered without socket setup, other streams are
+    /// switched to non-blocking mode first.
+    ///
+    /// HOW:
+    /// - Convert blocking TCP and Unix streams with `from_prepared_tcp_stream` and
+    ///   `from_prepared_unix_stream`, and two more with `from_tcp_stream` and
+    ///   `from_unix_stream`.
+    /// - Read `O_NONBLOCK` through duplicated descriptors, which share the file status flags.
+    /// - Expect only the streams converted with setup to be non-blocking.
+    #[ntex::test]
+    async fn prepared_streams_skip_socket_setup() {
+        use crate::Reactor as _;
+
+        let reactor = Reactor::new().unwrap();
+        let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lst.local_addr().unwrap();
+        let nonblocking = |probe: &Socket| probe.nonblocking().unwrap();
+
+        let convert = |prepared: bool| {
+            let cfg = SharedCfg::default();
+            let tcp = net::TcpStream::connect(addr).unwrap();
+            let (uds, peer) = OsUnixStream::pair().unwrap();
+            let probes = [
+                Socket::from(tcp.try_clone().unwrap()),
+                Socket::from(uds.try_clone().unwrap()),
+            ];
+            let ios = if prepared {
+                [
+                    reactor.from_prepared_tcp_stream(tcp, cfg.clone()).unwrap(),
+                    reactor.from_prepared_unix_stream(uds, cfg).unwrap(),
+                ]
+            } else {
+                [
+                    reactor.from_tcp_stream(tcp, cfg.clone()).unwrap(),
+                    reactor.from_unix_stream(uds, cfg).unwrap(),
+                ]
+            };
+            (ios, probes, peer)
+        };
+
+        let (_ios, probes, _peer) = convert(true);
+        assert!(
+            !probes.iter().any(nonblocking),
+            "prepared stream was set up"
+        );
+        let (_ios, probes, _peer) = convert(false);
+        assert!(probes.iter().all(nonblocking), "stream was not set up");
     }
 }

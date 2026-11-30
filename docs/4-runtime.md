@@ -52,6 +52,11 @@ Connections beyond the table size use plain descriptors. To change the size,
 set the `NTEX_URING_FIXED_FILES` environment variable before the first runtime
 starts; `0` disables the table.
 
+A socket closed with a linger timeout (`SO_LINGER` set by the application)
+waits until its unsent output is acknowledged. The native backend closes such
+sockets in the blocking thread pool, so the wait does not stall the runtime
+thread.
+
 Let `#[ntex::main]` own the process entry point unless you need another setup.
 `SystemRunner::block_on` blocks the current thread. Do not call it inside an
 async Tokio task to nest one runtime inside another.
