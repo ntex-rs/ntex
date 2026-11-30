@@ -180,12 +180,42 @@ impl crate::Reactor for Reactor {
 
     fn from_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
         let addr = stream.peer_addr()?;
+        self.attach_tcp_stream(stream, addr, false, cfg)
+    }
+
+    fn from_prepared_tcp_stream(
+        &self,
+        stream: net::TcpStream,
+        addr: Option<net::SocketAddr>,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
+        let addr = match addr {
+            Some(addr) => addr,
+            None => stream.peer_addr()?,
+        };
+        self.attach_tcp_stream(stream, addr, true, cfg)
+    }
+}
+
+impl Reactor {
+    fn attach_tcp_stream(
+        &self,
+        stream: net::TcpStream,
+        addr: net::SocketAddr,
+        prepared: bool,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
         let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
         self.reactor
             .attach_stream(stream.as_raw_socket() as _, domain)?;
 
         Ok(Io::new(
-            TcpStream(Socket::from(stream), Some(addr), StreamOps::get(self)),
+            TcpStream(
+                Socket::from(stream),
+                Some(addr),
+                prepared,
+                StreamOps::get(self),
+            ),
             cfg,
         ))
     }
@@ -1004,6 +1034,49 @@ mod tests {
         // SAFETY: `io` keeps the socket open
         assert!(!unsafe { crate::helpers::with_sock_ref(raw, |s| s.tcp_nodelay()) }.unwrap());
         drop(io);
+    }
+
+    /// STATEMENT: `from_prepared_tcp_stream` reports the accept address as the peer address,
+    /// and asks the socket for it only when no address is given.
+    ///
+    /// HOW:
+    /// - Accept two streams and switch them to non-blocking mode, as the accept loop does.
+    /// - Convert the first with an address that is not the real peer; expect that address
+    ///   reported as `PeerAddr`.
+    /// - Convert the second without an address; expect the real peer address reported.
+    #[ntex::test]
+    async fn prepared_stream_reports_given_peer_address() {
+        let reactor = Reactor::new().unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client1 = net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _client2 = net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream1, _) = listener.accept().unwrap();
+        let (stream2, real) = listener.accept().unwrap();
+        stream1.set_nonblocking(true).unwrap();
+        stream2.set_nonblocking(true).unwrap();
+
+        let given: net::SocketAddr = "192.0.2.1:4321".parse().unwrap();
+        let io1 = crate::Reactor::from_prepared_tcp_stream(
+            &reactor,
+            stream1,
+            Some(given),
+            SharedCfg::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            io1.query::<ntex_io::types::PeerAddr>().get().unwrap().0,
+            given
+        );
+
+        let io2 =
+            crate::Reactor::from_prepared_tcp_stream(&reactor, stream2, None, SharedCfg::default())
+                .unwrap();
+        assert_eq!(
+            io2.query::<ntex_io::types::PeerAddr>().get().unwrap().0,
+            real
+        );
+        drop(io1);
+        drop(io2);
     }
 
     /// STATEMENT: The IFS check rejects handles that are not sockets.

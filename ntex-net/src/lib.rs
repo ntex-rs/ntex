@@ -82,7 +82,13 @@ pub trait Reactor: Driver {
     /// [`from_prepared_tcp_stream`](crate::from_prepared_tcp_stream).
     ///
     /// The default implementation calls [`from_tcp_stream`](Self::from_tcp_stream).
-    fn from_prepared_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+    fn from_prepared_tcp_stream(
+        &self,
+        stream: net::TcpStream,
+        addr: Option<net::SocketAddr>,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
+        let _ = addr;
         self.from_tcp_stream(stream, cfg)
     }
 
@@ -280,20 +286,28 @@ pub fn from_unix_stream(stream: std::os::unix::net::UnixStream, cfg: SharedCfg) 
 /// Converts a TCP stream that is ready for the reactor into an [`Io`] value.
 ///
 /// Same as [`from_tcp_stream`], but the stream must already be non-blocking
-/// and close-on-exec, have `SO_NOSIGPIPE` set on Apple platforms, have no
-/// linger timeout (`SO_LINGER` off or zero), and no other descriptor may refer
-/// to its socket, for example a stream accepted with these options from a
-/// listener without a linger timeout. The polling reactor skips the system
-/// calls that would set them, and both reactors close the stream without
-/// querying its linger timeout. The io-uring reactor does not shut the stream down after
-/// the peer ended its output, closing the socket sends the FIN instead (an RST
-/// with a zero linger timeout).
+/// and close-on-exec (not inheritable on Windows), have `SO_NOSIGPIPE` set on
+/// Apple platforms, have no linger timeout (`SO_LINGER` off or zero), and no
+/// other descriptor may refer to its socket, for example a stream accepted
+/// with these options from a listener without a linger timeout. `addr` is the
+/// peer address if known, for example returned by `accept`.
+///
+/// The polling and IOCP reactors skip the system calls that would set the
+/// options, and the IOCP reactor uses `addr` instead of querying the peer
+/// address. The polling and io-uring reactors close the stream without
+/// querying its linger timeout. The io-uring and IOCP reactors do not shut the
+/// stream down after the peer ended its output, closing the socket sends the
+/// FIN instead (an RST with a zero linger timeout).
 ///
 /// # Panics
 ///
 /// Panics if called outside an ntex runtime.
-pub fn from_prepared_tcp_stream(stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
-    with_current(|driver| driver.from_prepared_tcp_stream(stream, cfg))
+pub fn from_prepared_tcp_stream(
+    stream: net::TcpStream,
+    addr: Option<net::SocketAddr>,
+    cfg: SharedCfg,
+) -> io::Result<Io> {
+    with_current(|driver| driver.from_prepared_tcp_stream(stream, addr, cfg))
 }
 
 #[cfg(unix)]
