@@ -1,5 +1,19 @@
 # Changes
 
+## [4.6.5] - 2026-11-30
+
+* Workers skip the socket setup of accepted connections: streams are accepted
+  non-blocking and close-on-exec on Linux, and listeners set `SO_NOSIGPIPE`
+  on Apple platforms so accepted streams inherit it; saves 2 syscalls per
+  connection on Linux, 3 on macOS. Requires ntex-net 4.13.3
+
+* Accepted connections of listeners without a linger timeout are closed
+  without querying it; saves 1 syscall per closed connection on Linux
+
+* The accept loop registers listeners level-triggered where the poller
+  supports it and accepts only from listeners whose event fired; saves a
+  re-arm and an empty `accept` per listener per wake
+
 ## [4.6.4] - 2026-11-30
 
 * The blocked-worker reschedule check sleeps while no item was dispatched and
