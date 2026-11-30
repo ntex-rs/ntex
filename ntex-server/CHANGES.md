@@ -14,6 +14,10 @@
   supports it and accepts only from listeners whose event fired; saves a
   re-arm and an empty `accept` per listener per wake
 
+* Workers on Windows skip the socket setup of accepted connections and take
+  the peer address from the accept; saves 2 socket calls per connection.
+  Requires ntex-net 4.13.3
+
 ## [4.6.4] - 2026-11-30
 
 * The blocked-worker reschedule check sleeps while no item was dispatched and
