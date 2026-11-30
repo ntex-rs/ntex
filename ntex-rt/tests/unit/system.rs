@@ -409,3 +409,41 @@ fn blocking_pool_ignores_arbiter_affinity() {
             arb.join().unwrap();
         });
 }
+
+/// STATEMENT: `spawn_blocking` called from a thread-local destructor that runs after the
+/// thread's system storage was destroyed runs the work in place instead of panicking.
+///
+/// HOW:
+/// - On a new thread, initialize a thread local whose destructor calls `spawn_blocking`, then
+///   access the system storage, so its destructor is registered later and runs first.
+/// - In the destructor, record whether the system storage is destroyed and whether the work
+///   ran before `spawn_blocking` returned.
+/// - Join the thread; expect it to exit normally, the storage destroyed and the work run.
+#[test]
+fn spawn_blocking_after_system_storage_destroyed() {
+    use std::sync::mpsc;
+
+    struct Late(mpsc::Sender<(bool, bool)>);
+
+    impl Drop for Late {
+        fn drop(&mut self) {
+            let destroyed = CURRENT.try_with(|_| ()).is_err();
+            let (tx, rx) = mpsc::channel();
+            crate::spawn_blocking(move || tx.send(()).unwrap()).detach();
+            let _ = self.0.send((destroyed, rx.try_recv().is_ok()));
+        }
+    }
+
+    thread_local! {
+        static LATE: RefCell<Option<Late>> = const { RefCell::new(None) };
+    }
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        LATE.with(|late| *late.borrow_mut() = Some(Late(tx)));
+        assert!(System::try_current().is_none());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(rx.recv(), Ok((true, true)));
+}
