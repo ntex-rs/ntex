@@ -1,5 +1,10 @@
 # Changes
 
+## [4.13.3] - unreleased
+
+* polling: Run woken tasks every 48 events instead of 8; ~3% more HTTP/1
+  requests per second with 512 to 4096 connections per worker
+
 ## [4.13.2] - 2026-11-30
 
 * io-uring: Handle completions of sends posted during their submission in the

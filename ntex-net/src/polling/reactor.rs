@@ -181,9 +181,13 @@ impl Reactor {
     /// Events handled between task runs.
     ///
     /// Small chunks let a connection write its response while its socket
-    /// state is still in cache. Handling 2048 events at once with ~1K busy
-    /// connections per worker ran ~20% slower in HTTP/1 benchmarks.
-    const EVENTS_PER_CHUNK: usize = 8;
+    /// state is still in cache. A chunk must stay below the runtime's event
+    /// interval (61 tasks by default): `run_ready` runs at most that many
+    /// tasks, so larger chunks leave read connections waiting in the run
+    /// queue, at thousands of busy connections nearly all of them. In HTTP/1
+    /// benchmarks handling 2048 events at once ran ~20% slower, 8 events
+    /// ~3% slower than 32 or 48.
+    const EVENTS_PER_CHUNK: usize = 48;
 
     pub fn new() -> io::Result<Self> {
         Reactor::with_capacity(Self::EVENTS_CAPACITY)
