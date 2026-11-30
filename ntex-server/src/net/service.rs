@@ -229,9 +229,12 @@ impl Service<(), Connection> for StreamService {
     #[allow(clippy::unused_async_trait_impl)]
     async fn call(&self, con: Connection, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
         if let Some((idx, cfg)) = self.tokens.get(&con.token) {
-            let stream = con.io.convert(con.nodelay, cfg.clone()).map_err(|e| {
-                log::error!("Cannot convert to an async io stream: {e}");
-            })?;
+            let stream = con
+                .io
+                .convert(con.nodelay, con.prepared, cfg.clone())
+                .map_err(|e| {
+                    log::error!("Cannot convert to an async io stream: {e}");
+                })?;
 
             let guard = ConnGuard::new(self.conns.get(), self.metrics.clone());
             self.services[*idx].call(stream, guard);

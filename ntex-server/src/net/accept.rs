@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use std::{cell::Cell, fmt, io, thread};
 use std::{collections::VecDeque, num::NonZeroUsize};
 
-use ntex_polling::{Event, Events, Notifier, Poller};
+use ntex_polling::{Event, Events, Notifier, PollMode, Poller};
 use ntex_rt::System;
 use ntex_util::{future::Either, time::Millis, time::sleep};
 use parking_lot::Mutex;
@@ -62,6 +62,8 @@ struct ServerSocketInfo {
     sock: Listener,
     /// Accepted streams inherit `TCP_NODELAY`.
     nodelay: bool,
+    /// Accepted streams are ready for the reactor, see `Listener::prepared`.
+    prepared: bool,
     /// Listener index used for metrics, shared by replicated sockets.
     idx: usize,
     registered: Cell<bool>,
@@ -325,6 +327,9 @@ impl fmt::Debug for AcceptLoop {
 struct Accept {
     name: String,
     poller: Poller,
+    /// Level-triggered where supported, a listener stays armed while it is
+    /// served; otherwise one-shot, re-armed after its event is handled.
+    mode: PollMode,
     rx: mpsc::Receiver<Command>,
     tx: Option<oneshot::Sender<()>>,
     sockets: Vec<ServerSocketInfo>,
@@ -337,6 +342,8 @@ struct Accept {
     backlog_reported: usize,
     /// Whether this thread is counted as paused in the shared metrics.
     paused_reported: bool,
+    #[cfg(test)]
+    probe: Arc<tests::Probe>,
 }
 
 impl Accept {
@@ -377,6 +384,7 @@ impl Accept {
             .map(|(idx, token, sock)| ServerSocketInfo {
                 addr: sock.local_addr(),
                 nodelay: sock.nodelay(),
+                prepared: sock.prepared(),
                 sock,
                 idx,
                 token,
@@ -385,9 +393,20 @@ impl Accept {
             })
             .collect();
 
+        let mode = if poller.supports_level() {
+            PollMode::Level
+        } else {
+            PollMode::Oneshot
+        };
+        #[cfg(test)]
+        let probe = tests::probe(&name);
+        #[cfg(test)]
+        let mode = if probe.oneshot { PollMode::Oneshot } else { mode };
+
         Accept {
             name,
             poller,
+            mode,
             rx,
             sockets,
             notify,
@@ -398,6 +417,8 @@ impl Accept {
             backlog: VecDeque::new(),
             backlog_reported: 0,
             paused_reported: false,
+            #[cfg(test)]
+            probe,
         }
     }
 
@@ -422,9 +443,10 @@ impl Accept {
         // Create storage for events
         let mut events = Events::with_capacity(NonZeroUsize::new(512).unwrap());
 
-        // notify start
+        // listeners are registered disarmed, the loop starts paused and
+        // arms them when it is resumed
         for idx in 0..self.sockets.len() {
-            self.add_source(idx);
+            self.update_source(idx, Event::none(idx), PollMode::Oneshot);
         }
         if let Some(tx) = self.tx.take() {
             thread::sleep(Duration::from_millis(25));
@@ -432,15 +454,23 @@ impl Accept {
         }
 
         loop {
-            for idx in 0..self.sockets.len() {
-                // paused sockets and sockets in error timeout must not be
-                // polled, a wakeup would re-register them
-                let info = &self.sockets[idx];
-                if !self.backpressure && info.registered.get() && info.timeout.get().is_none() {
-                    let readd = self.accept(idx);
-                    if readd {
-                        self.add_source(idx);
-                    }
+            #[cfg(test)]
+            self.probe
+                .wakes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            for event in events.iter() {
+                // listeners paused or in error timeout must not be accepted,
+                // the batch may hold their events from before the pause
+                let idx = event.key;
+                let armed = self
+                    .sockets
+                    .get(idx)
+                    .is_some_and(|info| info.registered.get() && info.timeout.get().is_none());
+                if armed && !self.backpressure && self.accept(idx) && self.mode == PollMode::Oneshot
+                {
+                    // the event disarmed the one-shot listener
+                    self.add_source(idx);
                 }
             }
 
@@ -473,16 +503,21 @@ impl Accept {
         }
     }
 
+    /// Arms the listener, registering it first if needed.
     fn add_source(&self, idx: usize) {
+        self.update_source(idx, Event::readable(idx), self.mode);
+    }
+
+    fn update_source(&self, idx: usize, interest: Event, mode: PollMode) {
         let info = &self.sockets[idx];
 
         loop {
             // try to register poller source
             let result = if info.registered.get() {
-                self.poller.modify(&info.sock, Event::readable(idx))
+                self.poller.modify_with_mode(&info.sock, interest, mode)
             } else {
                 // SAFETY: The listener stays in `self.sockets` and is deleted from the poller before drop.
-                unsafe { self.poller.add(&info.sock, Event::readable(idx)) }
+                unsafe { self.poller.add_with_mode(&info.sock, interest, mode) }
             };
             if let Err(err) = result {
                 if err.kind() == io::ErrorKind::WouldBlock {
@@ -629,13 +664,18 @@ impl Accept {
         loop {
             if let Some(info) = self.sockets.get_mut(token) {
                 let idx = info.idx;
-                match info.sock.accept() {
+                #[cfg(not(test))]
+                let result = info.sock.accept();
+                #[cfg(test)]
+                let result = self.probe.accept(token, || info.sock.accept());
+                match result {
                     Ok(Some(io)) => {
                         self.srv.metrics_ref().listeners([]).accepted(idx);
                         let msg = Connection {
                             io,
                             token: info.token,
                             nodelay: info.nodelay,
+                            prepared: info.prepared,
                         };
                         if let Err(msg) = self.srv.process_with(msg, Connection::incoming_cpu) {
                             log::trace!("Server is unavailable");
@@ -665,6 +705,9 @@ impl Accept {
                                 notify.send(Command::Timer);
                             });
                         });
+                        // a level-triggered listener stays readable, the
+                        // timer arms it again
+                        self.remove_source(token);
                         return false;
                     }
                 }
@@ -715,7 +758,7 @@ pub(super) fn connection_error(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unused_async_trait_impl)]
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use ntex_service::{Ctx, Service};
 
@@ -869,5 +912,216 @@ mod tests {
         })
         .await;
         srv.stop(false).await;
+    }
+
+    /// Accept loop counters of a test, found by the accept thread name.
+    #[derive(Default)]
+    pub(super) struct Probe {
+        /// Runs the loop with one-shot listeners.
+        pub(super) oneshot: bool,
+        /// Loop iterations, one per poller wake.
+        pub(super) wakes: AtomicUsize,
+        /// `accept` calls per listener.
+        accepts: [AtomicUsize; 2],
+        /// Fails the next `accept` call with a resource error.
+        fail: AtomicBool,
+    }
+
+    impl Probe {
+        /// Counts the call, then fails it or runs `f`.
+        pub(super) fn accept<T>(
+            &self,
+            token: usize,
+            f: impl FnOnce() -> io::Result<T>,
+        ) -> io::Result<T> {
+            if let Some(calls) = self.accepts.get(token) {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.fail.swap(false, Ordering::SeqCst) {
+                // the connection stays queued
+                return Err(io::Error::other("injected accept error"));
+            }
+            f()
+        }
+
+        fn accepts(&self, token: usize) -> usize {
+            self.accepts[token].load(Ordering::SeqCst)
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(Ordering::SeqCst)
+        }
+    }
+
+    static PROBES: Mutex<Vec<(String, Arc<Probe>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn probe(name: &str) -> Arc<Probe> {
+        PROBES
+            .lock()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or_else(Arc::default, |(_, p)| p.clone())
+    }
+
+    /// Accept loop started by `start_probed`.
+    struct Probed {
+        srv: Server,
+        notify: AcceptNotify,
+        addrs: Vec<std::net::SocketAddr>,
+        received: Arc<AtomicUsize>,
+        probe: Arc<Probe>,
+    }
+
+    impl Probed {
+        fn received(&self) -> usize {
+            self.received.load(Ordering::SeqCst)
+        }
+
+        async fn stop(self) {
+            self.notify.send(AcceptorCommand::Terminate);
+            self.srv.stop(false).await;
+        }
+    }
+
+    /// Starts a one-worker server and a paused accept loop named `name`
+    /// with `num` listeners and a probe.
+    async fn start_probed(name: &str, num: usize, oneshot: bool) -> Probed {
+        let received = Arc::new(AtomicUsize::new(0));
+        let srv = WorkerPool::new()
+            .name(name)
+            .workers(1)
+            .disable_signals()
+            .run(Cfg(received.clone()));
+        while srv.status() != ServerStatus::Ready {
+            srv.status_changed().await;
+        }
+
+        let probe = Arc::new(Probe {
+            oneshot,
+            ..Probe::default()
+        });
+        PROBES
+            .lock()
+            .push((format!("{name}:accept"), probe.clone()));
+
+        let mut addrs = Vec::new();
+        let mut socks = Vec::new();
+        for n in 0..num {
+            let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(lst.local_addr().unwrap());
+            socks.push((Token(n), Listener::from_tcp(lst)));
+        }
+        let mut accept = AcceptLoop::new();
+        accept.name(name);
+        accept.testing();
+        let notify = accept.notify();
+        accept.start(socks, srv.clone());
+
+        Probed {
+            srv,
+            notify,
+            addrs,
+            received,
+            probe,
+        }
+    }
+
+    /// STATEMENT: Listeners are not armed while the accept loop is paused,
+    /// so a pending connection does not wake the loop until it is resumed.
+    ///
+    /// HOW:
+    /// - Start a paused accept loop with a level-triggered listener.
+    /// - Connect and wait 100 ms; check the loop woke at most twice and
+    ///   did not call `accept`.
+    /// - Resume the loop and check the pending connection is delivered.
+    #[ntex::test]
+    async fn paused_listener_is_not_armed() {
+        let t = start_probed("acc-paused", 1, false).await;
+
+        let _c = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        sleep(Millis(100)).await;
+        assert!(t.probe.wakes() <= 2, "wakes: {}", t.probe.wakes());
+        assert_eq!(t.probe.accepts(0), 0);
+
+        t.notify.send(AcceptorCommand::Resume);
+        wait_for("pending connection", || t.received() == 1).await;
+        t.stop().await;
+    }
+
+    /// STATEMENT: The accept loop calls `accept` only on listeners whose
+    /// event fired.
+    ///
+    /// HOW:
+    /// - Start an accept loop with two level-triggered listeners and
+    ///   resume it.
+    /// - Connect to the first listener twice, waiting for each delivery.
+    /// - Check the second listener's `accept` was never called, and the
+    ///   first was called twice per connection: once for the connection,
+    ///   once for the empty queue.
+    #[ntex::test]
+    async fn only_fired_listeners_are_accepted() {
+        let t = start_probed("acc-fired", 2, false).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c1 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("first connection", || t.received() == 1).await;
+        let _c2 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("second connection", || t.received() == 2).await;
+        wait_for("drained queue", || t.probe.accepts(0) == 4).await;
+        assert_eq!(t.probe.accepts(1), 0);
+        t.stop().await;
+    }
+
+    /// STATEMENT: A listener paused after a resource error is disarmed
+    /// until the error timeout ends, then its pending connection is
+    /// accepted.
+    ///
+    /// HOW:
+    /// - Start an accept loop with a level-triggered listener, resume it
+    ///   and make the next `accept` fail with a resource error.
+    /// - Connect and wait for the failed `accept`; then wait 300 ms, inside
+    ///   the error timeout, and check the loop woke at most once more and
+    ///   did not call `accept` again.
+    /// - Check the connection is delivered after the timeout and the
+    ///   listener metrics count one resource error.
+    #[ntex::test]
+    async fn listener_disarmed_after_resource_error() {
+        let t = start_probed("acc-error", 1, false).await;
+        t.probe.fail.store(true, Ordering::SeqCst);
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("failed accept", || t.probe.accepts(0) == 1).await;
+        let wakes = t.probe.wakes();
+        sleep(Millis(300)).await;
+        assert!(
+            t.probe.wakes() <= wakes + 1,
+            "wakes: {}",
+            t.probe.wakes() - wakes
+        );
+        assert_eq!(t.probe.accepts(0), 1);
+        assert_eq!(t.received(), 0);
+
+        wait_for("connection after timeout", || t.received() == 1).await;
+        assert_eq!(t.srv.metrics().listeners[0].resource_errors, 1);
+        t.stop().await;
+    }
+
+    /// STATEMENT: A one-shot listener is armed again after its event is
+    /// handled.
+    ///
+    /// HOW:
+    /// - Start an accept loop with one-shot listeners and resume it.
+    /// - Connect twice, waiting for each delivery, and check both arrive.
+    #[ntex::test]
+    async fn oneshot_listener_is_rearmed() {
+        let t = start_probed("acc-oneshot", 1, true).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c1 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("first connection", || t.received() == 1).await;
+        let _c2 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("second connection", || t.received() == 2).await;
+        t.stop().await;
     }
 }

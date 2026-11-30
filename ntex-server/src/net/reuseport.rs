@@ -16,6 +16,12 @@ use super::socket::{Connection, Stream as IoStream};
 /// Listeners of one worker, with their metrics indexes.
 pub(crate) type Sockets = Vec<(usize, Token, net::TcpListener)>;
 
+/// Streams accepted by `ntex_net` listeners are ready for the reactor, if the
+/// listener has no linger timeout: the polling reactor accepts with
+/// `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)` and io-uring ignores the flags.
+/// Reuseport is only used on Linux.
+const PREPARED: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum State {
     Paused,
@@ -153,7 +159,8 @@ impl Reuseport {
                 .map(|(idx, token, lst)| {
                     lst.set_nonblocking(true)?;
                     let nodelay = super::socket::tcp_nodelay(&lst);
-                    Ok((idx, token, nodelay, ntex_net::tcp_listener(lst)?))
+                    let prepared = PREPARED && super::socket::tcp_no_linger(&lst);
+                    Ok((idx, token, nodelay, prepared, ntex_net::tcp_listener(lst)?))
                 })
                 .collect::<io::Result<Vec<_>>>()
         });
@@ -201,8 +208,9 @@ impl Drop for SlotGuard {
 
 /// Connections accepted on the listeners of one worker.
 pub(crate) struct LocalAccept {
-    /// Listeners with their metrics index, token and inherited `TCP_NODELAY`.
-    socks: Vec<(usize, Token, bool, ntex_net::Listener)>,
+    /// Listeners with their metrics index, token, inherited `TCP_NODELAY`
+    /// and prepared streams.
+    socks: Vec<(usize, Token, bool, bool, ntex_net::Listener)>,
     /// Listener polled first, for fairness.
     next: usize,
     /// Waits for server state changes.
@@ -257,7 +265,7 @@ impl Stream for LocalAccept {
         let num = this.socks.len();
         for n in 0..num {
             let pos = (this.next + n) % num;
-            let (idx, token, nodelay, ref mut lst) = this.socks[pos];
+            let (idx, token, nodelay, prepared, ref mut lst) = this.socks[pos];
             loop {
                 match lst.poll_accept_stream(cx) {
                     Poll::Ready(Ok(stream)) => {
@@ -267,6 +275,7 @@ impl Stream for LocalAccept {
                             io: IoStream::Tcp(stream),
                             token,
                             nodelay,
+                            prepared,
                         }));
                     }
                     Poll::Ready(Err(ref e)) if connection_error(e) => {
@@ -373,5 +382,50 @@ mod tests {
         rp.resume();
         assert!(matches!(next(&mut acc).await, Some(Some(_))));
         assert_eq!(metrics.snapshot().listeners[0].accepted, 2);
+    }
+
+    /// STATEMENT: Connections accepted on a listener with a linger timeout are not
+    /// prepared, their close must query the timeout.
+    ///
+    /// HOW:
+    /// - Create one slot with a plain listener and one with a 5 s linger timeout.
+    /// - Connect to each and accept the connection.
+    /// - Expect the plain listener's connection prepared where reuseport streams are, and
+    ///   the other one not prepared.
+    #[ntex::test]
+    async fn listener_linger_timeout_disables_prepared() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let (plain, plain_addr) = listener();
+        let (lingers, lingers_addr) = listener();
+        socket2::SockRef::from(&lingers)
+            .set_linger(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let rp = Arc::new(Reuseport::new(vec![vec![
+            (0, Token(0), plain),
+            (1, Token(1), lingers),
+        ]]));
+        let mut acc = rp.local().unwrap();
+        let metrics = Metrics::new(1);
+        metrics.listeners([
+            (String::new(), plain_addr.to_string()),
+            (String::new(), lingers_addr.to_string()),
+        ]);
+        rp.set_metrics(metrics.accept_slot().unwrap());
+        rp.resume();
+
+        let _c1 = net::TcpStream::connect(plain_addr).unwrap();
+        let _c2 = net::TcpStream::connect(lingers_addr).unwrap();
+        let mut prepared = Vec::new();
+        while prepared.len() < 2 {
+            let Some(Some(con)) = next(&mut acc).await else {
+                panic!("connection was not accepted");
+            };
+            prepared.push((con.token, con.prepared));
+        }
+        prepared.sort_by_key(|(token, _)| token.0);
+
+        assert_eq!(prepared, [(Token(0), PREPARED), (Token(1), false)]);
     }
 }
