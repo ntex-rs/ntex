@@ -1,0 +1,44 @@
+name: IOCP mutants
+
+# Throwaway mutation checks for the IOCP close path, see
+# .github/iocp-mutants/mutants.py. Runs only on the iocp-mutants branch.
+on:
+  push:
+    branches:
+      - iocp-mutants
+  workflow_dispatch:
+
+jobs:
+  mutant:
+    strategy:
+      fail-fast: false
+      matrix:
+        mutant:
+          - baseline
+          - m1-eof-drain
+          - m1-reset
+          - m1-ended-by
+          - m1-eof-flag
+          - m1-prepared-eof
+          - m2-fionbio
+          - m3-addr
+          - m5-cancel
+          - m5-handler
+          - m5-no-shutdown
+
+    name: ${{ matrix.mutant }}
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@nextest
+
+      - name: Install stable
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          cache-shared-key: iocp-mutants
+
+      - name: Run ${{ matrix.mutant }}
+        timeout-minutes: 30
+        run: python .github/iocp-mutants/mutants.py ${{ matrix.mutant }}
