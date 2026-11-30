@@ -28,7 +28,7 @@ pub(super) struct WeakStreamCtl {
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    struct Flags: u8 {
+    struct Flags: u16 {
         const RD          = 0b0000_0001;
         const WR          = 0b0000_0010;
         const DETACHED    = 0b0000_0100;
@@ -38,9 +38,60 @@ bitflags::bitflags! {
         const RD_PAUSED   = 0b0000_1000;
         const DROPPED_PRI = 0b0001_0000;
         const DROPPED_SEC = 0b0010_0000;
-        /// The linger timeout is zero, closing the socket cannot wait.
-        const ABORTED     = 0b0100_0000;
+        /// Closing the socket cannot wait for a linger timeout: it was aborted
+        /// with a zero timeout, or it reached the reactor without one.
+        const NO_LINGER   = 0b0100_0000;
+        /// A read returned eof or an error, the receive queue is empty for good
+        const RD_EOF      = 0b1000_0000;
+        /// The connection was reset or timed out, the socket is closed
+        const RD_RESET    = 0b1_0000_0000;
+        /// Deleted from the poller after its input ended, while no interest
+        /// was armed. The next interest adds it again, unlike `DETACHED`.
+        const UNREGISTERED = 0b10_0000_0000;
     }
+}
+
+/// Whether read interest ends with the read that returns eof, and a stream
+/// whose input ended is deleted from the poller once no interest is left,
+/// instead of having its interest disarmed.
+///
+/// Ended input stays readable, so the poller usually reports it again before
+/// the teardown, and that report costs a disarm. On epoll the delete replaces
+/// both, together with the delete before close, which saves a syscall per
+/// connection closed by its peer. kqueue disarms with a change submitted by
+/// the next wait, and closing the descriptor removes its filters, so a delete
+/// would only add a syscall there.
+const DELETE_ON_EOF: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Whether `err` reports a connection that the kernel already closed.
+fn is_reset(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ECONNRESET | libc::ETIMEDOUT))
+}
+
+/// How a stream reached the reactor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Converted from a stream of the application, which may have set a
+    /// linger timeout.
+    Converted,
+    /// Opened by the reactor, or converted from a prepared stream, without a
+    /// linger timeout.
+    Prepared,
+    /// Opened by a connect that keeps it attached to the reactor, without a
+    /// linger timeout.
+    Attached,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Socket options queried by stream teardown on this thread.
+    static OPTION_QUERIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts a socket option query of stream teardown, for tests.
+fn count_option_query() {
+    #[cfg(test)]
+    OPTION_QUERIES.with(|queries| queries.set(queries.get() + 1));
 }
 
 enum IdType {
@@ -66,6 +117,8 @@ struct StreamOpsHandler {
 struct StreamOpsInner {
     api: ReactorApi,
     mode: PollMode,
+    /// `DELETE_ON_EOF`, tests enable it on every poller
+    delete_on_eof: Cell<bool>,
     delayed_feed: Queue<IdType>,
     streams: Cell<Option<Box<Slab<StreamItem>>>>,
     /// Generation of the next registered stream
@@ -88,6 +141,7 @@ impl StreamOps {
                 let ops = Rc::new(StreamOpsInner {
                     api,
                     mode,
+                    delete_on_eof: Cell::new(DELETE_ON_EOF),
                     delayed_feed: Queue::new(),
                     streams: Cell::new(Some(Box::new(Slab::new()))),
                     generation: Cell::new(0),
@@ -100,23 +154,28 @@ impl StreamOps {
         })
     }
 
-    /// Register new stream
-    /// Registers a stream, `attached` tells whether `io` is still attached to
-    /// the reactor by the connect that opened it.
+    /// Registers a stream, `origin` tells how `io` reached the reactor.
     pub(crate) fn register(
         &self,
         io: Socket,
-        attached: bool,
+        origin: Origin,
         ctx: IoContext,
     ) -> (StreamCtl, WeakStreamCtl) {
         let fd = io.as_raw_fd();
         let generation = self.0.generation.get();
         self.0.generation.set(generation.wrapping_add(1));
+        // Only an application stream can come with a linger timeout, the
+        // close of other streams does not query it.
+        let flags = if origin == Origin::Converted {
+            Flags::RD
+        } else {
+            Flags::RD | Flags::NO_LINGER
+        };
         let stream = self.0.with(move |streams| {
             let item = StreamItem {
                 io,
+                flags,
                 ctx,
-                flags: Flags::RD,
                 generation,
             };
             StreamCtl {
@@ -133,7 +192,7 @@ impl StreamOps {
         // Hangup is never subscribed: epoll and `poll` report `HUP` and `ERR`
         // whatever the interest, and kqueue ignores the bit.
         let event = Event::new(0, true, false);
-        if attached {
+        if origin == Origin::Attached {
             // The connect registration is taken over under the key of the
             // stream, which saves a delete and an add.
             self.0
@@ -199,7 +258,12 @@ impl Handler for StreamOpsHandler {
                         // The socket is drained, no readable event is expected
                         // before the reads resume. Leftover data would report
                         // one right away, so interest is disarmed eagerly then.
-                        (IoTaskStatus::Pause, true) => {
+                        // Ended input never resumes but stays readable, so its
+                        // interest ends here when that deletes the stream.
+                        (IoTaskStatus::Pause, true)
+                            if !(io.flags.contains(Flags::RD_EOF)
+                                && self.inner.delete_on_eof.get()) =>
+                        {
                             renew_rd = true;
                             io.flags.insert(Flags::RD | Flags::RD_PAUSED);
                         }
@@ -229,10 +293,20 @@ impl Handler for StreamOpsHandler {
             if ev.is_err() == Some(true) {
                 // The error is not surfaced by a read or write when their
                 // interest is not armed, so it is taken from the socket. It
-                // may already have been consumed by an earlier operation.
-                let err = io.io.take_error().ok().flatten().unwrap_or_else(|| {
+                // may already have been consumed by an earlier operation,
+                // a read that failed with a reset always consumed it.
+                let err = if io.flags.contains(Flags::RD_RESET) {
+                    None
+                } else {
+                    count_option_query();
+                    io.io.take_error().ok().flatten()
+                };
+                let err = err.unwrap_or_else(|| {
                     io::Error::new(io::ErrorKind::ConnectionReset, "transport error")
                 });
+                if is_reset(&err) {
+                    io.flags.insert(Flags::RD_EOF | Flags::RD_RESET);
+                }
                 io.ctx.stop(Some(err));
                 self.inner.detach(id, io);
             } else if ev.is_interrupt() {
@@ -328,27 +402,43 @@ impl StreamOpsInner {
     fn write_item(&self, id: u32, item: &mut StreamItem) {
         if item.write() == IoTaskStatus::Io && !item.flags.contains(Flags::WR) {
             item.flags.insert(Flags::WR);
-            self.modify(id, item, item.flags.contains(Flags::RD), true);
+            let rd = item.flags.contains(Flags::RD);
+            self.modify(id, item, rd, true);
         }
     }
 
     /// Sets poll interest, `Flags::RD` and `Flags::WR` must match it.
-    fn modify(&self, id: u32, item: &StreamItem, rd: bool, wr: bool) {
-        if !item.flags.contains(Flags::DETACHED) {
-            self.api.modify_with_mode_deferred(
-                item.fd(),
-                Key::new(id, item.generation).id(),
-                Event::new(0, rd, wr),
-                self.mode,
-            );
+    ///
+    /// With `delete_on_eof`, a stream whose input ended is deleted from the
+    /// poller instead of having all interest disarmed, and added again by the
+    /// next interest. The input cannot resume, so interest usually ends there.
+    fn modify(&self, id: u32, item: &mut StreamItem, rd: bool, wr: bool) {
+        if item.flags.contains(Flags::DETACHED) {
+            return;
+        }
+        let key = Key::new(id, item.generation).id();
+        if item.flags.contains(Flags::UNREGISTERED) {
+            if rd || wr {
+                item.flags.remove(Flags::UNREGISTERED);
+                self.api
+                    .attach_with_mode(item.fd(), key, Event::new(0, rd, wr), self.mode);
+            }
+        } else if !(rd || wr) && item.flags.contains(Flags::RD_EOF) && self.delete_on_eof.get() {
+            item.flags.insert(Flags::UNREGISTERED);
+            self.api.detach(item.fd(), key);
+        } else {
+            self.api
+                .modify_with_mode_deferred(item.fd(), key, Event::new(0, rd, wr), self.mode);
         }
     }
 
     fn detach(&self, id: u32, item: &mut StreamItem) {
         if !item.flags.contains(Flags::DETACHED) {
             item.flags.insert(Flags::DETACHED);
-            self.api
-                .detach(item.fd(), Key::new(id, item.generation).id());
+            if !item.flags.contains(Flags::UNREGISTERED) {
+                self.api
+                    .detach(item.fd(), Key::new(id, item.generation).id());
+            }
         }
     }
 
@@ -360,13 +450,19 @@ impl StreamOpsInner {
         log::trace!("{}: {fd:?}-Close flags: {:?}", item.tag(), item.flags);
 
         item.ctx.stop(None);
-        self.detach(id, item);
 
         if item.flags.contains(Flags::DROPPED_SEC) {
             let item = streams.remove(idx);
+            if !item.flags.intersects(Flags::DETACHED | Flags::UNREGISTERED) {
+                // `close_fd` closes the descriptor inline where kqueue is used,
+                // the close removes its filters.
+                self.api
+                    .detach_closing(fd, Key::new(id, item.generation).id());
+            }
             close_fd(fd, item.flags);
             mem::forget(item.io);
         } else {
+            self.detach(id, item);
             item.flags.insert(Flags::DROPPED_PRI);
         }
     }
@@ -471,11 +567,22 @@ impl StreamCtl {
     /// valid while this handle is alive. A job deferred to the blocking pool
     /// could outlive the handle, if the runtime stops first, and then act on
     /// an unrelated socket that reused the descriptor.
+    ///
+    /// After a read returned eof or an error, the receive queue is empty and
+    /// the peer cannot send more, so nothing is left to drain. After a reset
+    /// the socket is closed and both steps are skipped.
     pub(crate) fn shutdown(self) -> io::Result<()> {
         self.inner.with(|streams| {
-            let fd = streams[self.id as usize].fd();
-            // SAFETY: the stream entry owns the fd until this handle is dropped
-            unsafe { crate::helpers::with_sock_ref(fd, crate::helpers::drain_socket) };
+            let item = &streams[self.id as usize];
+            if item.flags.contains(Flags::RD_RESET) {
+                // `shutdown(2)` would only return `ENOTCONN`
+                return Ok(());
+            }
+            let fd = item.fd();
+            if !item.flags.contains(Flags::RD_EOF) {
+                // SAFETY: the stream entry owns the fd until this handle is dropped
+                unsafe { crate::helpers::with_sock_ref(fd, crate::helpers::drain_socket) };
+            }
             crate::helpers::shutdown_result(
                 syscall!(libc::shutdown(fd, libc::SHUT_RDWR)).map(|_| ()),
             )
@@ -490,7 +597,7 @@ impl StreamCtl {
             let item = &mut streams[self.id as usize];
             // SAFETY: the stream entry owns the fd until this handle is dropped
             if unsafe { crate::helpers::with_sock_ref(item.fd(), crate::helpers::abort_socket) } {
-                item.flags.insert(Flags::ABORTED);
+                item.flags.insert(Flags::NO_LINGER);
             }
         });
     }
@@ -584,6 +691,7 @@ impl StreamItem {
         let mut total = 0;
         loop {
             let mut full = false;
+            let mut ended = Flags::empty();
             let status = self.ctx.with_read_buf(|buf| {
                 let chunk = buf.chunk_mut();
                 let chunk_len = chunk.len();
@@ -595,16 +703,23 @@ impl StreamItem {
                 #[cfg(feature = "trace")]
                 log::trace!("{tag}: {fd:?}-Rdt sz() = {result:?}");
 
-                if let Poll::Ready(Ok(n)) = result
-                    && n != 0
-                {
-                    full = n == chunk_len;
-                    total += n;
-                    // SAFETY: `read` initialized exactly `n` bytes within the spare chunk.
-                    unsafe { buf.advance_mut(n) };
+                match result {
+                    Poll::Ready(Ok(0)) => ended = Flags::RD_EOF,
+                    Poll::Ready(Ok(n)) => {
+                        full = n == chunk_len;
+                        total += n;
+                        // SAFETY: `read` initialized exactly `n` bytes within the spare chunk.
+                        unsafe { buf.advance_mut(n) };
+                    }
+                    Poll::Ready(Err(ref e)) if is_reset(e) => {
+                        ended = Flags::RD_EOF | Flags::RD_RESET;
+                    }
+                    Poll::Ready(Err(_)) => ended = Flags::RD_EOF,
+                    Poll::Pending => (),
                 }
                 result
             });
+            self.flags.insert(ended);
             if status != IoTaskStatus::Io || !full || total >= READ_BUDGET {
                 return (status, !full);
             }
@@ -617,8 +732,10 @@ impl StreamItem {
 /// Closing a non-blocking socket does not wait, except on platforms where a
 /// non-zero `SO_LINGER` timeout makes `close()` wait for unsent output even
 /// then. Only the application can set it, before handing the stream over, and
-/// such a close runs in the blocking pool. An aborted stream has a zero timeout,
-/// so it is closed inline without querying it.
+/// such a close runs in the blocking pool. A stream that the reactor opened or
+/// got prepared has no timeout, an aborted stream has a zero timeout, and a
+/// reset connection is already closed, so these are closed inline without
+/// querying it.
 fn close_fd(fd: os::fd::RawFd, flags: Flags) {
     fn close(fd: os::fd::RawFd) {
         if let Err(err) = syscall!(libc::close(fd)) {
@@ -626,7 +743,7 @@ fn close_fd(fd: os::fd::RawFd, flags: Flags) {
         }
     }
 
-    if !flags.contains(Flags::ABORTED) && lingers(fd) {
+    if !flags.intersects(Flags::NO_LINGER | Flags::RD_RESET) && lingers(fd) {
         ntex_rt::spawn_blocking(move || close(fd)).detach();
     } else {
         close(fd);
@@ -644,6 +761,7 @@ fn close_fd(fd: os::fd::RawFd, flags: Flags) {
     target_os = "dragonfly",
 )))]
 fn lingers(fd: os::fd::RawFd) -> bool {
+    count_option_query();
     // SAFETY: the fd is owned by the dropped stream and is not closed yet
     unsafe {
         crate::helpers::with_sock_ref(
@@ -714,7 +832,7 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::os::{fd::FromRawFd, unix::net::UnixStream};
 
     use ntex_io::{Handle, Io, IoStream};
     use ntex_service::cfg::SharedCfg;
@@ -724,6 +842,7 @@ mod tests {
     struct TestStream {
         socket: Socket,
         ops: StreamOps,
+        origin: Origin,
         ctl: Rc<Cell<Option<StreamCtl>>>,
     }
 
@@ -735,7 +854,7 @@ mod tests {
 
     impl IoStream for TestStream {
         fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-            let (ctl, weak) = self.ops.register(self.socket, false, ctx);
+            let (ctl, weak) = self.ops.register(self.socket, self.origin, ctx);
             self.ctl.set(Some(ctl));
             Box::new(TestHandle { _ctl: weak })
         }
@@ -767,6 +886,7 @@ mod tests {
             TestStream {
                 socket: Socket::from(socket),
                 ops: ops.clone(),
+                origin: Origin::Converted,
                 ctl: ctl.clone(),
             },
             SharedCfg::default(),
@@ -792,6 +912,95 @@ mod tests {
         drop(io);
     }
 
+    /// STATEMENT: A dropped stream reports no more events, in either drop order of its
+    /// handles; a stream whose `Io` is still open is deleted from the poller, and a closed
+    /// stream's descriptor number can be registered again.
+    ///
+    /// HOW:
+    /// - Register a stream (read interest armed), write from the peer, and drop its primary
+    ///   handle while the `Io` keeps the socket open.
+    /// - Expect no poller event and the peer still open.
+    /// - Register a second stream, write from its peer, drop its `Io` first, then the primary
+    ///   handle.
+    /// - Expect the peer to see the close (EOF, or a reset on Linux, where closing a Unix
+    ///   socket with unread input resets its peer) and no poller event.
+    /// - Register a third stream on the closed descriptor number (an end of a fresh pair
+    ///   that got it, or a duplicate at the lowest free number at or above it) and write from
+    ///   its peer; when the number is reused (another test thread may hold it), expect one
+    ///   readable event.
+    #[ntex::test]
+    async fn dropped_stream_reports_no_events() {
+        let reactor = Reactor::new().unwrap();
+        let ops = StreamOps::get(&reactor);
+        let register = |reuse: Option<os::fd::RawFd>| {
+            let (mut socket, mut peer) = UnixStream::pair().unwrap();
+            if let Some(reuse) = reuse {
+                // The pair may hold the number already, otherwise the socket moves to the
+                // lowest free number at or above it.
+                if peer.as_raw_fd() == reuse {
+                    mem::swap(&mut socket, &mut peer);
+                } else if socket.as_raw_fd() != reuse {
+                    // SAFETY: `socket` is open; the duplicate is owned by the new stream.
+                    socket = unsafe {
+                        let fd = libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, reuse);
+                        assert!(fd >= 0, "{}", io::Error::last_os_error());
+                        UnixStream::from_raw_fd(fd)
+                    };
+                }
+            }
+            peer.set_nonblocking(true).unwrap();
+            let fd = socket.as_raw_fd();
+            let ctl = Rc::new(Cell::new(None));
+            let io = Io::new(
+                TestStream {
+                    socket: Socket::from(socket),
+                    ops: ops.clone(),
+                    origin: Origin::Converted,
+                    ctl: ctl.clone(),
+                },
+                SharedCfg::default(),
+            );
+            let _ = io::Write::write(&mut peer, b"x");
+            (fd, io, ctl.take().unwrap(), peer)
+        };
+        let events = || {
+            let mut events = ntex_polling::Events::new();
+            reactor
+                .poller()
+                .wait(&mut events, Some(std::time::Duration::ZERO))
+                .unwrap();
+            events.iter().collect::<Vec<_>>()
+        };
+
+        let (_, io, primary, mut peer) = register(None);
+        drop(primary);
+        assert_eq!(events(), []);
+        assert!(matches!(
+            io::Read::read(&mut peer, &mut [0u8; 1]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(io);
+
+        let (closed, io, primary, mut peer) = register(None);
+        drop(io);
+        drop(primary);
+        match io::Read::read(&mut peer, &mut [0u8; 1]) {
+            Ok(0) => (),
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionReset
+                    && cfg!(any(target_os = "linux", target_os = "android")) => {}
+            res => panic!("peer did not see the close: {res:?}"),
+        }
+        assert_eq!(events(), []);
+
+        let (fd, _io, _primary, _peer) = register(Some(closed));
+        if fd == closed {
+            let events = events();
+            assert_eq!(events.len(), 1);
+            assert!(events[0].readable);
+        }
+    }
+
     /// Registers `socket` and drops both stream handles.
     fn drop_registered(socket: Socket) {
         let reactor = Reactor::new().unwrap();
@@ -801,6 +1010,7 @@ mod tests {
             TestStream {
                 socket,
                 ops: ops.clone(),
+                origin: Origin::Converted,
                 ctl: ctl.clone(),
             },
             SharedCfg::default(),
@@ -908,6 +1118,7 @@ mod tests {
             TestStream {
                 socket: Socket::from(socket),
                 ops: ops.clone(),
+                origin: Origin::Converted,
                 ctl: ctl.clone(),
             },
             SharedCfg::default(),
@@ -952,16 +1163,16 @@ mod tests {
         assert!(!pending, "deferred socket cleanup was not drained");
     }
 
-    struct Fixture {
+    struct Fixture<P = UnixStream> {
         io: Io,
         ops: StreamOps,
         handler: StreamOpsHandler,
         id: usize,
         /// Handler id of the stream
         key: usize,
-        peer: UnixStream,
-        _ctl: StreamCtl,
-        _reactor: Reactor,
+        peer: P,
+        ctl: Option<StreamCtl>,
+        reactor: Reactor,
     }
 
     impl Fixture {
@@ -970,15 +1181,37 @@ mod tests {
         }
 
         fn with_cfg(cfg: impl Into<SharedCfg>) -> Self {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            Fixture::with_socket(Socket::from(socket), peer, cfg)
+        }
+    }
+
+    impl Fixture<()> {
+        /// A loopback TCP connection, the stream is the accepted side. Returns its peer.
+        fn tcp() -> (Self, std::net::TcpStream) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let fixture = Fixture::with_socket(Socket::from(socket), (), SharedCfg::default());
+            (fixture, peer)
+        }
+    }
+
+    impl<P> Fixture<P> {
+        fn with_socket(socket: Socket, peer: P, cfg: impl Into<SharedCfg>) -> Self {
+            Fixture::with_origin(socket, peer, cfg, Origin::Converted)
+        }
+
+        fn with_origin(socket: Socket, peer: P, cfg: impl Into<SharedCfg>, origin: Origin) -> Self {
             let reactor = Reactor::new().unwrap();
             let ops = StreamOps::get(&reactor);
-            let (socket, peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             let ctl = Rc::new(Cell::new(None));
             let io = Io::new(
                 TestStream {
-                    socket: Socket::from(socket),
+                    socket,
                     ops: ops.clone(),
+                    origin,
                     ctl: ctl.clone(),
                 },
                 cfg.into(),
@@ -994,8 +1227,8 @@ mod tests {
                 io,
                 ops,
                 peer,
-                _ctl: ctl,
-                _reactor: reactor,
+                ctl: Some(ctl),
+                reactor,
             }
         }
 
@@ -1008,8 +1241,45 @@ mod tests {
             self.ops.0.with(|streams| streams[self.id].flags)
         }
 
+        fn mark(&self, flags: Flags) {
+            self.ops
+                .0
+                .with(|streams| streams[self.id].flags.insert(flags));
+        }
+
+        fn fd(&self) -> os::fd::RawFd {
+            self.ops.0.with(|streams| streams[self.id].fd())
+        }
+
+        /// Shuts the stream down the way the I/O task does at the end of a connection.
+        fn shutdown(&mut self) -> io::Result<()> {
+            self.ctl
+                .take()
+                .expect("stream is already shut down")
+                .shutdown()
+        }
+
         fn teardown(mut self) {
             self.handler.cleanup();
+        }
+
+        /// Drops both stream handles and runs one handler tick, which closes the socket.
+        /// Returns the socket options queried meanwhile.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn close(self) -> usize {
+            let Fixture {
+                io,
+                ops,
+                mut handler,
+                ctl,
+                ..
+            } = self;
+            let before = OPTION_QUERIES.get();
+            drop(ctl);
+            drop(io);
+            handler.tick();
+            assert!(ops.0.with(|streams| streams.is_empty()));
+            OPTION_QUERIES.get() - before
         }
     }
 
@@ -1124,6 +1394,7 @@ mod tests {
                 TestStream {
                     socket: Socket::from(socket),
                     ops: ops.clone(),
+                    origin: Origin::Converted,
                     ctl: ctl.clone(),
                 },
                 SharedCfg::default(),
@@ -1152,10 +1423,15 @@ mod tests {
             handler.event(ctl.id as usize, ev);
 
             let err = peer_gone_error(&io).await;
+            let flags = ops.0.with(|streams| streams[ctl.id as usize].flags);
             handler.cleanup();
             drop(ctl);
 
             assert_eq!(err.and_then(|e| e.raw_os_error()), Some(libc::ECONNRESET));
+            assert!(
+                flags.contains(Flags::RD_EOF | Flags::RD_RESET),
+                "reset did not mark the stream: {flags:?}"
+            );
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1163,6 +1439,462 @@ mod tests {
             match std::future::poll_fn(|cx| io.poll_status_update(cx)).await {
                 ntex_io::IoStatusUpdate::PeerGone(err) => err,
                 st => panic!("unexpected status {st:?}"),
+            }
+        }
+    }
+
+    /// Socket options queried by stream teardown.
+    ///
+    /// Only epoll reports `ERR` and the linger query is a stub on Apple and BSD platforms,
+    /// so these tests run on Linux.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod option_queries {
+        use super::*;
+
+        /// STATEMENT: Only a stream converted from an application stream queries its linger
+        /// timeout on close; a prepared stream is closed without a socket option query.
+        ///
+        /// HOW:
+        /// - Register the accepted side of a loopback TCP connection as converted, then as
+        ///   prepared.
+        /// - Close each stream; expect one socket option query for the converted stream and
+        ///   none for the prepared one.
+        #[ntex::test]
+        async fn only_converted_stream_queries_linger() {
+            let queries = |origin| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (socket, _) = listener.accept().unwrap();
+                Fixture::with_origin(Socket::from(socket), (), SharedCfg::default(), origin).close()
+            };
+
+            assert_eq!(queries(Origin::Converted), 1);
+            assert_eq!(queries(Origin::Prepared), 0);
+        }
+
+        /// STATEMENT: The teardown of a reset connection queries no socket option: the
+        /// failed read already took the socket error, and a reset socket never lingers.
+        ///
+        /// HOW:
+        /// - Reset a converted TCP stream from the peer and take the readable error event
+        ///   for it from a separate poller.
+        /// - Deliver the event; expect peer-gone status with the `ECONNRESET` of the read.
+        /// - Close the stream; expect no socket option query from the event or the close.
+        #[ntex::test]
+        async fn reset_teardown_queries_no_socket_option() {
+            use ::ntex_polling::{Events, PollMode, Poller};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+
+            // a separate poller observes the kernel event for the socket
+            let poller = Poller::new().unwrap();
+            // SAFETY: The poller is dropped before `socket` is closed.
+            unsafe {
+                poller
+                    .add_with_mode(&socket, Event::readable(0), PollMode::Oneshot)
+                    .unwrap();
+            }
+            let mut fixture = Fixture::with_socket(Socket::from(socket), (), SharedCfg::default());
+
+            // abortive close sends a reset
+            let peer = Socket::from(peer);
+            peer.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+            drop(peer);
+
+            let mut events = Events::new();
+            poller
+                .wait(&mut events, Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let ev = events.iter().next().expect("no event for the reset");
+            assert!(ev.readable);
+            assert_eq!(ev.is_err(), Some(true));
+            drop(poller);
+
+            let before = OPTION_QUERIES.get();
+            fixture.fire(ev);
+            let queried = OPTION_QUERIES.get() - before;
+            let flags = fixture.flags();
+            let err = match std::future::poll_fn(|cx| fixture.io.poll_status_update(cx)).await {
+                ntex_io::IoStatusUpdate::PeerGone(err) => err,
+                st => panic!("unexpected status {st:?}"),
+            };
+
+            assert!(
+                flags.contains(Flags::RD_RESET),
+                "reset was not read: {flags:?}"
+            );
+            assert_eq!(err.and_then(|e| e.raw_os_error()), Some(libc::ECONNRESET));
+            assert_eq!(queried + fixture.close(), 0);
+        }
+    }
+
+    /// Teardown of streams whose input ended.
+    mod input_end {
+        use std::{io::Write, net::Shutdown, time::Duration};
+
+        use super::*;
+
+        /// Bytes waiting in the receive queue of `fd`.
+        fn queued(fd: os::fd::RawFd) -> libc::c_int {
+            let mut queued: libc::c_int = 0;
+            // SAFETY: `FIONREAD` stores a `c_int` through the pointer.
+            let res = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut queued) };
+            assert_eq!(res, 0, "FIONREAD failed: {}", io::Error::last_os_error());
+            queued
+        }
+
+        fn wait_readable(fd: os::fd::RawFd) {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is valid for the duration of the call.
+            let res = unsafe { libc::poll(&raw mut pfd, 1, 5000) };
+            assert_eq!(res, 1, "socket did not become readable");
+        }
+
+        /// STATEMENT: A read that ends the input marks the stream: eof as ended, a reset as
+        /// ended and closed. A read that returns data leaves it unmarked.
+        ///
+        /// HOW:
+        /// - Write from the peer and fire a readable event; expect neither `RD_EOF` nor
+        ///   `RD_RESET`.
+        /// - Shut the peer's write half and fire a readable event; expect `RD_EOF` only.
+        /// - Close a TCP peer with a zero linger timeout, which sends a reset, wait until the
+        ///   socket is readable and fire a readable event; expect `RD_EOF` and `RD_RESET`.
+        #[ntex::test]
+        async fn read_end_marks_the_stream() {
+            // streams of one thread share the slab, `teardown` of the last cleans up all
+            let mut unix = Fixture::new();
+            let (mut tcp, peer) = Fixture::tcp();
+
+            unix.peer.write_all(b"data").unwrap();
+            unix.fire(Event::readable(0));
+            let data = unix.flags();
+            unix.peer.shutdown(Shutdown::Write).unwrap();
+            unix.fire(Event::readable(0));
+            let eof = unix.flags();
+
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            wait_readable(tcp.fd());
+            tcp.fire(Event::readable(0));
+            let reset = tcp.flags();
+            drop(unix);
+            tcp.teardown();
+
+            assert!(
+                !data.intersects(Flags::RD_EOF | Flags::RD_RESET),
+                "data marked the stream: {data:?}"
+            );
+            assert!(eof.contains(Flags::RD_EOF), "eof did not mark the stream");
+            assert!(
+                !eof.contains(Flags::RD_RESET),
+                "eof marked the stream as reset"
+            );
+            assert!(
+                reset.contains(Flags::RD_EOF | Flags::RD_RESET),
+                "reset did not mark the stream: {reset:?}"
+            );
+        }
+
+        /// STATEMENT: Shutting down a stream whose input ended leaves its receive queue alone,
+        /// a stream without a recorded end drains it.
+        ///
+        /// HOW:
+        /// - The peer writes 4 bytes and shuts its write half, so the queue keeps the bytes
+        ///   through `shutdown(2)` on every platform (macOS flushes it unless the input
+        ///   already ended).
+        /// - Shut down an unmarked stream; expect an empty receive queue.
+        /// - Shut down a stream marked `RD_EOF`; expect the 4 bytes still queued.
+        #[ntex::test]
+        async fn shutdown_after_eof_skips_drain() {
+            let mut unmarked = Fixture::new();
+            let mut ended = Fixture::new();
+            for fixture in [&mut unmarked, &mut ended] {
+                fixture.peer.write_all(b"data").unwrap();
+                fixture.peer.shutdown(Shutdown::Write).unwrap();
+            }
+            ended.mark(Flags::RD_EOF);
+
+            unmarked.shutdown().unwrap();
+            ended.shutdown().unwrap();
+            let drained = queued(unmarked.fd());
+            let kept = queued(ended.fd());
+            drop(unmarked);
+            ended.teardown();
+
+            assert_eq!(drained, 0, "unmarked stream was not drained");
+            assert_eq!(kept, 4, "stream was drained after eof");
+        }
+
+        /// STATEMENT: Shutting down a reset stream skips `shutdown(2)`, a stream that only
+        /// read eof is still shut down.
+        ///
+        /// HOW:
+        /// - Mark one stream `RD_EOF` and another `RD_EOF | RD_RESET`, their peers stay open.
+        /// - Shut both down; expect the first peer to read eof and the read of the second peer
+        ///   to would-block.
+        #[ntex::test]
+        async fn shutdown_after_reset_skips_shutdown() {
+            let mut ended = Fixture::new();
+            let mut reset = Fixture::new();
+            ended.mark(Flags::RD_EOF);
+            reset.mark(Flags::RD_EOF | Flags::RD_RESET);
+
+            ended.shutdown().unwrap();
+            reset.shutdown().unwrap();
+            let mut buf = [0u8; 1];
+            ended.peer.set_nonblocking(true).unwrap();
+            reset.peer.set_nonblocking(true).unwrap();
+            let ended_read = io::Read::read(&mut ended.peer, &mut buf);
+            let reset_read = io::Read::read(&mut reset.peer, &mut buf);
+            drop(ended);
+            reset.teardown();
+
+            assert_eq!(ended_read.unwrap(), 0, "eof stream was not shut down");
+            assert_eq!(
+                reset_read.map_err(|e| e.kind()),
+                Err(io::ErrorKind::WouldBlock),
+                "reset stream was shut down"
+            );
+        }
+    }
+
+    /// Deleting streams from the poller once their input ended.
+    mod delete_at_eof {
+        use std::{
+            io::Read,
+            net::Shutdown,
+            os::fd::BorrowedFd,
+            time::{Duration, Instant},
+        };
+
+        use super::*;
+
+        /// A stream that is deleted at eof whatever the poller, so kqueue runs the shared
+        /// logic too.
+        fn deleting() -> Fixture {
+            let fixture = Fixture::new();
+            fixture.ops.0.delete_on_eof.set(true);
+            fixture
+        }
+
+        /// Shuts the peer's write half and handles the readable event that reports it.
+        fn end_input(fixture: &mut Fixture) {
+            fixture.peer.shutdown(Shutdown::Write).unwrap();
+            fixture.fire(Event::readable(0));
+            assert!(fixture.flags().contains(Flags::RD_EOF));
+        }
+
+        /// Whether the poller rejects a change of the stream as not registered.
+        fn unknown_to_poller(fixture: &Fixture) -> bool {
+            // SAFETY: the stream entry keeps the fd open for the duration of the call.
+            let fd = unsafe { BorrowedFd::borrow_raw(fixture.fd()) };
+            match fixture.reactor.poller().modify(fd, Event::none(0)) {
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+                Ok(()) => false,
+            }
+        }
+
+        fn failed_changes(fixture: &Fixture) -> bool {
+            fixture.ops.0.api.has_changes()
+        }
+
+        /// STATEMENT: A stream whose input ended while no write interest was armed is deleted
+        /// from the poller by the read that returned eof, and stays usable.
+        ///
+        /// HOW:
+        /// - Shut the peer's write half and fire one readable event, which reads eof.
+        /// - Expect `UNREGISTERED` without `RD` or `DETACHED`, the poller to reject a change
+        ///   of the stream as unknown, and no failed poller operation.
+        #[ntex::test]
+        async fn eof_without_write_interest_deletes() {
+            let mut fixture = deleting();
+            end_input(&mut fixture);
+
+            let flags = fixture.flags();
+            let unknown = unknown_to_poller(&fixture);
+            let failed = failed_changes(&fixture);
+            fixture.teardown();
+
+            assert!(
+                flags.contains(Flags::UNREGISTERED)
+                    && !flags.intersects(Flags::RD | Flags::DETACHED),
+                "eof did not delete the stream: {flags:?}"
+            );
+            assert!(unknown, "stream is still registered");
+            assert!(!failed, "a poller operation failed");
+        }
+
+        /// STATEMENT: Output written after the stream was deleted at eof adds it to the poller
+        /// again, is sent completely, and the stream is deleted again once it drained.
+        ///
+        /// HOW:
+        /// - End the input, then queue 1 MiB of output and write the stream directly.
+        /// - Expect `WR` without `UNREGISTERED`.
+        /// - Drain the peer and handle the poller's events until write interest ends.
+        /// - Expect the peer to receive all output, `UNREGISTERED` again, the poller to reject
+        ///   a change of the stream as unknown, and no failed poller operation.
+        #[ntex::test]
+        async fn write_after_eof_adds_again() {
+            const SIZE: usize = 1024 * 1024;
+
+            let mut fixture = deleting();
+            end_input(&mut fixture);
+            fixture.io.encode_slice(&vec![b'x'; SIZE]).unwrap();
+            fixture.ops.0.write_stream(fixture.id as u32);
+            let armed = fixture.flags();
+
+            fixture.peer.set_nonblocking(true).unwrap();
+            let mut received = 0;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut events = ntex_polling::Events::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                loop {
+                    match fixture.peer.read(&mut buf) {
+                        Ok(n) => {
+                            assert_ne!(n, 0, "stream closed");
+                            received += n;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("peer read failed: {e}"),
+                    }
+                }
+                if !fixture.flags().contains(Flags::WR) || Instant::now() > deadline {
+                    break;
+                }
+                events.clear();
+                fixture
+                    .reactor
+                    .poller()
+                    .wait(&mut events, Some(Duration::from_millis(10)))
+                    .unwrap();
+                for ev in events.iter() {
+                    fixture.fire(ev);
+                }
+            }
+            let flags = fixture.flags();
+            let unknown = unknown_to_poller(&fixture);
+            let failed = failed_changes(&fixture);
+            fixture.teardown();
+
+            assert!(
+                armed.contains(Flags::WR) && !armed.contains(Flags::UNREGISTERED),
+                "write did not add the stream again: {armed:?}"
+            );
+            assert_eq!(received, SIZE, "output was not sent completely");
+            assert!(
+                flags.contains(Flags::UNREGISTERED) && !flags.contains(Flags::WR),
+                "drained stream was not deleted again: {flags:?}"
+            );
+            assert!(unknown, "stream is still registered");
+            assert!(!failed, "a poller operation failed");
+        }
+
+        /// STATEMENT: A stream whose input ended while write interest is armed stays
+        /// registered for output only.
+        ///
+        /// HOW:
+        /// - Queue 1 MiB of output and write the stream directly, which arms write interest.
+        /// - End the input.
+        /// - Expect `RD_EOF` and `WR` without `RD` or `UNREGISTERED`.
+        #[ntex::test]
+        async fn eof_with_write_interest_stays_registered() {
+            let mut fixture = deleting();
+            fixture.io.encode_slice(&vec![b'x'; 1024 * 1024]).unwrap();
+            fixture.ops.0.write_stream(fixture.id as u32);
+            end_input(&mut fixture);
+
+            let flags = fixture.flags();
+            fixture.teardown();
+
+            assert!(
+                flags.contains(Flags::RD_EOF | Flags::WR)
+                    && !flags.intersects(Flags::RD | Flags::UNREGISTERED),
+                "stream with pending output was deleted or kept reading: {flags:?}"
+            );
+        }
+
+        /// STATEMENT: Closing a stream that was deleted at eof deletes nothing more from the
+        /// poller, in either drop order of its handles.
+        ///
+        /// HOW:
+        /// - End the input of two streams.
+        /// - Drop the primary handle of the first before its `Io`, and the `Io` of the second
+        ///   before its primary handle.
+        /// - Expect no failed poller operation (deleting an unknown descriptor fails), no
+        ///   streams left, and both peers reading eof.
+        #[ntex::test]
+        async fn closing_deleted_stream_deletes_nothing() {
+            let mut primary_first = deleting();
+            let mut io_first = deleting();
+            for fixture in [&mut primary_first, &mut io_first] {
+                end_input(fixture);
+                fixture.peer.set_nonblocking(true).unwrap();
+            }
+            let ops = primary_first.ops.clone();
+
+            let Fixture {
+                io,
+                ctl,
+                mut peer,
+                mut handler,
+                reactor,
+                ..
+            } = primary_first;
+            drop(ctl);
+            drop(io);
+            handler.tick();
+            let primary_first_read = peer.read(&mut [0u8; 1]).map_err(|e| e.kind());
+
+            let Fixture {
+                io, ctl, mut peer, ..
+            } = io_first;
+            drop(io);
+            drop(ctl);
+            handler.tick();
+            let io_first_read = peer.read(&mut [0u8; 1]).map_err(|e| e.kind());
+
+            let failed = ops.0.api.has_changes();
+            let empty = ops.0.with(|streams| streams.is_empty());
+            handler.cleanup();
+            drop(reactor);
+
+            assert!(!failed, "a poller operation failed");
+            assert!(empty, "streams were left");
+            assert_eq!(primary_first_read, Ok(0), "primary-first stream not closed");
+            assert_eq!(io_first_read, Ok(0), "io-first stream not closed");
+        }
+
+        /// STATEMENT: Only epoll deletes a stream at eof, where it saves a syscall; kqueue
+        /// keeps read interest armed as after any drained read, and the stream registered.
+        ///
+        /// HOW:
+        /// - End the input of a stream with the default setting.
+        /// - Expect `UNREGISTERED` on Linux and Android, and `RD | RD_PAUSED` elsewhere.
+        #[ntex::test]
+        async fn eof_deletes_only_on_epoll() {
+            let mut fixture = Fixture::new();
+            end_input(&mut fixture);
+
+            let flags = fixture.flags();
+            fixture.teardown();
+
+            if cfg!(any(target_os = "linux", target_os = "android")) {
+                assert!(flags.contains(Flags::UNREGISTERED), "{flags:?}");
+            } else {
+                assert!(
+                    flags.contains(Flags::RD | Flags::RD_PAUSED)
+                        && !flags.contains(Flags::UNREGISTERED),
+                    "{flags:?}"
+                );
             }
         }
     }
@@ -1223,9 +1955,7 @@ mod tests {
     async fn stale_event_skips_reused_slot() {
         let first = Fixture::new();
         let (id, key) = (first.id, first.key);
-        let Fixture {
-            io, ops, _ctl: ctl, ..
-        } = first;
+        let Fixture { io, ops, ctl, .. } = first;
         drop(ctl);
         drop(io);
         StreamOpsHandler {

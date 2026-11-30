@@ -43,13 +43,7 @@ impl Key {
 }
 
 /// Tcp stream wrapper for neon `TcpStream`
-///
-/// The flag tells whether the socket is still attached to the reactor by the
-/// connect that opened it.
-struct TcpStream(socket2::Socket, stream::StreamOps, bool);
+struct TcpStream(socket2::Socket, stream::StreamOps, stream::Origin);
 
 /// Tcp stream wrapper for neon `UnixStream`
-///
-/// The flag tells whether the socket is still attached to the reactor by the
-/// connect that opened it.
-struct UnixStream(socket2::Socket, stream::StreamOps, bool);
+struct UnixStream(socket2::Socket, stream::StreamOps, stream::Origin);

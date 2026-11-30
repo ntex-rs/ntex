@@ -6,7 +6,8 @@ use ntex_service::cfg::SharedCfg;
 use slab::Slab;
 use socket2::{SockAddr, Socket};
 
-use super::{Event, Handler, Key, Reactor, ReactorApi, TcpStream, UnixStream, stream::StreamOps};
+use super::stream::{Origin, StreamOps};
+use super::{Event, Handler, Key, Reactor, ReactorApi, TcpStream, UnixStream};
 use crate::channel::{self, Cancel, Receiver, Sender};
 
 #[derive(Clone)]
@@ -78,10 +79,10 @@ impl ConnectOps {
                 }
                 Ok(_) => {
                     if uds {
-                        let stream = UnixStream(sock, self.0.streams.clone(), false);
+                        let stream = UnixStream(sock, self.0.streams.clone(), Origin::Prepared);
                         Receiver::new(Ok(Io::new(stream, cfg)))
                     } else {
-                        let stream = TcpStream(sock, self.0.streams.clone(), false);
+                        let stream = TcpStream(sock, self.0.streams.clone(), Origin::Prepared);
                         Receiver::new(Ok(Io::new(stream, cfg)))
                     }
                 }
@@ -165,12 +166,12 @@ impl Handler for ConnectOpsBatcher {
                     Ok(_) => {
                         if item.uds {
                             let _ = item.sender.send(Ok(Io::new(
-                                UnixStream(item.sock, self.inner.streams.clone(), true),
+                                UnixStream(item.sock, self.inner.streams.clone(), Origin::Attached),
                                 item.cfg,
                             )));
                         } else {
                             let _ = item.sender.send(Ok(Io::new(
-                                TcpStream(item.sock, self.inner.streams.clone(), true),
+                                TcpStream(item.sock, self.inner.streams.clone(), Origin::Attached),
                                 item.cfg,
                             )));
                         }

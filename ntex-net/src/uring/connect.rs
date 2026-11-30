@@ -94,12 +94,12 @@ impl Handler for ConnectOpsHandler {
             Ok(_) => {
                 if sock.domain().is_ok_and(|d| d == Domain::UNIX) {
                     let _ = tx.send(Ok(Io::new(
-                        UnixStream(sock, self.inner.streams.clone()),
+                        UnixStream(sock, self.inner.streams.clone(), true),
                         cfg,
                     )));
                 } else {
                     let _ = tx.send(Ok(Io::new(
-                        TcpStream(sock, self.inner.streams.clone()),
+                        TcpStream(sock, self.inner.streams.clone(), true),
                         cfg,
                     )));
                 }

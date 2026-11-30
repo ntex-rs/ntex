@@ -79,6 +79,22 @@ impl TcpListener {
     fn fd(&self) -> RawFd {
         self.sock.as_raw_fd()
     }
+
+    /// Accepts a connection, non-blocking on Linux.
+    ///
+    /// Accepted sockets do not inherit `O_NONBLOCK` on Linux, setting it here
+    /// saves the `fcntl` call that would set it on conversion.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn accept(&self) -> io::Result<(net::TcpStream, Option<net::SocketAddr>)> {
+        socket2::SockRef::from(&self.sock)
+            .accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+            .map(|(sock, addr)| (sock.into(), addr.as_socket()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn accept(&self) -> io::Result<(net::TcpStream, Option<net::SocketAddr>)> {
+        self.sock.accept().map(|(sock, addr)| (sock, Some(addr)))
+    }
 }
 
 impl ListenerOps for TcpListener {
@@ -87,8 +103,8 @@ impl ListenerOps for TcpListener {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<(net::TcpStream, Option<net::SocketAddr>)>> {
         loop {
-            match self.sock.accept() {
-                Ok((stream, addr)) => return Poll::Ready(Ok((stream, Some(addr)))),
+            match self.accept() {
+                Ok(res) => return Poll::Ready(Ok(res)),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) => return Poll::Ready(Err(err)),

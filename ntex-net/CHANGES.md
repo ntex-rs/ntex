@@ -1,9 +1,57 @@
 # Changes
 
-## [4.13.3] - unreleased
+## [4.13.3] - 2026-11-30
 
 * polling: Run woken tasks every 48 events instead of 8; ~3% more HTTP/1
   requests per second with 512 to 4096 connections per worker
+
+* polling: Do not drain a connection that read eof or was reset before
+  closing it, and do not shut down a reset one; saves 1-2 syscalls per closed
+  connection
+
+* polling: Accept connections non-blocking and close-on-exec with `accept4` on
+  Linux and Android, and add hidden `from_prepared_tcp_stream` and
+  `from_prepared_unix_stream` that register such streams without socket
+  setup; saves 2 syscalls per accepted connection on Linux, 3 on macOS
+
+* polling: Do not delete kqueue filters of a connection that is closed right
+  away, the close removes them; saves 1 syscall per closed connection on macOS
+  and BSD. Requires ntex-polling 4.4.0
+
+* polling: Do not query the socket error or the linger timeout of a reset
+  connection, and do not query the linger timeout of connections opened by
+  the reactor or registered with `from_prepared_*`, which now require no
+  linger timeout; saves 1-2 syscalls per closed connection on Linux
+
+* polling: Delete a connection from epoll when the read that returns eof
+  leaves it without interest, instead of disarming it once epoll reports the
+  ended input again; saves 1 syscall per connection closed by its peer on
+  Linux
+
+* polling: Wait until the deadline of the next runtime timer instead of for a
+  timeout, so epoll keeps its timer armed while the deadline does not change;
+  saves `timerfd_settime` calls. Requires ntex-rt 4.10.3 and ntex-polling 4.4.0
+
+* io-uring: Post no completion for a successful cancel request; saves a
+  completion per canceled receive or send, for example at close
+
+* io-uring: Keep one multishot poll armed for the runtime's wakeup notifier
+  instead of a read per wakeup; saves a submission per wakeup from another
+  thread
+
+* io-uring: Close the descriptor of a dropped connection without a fixed file
+  slot with a detached request, the connection is released right away; saves
+  a completion per closed connection
+
+* io-uring: Do not shut down connections registered with `from_prepared_*`
+  after the peer ended its output, the close sends the FIN; saves a syscall
+  per connection closed by its peer
+
+* io-uring: Close the descriptor of a dropped connection whose socket has a
+  linger timeout in the blocking thread pool, once no operation and no fixed
+  file slot refers to it; the close waited for unsent output on the runtime
+  thread. The linger timeout is not queried for connections registered with
+  `from_prepared_*`, aborted or reset
 
 ## [4.13.2] - 2026-11-30
 
