@@ -474,6 +474,16 @@ impl Runtime {
         }
     }
 
+    #[doc(hidden)]
+    /// Returns the instant the next timer is due, `None` if no timer is set.
+    ///
+    /// The timeout of [`PollResult::Pending`] returned by [`poll`](Self::poll)
+    /// ends at this instant. A driver that waits until this instant, instead of
+    /// for the timeout, passes the same deadline to every wait for one timer.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.timer.next_deadline()
+    }
+
     /// Returns the start of the current runtime turn.
     ///
     /// While the runtime is busy, returns the time the driver woke up or the
