@@ -1479,8 +1479,9 @@ mod tests {
     /// HOW:
     /// - Fake a pending recv and send, and poll a shutdown once; expect the send cancelled
     ///   and no recv cancel recorded.
-    /// - Complete the aborted send; expect its pages dropped, the shutdown to finish with the
-    ///   recv still in flight, the socket closed and peer EOF.
+    /// - Complete the aborted send; expect no recv cancel recorded by its completion, its
+    ///   pages dropped, the shutdown to finish with the recv still in flight, the socket
+    ///   closed and peer EOF.
     /// - Drop the handles; expect the item kept until the aborted recv completes, then freed.
     #[ntex::test]
     async fn shutdown_cancels_pending_send_and_leaves_recv() {
@@ -1511,6 +1512,11 @@ mod tests {
             assert_eq!(close_calls::take().cancel, 0, "recv in flight cancelled");
 
             complete_aborted_send(&ops, id);
+            assert_eq!(
+                close_calls::take().cancel,
+                0,
+                "recv in flight cancelled by the send completion"
+            );
             assert_eq!(
                 ops.0.with(|st| st.streams[id].ops.write().unsent()),
                 0,
