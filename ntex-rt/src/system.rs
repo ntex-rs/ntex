@@ -163,8 +163,14 @@ impl System {
     }
 
     /// Returns the system running on the current thread, if one exists.
+    ///
+    /// Returns `None` in thread-local destructors that run after the thread's
+    /// system storage is destroyed.
     pub fn try_current() -> Option<System> {
-        CURRENT.with(|cell| cell.borrow().as_ref().map(Clone::clone))
+        CURRENT
+            .try_with(|cell| cell.borrow().clone())
+            .ok()
+            .flatten()
     }
 
     /// Set current running system
