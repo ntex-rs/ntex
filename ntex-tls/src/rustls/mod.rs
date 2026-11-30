@@ -1,9 +1,11 @@
 //! TLS services and filters backed by rustls.
 //!
 //! [`TlsAcceptor`] and [`TlsConnector`] apply [`crate::TlsConfig`] to service
-//! handshakes. [`TlsClientFilter::create`] and [`TlsServerFilter::create`] upgrade
-//! existing I/O directly; only the server constructor takes an explicit timeout.
-//! Neither direct constructor applies acceptor concurrency backpressure.
+//! handshakes. [`accept()`], [`TlsClientFilter::create`] and
+//! [`TlsServerFilter::create`] upgrade existing I/O directly; only the server
+//! constructor takes an explicit timeout. [`accept()`] holds a slot of the
+//! handshake limit set by [`crate::max_concurrent_ssl_accept`], waiting while it
+//! is reached; the filter constructors don't.
 //!
 //! Configure certificates, verification, ALPN, and the crypto provider on the
 //! supplied rustls configuration. The filters do not install trust roots or
@@ -27,7 +29,7 @@ pub use self::accept::TlsAcceptor;
 pub use self::client::TlsClientFilter;
 pub use self::connect::TlsConnector;
 pub use self::identity::{certified_key, client_certified_key};
-pub use self::server::TlsServerFilter;
+pub use self::server::{TlsServerFilter, accept};
 
 use self::stream::Stream;
 
@@ -811,6 +813,85 @@ mod tests {
         drop(call);
         MAX_SSL_ACCEPT_COUNTER.with(|c| assert_eq!(c.total(), 0));
         assert!(lazy(|cx| acceptor.poll_ready(cx)).await.is_ready());
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
+    }
+
+    /// STATEMENT: Direct `accept()` waits for a free handshake slot and releases it on failure
+    /// or cancellation.
+    ///
+    /// HOW:
+    /// - Set capacity to one, start a handshake with a silent peer and check it holds the slot.
+    /// - Poll a second handshake and check it stays pending without taking a slot.
+    /// - Close the first peer: it fails, the second takes the slot; dropping it releases it.
+    #[ntex::test]
+    async fn accept_waits_for_slot() {
+        use std::future::Future;
+
+        use ntex_util::services::Counter;
+
+        let total = || MAX_SSL_ACCEPT_COUNTER.with(Counter::total);
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
+        let cfg = server_config(false);
+
+        let (client, server) = pair();
+        let mut first = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), cfg.clone()));
+        assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        let (_client, server) = pair();
+        let mut second = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), cfg));
+        assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        client.close().await;
+        assert!(first.await.is_err());
+        assert_eq!(total(), 0);
+        assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+        drop(second);
+        assert_eq!(total(), 0);
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
+    }
+
+    /// STATEMENT: An acceptor call that finds the limit reached waits for a slot within its
+    /// handshake timeout instead of exceeding the limit.
+    ///
+    /// HOW:
+    /// - Set capacity to one, hold the slot, and call the acceptor through a wrapper that skips
+    ///   its readiness.
+    /// - Check a call with a short timeout fails without taking a slot.
+    /// - Check a call without timeout stays pending, takes the slot once it is released, and
+    ///   releases it when dropped.
+    #[ntex::test]
+    async fn acceptor_call_waits_for_slot() {
+        use std::future::Future;
+
+        use ntex_util::services::Counter;
+
+        use crate::utils::testing::NoReady;
+
+        let total = || MAX_SSL_ACCEPT_COUNTER.with(Counter::total);
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
+        let held = MAX_SSL_ACCEPT_COUNTER.with(Counter::get);
+        let svc = Pipeline::new((), NoReady(TlsAcceptor::new(server_config(false))));
+
+        let (_client, server) = pair();
+        let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(20))));
+        assert!(svc.call(io).await.is_err());
+        assert_eq!(total(), 1);
+
+        let (_client, server) = pair();
+        let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
+        let mut call = Box::pin(svc.call(io));
+        assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        drop(held);
+        assert_eq!(total(), 0);
+        assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+        drop(call);
+        assert_eq!(total(), 0);
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
     }
 

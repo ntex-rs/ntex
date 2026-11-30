@@ -2,8 +2,10 @@
 //!
 //! Available on Windows with the `schannel` feature. [`TlsAcceptor`] and
 //! [`TlsConnector`] apply [`crate::TlsConfig`] to service handshakes; the free
-//! [`accept()`] and [`connect()`] functions do not impose a timeout or concurrency
-//! limit. All entry points preserve existing I/O filters below TLS.
+//! [`accept()`] and [`connect()`] functions do not impose a timeout, and
+//! [`accept()`] holds a slot of the handshake limit set by
+//! [`crate::max_concurrent_ssl_accept`]. All entry points preserve existing I/O
+//! filters below TLS.
 //!
 //! [`ClientConfig`] verifies server certificates and names by default using
 //! Windows policy. [`ServerConfig::request_client_cert`] requests an optional
@@ -631,8 +633,12 @@ pub async fn connect<F: Filter>(
 
 /// Performs a server TLS handshake over `io`.
 ///
-/// Preserves existing filters and applies neither a handshake timeout nor the
-/// acceptor concurrency limit. Use [`TlsAcceptor`] for those service policies.
+/// Preserves existing filters and applies no handshake timeout. The handshake
+/// holds a slot of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
+/// until it completes, fails or is dropped; while the limit is reached, the call
+/// waits for a free slot before the handshake starts. The wait counts toward any
+/// timeout the caller applies. [`TlsAcceptor`] adds the service-configured timeout
+/// and readiness backpressure.
 ///
 /// Plaintext handshake reassembly is limited to 64 KiB per message, including
 /// its four-byte header, and 1024 records. Exceeding either limit or receiving an
@@ -646,6 +652,7 @@ pub async fn accept<F: Filter>(
     io: Io<F>,
     config: &ServerConfig,
 ) -> io::Result<Io<Layer<SchannelFilter, F>>> {
+    let _slot = crate::utils::accept_slot().await;
     handshake(io, Context::server(config)).await
 }
 

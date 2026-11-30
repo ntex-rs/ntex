@@ -2,9 +2,10 @@
 //!
 //! [`SslAcceptor`] and [`SslConnector`] apply [`crate::TlsConfig`] to service
 //! handshakes. The free [`accept()`] and [`connect()`] functions instead accept a
-//! prepared OpenSSL session and apply neither timeout nor concurrency limiting.
-//! Certificates, verification, protocol versions, and ALPN follow the supplied
-//! OpenSSL configuration.
+//! prepared OpenSSL session and apply no timeout; [`accept()`] holds a slot of
+//! the handshake limit set by [`crate::max_concurrent_ssl_accept`], waiting while
+//! it is reached. Certificates, verification, protocol versions, and ALPN follow
+//! the supplied OpenSSL configuration.
 //!
 //! Filters expose native [`PeerCert`] and [`PeerCertChain`] values as well as
 //! backend-independent DER certificates, SNI, PSK identity, TLS version, and
@@ -469,8 +470,11 @@ fn new_stream<F>(io: &Io<F>, ssl: ssl::Ssl) -> io::Result<SslStream<IoInner>> {
 ///
 /// Unlike [`SslAcceptor`], the caller provides a prepared `Ssl`, so per
 /// connection settings such as the certificate can be selected before the
-/// handshake. No handshake timeout or concurrency limit is applied.
-/// Existing I/O filters remain below TLS.
+/// handshake. No handshake timeout is applied. The handshake holds a slot of
+/// the per-thread limit set by [`crate::max_concurrent_ssl_accept`] until it
+/// completes, fails or is dropped; while the limit is reached, the call waits
+/// for a free slot before the handshake starts. The wait counts toward any
+/// timeout the caller applies. Existing I/O filters remain below TLS.
 ///
 /// # Errors
 ///
@@ -480,6 +484,7 @@ pub async fn accept<F: Filter>(
     io: Io<F>,
     ssl: ssl::Ssl,
 ) -> Result<Io<Layer<SslFilter, F>>, io::Error> {
+    let _slot = crate::utils::accept_slot().await;
     handshake(io, ssl, true).await
 }
 
@@ -1168,6 +1173,88 @@ pub(crate) mod tests {
         drop(call);
         crate::MAX_SSL_ACCEPT_COUNTER.with(|c| assert_eq!(c.total(), 0));
         assert!(lazy(|cx| acceptor.poll_ready(cx)).await.is_ready());
+        crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
+    }
+
+    /// STATEMENT: Direct `accept()` waits for a free handshake slot and releases it on failure
+    /// or cancellation.
+    ///
+    /// HOW:
+    /// - Set capacity to one, start a handshake with a silent peer and check it holds the slot.
+    /// - Poll a second handshake and check it stays pending without taking a slot.
+    /// - Close the first peer: it fails, the second takes the slot; dropping it releases it.
+    #[ntex::test]
+    async fn accept_waits_for_slot() {
+        use std::future::Future;
+
+        use ntex_util::{future::lazy, services::Counter};
+
+        let total = || crate::MAX_SSL_ACCEPT_COUNTER.with(Counter::total);
+        crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
+        let acceptor = acceptor(false);
+
+        let (client, server) = pair();
+        let ssl = ssl::Ssl::new(acceptor.context()).unwrap();
+        let mut first = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), ssl));
+        assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        let (_client, server) = pair();
+        let ssl = ssl::Ssl::new(acceptor.context()).unwrap();
+        let mut second = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), ssl));
+        assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        client.close().await;
+        assert!(first.await.is_err());
+        assert_eq!(total(), 0);
+        assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+        drop(second);
+        assert_eq!(total(), 0);
+        crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
+    }
+
+    /// STATEMENT: An acceptor call that finds the limit reached waits for a slot within its
+    /// handshake timeout instead of exceeding the limit.
+    ///
+    /// HOW:
+    /// - Set capacity to one, hold the slot, and call the acceptor through a wrapper that skips
+    ///   its readiness.
+    /// - Check a call with a short timeout fails without taking a slot.
+    /// - Check a call without timeout stays pending, takes the slot once it is released, and
+    ///   releases it when dropped.
+    #[ntex::test]
+    async fn acceptor_call_waits_for_slot() {
+        use std::future::Future;
+
+        use ntex_service::Pipeline;
+        use ntex_util::{future::lazy, services::Counter};
+
+        use crate::utils::testing::NoReady;
+
+        let total = || crate::MAX_SSL_ACCEPT_COUNTER.with(Counter::total);
+        crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
+        let held = crate::MAX_SSL_ACCEPT_COUNTER.with(Counter::get);
+        let svc = Pipeline::new((), NoReady(SslAcceptor::new(acceptor(false))));
+
+        let (_client, server) = pair();
+        let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(20))));
+        assert!(svc.call(io).await.is_err());
+        assert_eq!(total(), 1);
+
+        let (_client, server) = pair();
+        let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
+        let mut call = Box::pin(svc.call(io));
+        assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+
+        drop(held);
+        assert_eq!(total(), 0);
+        assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(total(), 1);
+        drop(call);
+        assert_eq!(total(), 0);
         crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
     }
 

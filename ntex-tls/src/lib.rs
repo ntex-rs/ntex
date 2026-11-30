@@ -23,9 +23,11 @@
 //!
 //! Certificate verification, identities, and ALPN are configured through the
 //! selected backend. [`TlsConfig`] controls service handshake timeouts, while
-//! [`max_concurrent_ssl_accept`] controls acceptor readiness backpressure.
-//! Low-level filter constructors and handshake functions have their own timeout
-//! contracts and do not participate in the acceptor concurrency limit.
+//! [`max_concurrent_ssl_accept`] limits concurrent server handshakes: acceptor
+//! services apply readiness backpressure, and every server handshake (acceptor
+//! call or direct `accept()`) waits for a free slot. Low-level filter
+//! constructors and handshake functions have their own timeout contracts;
+//! filter constructors and client handshakes don't take slots.
 //!
 //! After negotiation, [`ntex_io::IoRef::query`] exposes connection metadata such
 //! as [`PeerCertDer`], [`Servername`], [`TlsVersion`], and [`TlsCipher`].
@@ -93,22 +95,27 @@ pub use self::types::{
     PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
 };
 
-/// Sets the per-worker soft limit on concurrent TLS handshakes.
+/// Sets the per-worker limit on concurrent server TLS handshakes.
 ///
-/// TLS acceptors apply readiness backpressure when this limit is reached.
-/// Readiness does not reserve a slot: independent listener or service pipelines
-/// with cached readiness can still start handshakes and exceed the limit.
-/// This controls handshake load but is not a strict admission limit.
+/// Every server handshake takes a slot before it starts and holds it until it
+/// completes, fails, times out, or is cancelled; while the limit is reached it
+/// waits for a free slot. TLS acceptors also apply readiness backpressure;
+/// readiness does not reserve a slot, so an acceptor call that finds the limit
+/// reached (e.g. another pipeline took the last slot) waits within its handshake
+/// timeout. The direct server handshake functions (`openssl::accept()`,
+/// `rustls::accept()`, `schannel::accept()`) wait the same way; the wait counts
+/// toward the caller's timeout. Filter constructors and client handshakes don't
+/// take slots. Lowering the limit doesn't affect handshakes already holding one.
 ///
-/// The counter is shared by all TLS acceptors constructed on the same thread.
+/// The counter is shared by all TLS acceptors and direct server handshakes on
+/// the same thread.
 /// This call updates the current thread's counter and the initial limit for
 /// threads whose counters have not yet been initialized. It does not update
 /// counters already initialized on other threads; configure the limit before
 /// starting workers, or update each existing worker separately.
 ///
-/// The default is 256. A limit of zero keeps acceptor readiness pending;
-/// it does not mean unlimited capacity. Direct handshake functions do not
-/// acquire slots.
+/// The default is 256. A limit of zero keeps acceptor readiness pending and
+/// direct server handshakes waiting; it does not mean unlimited capacity.
 pub fn max_concurrent_ssl_accept(num: usize) {
     MAX_SSL_ACCEPT.store(num, Ordering::Relaxed);
     MAX_SSL_ACCEPT_COUNTER.with(|counts| counts.set_capacity(num));
@@ -118,7 +125,8 @@ pub fn max_concurrent_ssl_accept(num: usize) {
 static MAX_SSL_ACCEPT: AtomicUsize = AtomicUsize::new(256);
 
 thread_local! {
-    /// Handshake load shared by acceptors on this thread, independent of other workers.
+    /// Handshake load shared by acceptors and direct server handshakes on this thread,
+    /// independent of other workers.
     static MAX_SSL_ACCEPT_COUNTER: Counter = Counter::new(MAX_SSL_ACCEPT.load(Ordering::Relaxed));
 }
 
