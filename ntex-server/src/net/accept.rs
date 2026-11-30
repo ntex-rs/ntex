@@ -669,13 +669,14 @@ impl Accept {
                 #[cfg(test)]
                 let result = self.probe.accept(token, || info.sock.accept());
                 match result {
-                    Ok(Some(io)) => {
+                    Ok(Some((io, addr))) => {
                         self.srv.metrics_ref().listeners([]).accepted(idx);
                         let msg = Connection {
                             io,
                             token: info.token,
                             nodelay: info.nodelay,
                             prepared: info.prepared,
+                            addr,
                         };
                         if let Err(msg) = self.srv.process_with(msg, Connection::incoming_cpu) {
                             log::trace!("Server is unavailable");

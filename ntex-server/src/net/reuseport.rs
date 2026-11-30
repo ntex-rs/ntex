@@ -276,6 +276,8 @@ impl Stream for LocalAccept {
                             token,
                             nodelay,
                             prepared,
+                            // only the IOCP reactor uses the address
+                            addr: None,
                         }));
                     }
                     Poll::Ready(Err(ref e)) if connection_error(e) => {

@@ -18,15 +18,22 @@ pub enum Stream {
 impl Stream {
     /// Converts the stream, `nodelay` tells `TCP_NODELAY` is already set and
     /// `prepared` that the stream is ready for the reactor, see
-    /// [`Listener::prepared`].
-    pub(crate) fn convert(self, nodelay: bool, prepared: bool, cfg: SharedCfg) -> io::Result<Io> {
+    /// [`Listener::prepared`]. `addr` is the peer address returned by
+    /// `accept`, if known.
+    pub(crate) fn convert(
+        self,
+        nodelay: bool,
+        prepared: bool,
+        addr: Option<net::SocketAddr>,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
         match self {
             Stream::Tcp(stream) => {
                 if !nodelay {
                     stream.set_nodelay(true)?;
                 }
                 if prepared {
-                    ntex_net::from_prepared_tcp_stream(stream, cfg)
+                    ntex_net::from_prepared_tcp_stream(stream, addr, cfg)
                 } else {
                     ntex_net::from_tcp_stream(stream, cfg)
                 }
@@ -50,9 +57,12 @@ pub struct Connection {
     pub(crate) token: Token,
     /// `TCP_NODELAY` is inherited from the listener.
     pub(crate) nodelay: bool,
-    /// The stream is non-blocking and close-on-exec, has no linger timeout,
-    /// and has `SO_NOSIGPIPE` set on Apple platforms.
+    /// The stream is non-blocking and close-on-exec (not inheritable on
+    /// Windows), has no linger timeout, and has `SO_NOSIGPIPE` set on Apple
+    /// platforms.
     pub(crate) prepared: bool,
+    /// Peer address returned by `accept`, if known.
+    pub(crate) addr: Option<net::SocketAddr>,
 }
 
 impl Connection {
@@ -142,9 +152,10 @@ impl Listener {
     }
 
     /// Returns `true` if accepted streams are ready for the reactor:
-    /// non-blocking, close-on-exec, without a linger timeout and, on Apple
-    /// platforms, with `SO_NOSIGPIPE` set. Workers then skip the system calls
-    /// that set them, and the query of the linger timeout on close.
+    /// non-blocking, close-on-exec (not inheritable on Windows), without a
+    /// linger timeout and, on Apple platforms, with `SO_NOSIGPIPE` set.
+    /// Workers then skip the system calls that set them, and the query of the
+    /// linger timeout on close.
     pub(crate) fn prepared(&self) -> bool {
         accepts_prepared(self)
             && match self {
@@ -171,18 +182,26 @@ impl Listener {
         }
     }
 
-    /// Accepts a connection. The stream is non-blocking on Linux, Apple
-    /// platforms inherit the mode of the non-blocking listener.
-    pub(crate) fn accept(&self) -> io::Result<Option<Stream>> {
+    /// Accepts a connection, with the peer address if known. The stream is
+    /// non-blocking on Linux, Apple platforms and Windows inherit the mode of
+    /// the non-blocking listener.
+    pub(crate) fn accept(&self) -> io::Result<Option<(Stream, Option<net::SocketAddr>)>> {
         match *self {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Listener::Tcp(ref lst) => accept_nonblocking(lst).map(|s| Some(Stream::Tcp(s.into()))),
+            Listener::Tcp(ref lst) => accept_nonblocking(lst)
+                .map(|(s, addr)| Some((Stream::Tcp(s.into()), addr.as_socket()))),
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            Listener::Tcp(ref lst) => lst.accept().map(|(stream, _)| Some(Stream::Tcp(stream))),
+            Listener::Tcp(ref lst) => lst
+                .accept()
+                .map(|(stream, addr)| Some((Stream::Tcp(stream), Some(addr)))),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Listener::Uds(ref lst) => accept_nonblocking(lst).map(|s| Some(Stream::Uds(s.into()))),
+            Listener::Uds(ref lst) => {
+                accept_nonblocking(lst).map(|(s, _)| Some((Stream::Uds(s.into()), None)))
+            }
             #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-            Listener::Uds(ref lst) => lst.accept().map(|(stream, _)| Some(Stream::Uds(stream))),
+            Listener::Uds(ref lst) => lst
+                .accept()
+                .map(|(stream, _)| Some((Stream::Uds(stream), None))),
         }
     }
 
@@ -213,10 +232,10 @@ pub(super) fn tcp_no_linger(lst: &net::TcpListener) -> bool {
 /// Accepted sockets do not inherit `O_NONBLOCK` on Linux, setting it here
 /// saves the reactor an `fcntl` call per connection.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn accept_nonblocking<T: std::os::fd::AsFd>(lst: &T) -> io::Result<socket2::Socket> {
-    socket2::SockRef::from(lst)
-        .accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
-        .map(|(sock, _)| sock)
+fn accept_nonblocking<T: std::os::fd::AsFd>(
+    lst: &T,
+) -> io::Result<(socket2::Socket, socket2::SockAddr)> {
+    socket2::SockRef::from(lst).accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
 }
 
 /// `accept` sets both flags with `accept4`.
@@ -255,7 +274,20 @@ fn nosigpipe<T: std::os::fd::AsRawFd>(sock: &T) -> io::Result<bool> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// Accepted sockets inherit the properties of the listener, including the
+/// non-blocking mode set by [`Listener::from_tcp`] and the handle
+/// inheritance flag, `std` and `socket2` create sockets not inheritable.
+#[cfg(windows)]
+fn accepts_prepared(_: &Listener) -> bool {
+    true
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 fn accepts_prepared(_: &Listener) -> bool {
     false
 }
@@ -371,10 +403,41 @@ mod tests {
         assert_eq!(lst.nodelay(), supported);
 
         let _client = net::TcpStream::connect(addr).unwrap();
-        let stream = accept(&lst);
+        let (stream, _) = accept(&lst);
         assert!(matches!(stream, Stream::Tcp(_)));
         if supported {
             assert!(sock_ref(&stream).tcp_nodelay().unwrap());
+        }
+    }
+
+    /// STATEMENT: Accepting a TCP connection returns the peer address, which workers pass
+    /// on so the IOCP reactor needs no `getpeername` call; Unix streams have none.
+    ///
+    /// HOW:
+    /// - Connect a client to a TCP listener wrapped with `Listener::from_tcp`, accept it and
+    ///   compare the returned address with the client's local address.
+    /// - On Unix, accept a connection on a listener wrapped with `Listener::from_uds` and
+    ///   expect no address.
+    #[test]
+    fn accept_returns_peer_address() {
+        let tcp = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let lst = Listener::from_tcp(tcp);
+        let client = net::TcpStream::connect(addr).unwrap();
+        let (_, peer) = accept(&lst);
+        assert_eq!(peer, Some(client.local_addr().unwrap()));
+
+        #[cfg(unix)]
+        {
+            let path =
+                std::env::temp_dir().join(format!("ntex-srv-addr-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let lst = Listener::from_uds(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            let (stream, peer) = accept(&lst);
+            assert!(matches!(stream, Stream::Uds(_)));
+            assert_eq!(peer, None);
+            let _ = std::fs::remove_file(&path);
         }
     }
 
@@ -387,10 +450,10 @@ mod tests {
     }
 
     /// Accepts a connection that is already queued on `lst`.
-    fn accept(lst: &Listener) -> Stream {
+    fn accept(lst: &Listener) -> (Stream, Option<net::SocketAddr>) {
         loop {
             match lst.accept() {
-                Ok(Some(stream)) => break stream,
+                Ok(Some(accepted)) => break accepted,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -437,7 +500,7 @@ mod tests {
 
         for lst in &listeners {
             assert_eq!(lst.prepared(), supported, "{lst:?}");
-            let stream = accept(lst);
+            let (stream, _) = accept(lst);
             let sock = sock_ref(&stream);
             if supported {
                 assert!(sock.nonblocking().unwrap(), "{stream:?}");
@@ -452,11 +515,17 @@ mod tests {
     /// inherit the timeout and their close must query it; a zero timeout does not wait.
     ///
     /// HOW:
-    /// - Wrap a TCP listener with `Listener::from_tcp`; expect it prepared.
+    /// - Wrap a TCP listener with `Listener::from_tcp`; expect it prepared (also on Windows,
+    ///   where accepted sockets inherit the listener's properties).
     /// - Set a 5 s linger timeout; expect it not prepared.
     /// - Set a zero linger timeout; expect it prepared again.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
     fn listener_with_linger_timeout_is_not_prepared() {
         let lst = Listener::from_tcp(net::TcpListener::bind("127.0.0.1:0").unwrap());
         let sock = socket2::SockRef::from(&lst);

@@ -231,7 +231,7 @@ impl Service<(), Connection> for StreamService {
         if let Some((idx, cfg)) = self.tokens.get(&con.token) {
             let stream = con
                 .io
-                .convert(con.nodelay, con.prepared, cfg.clone())
+                .convert(con.nodelay, con.prepared, con.addr, cfg.clone())
                 .map_err(|e| {
                     log::error!("Cannot convert to an async io stream: {e}");
                 })?;
