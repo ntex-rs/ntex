@@ -192,29 +192,32 @@ pub(crate) fn get_request(id: usize) -> Option<HttpRequest> {
 
 /// Put message from the pool.
 ///
-/// The request is dropped instead if the pool is full, the request is still
-/// shared, or the thread's pool is already destroyed.
+/// The request is dropped instead if the pool is full, the request or its head
+/// is still shared, or the thread's pool is already destroyed.
 pub(crate) fn put_request(id: usize, pool_size: usize, req: &mut Rc<HttpRequestInner>) {
-    let has_room = |cache: &LocalCache| cache.with(id, |cache| cache.len() < pool_size);
-    if !CACHE.try_with(has_room).unwrap_or(false) {
-        return;
-    }
-    if let Some(inner) = Rc::get_mut(req) {
+    let _ = CACHE.try_with(|cache| {
+        if !cache.with(id, |cache| cache.len() < pool_size) {
+            return;
+        }
+        let Some(inner) = Rc::get_mut(req) else {
+            return;
+        };
         // the head and the path may share the connection read buffer,
-        // a pooled request must not keep it alive.
+        // a pooled request must not keep it alive. a pooled head is
+        // returned to the head pool as is when the request is reused.
         // clearing runs user drop code that may drop other requests,
         // so the pool must not be borrowed here
-        inner.head.clear();
+        if !inner.head.clear() {
+            return;
+        }
         inner.path.set(Url::new());
 
-        let _ = CACHE.try_with(|cache| {
-            cache.with(id, |cache| {
-                if cache.len() < pool_size {
-                    cache.push(req.clone());
-                }
-            });
+        cache.with(id, |cache| {
+            if cache.len() < pool_size {
+                cache.push(req.clone());
+            }
         });
-    }
+    });
 }
 
 /// Service config is used for external configuration.

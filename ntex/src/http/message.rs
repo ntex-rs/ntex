@@ -1,4 +1,4 @@
-use std::{cell::Ref, cell::RefCell, cell::RefMut, fmt, net, rc::Rc};
+use std::{cell::Ref, cell::RefCell, cell::RefMut, fmt, mem, net, ptr, rc::Rc};
 
 use bitflags::bitflags;
 use ntex_h2::StreamRef;
@@ -500,10 +500,28 @@ impl<T: Head> Message<T> {
     }
 
     /// Clears the head, so a cached message does not hold request data.
-    pub(crate) fn clear(&mut self) {
+    ///
+    /// Returns `false` and leaves the head as is if it is shared.
+    pub(crate) fn clear(&mut self) -> bool {
         if let Some(head) = Rc::get_mut(&mut self.head) {
             head.clear();
+            true
+        } else {
+            false
         }
+    }
+
+    /// Returns a head cleared by [`Message::clear`] to the pool without
+    /// clearing it again.
+    pub(crate) fn recycle_cleared(mut self) {
+        // a shared head is left to the regular drop
+        if Rc::get_mut(&mut self.head).is_none() {
+            return;
+        }
+        let this = mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so the head is moved out once
+        let head = unsafe { ptr::read(&raw const this.head) };
+        T::with_pool(|pool| pool.put(head));
     }
 }
 
@@ -552,23 +570,20 @@ impl<T: Head> std::ops::DerefMut for Message<T> {
 
 impl<T: Head> Drop for Message<T> {
     fn drop(&mut self) {
-        let Some(head) = Rc::get_mut(&mut self.head) else {
-            return;
-        };
-        // a head the pool would reject is freed as is, clearing it first
-        // would be wasted work
-        if !T::with_pool(MessagePool::has_room).unwrap_or(false) {
-            return;
-        }
-        // clearing may drop other messages (e.g. stored in extensions),
-        // so the pool must not be borrowed at this point
-        head.clear();
+        let msg = &mut self.head;
         T::with_pool(|pool| {
-            if let Ok(mut v) = pool.0.try_borrow_mut()
-                && v.len() < POOL_CAP
-            {
-                v.push(self.head.clone());
+            // a head the pool would reject is freed as is, clearing it first
+            // would be wasted work
+            if !pool.has_room() {
+                return;
             }
+            let Some(head) = Rc::get_mut(msg) else {
+                return;
+            };
+            // clearing may drop other messages (e.g. stored in extensions),
+            // so the pool must not be borrowed at this point
+            head.clear();
+            pool.put(msg.clone());
         });
     }
 }
@@ -595,6 +610,15 @@ impl<T: Head> MessagePool<T> {
 
     fn has_room(&self) -> bool {
         self.0.try_borrow().is_ok_and(|v| v.len() < POOL_CAP)
+    }
+
+    /// Stores a cleared head, the head is freed if the pool is full.
+    fn put(&self, head: Rc<T>) {
+        if let Ok(mut v) = self.0.try_borrow_mut()
+            && v.len() < POOL_CAP
+        {
+            v.push(head);
+        }
     }
 }
 

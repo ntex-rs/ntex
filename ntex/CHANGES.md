@@ -1,5 +1,11 @@
 # Changes
 
+## [4.12.1] - unreleased
+
+* web: A pooled request's previous head is returned to the head pool without
+  being cleared a second time, and returning a request or a message head to
+  its pool takes one thread-local lookup
+
 ## [4.12.0] - 2026-11-30
 
 * http: HTTP/1 requests whose `Host` value has bytes that cannot appear in a
