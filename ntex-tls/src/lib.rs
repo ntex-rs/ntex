@@ -25,9 +25,11 @@
 //! selected backend. [`TlsConfig`] controls service handshake timeouts, while
 //! [`max_concurrent_ssl_accept`] limits concurrent server handshakes: acceptor
 //! services apply readiness backpressure, and every server handshake (acceptor
-//! call or direct `accept()`) waits for a free slot. Low-level filter
-//! constructors and handshake functions have their own timeout contracts;
-//! filter constructors and client handshakes don't take slots.
+//! call or direct `accept()`) waits for a free slot. [`TlsHandshakeReady`]
+//! applies the same readiness backpressure to pipelines that call `accept()`
+//! directly. Low-level filter constructors and handshake functions have their
+//! own timeout contracts; filter constructors and client handshakes don't take
+//! slots.
 //!
 //! After negotiation, [`ntex_io::IoRef::query`] exposes connection metadata such
 //! as [`PeerCertDer`], [`Servername`], [`TlsVersion`], and [`TlsCipher`].
@@ -86,11 +88,14 @@ use ntex_util::services::Counter;
 
 /// Shared timeout configuration for TLS services.
 mod config;
+/// Handshake backpressure for pipelines that call `accept()` directly.
+mod ready;
 /// Backend-independent connection metadata.
 mod types;
 mod utils;
 
 pub use self::config::TlsConfig;
+pub use self::ready::TlsHandshakeReady;
 pub use self::types::{
     PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
 };
@@ -104,8 +109,10 @@ pub use self::types::{
 /// reached (e.g. another pipeline took the last slot) waits within its handshake
 /// timeout. The direct server handshake functions (`openssl::accept()`,
 /// `rustls::accept()`, `schannel::accept()`) wait the same way; the wait counts
-/// toward the caller's timeout. Filter constructors and client handshakes don't
-/// take slots. Lowering the limit doesn't affect handshakes already holding one.
+/// toward the caller's timeout; put [`TlsHandshakeReady`] in front of such
+/// pipelines to apply the readiness backpressure too. Filter constructors and
+/// client handshakes don't take slots. Lowering the limit doesn't affect
+/// handshakes already holding one.
 ///
 /// The counter is shared by all TLS acceptors and direct server handshakes on
 /// the same thread.

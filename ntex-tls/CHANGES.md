@@ -13,6 +13,10 @@
 
 * rustls: add `accept()` for direct server handshakes
 
+* Add `TlsHandshakeReady`, a pass-through service whose readiness waits for a
+  free `max_concurrent_ssl_accept` slot, for pipelines that call `accept()`
+  directly
+
 ## [4.9.0] - 2026-11-19
 
 * schannel: reject `DecryptMessage` output that does not lie within the input
