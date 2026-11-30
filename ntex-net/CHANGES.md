@@ -53,6 +53,28 @@
   thread. The linger timeout is not queried for connections registered with
   `from_prepared_*`, aborted or reset
 
+* iocp: Do not drain a connection whose read returned eof before closing it,
+  and neither drain nor shut down a reset or aborted one; saves 2 socket calls
+  per connection closed by its peer and 3 per reset connection
+
+* iocp: Do not switch a connection's socket to non-blocking mode again to
+  drain it at close
+
+* iocp: `from_prepared_tcp_stream` registers accepted streams without
+  switching them to non-blocking mode or querying the peer address, which the
+  hidden method now takes from the caller, and does not shut them down after
+  the peer ended its output, the close sends the FIN; saves 2 socket calls per
+  accepted connection
+
+* iocp: A graceful close of a connection that is not connected, for example
+  one reset by its peer, reports success instead of a `NotConnected` error
+
+* iocp: Close a connection that waits for input with a zero-byte receive, on
+  Windows builds without socket state notifications, without cancelling the
+  receive first, `closesocket` aborts it; saves a `CancelIoEx` per connection
+  closed by the server, and the close no longer waits for the receive to
+  complete
+
 ## [4.13.2] - 2026-11-30
 
 * io-uring: Handle completions of sends posted during their submission in the

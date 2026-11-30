@@ -347,7 +347,12 @@ impl crate::Reactor for Reactor {
         ))
     }
 
-    fn from_prepared_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+    fn from_prepared_tcp_stream(
+        &self,
+        stream: net::TcpStream,
+        _: Option<net::SocketAddr>,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
         Ok(Io::new(
             TcpStream(Socket::from(stream), StreamOps::get(self), Origin::Prepared),
             cfg,
@@ -616,7 +621,9 @@ mod tests {
             ];
             let ios = if prepared {
                 [
-                    reactor.from_prepared_tcp_stream(tcp, cfg.clone()).unwrap(),
+                    reactor
+                        .from_prepared_tcp_stream(tcp, None, cfg.clone())
+                        .unwrap(),
                     reactor.from_prepared_unix_stream(uds, cfg).unwrap(),
                 ]
             } else {

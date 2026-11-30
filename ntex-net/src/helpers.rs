@@ -99,16 +99,28 @@ const MAX_DRAIN_CHUNKS: usize = 16;
 /// or only once no read operation can be in flight or be started anymore.
 pub(crate) fn drain_socket(sock: &socket2::SockRef<'_>) {
     // Unix reads with `MSG_DONTWAIT` and leaves the mode of the socket alone,
-    // which saves the `fcntl` calls of switching it to non-blocking mode.
-    #[cfg(unix)]
-    let flags = libc::MSG_DONTWAIT;
+    // which saves the `fcntl` calls of switching it to non-blocking mode;
+    // other platforms have to switch it.
     #[cfg(not(unix))]
-    let flags = {
+    {
+        #[cfg(all(test, windows))]
+        close_calls::record(|c| c.set_nonblocking += 1);
         if sock.set_nonblocking(true).is_err() {
             return;
         }
-        0
-    };
+    }
+    drain_nonblocking(sock);
+}
+
+/// Same as [`drain_socket()`], for a socket that is known to be in
+/// non-blocking mode already on platforms without `MSG_DONTWAIT`.
+pub(crate) fn drain_nonblocking(sock: &socket2::SockRef<'_>) {
+    #[cfg(all(test, windows))]
+    close_calls::record(|c| c.drain += 1);
+    #[cfg(unix)]
+    let flags = libc::MSG_DONTWAIT;
+    #[cfg(not(unix))]
+    let flags = 0;
 
     let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
     for _ in 0..MAX_DRAIN_CHUNKS {
@@ -118,6 +130,44 @@ pub(crate) fn drain_socket(sock: &socket2::SockRef<'_>) {
             Ok(0) | Err(_) => break,
             Ok(_) => (),
         }
+    }
+}
+
+/// Socket calls made by closes on the current thread, for tests that check
+/// which calls a close skips.
+#[cfg(all(test, windows))]
+pub(crate) mod close_calls {
+    use std::cell::Cell;
+
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Calls {
+        /// Switches to non-blocking mode before a drain.
+        pub(crate) set_nonblocking: u32,
+        /// Drains of the receive queue.
+        pub(crate) drain: u32,
+        /// Graceful `shutdown` calls.
+        pub(crate) shutdown: u32,
+        /// Cancels of a recv in flight.
+        pub(crate) cancel: u32,
+    }
+
+    thread_local! {
+        static CALLS: Cell<Calls> = const {
+            Cell::new(Calls { set_nonblocking: 0, drain: 0, shutdown: 0, cancel: 0 })
+        };
+    }
+
+    pub(crate) fn record(f: impl FnOnce(&mut Calls)) {
+        CALLS.with(|calls| {
+            let mut c = calls.get();
+            f(&mut c);
+            calls.set(c);
+        });
+    }
+
+    /// Returns the calls recorded since the last `take()`.
+    pub(crate) fn take() -> Calls {
+        CALLS.with(Cell::take)
     }
 }
 

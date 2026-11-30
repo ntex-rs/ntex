@@ -2776,7 +2776,11 @@ mod tests {
             let (uds, peer) = UnixStream::pair().unwrap();
             peers.push(peer);
             if prepared {
-                ios.push(reactor.from_prepared_tcp_stream(tcp, cfg.clone()).unwrap());
+                ios.push(
+                    reactor
+                        .from_prepared_tcp_stream(tcp, None, cfg.clone())
+                        .unwrap(),
+                );
                 ios.push(reactor.from_prepared_unix_stream(uds, cfg.clone()).unwrap());
             } else {
                 ios.push(reactor.from_tcp_stream(tcp, cfg.clone()).unwrap());

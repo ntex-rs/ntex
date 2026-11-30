@@ -7,7 +7,10 @@ use windows_sys::Win32::{
         ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED,
         ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GetLastError,
     },
-    Networking::WinSock::{SOCKET_ERROR, WSABUF, WSAEWOULDBLOCK, WSARecv, WSASend, recv},
+    Networking::WinSock::{
+        SOCKET_ERROR, WSABUF, WSAECONNABORTED, WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT,
+        WSAEWOULDBLOCK, WSARecv, WSASend, recv,
+    },
     System::IO::{CancelIoEx, OVERLAPPED},
 };
 
@@ -38,6 +41,24 @@ bitflags::bitflags! {
         /// Input is reported by socket state notifications instead of a
         /// zero-byte recv.
         const NOTIFY      = 0b0001_0000;
+        /// A read returned eof, the receive queue is empty and stays empty.
+        const EOF         = 0b0010_0000;
+        /// A read failed because the connection is gone, see `is_reset()`.
+        const RESET       = 0b0100_0000;
+    }
+}
+
+/// Flags of a read that failed with `err`: `EOF | RESET` if the connection is
+/// gone, reset by the peer or aborted locally after a timeout or a failed
+/// keep-alive probe, otherwise none.
+///
+/// Such a socket has no input left to drain, and shutting it down would fail.
+fn ended_by(err: &io::Error) -> Flags {
+    match err.raw_os_error() {
+        Some(WSAECONNRESET | WSAECONNABORTED | WSAENETRESET | WSAETIMEDOUT) => {
+            Flags::EOF | Flags::RESET
+        }
+        _ => Flags::empty(),
     }
 }
 
@@ -100,6 +121,17 @@ impl ReadOperation {
         self.flags.contains(Flags::BLOCKING)
     }
 
+    /// Whether a read returned eof or found the connection gone, so the
+    /// receive queue is empty.
+    pub(crate) fn is_eof(&self) -> bool {
+        self.flags.contains(Flags::EOF)
+    }
+
+    /// Whether a read found the connection reset or aborted.
+    pub(crate) fn is_reset(&self) -> bool {
+        self.flags.contains(Flags::RESET)
+    }
+
     /// Whether input is reported by socket state notifications.
     #[cfg(test)]
     pub(crate) fn is_notified(&self) -> bool {
@@ -157,6 +189,8 @@ impl ReadOperation {
                 self.flags
             );
 
+            #[cfg(test)]
+            crate::helpers::close_calls::record(|c| c.cancel += 1);
             if let Err(err) = syscall!(BOOL, CancelIoEx(self.io as _, overlapped)) {
                 let e = err.raw_os_error();
                 if e != Some(ERROR_NOT_FOUND as _) && e != Some(ERROR_OPERATION_ABORTED as _) {
@@ -174,6 +208,26 @@ impl ReadOperation {
             false
         } else {
             true
+        }
+    }
+
+    /// Leaves the recv in flight, if any, to the close of the socket instead of
+    /// cancelling it: `closesocket` aborts it, and its completion then only
+    /// frees the item. Saves a `CancelIoEx`, and the close does not wait for the
+    /// completion.
+    ///
+    /// The recv is zero-byte, so it takes no input from the drain of a graceful
+    /// close.
+    pub(crate) fn leave_to_close(&mut self) {
+        if self.flags.contains(Flags::WAITING) {
+            #[cfg(feature = "trace")]
+            log::trace!(
+                "{}: RcvLeftToClose({}) flags:{:?}",
+                self.ctx.tag(),
+                self.io,
+                self.flags
+            );
+            self.flags.insert(Flags::CLOSING);
         }
     }
 
@@ -203,6 +257,7 @@ impl ReadOperation {
                 // a read that fills the buffer is likely to leave more input
                 // behind, a shorter one most likely drained the socket
                 let mut drained = false;
+                let mut ended = Flags::empty();
                 let st = self.ctx.with_read_buf(|buf| {
                     let chunk = buf.chunk_mut();
                     let len = i32::try_from(chunk.len()).unwrap_or(i32::MAX);
@@ -214,9 +269,13 @@ impl ReadOperation {
                             drained = true;
                             Poll::Pending
                         } else {
+                            ended = ended_by(&err);
                             Poll::Ready(Err(err))
                         }
                     } else {
+                        if res == 0 {
+                            ended = Flags::EOF;
+                        }
                         let size = usize::try_from(res).unwrap_or_default();
                         // a queued FIN raises no edge after a short read, so a
                         // notified socket is read until it would block
@@ -226,6 +285,7 @@ impl ReadOperation {
                         Poll::Ready(Ok(size))
                     }
                 });
+                self.flags.insert(ended);
                 if st != IoTaskStatus::Io {
                     // Reading resumes only through `read()`, once the io
                     // layer reports read readiness again. A notification
@@ -269,6 +329,7 @@ impl ReadOperation {
                 // input is available already, completions are skipped on success
                 Poll::Ready(Ok(())) => readable = true,
                 Poll::Ready(Err(err)) => {
+                    self.flags.insert(ended_by(&err));
                     self.ctx.with_read_buf(|_| Poll::Ready(Err(err)));
                     break;
                 }
@@ -301,6 +362,7 @@ impl ReadOperation {
         }
         match res {
             Err(err) if err.raw_os_error() != Some(ERROR_OPERATION_ABORTED as _) => {
+                rd.flags.insert(ended_by(&err));
                 rd.ctx.with_read_buf(|_| Poll::Ready(Err(err)));
             }
             // input is available, or the recv was cancelled. A paused read

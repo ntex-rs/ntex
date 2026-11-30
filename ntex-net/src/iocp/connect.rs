@@ -161,7 +161,7 @@ impl ConnectOp {
                     Io::new(UnixStream(sock, streams.clone()), self.cfg)
                 } else {
                     let addr = self.addr.as_socket();
-                    Io::new(TcpStream(sock, addr, streams.clone()), self.cfg)
+                    Io::new(TcpStream(sock, addr, false, streams.clone()), self.cfg)
                 };
                 let _ = self.sender.send(Ok(io));
             }

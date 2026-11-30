@@ -14,8 +14,9 @@ pub use self::reactor::Reactor;
 pub(crate) use self::reactor::map_socket_error;
 pub(crate) use self::reactor::{Handler, ReactorApi};
 
-/// Tcp stream wrapper for neon `TcpStream`
-struct TcpStream(Socket, Option<net::SocketAddr>, stream::StreamOps);
+/// Tcp stream wrapper for neon `TcpStream`, `bool` tells whether it is
+/// prepared, see `from_prepared_tcp_stream`
+struct TcpStream(Socket, Option<net::SocketAddr>, bool, stream::StreamOps);
 
 /// Tcp stream wrapper for neon `UnixStream`
 struct UnixStream(Socket, stream::StreamOps);

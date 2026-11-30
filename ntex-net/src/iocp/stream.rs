@@ -20,29 +20,54 @@ use crate::helpers::Queue;
 /// instead, so that the peer cannot mistake a truncated stream for a complete
 /// one.
 ///
+/// What the reads found out about the connection saves system calls:
+/// - a read that returned eof left the receive queue empty, there is nothing
+///   to drain. A prepared socket, which no other handle refers to, is not shut
+///   down either then, `closesocket` sends the FIN.
+/// - a connection that was reset or aborted is neither drained nor shut down
+///   nor aborted, the connection is gone already.
+///
 /// The socket is closed even if the graceful shutdown fails. The
 /// shutdown error, if any, is reported in preference to a close error.
 ///
 /// This runs on the reactor thread and does not block it: the drain and the
 /// shutdown never wait, and neither does `closesocket` on a non-blocking
-/// socket. The drain is safe here too, callers only get here once neither the
-/// recv nor the send is in flight, or after the socket is reset anyway.
+/// socket. Callers only get here once no send is in flight, or to abort the
+/// connection. A recv can be in flight: it is zero-byte, so the drain does not
+/// compete with it, and `closesocket` aborts it. The close stays graceful, the
+/// socket is shut down for sending first, see [`StreamItem::close_ops()`].
 ///
-/// `nonblocking` tells whether the socket is in non-blocking mode. A blocking
-/// socket can wait in `closesocket` for the linger timeout set by the
-/// application, so it is closed on the blocking pool instead, see
+/// A blocking socket can wait in `closesocket` for the linger timeout set by
+/// the application, so it is closed on the blocking pool instead, see
 /// [`Close::Blocking`].
-fn close_socket(io: WinSock::SOCKET, terminate: bool, nonblocking: bool) -> Close {
-    let shutdown = if terminate {
+fn close_socket(io: WinSock::SOCKET, terminate: bool, st: SocketState) -> Close {
+    let shutdown = if st.reset {
+        Ok(())
+    } else if terminate {
         // SAFETY: the socket is closed below, after the borrow ends
         unsafe { crate::helpers::with_sock_ref(io as _, crate::helpers::abort_socket) };
         Ok(())
     } else {
-        // SAFETY: the socket is closed below, after the borrow ends
-        unsafe { crate::helpers::with_sock_ref(io as _, crate::helpers::drain_socket) };
-        syscall!(SOCKET, WinSock::shutdown(io, 2)).map(|_| ())
+        if !st.eof {
+            let drain = if st.nonblocking {
+                crate::helpers::drain_nonblocking
+            } else {
+                crate::helpers::drain_socket
+            };
+            // SAFETY: the socket is closed below, after the borrow ends
+            unsafe { crate::helpers::with_sock_ref(io as _, drain) };
+        }
+        if st.eof && st.prepared {
+            Ok(())
+        } else {
+            #[cfg(test)]
+            crate::helpers::close_calls::record(|c| c.shutdown += 1);
+            crate::helpers::shutdown_result(
+                syscall!(SOCKET, WinSock::shutdown(io, WinSock::SD_BOTH)).map(|_| ()),
+            )
+        }
     };
-    if nonblocking {
+    if st.nonblocking {
         match syscall!(SOCKET, WinSock::closesocket(io)) {
             Ok(_) => return Close::Done(shutdown),
             // A linger timeout set by the application cannot be waited for
@@ -53,6 +78,21 @@ fn close_socket(io: WinSock::SOCKET, terminate: bool, nonblocking: bool) -> Clos
         }
     }
     Close::Blocking(BlockingClose { io, shutdown })
+}
+
+/// What the close of a socket needs to know about it, see [`close_socket()`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Copy, Clone, Debug, Default)]
+struct SocketState {
+    /// The socket is in non-blocking mode.
+    nonblocking: bool,
+    /// A read returned eof or found the connection gone, the receive queue is
+    /// empty.
+    eof: bool,
+    /// A read found the connection reset or aborted.
+    reset: bool,
+    /// No other handle refers to the socket, see `Flags::PREPARED`.
+    prepared: bool,
 }
 
 /// Outcome of [`close_socket()`].
@@ -152,6 +192,9 @@ pub(crate) struct WeakStreamCtl {
 bitflags::bitflags! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
     struct Flags: u8 {
+        /// Registered with `from_prepared_tcp_stream`: the socket is
+        /// non-blocking and no other handle refers to it
+        const PREPARED     = 0b0000_0001;
         /// the connection was force-closed, release it without a graceful close
         const TERMINATE    = 0b0001_0000;
         const CLOSED       = 0b0010_0000;
@@ -220,13 +263,18 @@ impl StreamOps {
         })
     }
 
+    /// Registers a stream.
+    ///
+    /// A `prepared` socket is non-blocking already and no other handle refers
+    /// to it, see `from_prepared_tcp_stream`.
     pub(crate) fn register(
         self,
         io: Socket,
         addr: Option<net::SocketAddr>,
+        prepared: bool,
         ctx: IoContext,
     ) -> (StreamCtl, WeakStreamCtl) {
-        self.register_with(io, addr, ctx, true)
+        self.register_with(io, addr, prepared, ctx, true)
     }
 
     /// Registers a stream, `notify` allows waiting for input with socket state
@@ -235,6 +283,7 @@ impl StreamOps {
         self,
         io: Socket,
         addr: Option<net::SocketAddr>,
+        prepared: bool,
         ctx: IoContext,
         notify: bool,
     ) -> (StreamCtl, WeakStreamCtl) {
@@ -250,16 +299,17 @@ impl StreamOps {
             //
             // A non-blocking socket is read in place without waiting for the kernel
             // to report it readable first; overlapped operations are not affected
-            let nonblocking = match io.set_nonblocking(true) {
-                Ok(()) => true,
-                Err(err) => {
-                    log::error!(
-                        "{}: Cannot switch socket({sock:?}) to non-blocking mode, {err:?}",
-                        ctx.tag()
-                    );
-                    false
-                }
-            };
+            let nonblocking = prepared
+                || match io.set_nonblocking(true) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        log::error!(
+                            "{}: Cannot switch socket({sock:?}) to non-blocking mode, {err:?}",
+                            ctx.tag()
+                        );
+                        false
+                    }
+                };
             let mut rd_op = ops::ReadOperation::new(id, sock, ctx.clone(), nonblocking);
             // edge-triggered notifications need a non-blocking socket, it is
             // read until drained. Such a read never waits with an overlapped
@@ -284,7 +334,7 @@ impl StreamOps {
                 ops,
                 addr,
                 close: None,
-                flags: Flags::empty(),
+                flags: if prepared { Flags::PREPARED } else { Flags::empty() },
             });
             id
         });
@@ -319,19 +369,20 @@ impl Handler for StreamOpsHandler {
             self.inner.with(|st| {
                 if let Some(item) = st.streams.get_mut(id)
                     && !item.flags.contains(Flags::CLOSED)
-                    && item.pause_ops()
+                    && item.close_ops()
                     && let Some(tx) = item.close.take()
                 {
                     item.flags.insert(Flags::CLOSED);
-                    let _tag = item.ops.read().tag();
+                    #[cfg(feature = "trace")]
+                    let tag = item.ops.read().tag();
                     let io = item.io.as_raw_socket() as _;
                     #[cfg(feature = "trace")]
-                    log::trace!("{_tag}: CloseWait({:?})", io);
+                    log::trace!("{tag}: CloseWait({io:?})");
                     let terminate = item.flags.contains(Flags::TERMINATE);
                     // `shutdown()` is waiting on `tx`, and reports the result
                     // through `IoContext::stopped`, so it must not resolve
                     // before the socket is actually closed
-                    match close_socket(io, terminate, !item.ops.read().is_blocking()) {
+                    match close_socket(io, terminate, item.socket_state()) {
                         Close::Done(res) => {
                             let _ = tx.send(res);
                         }
@@ -344,14 +395,15 @@ impl Handler for StreamOpsHandler {
                             ntex_rt::spawn_detached(async move {
                                 let res = close.await;
                                 #[cfg(feature = "trace")]
-                                log::trace!("{_tag}: WaitClosed({:?})", io);
+                                log::trace!("{tag}: WaitClosed({io:?})");
                                 let _ = tx.send(res);
                             });
                         }
                     }
                 } else {
-                    // a forced close does not wait for the completions, the
-                    // item is freed once the last one arrives
+                    // a close does not wait for a recv it left to `closesocket`,
+                    // nor a forced close for any completion, the item is freed
+                    // once the last one arrives
                     st.release_if_done(id);
                 }
             });
@@ -390,8 +442,9 @@ impl Handler for StreamOpsHandler {
         self.inner.stopped.set(true);
         self.inner.try_with(|storage| {
             for (_, item) in &mut storage.streams {
-                // the operations of a closed item are already cancelled, and
-                // its socket handle may belong to another one by now
+                // the send of a closed item is already cancelled and its recv
+                // left to the close, and its socket handle may belong to
+                // another one by now
                 if !item.flags.contains(Flags::CLOSED) {
                     item.pause_ops();
                 }
@@ -424,7 +477,7 @@ impl Handler for StreamOpsHandler {
             for item in storage.streams.drain() {
                 if item.flags.contains(Flags::CLOSED) {
                     // a close job owns the socket, a forced close may have left
-                    // operations in flight, see below
+                    // operations in flight, and a close a recv, see below
                     if item.ops.read().is_pending() || item.ops.write().is_pending() {
                         mem::forget(item);
                     } else {
@@ -440,7 +493,7 @@ impl Handler for StreamOpsHandler {
                 let res = close_socket(
                     io,
                     item.flags.contains(Flags::TERMINATE),
-                    !item.ops.read().is_blocking(),
+                    item.socket_state(),
                 )
                 .finish();
                 if let Err(err) = res {
@@ -519,13 +572,18 @@ impl StreamCtl {
                 }
                 if item.flags.contains(Flags::CLOSED) {
                     None
-                } else if item.pause_ops() {
-                    // no outstanding ops
+                } else if item.close_ops() {
+                    // no send in flight, a recv in flight is left to the close
                     item.flags.insert(Flags::CLOSED);
-                    Some(Either::Left((
+                    #[cfg(feature = "trace")]
+                    log::trace!(
+                        "{}: Close({:?})",
                         item.ops.read().tag(),
+                        item.io.as_raw_socket()
+                    );
+                    Some(Either::Left((
                         item.io.as_raw_socket() as _,
-                        !item.ops.read().is_blocking(),
+                        item.socket_state(),
                     )))
                 } else {
                     let (tx, rx) = self.inner.pool.channel();
@@ -538,11 +596,7 @@ impl StreamCtl {
         });
 
         match result {
-            Some(Either::Left((_tag, io, nonblocking))) => {
-                #[cfg(feature = "trace")]
-                log::trace!("{_tag}: Close({io:?})");
-                close_socket(io, terminate, nonblocking).wait().await
-            }
+            Some(Either::Left((io, state))) => close_socket(io, terminate, state).wait().await,
             Some(Either::Right((rx, timeout))) => {
                 let mut rx = pin!(rx);
                 if let Either::Left(res) = select(rx.as_mut(), sleep(timeout)).await {
@@ -553,8 +607,7 @@ impl StreamCtl {
                 // A cancelled operation has not completed in time, it may never
                 // do. Closing the socket completes it, unless the close has
                 // started meanwhile.
-                let Some((tag, io, nonblocking)) = self.inner.with(|st| st.force_close(self.id))
-                else {
+                let Some((tag, io, state)) = self.inner.with(|st| st.force_close(self.id)) else {
                     return rx
                         .await
                         .map_err(|_| io::Error::other("Unexpected"))
@@ -563,7 +616,7 @@ impl StreamCtl {
                 log::warn!(
                     "{tag}: Cancelled operations did not complete in {timeout:?}, closing socket ({io:?})"
                 );
-                if let Err(err) = close_socket(io, true, nonblocking).wait().await {
+                if let Err(err) = close_socket(io, true, state).wait().await {
                     log::error!("{tag}: Cannot close socket ({io:?}), {err:?}");
                 }
                 Err(io::Error::new(
@@ -624,11 +677,35 @@ impl StreamCtl {
 }
 
 impl StreamItem {
+    /// Prepares the close of the socket. Returns `true` if it can start now,
+    /// with no send in flight.
+    ///
+    /// A send in flight is cancelled, and its completion starts the close. A
+    /// recv in flight is left to the close, which aborts it, see
+    /// [`ops::ReadOperation::leave_to_close()`].
+    fn close_ops(&mut self) -> bool {
+        // Winsock resets a connection closed with a recv in flight unless it
+        // was shut down for sending first. `close_socket()` skips the shutdown
+        // only after eof, which rarely leaves a recv in flight, it is cancelled
+        // then.
+        let rd = if self.ops.read().is_eof() {
+            let overlapped = self.ops.read_overlapped();
+            self.ops.read_mut().cancel(overlapped)
+        } else {
+            self.ops.read_mut().leave_to_close();
+            true
+        };
+        let overlapped = self.ops.write_overlapped();
+        let wr = self.ops.write_mut().pause(overlapped);
+        rd && wr
+    }
+
     /// Cancels the operations in flight, and marks them as closing so their
     /// completions start the close. Returns `true` if none is in flight.
     ///
     /// Both are always paused: a send left running would issue the next one
-    /// once it completes.
+    /// once it completes. Used where nothing closes the socket otherwise, a
+    /// close cancels only the send, see [`close_ops()`](Self::close_ops).
     fn pause_ops(&mut self) -> bool {
         let overlapped = self.ops.read_overlapped();
         let rd = self.ops.read_mut().cancel(overlapped);
@@ -641,6 +718,16 @@ impl StreamItem {
     /// once the socket is closed its handle value may belong to another one.
     fn is_closing(&self) -> bool {
         self.close.is_some() || self.flags.contains(Flags::CLOSED)
+    }
+
+    fn socket_state(&self) -> SocketState {
+        let rd = self.ops.read();
+        SocketState {
+            nonblocking: !rd.is_blocking(),
+            eof: rd.is_eof(),
+            reset: rd.is_reset(),
+            prepared: self.flags.contains(Flags::PREPARED),
+        }
     }
 }
 
@@ -706,14 +793,14 @@ impl StreamOpsStorage {
     ///
     /// Returns the socket to close, or `None` if the close has already started
     /// because the operations completed meanwhile.
-    fn force_close(&mut self, id: usize) -> Option<(&'static str, WinSock::SOCKET, bool)> {
+    fn force_close(&mut self, id: usize) -> Option<(&'static str, WinSock::SOCKET, SocketState)> {
         let item = self.streams.get_mut(id)?;
         item.close.take()?;
         item.flags.insert(Flags::CLOSED | Flags::TERMINATE);
         Some((
             item.ops.read().tag(),
             item.io.as_raw_socket() as _,
-            !item.ops.read().is_blocking(),
+            item.socket_state(),
         ))
     }
 
@@ -732,8 +819,7 @@ impl StreamOpsStorage {
         if !item.flags.contains(Flags::CLOSED) {
             let io = item.io.as_raw_socket() as _;
             let terminate = item.flags.contains(Flags::TERMINATE);
-            close_socket(io, terminate, !item.ops.read().is_blocking())
-                .detach(io, item.ops.read().tag());
+            close_socket(io, terminate, item.socket_state()).detach(io, item.ops.read().tag());
         }
         mem::forget(item.io);
     }
@@ -796,6 +882,7 @@ mod tests {
     use windows_sys::Win32::System::IO::{GetQueuedCompletionStatusEx, OVERLAPPED_ENTRY};
 
     use super::*;
+    use crate::helpers::close_calls;
 
     fn is_open(io: WinSock::SOCKET) -> bool {
         let mut val = 0i32;
@@ -838,16 +925,16 @@ mod tests {
         );
     }
 
-    /// STATEMENT: A failed graceful shutdown still closes the socket and reports the error,
-    /// since the caller has given up ownership of the socket.
+    /// STATEMENT: Closing a socket whose connection is gone still closes it and reports no
+    /// error when `shutdown` fails with `WSAENOTCONN`, as the other backends do.
     ///
     /// HOW:
-    /// - Close a bound, never connected non-blocking socket, so `shutdown` fails.
-    /// - Expect the close done in place with `WSAENOTCONN`.
+    /// - Close a bound, never connected non-blocking socket, so `shutdown` fails with
+    ///   `WSAENOTCONN`.
+    /// - Expect the close done in place without an error.
     /// - Expect the socket closed.
     #[test]
-    fn close_socket_closes_when_shutdown_fails() {
-        // `shutdown` fails with `WSAENOTCONN` on a socket that never connected
+    fn close_socket_closes_unconnected_socket() {
         let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         sock.bind(
             &"127.0.0.1:0"
@@ -860,7 +947,11 @@ mod tests {
         let addr = sock.local_addr().unwrap();
         let io = sock.into_raw_socket() as WinSock::SOCKET;
 
-        let Close::Done(res) = close_socket(io, false, true) else {
+        let st = SocketState {
+            nonblocking: true,
+            ..SocketState::default()
+        };
+        let Close::Done(res) = close_socket(io, false, st) else {
             panic!("close of a non-blocking socket did not complete in place");
         };
         let open = is_ours(io, &addr);
@@ -869,12 +960,8 @@ mod tests {
             unsafe { WinSock::closesocket(io) };
         }
 
-        assert_eq!(
-            res.unwrap_err().raw_os_error(),
-            Some(WinSock::WSAENOTCONN),
-            "the shutdown error must still be reported"
-        );
         assert!(!open, "socket leaked after a failed shutdown");
+        res.unwrap();
     }
 
     /// STATEMENT: A linger timeout set by the application does not make the close wait on the
@@ -911,7 +998,11 @@ mod tests {
         let io = client.into_raw_socket() as WinSock::SOCKET;
 
         let start = Instant::now();
-        let close = close_socket(io, false, true);
+        let st = SocketState {
+            nonblocking: true,
+            ..SocketState::default()
+        };
+        let close = close_socket(io, false, st);
         assert!(start.elapsed() < Duration::from_secs(1), "close waited");
         let job = match close {
             Close::Done(res) => {
@@ -946,6 +1037,7 @@ mod tests {
         ops: StreamOps,
         ctl: Rc<Cell<Option<StreamCtl>>>,
         notify: bool,
+        prepared: bool,
     }
 
     struct TestHandle {
@@ -961,7 +1053,9 @@ mod tests {
     impl ntex_io::IoStream for TestStream {
         fn start(self, ctx: IoContext) -> Box<dyn ntex_io::Handle> {
             let addr = self.socket.peer_addr().unwrap().as_socket();
-            let (ctl, weak) = self.ops.register_with(self.socket, addr, ctx, self.notify);
+            let (ctl, weak) =
+                self.ops
+                    .register_with(self.socket, addr, self.prepared, ctx, self.notify);
             self.ctl.set(Some(ctl));
             Box::new(TestHandle { ctl: weak })
         }
@@ -979,7 +1073,7 @@ mod tests {
         WinSock::SOCKET,
         std::net::TcpStream,
     ) {
-        registered_with(reactor, false)
+        registered_with(reactor, false, false)
     }
 
     /// Like `registered()`, but the stream waits for input with socket state
@@ -993,7 +1087,7 @@ mod tests {
         WinSock::SOCKET,
         std::net::TcpStream,
     )> {
-        let res = registered_with(reactor, true);
+        let res = registered_with(reactor, true, false);
         if res
             .2
             .0
@@ -1007,9 +1101,12 @@ mod tests {
         }
     }
 
+    /// Like `registered()`, `prepared` registers the stream as prepared, its
+    /// socket switched to non-blocking mode beforehand like an accepted one.
     fn registered_with(
         reactor: &Reactor,
         notify: bool,
+        prepared: bool,
     ) -> (
         ntex_io::Io,
         StreamCtl,
@@ -1022,6 +1119,9 @@ mod tests {
         let (peer, _) = lst.accept().unwrap();
         peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
+        if prepared {
+            client.set_nonblocking(true).unwrap();
+        }
 
         let ops = StreamOps::get(reactor);
         let raw = client.as_raw_socket() as WinSock::SOCKET;
@@ -1033,6 +1133,7 @@ mod tests {
                 ops: ops.clone(),
                 ctl: ctl.clone(),
                 notify,
+                prepared,
             },
             ntex_service::cfg::SharedCfg::default(),
         );
@@ -1117,8 +1218,8 @@ mod tests {
     /// runtime is gone.
     ///
     /// HOW:
-    /// - Occupy the only blocking worker, shut down a blocking stream with a recv in flight
-    ///   and complete the aborted recv, so the close is queued.
+    /// - Occupy the only blocking worker, shut down a blocking stream with a send in flight
+    ///   and complete the aborted send, so the close is queued.
     /// - Run cleanup, drop the handles and stop the runtime; expect the socket still open.
     /// - Release the worker; expect the queue drained, the socket closed and peer EOF.
     #[test]
@@ -1134,7 +1235,7 @@ mod tests {
                 let (io, ctl, ops, raw, peer) = registered(&reactor);
                 ops.0.with(|st| {
                     st.streams[ctl.id].ops.read_mut().fake_blocking();
-                    st.streams[ctl.id].ops.read_mut().fake_pending();
+                    st.streams[ctl.id].ops.write_mut().fake_pending();
                 });
 
                 {
@@ -1144,7 +1245,7 @@ mod tests {
                         std::task::Poll::Ready(())
                     })
                     .await;
-                    complete_aborted_recv(&ops, ctl.id);
+                    complete_aborted_send(&ops, ctl.id);
                 }
 
                 cleanup(&ops);
@@ -1163,14 +1264,14 @@ mod tests {
         assert_closed(raw, &mut peer);
     }
 
-    /// STATEMENT: A close in blocking mode still closes the socket when its shutdown fails,
-    /// and reports the error.
+    /// STATEMENT: A close in blocking mode closes a socket whose connection is gone, and
+    /// reports no error when `shutdown` fails with `WSAENOTCONN`.
     ///
     /// HOW:
     /// - Close a bound, never connected socket in blocking mode and wait for the result.
-    /// - Expect the socket closed and `WSAENOTCONN` reported.
+    /// - Expect the socket closed and no error reported.
     #[ntex::test]
-    async fn blocking_close_reports_shutdown_error() {
+    async fn blocking_close_closes_unconnected_socket() {
         let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         sock.bind(
             &"127.0.0.1:0"
@@ -1182,17 +1283,16 @@ mod tests {
         let addr = sock.local_addr().unwrap();
         let raw = sock.into_raw_socket() as WinSock::SOCKET;
 
-        let result = close_socket(raw, false, false).wait().await;
+        let result = close_socket(raw, false, SocketState::default())
+            .wait()
+            .await;
         let open = is_ours(raw, &addr);
         if open {
             // SAFETY: the test owns `raw`, and nothing else closes it.
             unsafe { WinSock::closesocket(raw) };
         }
         assert!(!open, "blocking close leaked the socket");
-        assert_eq!(
-            result.unwrap_err().raw_os_error(),
-            Some(WinSock::WSAENOTCONN)
-        );
+        result.unwrap();
     }
 
     /// STATEMENT: Reactor cleanup closes a socket still open when the runtime stops, and
@@ -1373,16 +1473,17 @@ mod tests {
         .completed(udata, Err(err), optr);
     }
 
-    /// STATEMENT: A shutdown with both a recv and a send in flight cancels both, and closes
-    /// the socket once both complete.
+    /// STATEMENT: A shutdown with both a recv and a send in flight cancels only the send, and
+    /// closes the socket once the send completes, leaving the recv to the close.
     ///
     /// HOW:
-    /// - Fake a pending recv and send, and poll a shutdown once; expect the send cancelled.
-    /// - Complete the aborted send; expect its pages dropped.
-    /// - Complete the aborted recv; expect the shutdown to finish, the socket closed and peer
-    ///   EOF.
+    /// - Fake a pending recv and send, and poll a shutdown once; expect the send cancelled
+    ///   and no recv cancel recorded.
+    /// - Complete the aborted send; expect its pages dropped, the shutdown to finish with the
+    ///   recv still in flight, the socket closed and peer EOF.
+    /// - Drop the handles; expect the item kept until the aborted recv completes, then freed.
     #[ntex::test]
-    async fn shutdown_cancels_pending_recv_and_send() {
+    async fn shutdown_cancels_pending_send_and_leaves_recv() {
         let reactor = Reactor::new().unwrap();
         let (io, ctl, ops, raw, mut peer) = registered(&reactor);
         let id = ctl.id;
@@ -1392,6 +1493,7 @@ mod tests {
             st.streams[id].ops.write_mut().fake_pending_with(&[b"data"]);
         });
 
+        close_calls::take();
         {
             let mut fut = pin!(ntex::time::timeout(
                 ntex::time::Seconds(5),
@@ -1406,6 +1508,7 @@ mod tests {
                 ops.0.with(|st| st.streams[id].ops.write().is_closing()),
                 "send in flight not cancelled"
             );
+            assert_eq!(close_calls::take().cancel, 0, "recv in flight cancelled");
 
             complete_aborted_send(&ops, id);
             assert_eq!(
@@ -1413,35 +1516,105 @@ mod tests {
                 0,
                 "cancelled send kept its pages"
             );
-            complete_aborted_recv(&ops, id);
             fut.await
-                .expect("close did not start after both completions")
+                .expect("close did not start after the send completion")
                 .unwrap();
         }
+        assert!(
+            ops.0.with(|st| st.streams[id].ops.read().is_pending()),
+            "close waited for the recv"
+        );
         assert_closed(raw, &mut peer);
 
         drop(ctl);
         drop(io);
+        assert!(
+            ops.0.with(|st| st.streams.contains(id)),
+            "item freed with a recv in flight"
+        );
+        complete_aborted_recv(&ops, id);
+        assert!(
+            !ops.0.with(|st| st.streams.contains(id)),
+            "item not freed after the completion"
+        );
     }
 
-    /// STATEMENT: A shutdown waiting for a cancelled recv that never completes times out and
-    /// resets the connection, and the item stays allocated until the recv completes.
+    /// STATEMENT: A shutdown left with a recv in flight closes the socket gracefully on its
+    /// first poll, without cancelling the recv, which the close aborts; the item stays
+    /// allocated until the aborted recv completes.
     ///
     /// HOW:
-    /// - Fake a pending recv and shut down; expect a `TimedOut` error within 5 s.
+    /// - Start a read with no input; expect a recv pending.
+    /// - Poll a shutdown once; expect it to finish successfully, with no recv cancel recorded
+    ///   and the recv still pending.
+    /// - Expect the socket closed and peer EOF, not a reset.
+    /// - Drop the handles; expect the item kept.
+    /// - Dequeue the recv completion the close posted and dispatch it; expect the item freed.
+    #[ntex::test]
+    async fn shutdown_leaves_pending_recv_to_close() {
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, mut peer) = registered(&reactor);
+        let id = ctl.id;
+        ctl.read();
+        assert!(
+            ops.0.with(|st| st.streams[id].ops.read().is_pending()),
+            "recv completed without data"
+        );
+        let optr = rd_optr(&ops, id);
+
+        close_calls::take();
+        std::future::poll_fn(|cx| {
+            let mut fut = pin!(ctl.shutdown(false));
+            assert!(matches!(
+                fut.as_mut().poll(cx),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(close_calls::take().cancel, 0, "recv in flight cancelled");
+        assert!(
+            ops.0.with(|st| st.streams[id].ops.read().is_pending()),
+            "recv completion dispatched before the close"
+        );
+        assert_closed(raw, &mut peer);
+
+        drop(ctl);
+        drop(io);
+        assert!(
+            ops.0.with(|st| st.streams.contains(id)),
+            "item freed with a recv in flight"
+        );
+        assert_eq!(
+            dequeue(&reactor, 5000),
+            Some(optr),
+            "close did not abort the recv"
+        );
+        complete_aborted(&ops, ops::RD_OP, optr);
+        assert!(
+            !ops.0.with(|st| st.streams.contains(id)),
+            "item not freed after the completion"
+        );
+    }
+
+    /// STATEMENT: A shutdown waiting for a cancelled send that never completes times out and
+    /// resets the connection, and the item stays allocated until the send completes.
+    ///
+    /// HOW:
+    /// - Fake a pending send and shut down; expect a `TimedOut` error within 5 s.
     /// - Expect the socket closed and a `ConnectionReset` read on the peer.
-    /// - Drop the handles; expect the item kept until the aborted recv completes, then freed.
+    /// - Drop the handles; expect the item kept until the aborted send completes, then freed.
     #[ntex::test]
     async fn shutdown_closes_socket_when_cancel_does_not_complete() {
         let reactor = Reactor::new().unwrap();
         let (io, ctl, ops, raw, mut peer) = registered(&reactor);
         let id = ctl.id;
         ops.0
-            .with(|st| st.streams[id].ops.read_mut().fake_pending());
+            .with(|st| st.streams[id].ops.write_mut().fake_pending());
 
         let err = ntex::time::timeout(ntex::time::Seconds(5), ctl.shutdown(false))
             .await
-            .expect("close waited for the recv past the shutdown timeout")
+            .expect("close waited for the send past the shutdown timeout")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
@@ -1459,9 +1632,9 @@ mod tests {
         drop(io);
         assert!(
             ops.0.with(|st| st.streams.contains(id)),
-            "item freed with a recv in flight"
+            "item freed with a send in flight"
         );
-        complete_aborted_recv(&ops, id);
+        complete_aborted_send(&ops, id);
         assert!(
             !ops.0.with(|st| st.streams.contains(id)),
             "item not freed after the completion"
@@ -1628,6 +1801,137 @@ mod tests {
 
         cleanup(&ops);
         assert!(!is_ours(raw, &addr));
+        drop(ctl);
+        drop(io);
+    }
+
+    /// STATEMENT: A graceful close of a non-blocking stream drains the receive queue and shuts
+    /// the connection down without switching the socket to non-blocking mode again.
+    ///
+    /// HOW:
+    /// - Register a stream, which switches its socket to non-blocking mode.
+    /// - Shut it down with nothing in flight; expect success.
+    /// - Expect one drain and one shutdown recorded, and no mode switch.
+    /// - Expect the socket closed and peer EOF.
+    #[ntex::test]
+    async fn graceful_close_keeps_socket_mode() {
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, _ops, raw, mut peer) = registered(&reactor);
+
+        close_calls::take();
+        ctl.shutdown(false).await.unwrap();
+        assert_eq!(
+            close_calls::take(),
+            close_calls::Calls {
+                set_nonblocking: 0,
+                drain: 1,
+                shutdown: 1,
+                cancel: 0,
+            }
+        );
+        assert_closed(raw, &mut peer);
+
+        drop(ctl);
+        drop(io);
+    }
+
+    /// STATEMENT: A close after a read returned eof does not drain the receive queue, which
+    /// is empty then, but still shuts the connection down.
+    ///
+    /// HOW:
+    /// - Shut down the peer's write half and start a read; expect read EOF and no recv
+    ///   pending.
+    /// - Shut the stream down; expect success.
+    /// - Expect a shutdown recorded and no drain.
+    /// - Expect the socket closed and peer EOF.
+    #[ntex::test]
+    async fn close_after_eof_skips_drain() {
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, mut peer) = registered(&reactor);
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        ctl.read();
+        assert!(io.is_read_eof(), "eof not read");
+        assert!(!ops.0.with(|st| st.streams[ctl.id].ops.read().is_pending()));
+
+        close_calls::take();
+        ctl.shutdown(false).await.unwrap();
+        assert_eq!(
+            close_calls::take(),
+            close_calls::Calls {
+                set_nonblocking: 0,
+                drain: 0,
+                shutdown: 1,
+                cancel: 0,
+            }
+        );
+        assert_closed(raw, &mut peer);
+
+        drop(ctl);
+        drop(io);
+    }
+
+    /// STATEMENT: A prepared stream closed after a read returned eof is neither drained nor
+    /// shut down, the close of its only handle sends the FIN.
+    ///
+    /// HOW:
+    /// - Register a prepared stream, shut down the peer's write half and start a read; expect
+    ///   read EOF and no recv pending.
+    /// - Shut the stream down; expect success and no drain or shutdown recorded.
+    /// - Expect the socket closed and peer EOF, not a reset.
+    #[ntex::test]
+    async fn prepared_close_after_eof_skips_shutdown() {
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, mut peer) = registered_with(&reactor, false, true);
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        ctl.read();
+        assert!(io.is_read_eof(), "eof not read");
+        assert!(!ops.0.with(|st| st.streams[ctl.id].ops.read().is_pending()));
+
+        close_calls::take();
+        ctl.shutdown(false).await.unwrap();
+        assert_eq!(close_calls::take(), close_calls::Calls::default());
+        assert_closed(raw, &mut peer);
+
+        drop(ctl);
+        drop(io);
+    }
+
+    /// STATEMENT: A close after a read found the connection reset neither drains, nor shuts
+    /// down, nor reports an error, the connection is gone already.
+    ///
+    /// HOW:
+    /// - Reset the connection from the peer and start a read; expect `ConnectionReset`
+    ///   reported and no recv pending.
+    /// - Shut the stream down; expect success and no drain or shutdown recorded.
+    /// - Expect the socket closed.
+    #[ntex::test]
+    async fn close_after_reset_skips_drain_and_shutdown() {
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, peer) = registered(&reactor);
+        let addr = peer.peer_addr().unwrap().into();
+        Socket::from(peer).set_linger(Some(Duration::ZERO)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        ctl.read();
+        let err = ntex::time::timeout(ntex::time::Seconds(5), io.recv(&ntex::codec::BytesCodec))
+            .await
+            .expect("read error not reported")
+            .unwrap_err();
+        assert!(
+            matches!(&err, Either::Right(e) if e.kind() == io::ErrorKind::ConnectionReset),
+            "{err:?}"
+        );
+        assert!(!ops.0.with(|st| st.streams[ctl.id].ops.read().is_pending()));
+
+        close_calls::take();
+        ctl.shutdown(false).await.unwrap();
+        assert_eq!(close_calls::take(), close_calls::Calls::default());
+        assert!(!is_ours(raw, &addr), "socket not closed");
+
         drop(ctl);
         drop(io);
     }
