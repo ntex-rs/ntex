@@ -5,16 +5,18 @@ use ntex_io::{Filter, Io, Layer};
 use ntex_service::{BindCtx, Ctx, Service, cfg::Cfg, cfg::Configuration};
 use ntex_util::services::Counter;
 
-use super::{SchannelFilter, ServerConfig, accept as accept_io};
+use super::{SchannelFilter, ServerConfig};
 use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig};
 
 #[derive(Clone)]
 /// Upgrades existing I/O connections to server-side TLS using Windows Schannel.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness observes
-/// the shared per-thread soft limit set by [`crate::max_concurrent_ssl_accept`]
-/// without reserving a slot. Calls hold a slot until completion, error, timeout,
-/// or cancellation; clones share the counter and server credentials.
+/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
+/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
+/// without reserving it; each call takes a slot like [`super::accept()`], waiting
+/// within the handshake timeout if the limit is reached, and holds it until
+/// completion, error, timeout, or cancellation. Clones share the counter and
+/// server credentials.
 ///
 /// Existing I/O filters are preserved. Plaintext handshake reassembly has the
 /// same input limits as [`super::accept()`].
@@ -58,13 +60,14 @@ impl<F: Filter, St> Service<St, Io<F>> for TlsAcceptor {
         Ok(())
     }
 
-    /// Counts the handshake and applies the timeout from the connection's registry.
+    /// Takes a slot and runs the handshake, both within the timeout from the
+    /// connection's registry.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
-        let _guard = self.conns.get();
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();
 
         log::trace!("{}: Accepting tls connection", io.tag());
-        crate::utils::with_timeout(cfg.handshake_timeout(), accept_io(io, &self.config)).await
+        let fut = super::accept(io, &self.config);
+        crate::utils::with_timeout(cfg.handshake_timeout(), fut).await
     }
 }
 
@@ -90,7 +93,7 @@ mod tests {
     use tls_rustls::{DigitallySignedStruct, SignatureScheme};
 
     use super::*;
-    use crate::schannel::{Certificate, ClientConfig, PeerCert, connect};
+    use crate::schannel::{Certificate, ClientConfig, PeerCert, accept as accept_io, connect};
     use crate::{PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
     const PFX: &[u8] = include_bytes!("../../examples/identity.pfx");

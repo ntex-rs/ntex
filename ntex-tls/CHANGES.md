@@ -1,5 +1,18 @@
 # Changes
 
+## [4.10.0] - 2026-11-30
+
+* Every server handshake takes a `max_concurrent_ssl_accept` slot: the direct
+  `openssl::accept()` and `schannel::accept()` functions wait for a free slot
+  before the handshake, so the limit applies to callers that don't use the
+  acceptor services
+
+* Acceptor services (`SslAcceptor`, `TlsAcceptor`) wait for a slot in `call`
+  too; the limit is now strict instead of a readiness-only soft limit. The slot
+  wait counts toward the handshake timeout
+
+* rustls: add `accept()` for direct server handshakes
+
 ## [4.9.0] - 2026-11-19
 
 * schannel: reject `DecryptMessage` output that does not lie within the input

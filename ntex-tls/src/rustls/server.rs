@@ -10,13 +10,37 @@ use crate::{Servername, rustls::Stream};
 #[derive(Debug)]
 /// Encrypts and decrypts a server connection using rustls.
 ///
-/// Construct through [`Self::create`] or [`super::TlsAcceptor`]. In addition to
-/// the shared TLS metadata, the filter exposes the client's SNI as
-/// [`Servername`]. Shutdown exchanges `close_notify`, accepting transport EOF
+/// Construct through [`accept()`], [`Self::create`] or [`super::TlsAcceptor`].
+/// In addition to the shared TLS metadata, the filter exposes the client's SNI
+/// as [`Servername`]. Shutdown exchanges `close_notify`, accepting transport EOF
 /// when the peer has already disconnected.
 pub struct TlsServerFilter {
     /// Single-threaded session; mutable access is scoped to `stream` calls.
     session: RefCell<ServerConnection>,
+}
+
+/// Installs a server filter and completes the handshake.
+///
+/// No handshake timeout is applied. The handshake holds a slot of the per-thread
+/// limit set by [`crate::max_concurrent_ssl_accept`] until it completes, fails or
+/// is dropped; while the limit is reached, the call waits for a free slot before
+/// the handshake starts. The wait counts toward any timeout the caller applies.
+/// [`super::TlsAcceptor`] adds the service-configured timeout and readiness
+/// backpressure. Existing filters remain below TLS.
+///
+/// The session's buffering limit is initialized from the I/O write-page
+/// capacity; certificates and client authentication follow `cfg`.
+///
+/// # Errors
+///
+/// Returns an error from session creation, negotiation, or transport I/O.
+/// Premature transport EOF returns [`io::ErrorKind::UnexpectedEof`].
+pub async fn accept<F: Filter>(
+    io: Io<F>,
+    cfg: Arc<ServerConfig>,
+) -> io::Result<Io<Layer<TlsServerFilter, F>>> {
+    let _slot = crate::utils::accept_slot().await;
+    TlsServerFilter::handshake(io, cfg).await
 }
 
 impl FilterLayer for TlsServerFilter {
@@ -56,8 +80,8 @@ impl TlsServerFilter {
     /// Installs a server filter and completes the handshake within `timeout`.
     ///
     /// Zero disables the deadline. The timeout is supplied directly, not read
-    /// from [`crate::TlsConfig`], and this constructor does not acquire an
-    /// acceptor-capacity slot. Existing filters remain below TLS.
+    /// from [`crate::TlsConfig`], and this constructor does not acquire a slot of
+    /// the handshake limit; [`accept()`] does. Existing filters remain below TLS.
     ///
     /// The session's buffering limit is initialized from the I/O write-page
     /// capacity; certificates and client authentication follow `cfg`.
@@ -72,19 +96,25 @@ impl TlsServerFilter {
         cfg: Arc<ServerConfig>,
         timeout: Millis,
     ) -> impl Future<Output = Result<Io<Layer<TlsServerFilter, F>>, io::Error>> {
-        crate::utils::with_timeout(timeout, async move {
-            log::trace!("{}: Initiate server connection", io.tag());
+        crate::utils::with_timeout(timeout, Self::handshake(io, cfg))
+    }
 
-            let mut session = ServerConnection::new(cfg).map_err(io::Error::other)?;
-            session.set_buffer_limit(Some(io.cfg().write_size().capacity()));
-            let io = io.add_filter(TlsServerFilter {
-                session: RefCell::new(session),
-            });
+    /// Installs the filter and drives the handshake, with no timeout or slot.
+    async fn handshake<F: Filter>(
+        io: Io<F>,
+        cfg: Arc<ServerConfig>,
+    ) -> io::Result<Io<Layer<TlsServerFilter, F>>> {
+        log::trace!("{}: Initiate server connection", io.tag());
 
-            crate::utils::handshake(&io, || Ok(io.filter().is_handshaking())).await?;
-            log::trace!("{}: TLS Handshake succeeded", io.tag());
-            Ok(io)
-        })
+        let mut session = ServerConnection::new(cfg).map_err(io::Error::other)?;
+        session.set_buffer_limit(Some(io.cfg().write_size().capacity()));
+        let io = io.add_filter(TlsServerFilter {
+            session: RefCell::new(session),
+        });
+
+        crate::utils::handshake(&io, || Ok(io.filter().is_handshaking())).await?;
+        log::trace!("{}: TLS Handshake succeeded", io.tag());
+        Ok(io)
     }
 
     /// Observes handshake completion outside any mutable session borrow.

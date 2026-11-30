@@ -12,10 +12,12 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig, openssl::SslFilter};
 #[derive(Clone)]
 /// Upgrades existing I/O connections to server-side TLS using OpenSSL.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness observes
-/// the shared per-thread soft limit set by [`crate::max_concurrent_ssl_accept`]
-/// without reserving a slot. Each call holds a slot until completion, error,
-/// timeout, or cancellation. Clones share both the OpenSSL context and counter.
+/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
+/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
+/// without reserving it; each call takes a slot like [`super::accept()`], waiting
+/// within the handshake timeout if the limit is reached, and holds it until
+/// completion, error, timeout, or cancellation. Clones share both the OpenSSL
+/// context and counter.
 ///
 /// Existing filters remain below the returned [`SslFilter`].
 pub struct SslAcceptor {
@@ -55,9 +57,9 @@ impl<F: Filter, St> Service<St, Io<F>> for SslAcceptor {
         Ok(())
     }
 
-    /// Counts the handshake, creates its session, and applies the I/O-configured timeout.
+    /// Creates the session, then takes a slot and runs the handshake, both within
+    /// the I/O-configured timeout.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
-        let _guard = self.conns.get();
         let ssl = ssl::Ssl::new(self.acceptor.context()).map_err(io::Error::other)?;
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();
 

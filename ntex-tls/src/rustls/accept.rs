@@ -11,10 +11,11 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig, rustls::TlsServerFilter};
 #[derive(Debug)]
 /// Upgrades existing I/O connections to server-side TLS using rustls.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness observes
-/// the shared per-thread soft limit set by [`crate::max_concurrent_ssl_accept`];
-/// it does not reserve a handshake slot. Calling the service holds a slot until
-/// the handshake completes, fails, times out, or is cancelled.
+/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
+/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
+/// without reserving it; each call takes a slot like [`super::accept()`], waiting
+/// within the handshake timeout if the limit is reached, and holds it until the
+/// handshake completes, fails, times out, or is cancelled.
 ///
 /// Existing I/O filters remain below the returned [`TlsServerFilter`].
 pub struct TlsAcceptor {
@@ -60,10 +61,11 @@ impl<F: Filter, St> Service<St, Io<F>> for TlsAcceptor {
         Ok(())
     }
 
-    /// Counts this handshake and applies the timeout from the connection's registry.
+    /// Takes a slot and runs the handshake, both within the timeout from the
+    /// connection's registry.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
-        let _guard = self.conns.get();
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();
-        super::TlsServerFilter::create(io, self.cfg.clone(), cfg.handshake_timeout()).await
+        let fut = super::accept(io, self.cfg.clone());
+        crate::utils::with_timeout(cfg.handshake_timeout(), fut).await
     }
 }

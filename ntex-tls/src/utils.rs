@@ -6,7 +6,7 @@ use ntex_error::Error;
 use ntex_io::{Io, types::HttpProtocol};
 use ntex_net::connect::ConnectError;
 use ntex_service::cfg::Cfg;
-use ntex_util::time::{Millis, Sleep};
+use ntex_util::{services::CounterGuard, time::Millis, time::Sleep};
 
 use crate::TlsConfig;
 
@@ -123,7 +123,8 @@ where
 /// Flushes pending output before checking state, and attempts a full alert flush
 /// before returning a reported handshake error. A read carrying EOF gets one
 /// final state check because it may also contain the last handshake flight.
-/// This helper imposes neither a timeout nor a handshake-capacity limit.
+/// This helper imposes neither a timeout nor a handshake-capacity limit; see
+/// [`accept_slot`].
 pub(crate) async fn handshake<F>(
     io: &Io<F>,
     state: impl Fn() -> io::Result<bool>,
@@ -147,6 +148,19 @@ pub(crate) async fn handshake<F>(
         // flight, so the handshake state is checked once more before the eof
         // is treated as a failure.
         eof = io.read_notify().await?.is_none();
+    }
+}
+
+/// Takes a slot of the per-thread handshake limit, waiting while it is full.
+///
+/// Used by the server handshake functions, which acceptor services call too.
+/// The slot is taken in the poll that observes free capacity; cancelling the
+/// wait takes nothing.
+pub(crate) async fn accept_slot() -> CounterGuard {
+    match crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.try_get().ok_or_else(|| c.clone())) {
+        Ok(guard) => guard,
+        // the clone registers its own waker, concurrent waiters don't overwrite each other
+        Err(conns) => conns.acquire().await,
     }
 }
 
@@ -196,6 +210,25 @@ pub(crate) mod testing {
         static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
         static CALLBACK_IO: RefCell<Vec<IoRef>> = RefCell::default();
         static CALLBACK_QUERIES: RefCell<Vec<(usize, bool)>> = RefCell::default();
+    }
+
+    /// Calls the inner service without checking its readiness, as a pipeline
+    /// with cached readiness can.
+    pub(crate) struct NoReady<S>(pub(crate) S);
+
+    impl<S: ntex_service::Service<(), ntex_io::Io>> ntex_service::Service<(), ntex_io::Io>
+        for NoReady<S>
+    {
+        type Res = S::Res;
+        type Error = S::Error;
+
+        async fn call(
+            &self,
+            io: ntex_io::Io,
+            ctx: ntex_service::Ctx<'_, Self>,
+        ) -> Result<S::Res, S::Error> {
+            ctx.call(&self.0, io).await
+        }
     }
 
     /// Registers an io for handshake callbacks, which must be `Send + Sync`
