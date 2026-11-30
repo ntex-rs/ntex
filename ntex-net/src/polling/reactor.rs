@@ -402,10 +402,14 @@ impl ntex_rt::Driver for Reactor {
             self.handlers.set(Some(handlers));
 
             events.clear();
-            match deadline {
-                Some(deadline) => self.poll.wait_deadline(&mut events, deadline)?,
-                None => self.poll.wait(&mut events, None)?,
+            let waited = match deadline {
+                Some(deadline) => self.poll.wait_deadline(&mut events, deadline),
+                None => self.poll.wait(&mut events, None),
             };
+            if let Err(e) = waited {
+                // handlers are cleaned up after the loop
+                break Err(e);
+            }
             // tasks woken until the runtime is polled do not need to notify
             rt.awake();
 
@@ -498,6 +502,41 @@ mod tests {
         assert!(reactor.as_raw_fd() >= 0);
         let s = format!("{reactor:?}");
         assert!(s.contains("Reactor") && s.contains("capacity"), "{s}");
+    }
+
+    /// STATEMENT: A failed poller wait ends the driver with the error and still cleans up and
+    /// drops the registered handlers.
+    ///
+    /// HOW:
+    /// - Register a handler that records `cleanup` and holds an `Rc`.
+    /// - Replace the poller descriptor with `/dev/null`, so the wait fails.
+    /// - Run the driver; expect an error, `cleanup` called and the handler's `Rc` released.
+    #[test]
+    fn failed_wait_cleans_up_handlers() {
+        struct Cleanup(Rc<Cell<bool>>);
+
+        impl Handler for Cleanup {
+            fn event(&mut self, _: usize, _: Event) {}
+            fn error(&mut self, _: usize, _: io::Error) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let reactor = Reactor::new().unwrap();
+        let cleaned = Rc::new(Cell::new(false));
+        reactor.register(|_| Box::new(Cleanup(cleaned.clone())));
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: Both descriptors are open, the poller keeps owning its descriptor number.
+        assert!(unsafe { libc::dup2(null.as_raw_fd(), reactor.as_raw_fd()) } >= 0);
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        let err = ntex_rt::Driver::run(&reactor, &rt).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(cleaned.get());
+        assert_eq!(Rc::strong_count(&cleaned), 1);
     }
 
     /// STATEMENT: Failed poller operations are reported to the handler that submitted them,
