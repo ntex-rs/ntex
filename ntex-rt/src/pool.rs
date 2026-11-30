@@ -11,7 +11,9 @@ use crossbeam_channel::{Receiver, Select, Sender, TrySendError, bounded, unbound
 ///
 /// If a system is running, work is submitted to the blocking thread pool of
 /// the current arbiter, see [`System::spawn_blocking`](crate::System::spawn_blocking).
-/// Otherwise, the closure runs immediately on the current thread.
+/// Otherwise, the closure runs immediately on the current thread, also when
+/// called from a thread-local destructor after the thread's system storage
+/// was destroyed.
 /// Panics from the closure are captured and reported as [`BlockingError`]
 /// through the returned future in either case.
 ///

@@ -1,5 +1,11 @@
 # Changes
 
+## [4.10.4] - unreleased
+
+* `spawn_blocking()` runs the work in place when called from a thread-local
+  destructor after the thread's system storage was destroyed, instead of
+  panicking, which aborts the process
+
 ## [4.10.3] - 2026-11-30
 
 * Add hidden `Runtime::next_deadline()`, the instant the timeout returned by

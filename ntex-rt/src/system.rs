@@ -424,11 +424,17 @@ impl System {
     }
 
     /// Runs `f` with the system of the current thread, if any.
+    ///
+    /// Thread-local destructors that run after the system storage is
+    /// destroyed get `None`.
     pub(crate) fn with_current<F, R>(f: F) -> R
     where
         F: FnOnce(Option<&System>) -> R,
     {
-        CURRENT.with(|cell| f(cell.borrow().as_ref()))
+        let mut f = Some(f);
+        CURRENT
+            .try_with(|cell| (f.take().unwrap())(cell.borrow().as_ref()))
+            .unwrap_or_else(|_| (f.take().unwrap())(None))
     }
 
     /// Returns a clone of the system-wide value of type `T`, inserting one if absent.
