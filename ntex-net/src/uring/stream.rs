@@ -1,4 +1,4 @@
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::{cell::Cell, fmt, io, mem, num::NonZeroU32, ptr, rc::Rc, sync::OnceLock, task::Poll};
 
 use ntex_bytes::{BufMut, BytePage, BytePages, Bytes, BytesMut, info::PageKind};
@@ -918,8 +918,7 @@ impl Handler for StreamOpsHandler {
             for item in v.streams.drain() {
                 if item.flags.contains(Flags::LINGER) {
                     // dropped, but nothing closed the descriptor yet
-                    close_in_pool(item.fd().0);
-                    mem::forget(item.io);
+                    crate::helpers::close_in_pool(item.io.into());
                 } else if item.flags.intersects(Flags::DROPPED_PRI | Flags::CLOSING) {
                     // descriptor is closed or being closed by the kernel
                     mem::forget(item.io);
@@ -959,20 +958,6 @@ fn lingers(fd: RawFd) -> bool {
             |sock| matches!(sock.linger(), Ok(Some(t)) if !t.is_zero()),
         )
     }
-}
-
-/// Closes the descriptor of a lingering socket in the blocking pool.
-fn close_in_pool(fd: RawFd) {
-    ntex_rt::spawn_blocking(move || {
-        // SAFETY: the dropped stream owned the fd, nothing else closes it
-        if unsafe { libc::close(fd) } == -1 {
-            log::error!(
-                "Cannot close file descriptor ({fd:?}), {:?}",
-                io::Error::last_os_error()
-            );
-        }
-    })
-    .detach();
 }
 
 fn is_would_block(res: &io::Result<usize>) -> bool {
@@ -1596,11 +1581,15 @@ impl StreamOpsStorage {
                 return true;
             }
             item.flags.remove(Flags::LINGER);
-            close_in_pool(item.fd().0);
             if item.flags.contains(Flags::DROPPED_SEC) {
                 let item = streams.remove(id);
-                mem::forget(item.io);
+                crate::helpers::close_in_pool(item.io.into());
             } else {
+                // SAFETY: the dropped stream owns the fd, and the entry's
+                // socket is forgotten once it is removed as `DROPPED_PRI`, so
+                // nothing else closes it
+                let fd = unsafe { OwnedFd::from_raw_fd(item.fd().0) };
+                crate::helpers::close_in_pool(fd);
                 item.flags.insert(Flags::DROPPED_PRI);
             }
             false

@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_wrap)]
-use std::{cell::Cell, cmp, io, mem, os, os::fd::AsRawFd, rc::Rc, task::Poll};
+use std::{cell::Cell, cmp, io, os, os::fd::AsRawFd, rc::Rc, task::Poll};
 
 use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
@@ -459,8 +459,7 @@ impl StreamOpsInner {
                 self.api
                     .detach_closing(fd, Key::new(id, item.generation).id());
             }
-            close_fd(fd, item.flags);
-            mem::forget(item.io);
+            close_fd(item.io, item.flags);
         } else {
             self.detach(id, item);
             item.flags.insert(Flags::DROPPED_PRI);
@@ -474,8 +473,7 @@ impl StreamOpsInner {
 
         if item.flags.contains(Flags::DROPPED_PRI) {
             let item = streams.remove(idx);
-            close_fd(item.fd(), item.flags);
-            mem::forget(item.io);
+            close_fd(item.io, item.flags);
         } else {
             item.flags.insert(Flags::DROPPED_SEC);
         }
@@ -727,7 +725,7 @@ impl StreamItem {
     }
 }
 
-/// Closes the descriptor of a dropped stream.
+/// Closes the socket of a dropped stream.
 ///
 /// Closing a non-blocking socket does not wait, except on platforms where a
 /// non-zero `SO_LINGER` timeout makes `close()` wait for unsent output even
@@ -736,17 +734,11 @@ impl StreamItem {
 /// got prepared has no timeout, an aborted stream has a zero timeout, and a
 /// reset connection is already closed, so these are closed inline without
 /// querying it.
-fn close_fd(fd: os::fd::RawFd, flags: Flags) {
-    fn close(fd: os::fd::RawFd) {
-        if let Err(err) = syscall!(libc::close(fd)) {
-            log::error!("Cannot close file descriptor ({fd:?}), {err:?}");
-        }
-    }
-
-    if !flags.intersects(Flags::NO_LINGER | Flags::RD_RESET) && lingers(fd) {
-        ntex_rt::spawn_blocking(move || close(fd)).detach();
+fn close_fd(io: Socket, flags: Flags) {
+    if !flags.intersects(Flags::NO_LINGER | Flags::RD_RESET) && lingers(io.as_raw_fd()) {
+        crate::helpers::close_in_pool(io.into());
     } else {
-        close(fd);
+        crate::helpers::close_now(io.into());
     }
 }
 
@@ -832,6 +824,7 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
     use std::os::{fd::FromRawFd, unix::net::UnixStream};
 
     use ntex_io::{Handle, Io, IoStream};

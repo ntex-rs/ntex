@@ -1,5 +1,16 @@
 # Changes
 
+## [4.13.4] - unreleased
+
+* polling, io-uring, iocp: Close a dropped connection's socket that has a
+  linger timeout on the dropping thread if the blocking thread pool drops the
+  close without running it, which happens when the pool cannot start a worker
+  thread; the descriptor leaked
+
+* polling: Clean up the reactor's handlers, and close the connections they
+  hold, when waiting for events fails; the driver returned the error without
+  releasing them
+
 ## [4.13.3] - 2026-11-30
 
 * polling: Run woken tasks every 48 events instead of 8; ~3% more HTTP/1

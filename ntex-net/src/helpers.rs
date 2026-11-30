@@ -45,6 +45,37 @@ pub(crate) fn close_socket(sock: Socket) {
     drop(sock);
 }
 
+/// Closes a descriptor, logging a failure.
+#[cfg(unix)]
+pub(crate) fn close_now(fd: std::os::fd::OwnedFd) {
+    use std::os::fd::IntoRawFd;
+
+    let fd = fd.into_raw_fd();
+    if let Err(err) = ntex_rt::syscall!(libc::close(fd)) {
+        log::error!("Cannot close file descriptor ({fd:?}), {err:?}");
+    }
+}
+
+/// Closes the descriptor of a socket with a linger timeout in the blocking pool.
+///
+/// A non-zero `SO_LINGER` timeout makes `close()` wait for unsent output, which
+/// must not hold up the reactor.
+#[cfg(unix)]
+pub(crate) fn close_in_pool(fd: std::os::fd::OwnedFd) {
+    ntex_rt::spawn_blocking(close_job(fd)).detach();
+}
+
+/// The blocking pool job of [`close_in_pool()`].
+///
+/// The job owns the descriptor: the pool drops queued jobs when it cannot start
+/// a worker thread, and the drop then closes the descriptor on the dropping
+/// thread instead of leaking it. That close can wait for the linger timeout,
+/// but only on this failure path.
+#[cfg(unix)]
+fn close_job(fd: std::os::fd::OwnedFd) -> impl FnOnce() + Send + 'static {
+    move || close_now(fd)
+}
+
 /// Maps the result of a graceful `shutdown(SHUT_RDWR)`.
 ///
 /// Once the peer has closed the connection some platforms, e.g. macOS, fail
@@ -251,5 +282,23 @@ mod tests {
         assert!(shutdown_result(Err(ErrorKind::NotConnected.into())).is_ok());
         let err = shutdown_result(Err(Error::from(ErrorKind::ConnectionReset))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    }
+
+    /// STATEMENT: A blocking pool close job that is dropped without running, as the pool
+    /// drops queued jobs it cannot start a worker for, still closes its descriptor.
+    ///
+    /// HOW:
+    /// - Build the close job for one end of a Unix socket pair and drop it without running it.
+    /// - Read the other end without blocking; expect EOF rather than `WouldBlock`.
+    #[cfg(unix)]
+    #[test]
+    fn dropped_close_job_closes_descriptor() {
+        let (sock, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+
+        drop(close_job(sock.into()));
+
+        let mut buf = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut peer, &mut buf).unwrap(), 0);
     }
 }

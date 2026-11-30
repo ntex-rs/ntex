@@ -77,7 +77,10 @@ fn close_socket(io: WinSock::SOCKET, terminate: bool, st: SocketState) -> Close 
             Err(err) => return Close::Done(shutdown.and(Err(err))),
         }
     }
-    Close::Blocking(BlockingClose { io, shutdown })
+    Close::Blocking(BlockingClose {
+        io: LingeringSocket(io),
+        shutdown,
+    })
 }
 
 /// What the close of a socket needs to know about it, see [`close_socket()`].
@@ -106,8 +109,41 @@ enum Close {
 
 /// A close that has to wait for the linger timeout of the socket.
 struct BlockingClose {
-    io: WinSock::SOCKET,
+    io: LingeringSocket,
     shutdown: io::Result<()>,
+}
+
+/// A socket whose close may wait for its linger timeout.
+///
+/// Dropping it closes the socket on the dropping thread: the blocking pool
+/// drops queued jobs when it cannot start a worker thread, and a dropped close
+/// job must not leak its socket. That close can wait for the linger timeout,
+/// but only on this failure path.
+struct LingeringSocket(WinSock::SOCKET);
+
+impl LingeringSocket {
+    /// Closes the socket in blocking mode, waiting for the linger timeout.
+    fn close(self) -> io::Result<()> {
+        let io = self.0;
+        mem::forget(self);
+        close_blocking(io)
+    }
+}
+
+impl Drop for LingeringSocket {
+    fn drop(&mut self) {
+        if let Err(err) = close_blocking(self.0) {
+            log::error!("Cannot close socket ({:?}), {err:?}", self.0);
+        }
+    }
+}
+
+/// Closes a socket in blocking mode, waiting for the linger timeout.
+fn close_blocking(io: WinSock::SOCKET) -> io::Result<()> {
+    // a non-blocking socket would fail the close with `WSAEWOULDBLOCK` again
+    // SAFETY: the caller owns the socket, it is closed below, after the borrow ends
+    let _ = unsafe { crate::helpers::with_sock_ref(io as _, |sock| sock.set_nonblocking(false)) };
+    syscall!(SOCKET, WinSock::closesocket(io)).map(|_| ())
 }
 
 impl Close {
@@ -166,13 +202,9 @@ impl BlockingClose {
 
     /// Closes the socket in blocking mode, waiting for the linger timeout.
     fn run(self) -> io::Result<()> {
-        // a non-blocking socket would fail the close with `WSAEWOULDBLOCK` again
-        // SAFETY: the socket is owned by this job and closed below, after the borrow ends
-        let _ = unsafe {
-            crate::helpers::with_sock_ref(self.io as _, |sock| sock.set_nonblocking(false))
-        };
-        let close = syscall!(SOCKET, WinSock::closesocket(self.io)).map(|_| ());
-        self.shutdown.and(close)
+        let BlockingClose { io, shutdown } = self;
+        let close = io.close();
+        shutdown.and(close)
     }
 }
 
@@ -1293,6 +1325,32 @@ mod tests {
         }
         assert!(!open, "blocking close leaked the socket");
         result.unwrap();
+    }
+
+    /// STATEMENT: A blocking close that is dropped without running, as the blocking pool
+    /// drops queued jobs it cannot start a worker for, still closes its socket.
+    ///
+    /// HOW:
+    /// - Close a connected socket in blocking mode; expect a blocking close.
+    /// - Drop the close without running it.
+    /// - Expect the socket closed and the peer to read EOF.
+    #[test]
+    fn dropped_blocking_close_closes_socket() {
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = lst.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let raw = client.into_raw_socket() as WinSock::SOCKET;
+
+        let close = close_socket(raw, false, SocketState::default());
+        assert!(
+            matches!(close, Close::Blocking(_)),
+            "expected a blocking close"
+        );
+        drop(close);
+
+        assert_closed(raw, &mut peer);
     }
 
     /// STATEMENT: Reactor cleanup closes a socket still open when the runtime stops, and
