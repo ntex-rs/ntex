@@ -235,7 +235,8 @@ where
         let req = if let Some(mut req) = get_request(cfg_id) {
             let inner = Rc::get_mut(&mut req.0).unwrap();
             inner.path.set(head.uri.clone());
-            inner.head = head;
+            // `put_request` cleared the pooled head
+            mem::replace(&mut inner.head, head).recycle_cleared();
             // the pool is shared by all applications that use this config
             if !Rc::ptr_eq(&inner.rmap, &self.rmap) {
                 inner.rmap = self.rmap.clone();
