@@ -1,5 +1,10 @@
 # Changes
 
+## [4.10.3] - 2026-11-30
+
+* Add hidden `Runtime::next_deadline()`, the instant the timeout returned by
+  `Runtime::poll()` ends at
+
 ## [4.10.2] - 2026-11-30
 
 * Expire timers as of the start of the runtime turn, saves a clock read per
