@@ -6,6 +6,15 @@
   shuts down; their completions were only counted and the descriptors leaked.
   New `Handler::discarded` method receives such completions
 
+* io-uring: Close listeners, their queued connections and connecting sockets
+  when operations are still in flight at the end of the reactor shutdown; the
+  abandoned accept and connect handlers kept them open for the life of the
+  process
+
+* io-uring: Keep waiting for in-flight operations on shutdown when the kernel
+  reports dropped completions (`EBADR`); the shutdown stopped waiting and
+  abandoned every handler with operations in flight, leaking their memory
+
 * polling, io-uring, iocp: Close a dropped connection's socket that has a
   linger timeout on the dropping thread if the blocking thread pool drops the
   close without running it, which happens when the pool cannot start a worker

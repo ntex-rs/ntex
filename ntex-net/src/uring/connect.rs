@@ -1,4 +1,4 @@
-use std::{cell::RefCell, io, os::fd::AsRawFd, rc::Rc};
+use std::{cell::RefCell, io, mem, os::fd::AsRawFd, rc::Rc};
 
 use ntex_io::Io;
 use ntex_io_uring::{opcode, types::Fd};
@@ -117,7 +117,71 @@ impl Handler for ConnectOpsHandler {
         self.inner.ops.borrow().len()
     }
 
+    fn abandon(&mut self) {
+        // The kernel may still read the addresses, they are leaked. Close the
+        // sockets, an issued connect holds its own reference, and fail the
+        // waiting connects.
+        for (addr, sock, tx, _) in self.inner.ops.borrow_mut().drain() {
+            mem::forget(addr);
+            drop((sock, tx));
+        }
+    }
+
     fn cleanup(&mut self) {
         self.inner.ops.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Read, net, pin::pin, task::Context, task::Poll, task::Waker, time::Duration};
+
+    use super::*;
+
+    /// STATEMENT: An abandoned connect handler closes the sockets of its
+    /// in-flight connects and fails them, instead of leaking them with the
+    /// handler.
+    ///
+    /// HOW:
+    /// - Start a connect with a socket already connected to a local listener,
+    ///   the reactor never runs, so the operation stays queued.
+    /// - Abandon the handler.
+    /// - Check no operation is left, the accepted peer reads EOF and the
+    ///   connect fails.
+    #[ntex::test]
+    async fn abandon_closes_connecting_sockets() {
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let streams = StreamOps::get(&reactor);
+        let mut inner = None;
+        reactor.register(|api| {
+            let ops = Rc::new(ConnectOpsInner {
+                api,
+                streams,
+                ops: RefCell::new(Slab::new()),
+            });
+            inner = Some(ops.clone());
+            Box::new(ConnectOpsHandler { inner: ops })
+        });
+        let inner = inner.unwrap();
+        let mut handler = ConnectOpsHandler {
+            inner: inner.clone(),
+        };
+
+        let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = SockAddr::from(lst.local_addr().unwrap());
+        let sock = Socket::new(Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.connect(&addr).unwrap();
+        let (mut peer, _) = lst.accept().unwrap();
+        let rx = ConnectOps(inner.clone()).connect(sock, addr, SharedCfg::default());
+        assert_eq!(handler.in_flight(), 1);
+
+        handler.abandon();
+        assert!(inner.ops.borrow().is_empty());
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(pin!(rx).poll(&mut cx), Poll::Ready(Err(_))));
     }
 }
