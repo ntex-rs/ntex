@@ -11,6 +11,13 @@
   hold, when waiting for events fails; the driver returned the error without
   releasing them
 
+* tokio, compio: Cancel a connect whose result is no longer awaited; the
+  connect kept running and its socket stayed open until it finished
+
+* tokio, compio: Close a socket with a linger timeout set by the application
+  in the blocking thread pool; the close blocked the runtime thread, and on
+  Windows tokio failed to close the non-blocking socket, which leaked
+
 ## [4.13.3] - 2026-11-30
 
 * polling: Run woken tasks every 48 events instead of 8; ~3% more HTTP/1

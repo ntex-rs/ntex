@@ -294,8 +294,8 @@ pub fn from_unix_stream(stream: std::os::unix::net::UnixStream, cfg: SharedCfg) 
 ///
 /// The polling and IOCP reactors skip the system calls that would set the
 /// options, and the IOCP reactor uses `addr` instead of querying the peer
-/// address. The polling and io-uring reactors close the stream without
-/// querying its linger timeout. The io-uring and IOCP reactors do not shut the
+/// address. The polling, io-uring, tokio and compio reactors close the stream
+/// without querying its linger timeout. The io-uring and IOCP reactors do not shut the
 /// stream down after the peer ended its output, closing the socket sends the
 /// FIN instead (an RST with a zero linger timeout).
 ///

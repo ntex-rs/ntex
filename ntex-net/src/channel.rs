@@ -33,6 +33,33 @@ fn create_inner<T>(on_cancel: Option<(Rc<dyn Cancel>, u32)>) -> (Sender<T>, Rece
     (tx, rx)
 }
 
+/// Runs the future built by `f` in a task that sends its result through the
+/// returned channel.
+///
+/// Dropping the receiver before the result is sent cancels the task, which
+/// releases what it holds, e.g. the socket of a pending connect.
+#[cfg(any(feature = "tokio", feature = "compio"))]
+pub(crate) fn spawn<T, F>(f: impl FnOnce(Sender<T>) -> F) -> Receiver<T>
+where
+    T: 'static,
+    F: Future<Output = ()> + 'static,
+{
+    struct Task(Cell<Option<ntex_rt::JoinHandle<()>>>);
+
+    impl Cancel for Task {
+        fn cancel(&self, _: u32) {
+            if let Some(task) = self.0.take() {
+                task.cancel();
+            }
+        }
+    }
+
+    let task = Rc::new(Task(Cell::new(None)));
+    let (tx, rx) = with_cancel(task.clone(), 0);
+    task.0.set(Some(ntex_rt::spawn(f(tx))));
+    rx
+}
+
 #[cfg(windows)]
 pub(crate) fn create_with_cancel<T>(
     on_cancel: impl FnOnce() + 'static,
@@ -233,6 +260,50 @@ mod tests {
         drop(tx);
         drop(rx);
         assert_eq!(cancelled.get(), 1);
+    }
+
+    /// STATEMENT: A task started by `spawn` delivers its result, and dropping the receiver
+    /// while the task is pending cancels it.
+    ///
+    /// HOW:
+    /// - Spawn a task that sends a value; expect the receiver to return it.
+    /// - Spawn a task that holds a drop guard and stays pending; sleep until it has started
+    ///   and check the guard is alive.
+    /// - Drop the receiver and sleep again; expect the guard dropped with the task future.
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    #[ntex::test]
+    async fn spawned_task_canceled_with_receiver() {
+        use ntex_util::time::{Millis, sleep};
+
+        struct Guard(Rc<Cell<bool>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let rx = spawn(|tx| async move {
+            let _ = tx.send(Ok(5));
+        });
+        assert_eq!(rx.await.unwrap(), 5);
+
+        let started = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let guard = Guard(dropped.clone());
+        let started2 = started.clone();
+        let rx = spawn::<(), _>(move |tx| async move {
+            let _guard = guard;
+            let _tx = tx;
+            started2.set(true);
+            std::future::pending::<()>().await;
+        });
+        sleep(Millis(10)).await;
+        assert!(started.get());
+        assert!(!dropped.get());
+
+        drop(rx);
+        sleep(Millis(10)).await;
+        assert!(dropped.get());
     }
 
     /// STATEMENT: The oneshot channel delivers a sent value and reports a dropped peer.

@@ -24,8 +24,14 @@ fn map_socket_error(err: std::io::Error) -> std::io::Error {
     err
 }
 
-/// Tcp stream wrapper for compio `TcpStream`
-pub(crate) struct TcpStream(pub(crate) compio_net::TcpStream);
+/// Tcp stream wrapper for compio `TcpStream`, and whether it has no linger
+/// timeout.
+///
+/// Closing a stream with a linger timeout set by the application can wait
+/// for it, so it is closed in the blocking pool, see
+/// [`lingers()`](crate::helpers::lingers). Streams the reactor opened or got
+/// prepared have none and are closed without querying it.
+pub(crate) struct TcpStream(pub(crate) compio_net::TcpStream, bool);
 
 /// Tcp stream wrapper for compio `UnixStream`
 pub(crate) struct UnixStream(pub(crate) compio_net::UnixStream);
@@ -182,25 +188,21 @@ impl ntex_rt::Driver for Reactor {
 
 impl crate::Reactor for Reactor {
     fn tcp_connect(&self, addr: std::net::SocketAddr, cfg: SharedCfg) -> Receiver<Io> {
-        let (tx, rx) = channel::create();
-        ntex_rt::spawn_detached(async move {
+        channel::spawn(|tx| async move {
             let result = async {
                 let sock = compio_net::TcpStream::connect(addr)
                     .await
                     .map_err(map_socket_error)?;
                 sock.set_nodelay(true)?;
-                Ok(Io::new(TcpStream(sock), cfg))
+                Ok(Io::new(TcpStream(sock, true), cfg))
             }
             .await;
             let _ = tx.send(result);
-        });
-
-        rx
+        })
     }
 
     fn unix_connect(&self, addr: std::path::PathBuf, cfg: SharedCfg) -> Receiver<Io> {
-        let (tx, rx) = channel::create();
-        ntex_rt::spawn_detached(async move {
+        channel::spawn(|tx| async move {
             let result = async {
                 let sock = compio_net::UnixStream::connect(addr)
                     .await
@@ -209,14 +211,25 @@ impl crate::Reactor for Reactor {
             }
             .await;
             let _ = tx.send(result);
-        });
-
-        rx
+        })
     }
 
     fn from_tcp_stream(&self, stream: std::net::TcpStream, cfg: SharedCfg) -> std::io::Result<Io> {
         Ok(Io::new(
-            TcpStream(compio_net::TcpStream::from_std(stream)?),
+            TcpStream(compio_net::TcpStream::from_std(stream)?, false),
+            cfg,
+        ))
+    }
+
+    fn from_prepared_tcp_stream(
+        &self,
+        stream: std::net::TcpStream,
+        _: Option<std::net::SocketAddr>,
+        cfg: SharedCfg,
+    ) -> std::io::Result<Io> {
+        // a prepared stream has no linger timeout
+        Ok(Io::new(
+            TcpStream(compio_net::TcpStream::from_std(stream)?, true),
             cfg,
         ))
     }
@@ -323,6 +336,53 @@ mod tests {
         });
         let t = std::time::Instant::now();
         assert!(ntex_rt::now() >= t);
+    }
+
+    /// STATEMENT: Dropping the receiver of a TCP or Unix connect cancels the connect task, no
+    /// connection is opened.
+    ///
+    /// HOW:
+    /// - Start a TCP and a Unix connect to local listeners and drop both receivers at once.
+    /// - Let the runtime run for 100 ms.
+    /// - Expect both non-blocking listeners to have nothing to accept.
+    #[cfg(not(feature = "tokio"))]
+    #[test]
+    fn dropped_connect_is_canceled() {
+        use std::io::ErrorKind;
+
+        use ntex_service::cfg::SharedCfg;
+        use ntex_util::time::{Millis, sleep};
+
+        use crate::Reactor as _;
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        #[cfg(unix)]
+        let (path, uds) = {
+            let path =
+                std::env::temp_dir().join(format!("ntex-compio-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let uds = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            uds.set_nonblocking(true).unwrap();
+            (path, uds)
+        };
+
+        #[cfg(unix)]
+        let upath = path.clone();
+        System::new("test", DefaultRuntime).block_on(async move {
+            drop(super::Reactor.tcp_connect(addr, SharedCfg::default()));
+            #[cfg(unix)]
+            drop(super::Reactor.unix_connect(upath, SharedCfg::default()));
+            sleep(Millis(100)).await;
+        });
+
+        assert_eq!(tcp.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        #[cfg(unix)]
+        {
+            assert_eq!(uds.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     struct SpawnOnDrop;

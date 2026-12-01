@@ -76,6 +76,81 @@ fn close_job(fd: std::os::fd::OwnedFd) -> impl FnOnce() + Send + 'static {
     move || close_now(fd)
 }
 
+/// Whether closing the socket of a tokio or compio stream can wait for a
+/// linger timeout, see [`close_blocking()`].
+///
+/// Only the application can set a non-zero `SO_LINGER` timeout, before
+/// handing the stream over. Linux then waits in `close()` for unsent output
+/// even on a non-blocking socket. Windows waits on a blocking socket, and
+/// fails the close of a non-blocking one with `WSAEWOULDBLOCK`, which leaves
+/// the socket open; std and socket2 ignore the error, so the socket leaks.
+#[cfg(all(
+    any(feature = "tokio", feature = "compio"),
+    not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))
+))]
+pub(crate) fn lingers(sock: &socket2::SockRef<'_>) -> bool {
+    matches!(sock.linger(), Ok(Some(t)) if !t.is_zero())
+}
+
+/// Whether closing the socket of a tokio or compio stream can wait for a
+/// linger timeout.
+///
+/// The BSDs and macOS do not wait on a non-blocking socket, and the sockets of
+/// these runtimes are non-blocking there.
+#[cfg(all(
+    any(feature = "tokio", feature = "compio"),
+    any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )
+))]
+pub(crate) fn lingers(_: &socket2::SockRef<'_>) -> bool {
+    false
+}
+
+/// Closes a socket with a linger timeout in the blocking pool, see
+/// [`lingers()`].
+///
+/// The close waits for the unsent output to reach the peer, or for the
+/// timeout, and must not hold up the runtime thread.
+#[cfg(any(feature = "tokio", feature = "compio"))]
+pub(crate) fn close_blocking(sock: Socket) {
+    #[cfg(unix)]
+    close_in_pool(sock.into());
+    #[cfg(windows)]
+    {
+        let sock = BlockingSocket(sock);
+        ntex_rt::spawn_blocking(move || drop(sock)).detach();
+    }
+}
+
+/// A socket that is closed in blocking mode, waiting for its linger timeout.
+///
+/// Dropping it closes the socket on the dropping thread: the blocking pool
+/// drops queued jobs when it cannot start a worker thread, and a dropped close
+/// job must not leak its socket. That close can wait for the linger timeout,
+/// but only on this failure path.
+#[cfg(all(windows, any(feature = "tokio", feature = "compio")))]
+struct BlockingSocket(Socket);
+
+#[cfg(all(windows, any(feature = "tokio", feature = "compio")))]
+impl Drop for BlockingSocket {
+    fn drop(&mut self) {
+        // a non-blocking socket would fail the close with `WSAEWOULDBLOCK`,
+        // the field is closed after this
+        let _ = self.0.set_nonblocking(false);
+    }
+}
+
 /// Maps the result of a graceful `shutdown(SHUT_RDWR)`.
 ///
 /// Once the peer has closed the connection some platforms, e.g. macOS, fail
@@ -300,5 +375,99 @@ mod tests {
 
         let mut buf = [0u8; 1];
         assert_eq!(std::io::Read::read(&mut peer, &mut buf).unwrap(), 0);
+    }
+
+    /// STATEMENT: `lingers` reports only a non-zero linger timeout, and never on the BSDs
+    /// and macOS, where closing a non-blocking socket does not wait.
+    ///
+    /// HOW:
+    /// - Query a new TCP socket, the same socket with a 5 s linger timeout, and after
+    ///   `abort_socket` set a zero timeout.
+    /// - Expect only the 5 s timeout to linger, and only off the BSDs and macOS.
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    #[test]
+    fn lingers_only_with_linger_timeout() {
+        let sock = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let sref = socket2::SockRef::from(&sock);
+        assert!(!lingers(&sref));
+
+        sock.set_linger(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let waits = !cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ));
+        assert_eq!(lingers(&sref), waits);
+
+        assert!(abort_socket(&sref));
+        assert!(!lingers(&sref));
+    }
+
+    /// STATEMENT: Closing a TCP stream with a linger timeout set by the application and
+    /// unsent output does not block the tokio or compio runtime thread, and the socket still
+    /// delivers its output and closes.
+    ///
+    /// HOW:
+    /// - Give the accepted side of a TCP pair a 5 s linger timeout and fill its send path
+    ///   while the peer does not read, then convert it with `from_tcp_stream`.
+    /// - Close the `Io` gracefully, wait for the disconnect, drop it and let the transport
+    ///   tasks release the socket; expect the runtime thread back within 2 s.
+    /// - Read the peer to EOF; expect every byte written, which also fails if the socket
+    ///   stays open (Windows leaked a non-blocking socket whose close would wait).
+    #[cfg(any(feature = "tokio", feature = "compio"))]
+    #[test]
+    fn lingering_close_does_not_block_runtime() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::time::{Duration, Instant};
+
+        use ntex_rt::System;
+        use ntex_service::cfg::SharedCfg;
+        use ntex_util::time::{Millis, sleep, timeout};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+
+        socket2::SockRef::from(&sock)
+            .set_linger(Some(Duration::from_secs(5)))
+            .unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let buf = vec![0u8; 64 * 1024];
+        let mut sent = 0;
+        loop {
+            match sock.write(&buf) {
+                Ok(n) => sent += n,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        sock.set_nonblocking(false).unwrap();
+
+        // the transport tasks release the socket after the disconnect
+        System::new("test", crate::DefaultRuntime).block_on(async move {
+            let io = crate::from_tcp_stream(sock, SharedCfg::default()).unwrap();
+            let start = Instant::now();
+            io.close();
+            timeout(Millis(1000), io.on_disconnect()).await.unwrap();
+            drop(io);
+            sleep(Millis(100)).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        });
+
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut received = 0;
+        loop {
+            match peer.read(&mut buf).unwrap() {
+                0 => break,
+                n => received += n,
+            }
+        }
+        assert_eq!(received, sent);
     }
 }
