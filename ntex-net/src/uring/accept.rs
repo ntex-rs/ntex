@@ -281,6 +281,13 @@ impl Handler for AcceptOpsHandler {
             .count()
     }
 
+    fn abandon(&mut self) {
+        // Accept and poll operations reference no memory of the entries and
+        // hold their own reference to the listener. Close the listeners and
+        // queued connections, the leaked handler would keep them open.
+        self.cleanup();
+    }
+
     fn cleanup(&mut self) {
         self.inner.entries.borrow_mut().clear();
     }
@@ -759,5 +766,38 @@ mod tests {
         for client in &clients {
             assert_closed(client);
         }
+    }
+
+    /// STATEMENT: An abandoned accept handler closes its listeners and the
+    /// connections they queued, instead of leaking them with the handler.
+    ///
+    /// HOW:
+    /// - Poll an accept so a multishot accept is in flight, and queue an
+    ///   accepted connection with an `F_MORE` completion.
+    /// - Abandon the handler.
+    /// - Check the queued connection's client reads EOF, a new connect to the
+    ///   listener's address is refused and `poll_accept` reports the stopped
+    ///   reactor.
+    #[test]
+    fn abandon_closes_listeners_and_queued_connections() {
+        let Some((_reactor, ops, mut handler)) = setup() else {
+            return;
+        };
+        let mut listener = listener(&ops);
+        let addr = listener.local_addr().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        let (fd, client) = connected_fd();
+        handler.completed(0, F_MORE, Ok(fd));
+        assert_eq!(ops.0.entries.borrow()[0].results.len(), 1);
+
+        handler.abandon();
+        assert_closed(&client);
+        let err = net::TcpStream::connect(addr).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        let Poll::Ready(Err(err)) = listener.0.poll_accept(&mut cx) else {
+            panic!("expected an error");
+        };
+        assert_eq!(err.to_string(), "reactor is stopped");
     }
 }

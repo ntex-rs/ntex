@@ -63,9 +63,10 @@ pub trait Handler {
     ///
     /// Called instead of [`cleanup`](Self::cleanup). The handler is leaked
     /// afterwards, so memory referenced by the operations stays valid. It must
-    /// not release anything the kernel may still use. Descriptors may be
-    /// closed, the shutdown flushed every submission and the kernel holds its
-    /// own file reference for each issued operation.
+    /// not release anything the kernel may still use, but should close its
+    /// descriptors, the leaked handler keeps them open for the life of the
+    /// process otherwise. The shutdown flushed every submission and the kernel
+    /// holds its own file reference for each issued operation.
     fn abandon(&mut self) {}
 }
 
@@ -233,6 +234,9 @@ pub struct Reactor {
     #[allow(clippy::box_collection)]
     handlers: Cell<Option<Box<Vec<HandlerItem>>>>,
     inner: Rc<ReactorInner>,
+    /// Error returned by the next shutdown wait instead of waiting.
+    #[cfg(test)]
+    wait_error: Cell<Option<i32>>,
 }
 
 struct HandlerItem {
@@ -479,6 +483,8 @@ impl Reactor {
             notifier,
             hid: Cell::new(0),
             handlers: Cell::new(Some(Box::new(Vec::new()))),
+            #[cfg(test)]
+            wait_error: Cell::new(None),
         })
     }
 
@@ -624,14 +630,22 @@ impl Reactor {
                 break;
             }
             let ts = Timespec::from(timeout);
-            if let Err(e) = submitter.submit_with_args(1, &SubmitArgs::new().timespec(&ts))
-                && !matches!(
-                    e.raw_os_error(),
-                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
-                )
-            {
-                log::error!("Cannot wait for in-flight operations: {e:?}");
-                break;
+            if let Err(e) = self.shutdown_wait(submitter, &ts) {
+                match e.raw_os_error() {
+                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN) => {}
+                    // A completion did not fit the full completion queue and
+                    // was dropped. The kernel reports it once and posts the
+                    // other completions, the handler of the lost one is
+                    // abandoned at the deadline.
+                    Some(libc::EBADR) => {
+                        log::error!("io-uring dropped completions on shutdown: {e:?}");
+                    }
+                    // other errors repeat, and only a waiting enter posts completions
+                    _ => {
+                        log::error!("Cannot wait for in-flight operations: {e:?}");
+                        break;
+                    }
+                }
             }
         }
 
@@ -646,6 +660,16 @@ impl Reactor {
                 mem::forget(h);
             }
         }
+    }
+
+    /// Waits for completions of the shutdown until the timeout.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn shutdown_wait(&self, submitter: &Submitter<'_>, ts: &Timespec) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(code) = self.wait_error.take() {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        submitter.submit_with_args(1, &SubmitArgs::new().timespec(ts))
     }
 
     /// Handle up to `CQES_PER_POLL` synced completions, forward changes to
@@ -1581,6 +1605,74 @@ mod tests {
         drop(rt);
         drop(reactor);
         assert_eq!(Rc::strong_count(&events), 2);
+    }
+
+    /// STATEMENT: A shutdown wait that reports dropped completions (`EBADR`) keeps
+    /// waiting, so a handler whose operations complete is still cleaned up.
+    ///
+    /// HOW:
+    /// - Register a handler that submits a read from an empty pipe into a buffer it owns.
+    /// - Make the first shutdown wait fail with `EBADR`, and run the reactor until the
+    ///   runtime finishes.
+    /// - Check the injected error was returned, `cleanup` was called, `abandon` was not,
+    ///   and the handler was dropped.
+    /// - Write to the pipe and check the byte is still readable, so the read was gone.
+    #[test]
+    fn shutdown_waits_after_dropped_completions() {
+        let Some(reactor) = sync_cancel_reactor() else {
+            return;
+        };
+        let events = Rc::new(Events::default());
+        let mut buf = Box::new([0u8; 8]);
+        let hnd = Box::new(Tracked {
+            events: events.clone(),
+            in_flight: 1,
+        });
+        let (rd, wr) = register_pipe_read(&reactor, &mut buf, false, hnd);
+        reactor.wait_error.set(Some(libc::EBADR));
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(async {}, &reactor);
+
+        assert_eq!(reactor.wait_error.get(), None);
+        assert!(events.cleanup.get());
+        assert!(!events.abandon.get());
+        assert_eq!(Rc::strong_count(&events), 1);
+        drop(buf);
+        assert_pipe_unread(&rd, &wr);
+    }
+
+    /// STATEMENT: A shutdown wait error other than a timeout, an interruption or dropped
+    /// completions ends the wait at once, the handlers left in flight are abandoned.
+    ///
+    /// HOW:
+    /// - Register a handler that reports one in-flight operation it never submitted.
+    /// - Make the first shutdown wait fail with `EINVAL`, and run the reactor until the
+    ///   runtime finishes.
+    /// - Check the injected error was returned, the run ended before the shutdown
+    ///   timeout, and `abandon` was called instead of `cleanup`.
+    #[test]
+    fn shutdown_wait_error_abandons_at_once() {
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let events = Rc::new(Events::default());
+        reactor.register(|_| {
+            Box::new(Tracked {
+                events: events.clone(),
+                in_flight: 1,
+            })
+        });
+        reactor.wait_error.set(Some(libc::EINVAL));
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        let start = Instant::now();
+        rt.block_on(async {}, &reactor);
+
+        assert_eq!(reactor.wait_error.get(), None);
+        assert!(start.elapsed() < Reactor::SHUTDOWN_TIMEOUT);
+        assert!(events.abandon.get());
+        assert!(!events.cleanup.get());
     }
 
     /// Panics on completions.
