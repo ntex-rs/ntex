@@ -42,6 +42,17 @@ pub trait Handler {
         0
     }
 
+    /// A completion arrived during shutdown.
+    ///
+    /// Completions are not delivered on shutdown, a handler would issue new
+    /// operations. A handler whose operations produce resources, accepted
+    /// sockets for example, must release them here. Called for each
+    /// completion of the handler's operations, before
+    /// [`cleanup`](Self::cleanup) or [`abandon`](Self::abandon).
+    fn discarded(&mut self, id: usize, flags: u32, result: io::Result<usize>) {
+        let _ = (id, flags, result);
+    }
+
     /// Clean up the handle before dropping the driver.
     ///
     /// Called on shutdown, after the operations counted by
@@ -564,12 +575,13 @@ impl Reactor {
             log::error!("Cannot cancel in-flight operations: {e:?}");
         }
 
-        let Some(handlers) = self.handlers.take() else {
+        let Some(mut handlers) = self.handlers.take() else {
             return;
         };
 
         // Completions are counted, not delivered. Handlers would issue new
-        // operations, a resend of canceled output for example.
+        // operations, a resend of canceled output for example. They release
+        // what the completions carry, accepted sockets in particular.
         let mut in_flight: Vec<_> = handlers.iter().map(|h| h.hnd.in_flight()).collect();
         let deadline = Instant::now() + Self::SHUTDOWN_TIMEOUT;
         loop {
@@ -582,14 +594,24 @@ impl Reactor {
                             .notify_poll
                             .completed(entry.result(), entry.flags());
                     }
-                    // the final completion, a zero-copy send ends with its notification
-                    user_data if !more(entry.flags()) => {
+                    user_data => {
                         let batch = ((user_data & Self::BATCH_MASK) >> Self::BATCH) as usize;
-                        if let Some(n) = in_flight.get_mut(batch) {
+                        let (Some(h), Some(n)) =
+                            (handlers.get_mut(batch), in_flight.get_mut(batch))
+                        else {
+                            continue;
+                        };
+                        let flags = entry.flags();
+                        h.hnd.discarded(
+                            (user_data & Self::DATA_MASK) as usize,
+                            flags,
+                            cqe_result(entry.result(), flags),
+                        );
+                        // the final completion, a zero-copy send ends with its notification
+                        if !more(flags) {
                             *n = n.saturating_sub(1);
                         }
                     }
-                    _ => {}
                 }
             }
             cq.sync();
@@ -663,17 +685,12 @@ impl Reactor {
                             handlers[batch].modified = true;
                             handlers[batch].hnd.canceled(user_data);
                         } else {
-                            // zero-copy notification result is a set of flags
-                            let result = if result < 0 && !cqueue::notif(entry.flags()) {
-                                Err(io::Error::from_raw_os_error(-result))
-                            } else {
-                                #[allow(clippy::cast_sign_loss)]
-                                Ok(result as u32 as _)
-                            };
                             handlers[batch].modified = true;
-                            handlers[batch]
-                                .hnd
-                                .completed(user_data, entry.flags(), result);
+                            handlers[batch].hnd.completed(
+                                user_data,
+                                entry.flags(),
+                                cqe_result(result, entry.flags()),
+                            );
                         }
                     }
                 }
@@ -685,6 +702,16 @@ impl Reactor {
             }
         }
         (handled, has_more)
+    }
+}
+
+/// The result of a completion, a zero-copy notification result is a set of flags.
+fn cqe_result(result: i32, flags: u32) -> io::Result<usize> {
+    if result < 0 && !cqueue::notif(flags) {
+        Err(io::Error::from_raw_os_error(-result))
+    } else {
+        #[allow(clippy::cast_sign_loss)]
+        Ok(result as u32 as usize)
     }
 }
 
@@ -723,6 +750,14 @@ impl Reactor {
             cq.sync();
         }
         cq.sync();
+    }
+
+    /// Runs the shutdown without a runtime, as at the end of the last turn.
+    pub(crate) fn shutdown_now(&self) {
+        let ring = &self.inner.ring;
+        // SAFETY: The caller drives the reactor, it is the only completion consumer.
+        let mut cq = unsafe { ring.completion_shared() };
+        self.shutdown(ring.submission(), &ring.submitter(), &mut cq);
     }
 }
 

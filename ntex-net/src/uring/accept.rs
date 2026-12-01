@@ -260,6 +260,18 @@ impl Handler for AcceptOpsHandler {
 
     fn tick(&mut self) {}
 
+    fn discarded(&mut self, id: usize, flags: u32, result: io::Result<usize>) {
+        let entries = self.inner.entries.borrow();
+        // a `PollAdd` result is a set of events
+        if let Ok(fd) = result
+            && entries
+                .get(id)
+                .is_some_and(|e| more(flags) || e.state == State::Multi)
+        {
+            drop(accepted(fd as RawFd));
+        }
+    }
+
     fn in_flight(&self) -> usize {
         self.inner
             .entries
@@ -276,9 +288,10 @@ impl Handler for AcceptOpsHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{IntoRawFd, OwnedFd};
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
     use std::task::Wake;
+    use std::time::Duration;
 
     use super::*;
 
@@ -670,5 +683,81 @@ mod tests {
         );
         drop(listener);
         assert!(ops.0.entries.borrow().is_empty());
+    }
+
+    /// Checks the peer of `client` closed the connection.
+    fn assert_closed(mut client: &net::TcpStream) {
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(io::Read::read(&mut client, &mut buf).unwrap(), 0);
+    }
+
+    /// STATEMENT: A connection accepted by a multishot accept whose completion
+    /// is discarded on shutdown is closed, and the readiness result of a
+    /// `PollAdd` is not taken for a socket.
+    ///
+    /// HOW:
+    /// - Poll an accept so a multishot accept is in flight.
+    /// - Discard a completion with `F_MORE` and a final completion, each with
+    ///   an accepted socket, and check both clients read EOF and nothing is
+    ///   queued.
+    /// - Move the entry to the `PollAdd` state, discard a completion whose
+    ///   result is the descriptor of another accepted socket and check its
+    ///   client is still connected.
+    #[test]
+    fn discarded_connections_are_closed() {
+        let Some((_reactor, ops, mut handler)) = setup() else {
+            return;
+        };
+        let mut listener = listener(&ops);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+
+        let (fd1, c1) = connected_fd();
+        let (fd2, c2) = connected_fd();
+        handler.discarded(0, F_MORE, Ok(fd1));
+        handler.discarded(0, 0, Ok(fd2));
+        assert_closed(&c1);
+        assert_closed(&c2);
+        assert!(ops.0.entries.borrow()[0].results.is_empty());
+
+        handler.completed(0, 0, Err(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(state(&ops), Some(State::Poll));
+        let (fd3, c3) = connected_fd();
+        handler.discarded(0, 0, Ok(fd3));
+        c3.set_nonblocking(true).unwrap();
+        let err = io::Read::read(&mut &c3, &mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        // SAFETY: the descriptor is still open and owned by nothing else.
+        drop(unsafe { OwnedFd::from_raw_fd(fd3 as RawFd) });
+    }
+
+    /// STATEMENT: Connections a multishot accept delivers while the reactor
+    /// shuts down are closed instead of leaked.
+    ///
+    /// HOW:
+    /// - Poll an accept, so its multishot accept is queued but not submitted,
+    ///   as one submitted by the completions of the last turn, and connect
+    ///   two clients.
+    /// - Run the shutdown, which submits the accept: it accepts both
+    ///   connections, then the shutdown cancels it.
+    /// - Check both clients read EOF.
+    #[test]
+    fn shutdown_closes_accepted_connections() {
+        let Some((reactor, ops, _)) = setup() else {
+            return;
+        };
+        let mut listener = listener(&ops);
+        let addr = listener.local_addr().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        let clients = [(); 2].map(|()| net::TcpStream::connect(addr).unwrap());
+
+        reactor.shutdown_now();
+        for client in &clients {
+            assert_closed(client);
+        }
     }
 }
