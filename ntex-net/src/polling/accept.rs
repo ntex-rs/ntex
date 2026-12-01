@@ -1,5 +1,6 @@
 use std::os::fd::{AsRawFd, RawFd};
-use std::{cell::Cell, cell::RefCell, io, net, rc::Rc, task::Context, task::Poll, task::Waker};
+use std::{cell::Cell, cell::RefCell, io, mem, net, rc::Rc};
+use std::{task::Context, task::Poll, task::Waker};
 
 use ntex_rt::Arbiter;
 use slab::Slab;
@@ -35,6 +36,8 @@ struct TcpListener {
     sock: net::TcpListener,
     key: Key,
     ops: Rc<AcceptOpsInner>,
+    /// Connections are left in the backlog until the listener is resumed
+    paused: bool,
 }
 
 impl AcceptOps {
@@ -71,6 +74,7 @@ impl AcceptOps {
             sock,
             key: Key::new(idx, generation),
             ops: self.0.clone(),
+            paused: false,
         })
     }
 }
@@ -102,12 +106,14 @@ impl ListenerOps for TcpListener {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<(net::TcpStream, Option<net::SocketAddr>)>> {
-        loop {
-            match self.accept() {
-                Ok(res) => return Poll::Ready(Ok(res)),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Poll::Ready(Err(err)),
+        if !self.paused {
+            loop {
+                match self.accept() {
+                    Ok(res) => return Poll::Ready(Ok(res)),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
             }
         }
 
@@ -123,7 +129,8 @@ impl ListenerOps for TcpListener {
             return Poll::Ready(Err(err));
         }
 
-        if !entry.armed {
+        // an interest armed before the pause wakes the task at most once
+        if !entry.armed && !self.paused {
             entry.armed = true;
             if entry.attached {
                 self.ops
@@ -146,6 +153,24 @@ impl ListenerOps for TcpListener {
 
     fn local_addr(&self) -> io::Result<net::SocketAddr> {
         self.sock.local_addr()
+    }
+
+    fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    fn resume(&mut self) {
+        if mem::take(&mut self.paused)
+            && let Some(waker) = self
+                .ops
+                .entries
+                .borrow_mut()
+                .get_mut(self.key.idx as usize)
+                .filter(|e| e.generation == self.key.generation)
+                .and_then(|e| e.waker.take())
+        {
+            waker.wake();
+        }
     }
 }
 
@@ -329,6 +354,44 @@ mod tests {
                 .iter()
                 .all(|(_, e)| e.armed && e.err.is_none())
         );
+    }
+
+    /// STATEMENT: A paused listener neither accepts nor arms its interest, so
+    /// a connection waits in the backlog, and resuming it wakes the task,
+    /// whose next poll accepts the connection.
+    ///
+    /// HOW:
+    /// - Poll an accept so its readable interest is armed, pause the listener
+    ///   and deliver the readable event, which wakes the task once.
+    /// - Connect a client, wait for the handshake, poll again and check it is
+    ///   pending and the interest stays disarmed.
+    /// - Resume, check the waker is called, and check the next poll returns
+    ///   the client.
+    #[test]
+    fn paused_listener_leaves_connections_in_backlog() {
+        let (_reactor, ops, mut handler) = setup();
+        let mut listener = ops.listener(listen());
+        let addr = listener.local_addr().unwrap();
+        let woken = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        listener.pause();
+        handler.event(id(&ops), Event::readable(0));
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+
+        let client = net::TcpStream::connect(addr).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        assert!(ops.0.entries.borrow().iter().all(|(_, e)| !e.armed));
+
+        listener.resume();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 2);
+        let Poll::Ready(Ok((_, addr))) = listener.poll_accept(&mut cx) else {
+            panic!("expected a connection");
+        };
+        assert_eq!(addr, client.local_addr().unwrap());
     }
 
     /// STATEMENT: After the reactor is cleaned up, accept fails and dropping

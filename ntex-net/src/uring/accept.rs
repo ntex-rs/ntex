@@ -36,7 +36,10 @@ struct Entry {
     /// The socket stays open until the kernel is done with it
     sock: net::TcpListener,
     state: State,
-    /// The multishot accept is canceled because the queue is full
+    /// A cancel is issued for the operation in flight, because the queue is
+    /// full, the listener is paused or dropped
+    canceling: bool,
+    /// The listener is paused, no operation is submitted until it is resumed
     paused: bool,
     results: VecDeque<AcceptResult>,
     waker: Option<Waker>,
@@ -74,6 +77,7 @@ impl AcceptOps {
         let id = self.0.entries.borrow_mut().insert(Entry {
             sock,
             state: State::Idle,
+            canceling: false,
             paused: false,
             results: VecDeque::new(),
             waker: None,
@@ -112,6 +116,14 @@ impl AcceptOpsInner {
         }
     }
 
+    /// Cancels the operation in flight, if it is not canceled already.
+    fn cancel(&self, id: u32, entry: &mut Entry) {
+        if entry.state != State::Idle && !entry.canceling {
+            entry.canceling = true;
+            self.api.cancel(id);
+        }
+    }
+
     fn push_result(&self, id: u32, entry: &mut Entry, res: AcceptResult) {
         if entry.dropped {
             // closes the accepted stream
@@ -119,9 +131,8 @@ impl AcceptOpsInner {
         }
         entry.results.push_back(res);
         // the task stopped accepting, leave further connections in the backlog
-        if entry.state == State::Multi && !entry.paused && entry.results.len() >= MAX_QUEUED {
-            entry.paused = true;
-            self.api.cancel(id);
+        if entry.state == State::Multi && entry.results.len() >= MAX_QUEUED {
+            self.cancel(id, entry);
         }
         if let Some(waker) = entry.waker.take() {
             waker.wake();
@@ -139,7 +150,7 @@ impl ListenerOps for TcpListener {
         if let Some(res) = entry.results.pop_front() {
             return Poll::Ready(res);
         }
-        if entry.state == State::Idle {
+        if entry.state == State::Idle && !entry.paused {
             self.ops.submit_accept(self.id, entry);
         }
 
@@ -159,6 +170,22 @@ impl ListenerOps for TcpListener {
             .sock
             .local_addr()
     }
+
+    fn pause(&mut self) {
+        if let Some(entry) = self.ops.entries.borrow_mut().get_mut(self.id as usize) {
+            entry.paused = true;
+            self.ops.cancel(self.id, entry);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(entry) = self.ops.entries.borrow_mut().get_mut(self.id as usize)
+            && mem::take(&mut entry.paused)
+            && let Some(waker) = entry.waker.take()
+        {
+            waker.wake();
+        }
+    }
 }
 
 impl Drop for TcpListener {
@@ -173,9 +200,7 @@ impl Drop for TcpListener {
                 entry.dropped = true;
                 entry.waker = None;
                 entry.results.clear();
-                if !entry.paused {
-                    self.ops.api.cancel(self.id);
-                }
+                self.ops.cancel(self.id, entry);
             }
         }
     }
@@ -195,10 +220,12 @@ impl Handler for AcceptOpsHandler {
         let mut entries = self.inner.entries.borrow_mut();
         if let Some(entry) = entries.get_mut(id) {
             entry.state = State::Idle;
-            entry.paused = false;
+            entry.canceling = false;
             if entry.dropped {
                 entries.remove(id);
-            } else if let Some(waker) = entry.waker.take() {
+            } else if !entry.paused
+                && let Some(waker) = entry.waker.take()
+            {
                 waker.wake();
             }
         }
@@ -221,21 +248,24 @@ impl Handler for AcceptOpsHandler {
         }
 
         let state = mem::replace(&mut entry.state, State::Idle);
-        entry.paused = false;
+        entry.canceling = false;
 
+        // a paused listener stays idle instead of arming the next operation
         let res = match result {
             Ok(fd) if state == State::Multi => Ok((accepted(fd as RawFd), None)),
             // the listener is readable
             Ok(_) => {
                 if entry.dropped {
                     entries.remove(id);
-                } else {
+                } else if !entry.paused {
                     self.inner.submit_accept(id as u32, entry);
                 }
                 return;
             }
             Err(err) if !entry.dropped && err.kind() == io::ErrorKind::Interrupted => {
-                self.inner.submit_accept(id as u32, entry);
+                if !entry.paused {
+                    self.inner.submit_accept(id as u32, entry);
+                }
                 return;
             }
             // a non-blocking listener fails instead of waiting on older kernels
@@ -244,7 +274,9 @@ impl Handler for AcceptOpsHandler {
                     && state != State::Poll
                     && err.kind() == io::ErrorKind::WouldBlock =>
             {
-                self.inner.submit_poll(id as u32, entry);
+                if !entry.paused {
+                    self.inner.submit_poll(id as u32, entry);
+                }
                 return;
             }
             Err(err) => Err(err),
@@ -424,7 +456,7 @@ mod tests {
     ///
     /// HOW:
     /// - Poll an accept, then deliver `MAX_QUEUED` completions with `F_MORE`
-    ///   for unconnected sockets and check the accept is paused.
+    ///   for unconnected sockets and check its cancel is issued.
     /// - Deliver one more completion and check it is still queued.
     /// - Check `Listener::poll_accept` reports an unconnected socket as
     ///   `ConnectionAborted` when it queries the peer address.
@@ -443,7 +475,7 @@ mod tests {
         for _ in 0..MAX_QUEUED {
             handler.completed(0, F_MORE, Ok(socket_fd()));
         }
-        assert!(ops.0.entries.borrow()[0].paused);
+        assert!(ops.0.entries.borrow()[0].canceling);
         handler.completed(0, F_MORE, Ok(socket_fd()));
         assert_eq!(ops.0.entries.borrow()[0].results.len(), MAX_QUEUED + 1);
 
@@ -454,7 +486,7 @@ mod tests {
 
         handler.canceled(0);
         assert_eq!(state(&ops), Some(State::Idle));
-        assert!(!ops.0.entries.borrow()[0].paused);
+        assert!(!ops.0.entries.borrow()[0].canceling);
         for _ in 0..MAX_QUEUED {
             assert!(listener.0.poll_accept(&mut cx).is_ready());
             assert_eq!(state(&ops), Some(State::Idle));
@@ -610,6 +642,107 @@ mod tests {
 
         assert!(listener.0.poll_accept(&mut cx).is_pending());
         assert_eq!(state(&ops), Some(State::Multi));
+    }
+
+    /// STATEMENT: Pausing a listener cancels its multishot accept and arms no
+    /// new operation until it is resumed, while connections accepted before
+    /// the cancel took effect are still returned.
+    ///
+    /// HOW:
+    /// - Poll an accept, queue one connection with an `F_MORE` completion,
+    ///   then pause and check the cancel is issued.
+    /// - Deliver one more `F_MORE` completion, as one in flight when the
+    ///   cancel was issued, and check both connections are returned in order.
+    /// - Poll so a waker is stored, report the cancellation and check the
+    ///   waker is not called and the next poll leaves the entry idle.
+    /// - Resume and check the waker is called and the next poll arms a new
+    ///   multishot accept.
+    #[test]
+    fn paused_listener_cancels_accept_and_keeps_results() {
+        let Some((_reactor, ops, mut handler)) = setup() else {
+            return;
+        };
+        let mut listener = listener(&ops);
+        let (woken, waker) = waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        let (fd1, c1) = connected_fd();
+        handler.completed(0, F_MORE, Ok(fd1));
+        assert_eq!(woken.get(), 1);
+        listener.pause();
+        assert!(ops.0.entries.borrow()[0].canceling);
+
+        let (fd2, c2) = connected_fd();
+        handler.completed(0, F_MORE, Ok(fd2));
+        for client in [&c1, &c2] {
+            let Poll::Ready(Ok((_, addr))) = listener.poll_accept(&mut cx) else {
+                panic!("expected a connection");
+            };
+            assert_eq!(addr, client.local_addr().unwrap());
+        }
+
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        handler.canceled(0);
+        assert_eq!(woken.get(), 1);
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        assert_eq!(state(&ops), Some(State::Idle));
+
+        listener.resume();
+        assert_eq!(woken.get(), 2);
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        assert_eq!(state(&ops), Some(State::Multi));
+    }
+
+    /// STATEMENT: A paused listener stays idle instead of arming the next
+    /// operation when its poll reports the listener readable, or its accept
+    /// is interrupted or would block.
+    ///
+    /// HOW:
+    /// - For each outcome, poll an accept, optionally move it to the `PollAdd`
+    ///   state, then pause the listener.
+    /// - Deliver a readable poll, an `Interrupted` error or a `WouldBlock`
+    ///   error and check nothing is in flight and the waker is not called.
+    /// - Resume and check the next poll arms a new multishot accept, then
+    ///   drop the listener and release its entry.
+    #[test]
+    fn paused_listener_does_not_rearm() {
+        let Some((_reactor, ops, mut handler)) = setup() else {
+            return;
+        };
+        let cases: [(bool, Finish); 3] = [
+            (true, |h| h.completed(0, 0, Ok(1))),
+            (false, |h| {
+                h.completed(0, 0, Err(io::ErrorKind::Interrupted.into()));
+            }),
+            (false, |h| {
+                h.completed(0, 0, Err(io::ErrorKind::WouldBlock.into()));
+            }),
+        ];
+
+        for (poll, finish) in cases {
+            let mut listener = listener(&ops);
+            let (woken, waker) = waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(listener.0.poll_accept(&mut cx).is_pending());
+            if poll {
+                handler.completed(0, 0, Err(io::ErrorKind::WouldBlock.into()));
+                assert_eq!(state(&ops), Some(State::Poll));
+            }
+
+            listener.pause();
+            finish(&mut handler);
+            assert_eq!(handler.in_flight(), 0);
+            assert_eq!(woken.get(), 0);
+
+            listener.resume();
+            assert!(listener.0.poll_accept(&mut cx).is_pending());
+            assert_eq!(state(&ops), Some(State::Multi));
+
+            drop(listener);
+            handler.canceled(0);
+            assert!(ops.0.entries.borrow().is_empty());
+        }
     }
 
     /// STATEMENT: A dropped listener with an operation in flight keeps its

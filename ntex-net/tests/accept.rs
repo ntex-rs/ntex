@@ -165,6 +165,35 @@ async fn accept_on_unlistened_socket_fails() {
     assert!(res.expect("accept is not completed").is_err());
 }
 
+/// STATEMENT: A paused listener leaves new connections in the listen
+/// backlog, and accepts them once it is resumed.
+///
+/// HOW:
+/// - Start accepting so the reactor arms its accept, then pause the listener
+///   and let the reactor run a turn, which cancels the io-uring accept.
+/// - Connect a client and confirm `accept` does not return it within 100 ms.
+/// - Resume and confirm `accept` returns that client.
+#[ntex::test]
+async fn paused_listener_leaves_connections_in_backlog() {
+    if !supported() {
+        return;
+    }
+    let mut lst = tcp_listener(bind()).unwrap();
+    let addr = lst.local_addr().unwrap();
+    let res = ntex::time::timeout(Duration::from_millis(50), lst.accept()).await;
+    assert!(res.is_err(), "accepted without a client");
+
+    lst.pause();
+    sleep(Duration::from_millis(50)).await;
+    let client = net::TcpStream::connect(addr).unwrap();
+    let res = ntex::time::timeout(Duration::from_millis(100), lst.accept()).await;
+    assert!(res.is_err(), "a paused listener accepted a connection");
+
+    lst.resume();
+    let (_, peer) = lst.accept().await.unwrap();
+    assert_eq!(peer, client.local_addr().unwrap());
+}
+
 /// STATEMENT: Connections waiting in the backlog are all accepted with their
 /// peer addresses, more of them than a listener queues at once.
 ///

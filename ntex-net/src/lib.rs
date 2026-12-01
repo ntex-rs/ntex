@@ -135,6 +135,10 @@ pub(crate) trait ListenerOps {
     ) -> Poll<io::Result<(net::TcpStream, Option<SocketAddr>)>>;
 
     fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    fn pause(&mut self);
+
+    fn resume(&mut self);
 }
 
 /// TCP listener that accepts connections through the current reactor.
@@ -200,6 +204,26 @@ impl Listener {
     /// Returns the local address the listener is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
+    }
+
+    /// Stops taking new connections from the listen backlog.
+    ///
+    /// New connections wait in the kernel until [`resume`](Self::resume) is
+    /// called, and [`poll_accept`](Self::poll_accept) returns `Pending` for
+    /// them. Connections the reactor accepted before the pause took effect
+    /// are still returned; the io-uring reactor cancels its multishot accept,
+    /// which may complete a few more connections. Pausing a paused listener
+    /// does nothing.
+    pub fn pause(&mut self) {
+        self.0.pause();
+    }
+
+    /// Resumes taking connections after [`pause`](Self::pause).
+    ///
+    /// Wakes the waker of the last [`poll_accept`](Self::poll_accept) call.
+    /// Resuming a listener that is not paused does nothing.
+    pub fn resume(&mut self) {
+        self.0.resume();
     }
 }
 
