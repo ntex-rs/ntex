@@ -62,6 +62,41 @@ fn join_handle() {
     assert_eq!(crate::rt::JoinError.to_string(), "JoinError");
 }
 
+/// STATEMENT: While the compio runtime is stopping, spawned futures are dropped without running.
+///
+/// HOW:
+/// - Mark the runtime as stopping, then spawn a joined and a detached task that hold drop signals.
+/// - Clear the flag and check both futures were already dropped.
+/// - Check the join handle is finished and resolves to `JoinError`, and neither future ran.
+#[cfg(feature = "compio")]
+#[test]
+fn compio_spawn_while_stopping_drops_future() {
+    System::new("stopping", TestRunner).block_on(async {
+        let drops = Rc::new(Cell::new(0));
+        let ran = Rc::new(Cell::new(false));
+
+        crate::set_stopping(true);
+        let (guard, _dropped) = drop_signal(&drops);
+        let polled = ran.clone();
+        let task = crate::spawn(async move {
+            let _guard = guard;
+            polled.set(true);
+        });
+        let (guard, _dropped) = drop_signal(&drops);
+        let polled = ran.clone();
+        crate::spawn_detached(async move {
+            let _guard = guard;
+            polled.set(true);
+        });
+        crate::set_stopping(false);
+
+        assert_eq!(drops.get(), 2);
+        assert!(task.is_finished());
+        assert!(task.await.is_err());
+        assert!(!ran.get());
+    });
+}
+
 /// STATEMENT: Cancellation-on-drop prevents an unpolled task from running and cleans up once.
 ///
 /// HOW:

@@ -234,7 +234,8 @@ fn detached_remote_output_is_owner_local() {
 ///
 /// HOW:
 /// - Check remote results, ordered detached submissions, and owner-thread cancellation.
-/// - Exercise the local fast path and confirm dropped or detached handles do not cancel work.
+/// - Exercise the local fast path, including its completion status, and confirm dropped or
+///   detached handles do not cancel work.
 #[test]
 fn remote_join_handle() {
     System::new("remote-results", TestRunner).block_on(async {
@@ -278,6 +279,26 @@ fn remote_join_handle() {
         let task: crate::RemoteJoinHandle<_> =
             Handle::current().spawn(async { thread::current().id() });
         assert_eq!(task.await.unwrap(), thread::current().id());
+
+        // a local task reports completion through the remote handle
+        let task = Handle::current().spawn(async {});
+        assert!(!task.is_finished());
+        for _ in 0..1000 {
+            if task.is_finished() {
+                break;
+            }
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        assert!(task.is_finished());
 
         let (tx, rx) = oneshot::async_channel();
         let guard = DropTx(Some(tx));

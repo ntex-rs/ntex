@@ -64,6 +64,21 @@ jobs:
         run: |
           cargo nextest run --retries=3 --workspace --exclude ntex-tls --no-default-features --features="ntex/neon-polling,ntex/cookie,ntex/compress,ntex/rustls,ntex/ws"
 
+      - name: Run tests (ntex-tls openssl only)
+        if: matrix.version == 'stable'
+        timeout-minutes: 10
+        run: |
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,openssl,testgen"
+          cargo test --doc -p ntex-tls --no-default-features --features="ntex/neon-polling,openssl,testgen"
+
+      - name: Run tests (ntex-tls rustls only)
+        if: matrix.version == 'stable'
+        timeout-minutes: 10
+        run: |
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls,testgen-rcgen"
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls-ring,testgen-rcgen"
+          cargo test --doc -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls,testgen-rcgen"
+
       - name: Run tests (ntex-bytes tracker)
         timeout-minutes: 10
         run: |

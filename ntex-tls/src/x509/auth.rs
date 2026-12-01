@@ -163,6 +163,8 @@ mod tests {
     ///
     /// HOW:
     /// - Generate subject-only and multi-SAN certificates and check matches and field errors.
+    /// - Check every field of the subject-only certificate except the subject is absent, and
+    ///   each SAN kind matches only its own entries.
     #[test]
     fn names() {
         let c = cert(&San::default());
@@ -177,15 +179,24 @@ mod tests {
         );
         assert_eq!(field(&c, NameField::Subject), Ok(Some("client1".into())));
         assert_eq!(field(&c, NameField::Email), Ok(None));
+        assert_eq!(field(&c, NameField::Uri), Ok(None));
+        assert_eq!(field(&c, NameField::Ip), Ok(None));
 
         let c = cert(&San {
             dns: &["A.b", "c.d"],
+            uri: &["spiffe://Ex/a"],
             email: &["X@y"],
             ip: &["::1".parse().unwrap()],
-            ..San::default()
         });
         assert_eq!(name_matches(&c, NameField::Dns, "c.D"), Ok(()));
         assert_eq!(name_matches(&c, NameField::Ip, "::0:1"), Ok(()));
+        assert_eq!(name_matches(&c, NameField::Uri, "SPIFFE://ex/A"), Ok(()));
+        assert_eq!(name_matches(&c, NameField::Email, "x@Y"), Ok(()));
+        assert_eq!(
+            name_matches(&c, NameField::Email, "spiffe://ex/a"),
+            Err(Failure::Mismatch(NameField::Email))
+        );
+        assert_eq!(field(&c, NameField::Uri), Ok(Some("spiffe://ex/a".into())));
         assert_eq!(
             field(&c, NameField::Dns),
             Err(Failure::MultipleSan(NameField::Dns))

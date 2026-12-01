@@ -1,5 +1,19 @@
 # Changes
 
+## [4.10.1] - unreleased
+
+* openssl: chain ordering (`Identity::ordered_chain`, `ClientIdentity`) no
+  longer uses `X509_check_issued`, which rejected a self-issued rollover CA as
+  the issuer of a leaf with the same issuer name and serial number; all backends
+  now apply the same issuer checks, with OpenSSL's canonical name comparison on
+  openssl-only builds
+
+* openssl: `Identity::from_pkcs12` reports "Private key is missing" for an
+  archive with a certificate but no key, instead of "Certificate is missing"
+
+* testgen: generated certificates get unique serial numbers (`0x0a0b`
+  followed by a per-process counter) instead of a fixed `0x0a0b`
+
 ## [4.10.0] - 2026-11-30
 
 * Every server handshake takes a `max_concurrent_ssl_accept` slot: the direct

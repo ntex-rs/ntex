@@ -132,6 +132,48 @@ fn debug_spawner() {
     });
 }
 
+/// STATEMENT: The drain task starts every queued job when more than one batch is queued.
+///
+/// HOW:
+/// - Inside a `TestRunner` system, queue 200 jobs on a new spawner before its drain task first runs.
+/// - Yield to the runtime a bounded number of times without submitting more jobs.
+/// - Check all 200 jobs ran, which needs the drain task to reschedule itself after the first 128.
+#[cfg(any(feature = "tokio", feature = "compio"))]
+#[test]
+fn drain_reschedules_after_full_batch() {
+    const JOBS: usize = 200;
+
+    crate::System::new("drain-batch", crate::testing::TestRunner).block_on(async {
+        let spawner = Spawner::start();
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..JOBS {
+            let ran = ran.clone();
+            spawner.submit(Job::new(
+                async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                },
+                false,
+            ));
+        }
+        for _ in 0..1000 {
+            if ran.load(Ordering::SeqCst) == JOBS {
+                break;
+            }
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), JOBS);
+    });
+}
+
 /// STATEMENT: Remote completion drops the pinned future before waking the joiner, even if drop panics.
 ///
 /// HOW:
