@@ -1,5 +1,5 @@
 use std::task::{Context, Poll, ready};
-use std::{any, cmp, future::poll_fn, io, pin::Pin, rc::Rc};
+use std::{any, cell::Cell, cmp, future::poll_fn, io, mem::ManuallyDrop, pin::Pin, rc::Rc};
 
 use ntex_bytes::{BytePages, BytesMut};
 use ntex_io::{Filter, Handle, Io, IoBoxed, IoContext, IoStream, IoTaskStatus, Readiness, types};
@@ -8,7 +8,10 @@ use tok_io::net::TcpStream;
 
 impl IoStream for super::TcpStream {
     fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-        let io = Rc::new(self.0);
+        let io = Rc::new(TcpSock {
+            io: ManuallyDrop::new(self.0),
+            no_linger: Cell::new(self.1),
+        });
         tok_io::task::spawn_local(run_rd(io.clone(), ctx.clone()));
         tok_io::task::spawn_local(run_wrt(io.clone(), ctx));
         Box::new(HandleWrapper(io))
@@ -25,7 +28,7 @@ impl IoStream for super::UnixStream {
     }
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin {
+trait Stream {
     fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 
     fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
@@ -75,6 +78,61 @@ impl Stream for TcpStream {
     }
 }
 
+/// A TCP stream that closes a socket with a linger timeout in the blocking
+/// pool, see [`lingers()`](crate::helpers::lingers).
+struct TcpSock {
+    io: ManuallyDrop<TcpStream>,
+    /// The socket has no linger timeout: the reactor opened it, it was
+    /// prepared, or it was aborted.
+    no_linger: Cell<bool>,
+}
+
+impl Stream for TcpSock {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_read_ready(cx)
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_write_ready(cx)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        Stream::terminate(&*self.io)
+    }
+
+    fn abort(&self) {
+        if crate::helpers::abort_socket(&socket2::SockRef::from(&*self.io)) {
+            self.no_linger.set(true);
+        }
+    }
+
+    fn try_read_buf(&self, buf: &mut BytesMut) -> io::Result<usize> {
+        self.io.try_read_buf(buf)
+    }
+
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.io.try_write(buf)
+    }
+
+    fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.io.try_write_vectored(buf)
+    }
+}
+
+impl Drop for TcpSock {
+    fn drop(&mut self) {
+        // SAFETY: the field is not used after this
+        let io = unsafe { ManuallyDrop::take(&mut self.io) };
+        if !self.no_linger.get() && crate::helpers::lingers(&socket2::SockRef::from(&io)) {
+            // the stream cannot be deregistered once the runtime is gone, it
+            // is closed in place then
+            if let Ok(io) = io.into_std() {
+                crate::helpers::close_blocking(io.into());
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 impl Stream for tok_io::net::UnixStream {
     fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -108,12 +166,12 @@ impl Stream for tok_io::net::UnixStream {
     }
 }
 
-struct HandleWrapper(Rc<TcpStream>);
+struct HandleWrapper(Rc<TcpSock>);
 
 impl Handle for HandleWrapper {
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<types::PeerAddr>() {
-            let result = self.0.peer_addr();
+            let result = self.0.io.peer_addr();
             if let Ok(addr) = result {
                 return Some(Box::new(types::PeerAddr(addr)));
             }
@@ -500,7 +558,7 @@ mod tests {
 
         let client = tok_io::net::TcpStream::from_std(client).unwrap();
         let io = Io::new(
-            super::super::TcpStream(tok_io::net::TcpStream::from_std(server).unwrap()),
+            super::super::TcpStream(tok_io::net::TcpStream::from_std(server).unwrap(), false),
             SharedCfg::default(),
         );
 

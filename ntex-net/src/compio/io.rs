@@ -1,7 +1,9 @@
-use std::{any, cmp, future::poll_fn, io, mem, task::Poll};
+use std::{any, cell::Cell, cmp, future::poll_fn, io, mem, rc::Rc, task::Poll};
 
-use compio_buf::{BufResult, IoBuf, IoBufMut, SetLen};
+use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, SetLen};
+use compio_driver::ToSharedFd;
 use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::Runtime;
 use ntex_bytes::{BufMut, BytePage, BytePages, BytesMut};
 use ntex_io::{Handle, IoContext, IoStream, IoTaskStatus, Readiness, types};
 use ntex_util::future::{Either, select};
@@ -13,8 +15,12 @@ const MAX_WRITE_ITEMS: usize = 16;
 
 impl IoStream for TcpStream {
     fn start(self, ctx: IoContext) -> Box<dyn Handle> {
-        compio_runtime::spawn(run(self.0.clone(), ctx)).detach();
-        Box::new(HandleWrapper(self.0))
+        let io = TcpSock(Rc::new(SockInner {
+            io: self.0,
+            no_linger: Cell::new(self.1),
+        }));
+        compio_runtime::spawn(run(io.clone(), ctx)).detach();
+        Box::new(HandleWrapper(io))
     }
 }
 
@@ -25,12 +31,67 @@ impl IoStream for UnixStream {
     }
 }
 
-struct HandleWrapper(compio_net::TcpStream);
+/// A TCP stream that closes a socket with a linger timeout in the blocking
+/// pool, see [`lingers()`](crate::helpers::lingers).
+#[derive(Clone)]
+struct TcpSock(Rc<SockInner>);
+
+struct SockInner {
+    io: compio_net::TcpStream,
+    /// The socket has no linger timeout: the reactor opened it, it was
+    /// prepared, or it was aborted.
+    no_linger: Cell<bool>,
+}
+
+impl Drop for SockInner {
+    fn drop(&mut self) {
+        // Without a runtime the socket is closed in place.
+        if !self.no_linger.get()
+            && crate::helpers::lingers(&socket2::SockRef::from(&self.io))
+            && Runtime::try_with_current(|_| ()).is_ok()
+        {
+            // Operations the driver has not completed yet still hold the
+            // socket, it is closed once the last of them is done.
+            let fd = self.io.to_shared_fd();
+            ntex_rt::rt_compio::spawn_detached(async move {
+                if let Some(sock) = fd.take().await {
+                    crate::helpers::close_blocking(sock);
+                }
+            });
+        }
+    }
+}
+
+impl AsyncRead for TcpSock {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0.io).read(buf).await
+    }
+}
+
+impl AsyncWrite for TcpSock {
+    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0.io).write(buf).await
+    }
+
+    async fn write_vectored<B: IoVectoredBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0.io).write_vectored(buf).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        (&self.0.io).flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        (&self.0.io).shutdown().await
+    }
+}
+
+struct HandleWrapper(TcpSock);
 
 impl Handle for HandleWrapper {
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<types::PeerAddr>()
-            && let Ok(addr) = self.0.peer_addr()
+            && let Ok(addr) = self.0.0.io.peer_addr()
         {
             return Some(Box::new(types::PeerAddr(addr)));
         }
@@ -102,15 +163,17 @@ trait Terminate {
     fn abort(&self);
 }
 
-impl Terminate for compio_net::TcpStream {
+impl Terminate for TcpSock {
     fn terminate(&self) -> io::Result<()> {
-        let sock = socket2::SockRef::from(self);
+        let sock = socket2::SockRef::from(&self.0.io);
         crate::helpers::drain_socket(&sock);
         crate::helpers::shutdown_result(sock.shutdown(std::net::Shutdown::Both))
     }
 
     fn abort(&self) {
-        crate::helpers::abort_socket(&socket2::SockRef::from(self));
+        if crate::helpers::abort_socket(&socket2::SockRef::from(&self.0.io)) {
+            self.0.no_linger.set(true);
+        }
     }
 }
 
