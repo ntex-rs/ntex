@@ -68,17 +68,10 @@ pub(crate) fn verify_signature(cert: &Certificate, issuer: &Certificate) -> Resu
 }
 
 /// Matches issuer metadata before probing a signature; this is not trust verification.
-#[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
-pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error> {
-    use tls_openssl::x509::{X509, X509VerifyResult};
-    let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
-    let child = X509::from_der(cert.der()).map_err(invalid)?;
-    let parent = X509::from_der(issuer.der()).map_err(invalid)?;
-    Ok(parent.issued(&child) == X509VerifyResult::OK && verify_signature(cert, issuer)?)
-}
-
-/// Matches issuer metadata before probing a signature; this is not trust verification.
-#[cfg(any(windows, feature = "rustls"))]
+///
+/// OpenSSL's `X509_check_issued` is not used: it treats a self-issued parent with the
+/// child's issuer name and serial number as the child itself, and then rejects a parent
+/// that is not self-signed (for example a rollover CA signed by the previous root).
 pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error> {
     use x509_parser::extensions::{GeneralName, ParsedExtension};
     use x509_parser::prelude::{FromDer, X509Certificate};
@@ -87,7 +80,7 @@ pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool
         X509Certificate::from_der(cert.der()).map_err(|e| Error::InvalidDer(e.to_string()))?;
     let (_, parent) =
         X509Certificate::from_der(issuer.der()).map_err(|e| Error::InvalidDer(e.to_string()))?;
-    if parsed.issuer() != parent.subject() {
+    if !same_name(parsed.issuer(), parent.subject())? {
         return Ok(false);
     }
     if parent.key_usage().is_err()
@@ -106,12 +99,19 @@ pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool
             {
                 return Ok(false);
             }
-            if let Some(names) = &aki.authority_cert_issuer
-                && !names.iter().any(|name| {
-                    matches!(name, GeneralName::DirectoryName(name) if name == parent.issuer())
-                })
-            {
-                return Ok(false);
+            if let Some(names) = &aki.authority_cert_issuer {
+                let mut found = false;
+                for name in names {
+                    if let GeneralName::DirectoryName(name) = name
+                        && same_name(name, parent.issuer())?
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Ok(false);
+                }
             }
             if let Some(id) = &aki.key_identifier {
                 for extension in parent.extensions() {
@@ -125,6 +125,28 @@ pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool
         }
     }
     verify_signature(cert, issuer)
+}
+
+/// Compares distinguished names like the selected backend does when it builds chains.
+// Only the OpenSSL comparison can fail.
+#[cfg_attr(any(windows, feature = "rustls"), allow(clippy::unnecessary_wraps))]
+fn same_name(
+    a: &x509_parser::x509::X509Name<'_>,
+    b: &x509_parser::x509::X509Name<'_>,
+) -> Result<bool, Error> {
+    #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
+    {
+        // OpenSSL compares canonical encodings: case and whitespace insensitive.
+        use tls_openssl::x509::X509Name;
+        let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
+        let a = X509Name::from_der(a.as_raw()).map_err(invalid)?;
+        let b = X509Name::from_der(b.as_raw()).map_err(invalid)?;
+        Ok(a.try_cmp(&b).map_err(invalid)?.is_eq())
+    }
+    #[cfg(any(windows, feature = "rustls"))]
+    {
+        Ok(a == b)
+    }
 }
 
 /// Self-issuance is only a root candidate until its self-signature verifies.
@@ -149,14 +171,41 @@ mod tests {
     use super::*;
     use rcgen::{
         BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyIdMethod,
-        KeyPair, KeyUsagePurpose,
+        KeyPair, KeyUsagePurpose, SigningKey,
     };
+
+    /// Splits a DER element into its content and the bytes that follow it.
+    fn element(der: &[u8]) -> (&[u8], &[u8]) {
+        let (len, header) = if der[1] < 0x80 {
+            (usize::from(der[1]), 2)
+        } else {
+            let n = usize::from(der[1] & 0x7f);
+            let len = der[2..2 + n]
+                .iter()
+                .fold(0, |len, b| (len << 8) | usize::from(*b));
+            (len, 2 + n)
+        };
+        (&der[header..header + len], &der[header + len..])
+    }
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut der = vec![tag];
+        let len = body.len().to_be_bytes();
+        let start = len.iter().position(|b| *b != 0).unwrap_or(len.len() - 1);
+        if body.len() >= 0x80 {
+            der.push(0x80 | u8::try_from(len.len() - start).unwrap());
+        }
+        der.extend_from_slice(&len[start..]);
+        der.extend_from_slice(body);
+        der
+    }
 
     /// STATEMENT: A valid signature alone cannot establish an issuer relationship.
     ///
     /// HOW:
     /// - Sign a leaf with a CA key and require matching SKI/AKI and certificate-signing usage.
-    /// - Reject same-key candidates with the wrong SKI or key usage, despite valid signatures.
+    /// - Reject same-key candidates with the wrong SKI, key usage or subject name, despite
+    ///   valid signatures.
     /// - Reject signed leaves whose AKI serial or issuer name disagrees with the candidate.
     #[test]
     fn issuer_metadata() {
@@ -192,6 +241,13 @@ mod tests {
         assert!(verify_signature(&cert, &wrong_usage).unwrap());
         assert!(!is_issuer(&cert, &wrong_usage).unwrap());
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let mut renamed = ca.clone();
+        renamed.distinguished_name = rcgen::DistinguishedName::new();
+        renamed.distinguished_name.push(DnType::CommonName, "CB");
+        let wrong_name =
+            Certificate::from_der(renamed.self_signed(&key).unwrap().der().to_vec()).unwrap();
+        assert!(verify_signature(&cert, &wrong_name).unwrap());
+        assert!(!is_issuer(&cert, &wrong_name).unwrap());
         leaf.use_authority_key_identifier_extension = false;
         for (issuer, serial, accepted) in [(b'A', 7, true), (b'A', 8, false), (b'B', 7, false)] {
             // AKI with directoryName(CN=CA/CB) and authorityCertSerialNumber=7/8.
@@ -215,5 +271,99 @@ mod tests {
                 char::from(issuer)
             );
         }
+    }
+
+    /// STATEMENT: A self-issued rollover intermediate that is not self-signed is the issuer
+    /// of a leaf with the intermediate's issuer name and serial number.
+    ///
+    /// HOW:
+    /// - Sign an intermediate named like its root with the root key; its AKI names the root
+    ///   key, so OpenSSL does not consider it self-signed.
+    /// - Sign a leaf with the intermediate and give the leaf the intermediate's serial, which
+    ///   makes OpenSSL's `X509_check_issued` treat the intermediate as the leaf itself.
+    /// - Check the intermediate is accepted as the leaf's issuer and the root is not.
+    #[test]
+    fn self_issued_issuer_with_child_serial() {
+        crate::x509::test_provider();
+        let ca = |serial: u64| {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, "root");
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.serial_number = Some(serial.into());
+            params
+        };
+        let root_key = KeyPair::generate().unwrap();
+        let root = ca(1);
+        let root_cert =
+            Certificate::from_der(root.self_signed(&root_key).unwrap().der().to_vec()).unwrap();
+        let inter_key = KeyPair::generate().unwrap();
+        let mut inter = ca(2);
+        inter.use_authority_key_identifier_extension = true;
+        let inter_cert = Certificate::from_der(
+            inter
+                .signed_by(&inter_key, &Issuer::from_params(&root, &root_key))
+                .unwrap()
+                .der()
+                .to_vec(),
+        )
+        .unwrap();
+        let mut leaf = CertificateParams::default();
+        leaf.distinguished_name.push(DnType::CommonName, "leaf");
+        leaf.serial_number = Some(2u64.into());
+        let leaf = Certificate::from_der(
+            leaf.signed_by(
+                &KeyPair::generate().unwrap(),
+                &Issuer::from_params(&inter, &inter_key),
+            )
+            .unwrap()
+            .der()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(is_issuer(&inter_cert, &root_cert).unwrap());
+        assert!(is_issuer(&leaf, &inter_cert).unwrap());
+        assert!(!is_issuer(&leaf, &root_cert).unwrap());
+    }
+
+    /// STATEMENT: A certificate whose inner and outer signature algorithms differ is rejected
+    /// even when its signature verifies.
+    ///
+    /// HOW:
+    /// - Re-sign a CA-issued leaf's `TBSCertificate` and check the rebuilt certificate verifies.
+    /// - Change the inner algorithm from ECDSA-SHA256 to ECDSA-SHA384, re-sign it with the same
+    ///   key and outer ECDSA-SHA256 algorithm, and check the signature is rejected.
+    #[test]
+    fn signature_algorithm_mismatch() {
+        const SHA256: [u8; 10] = [0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
+        crate::x509::test_provider();
+        let key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(DnType::CommonName, "CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let parent = Certificate::from_der(ca.self_signed(&key).unwrap().der().to_vec()).unwrap();
+        let leaf = CertificateParams::default()
+            .signed_by(
+                &KeyPair::generate().unwrap(),
+                &Issuer::from_params(&ca, &key),
+            )
+            .unwrap();
+        let (body, _) = element(leaf.der());
+        let (_, rest) = element(body);
+        let tbs = &body[..body.len() - rest.len()];
+        let (_, signature) = element(rest);
+        let algorithm = &rest[..rest.len() - signature.len()];
+        assert_eq!(algorithm, tlv(0x30, &SHA256));
+
+        let resign = |tbs: &[u8]| {
+            let mut bits = vec![0];
+            bits.extend(key.sign(tbs).unwrap());
+            let body = [tbs, algorithm, &tlv(0x03, &bits)].concat();
+            Certificate::from_der(tlv(0x30, &body)).unwrap()
+        };
+        assert!(verify_signature(&resign(tbs), &parent).unwrap());
+        let at = tbs.windows(SHA256.len()).position(|w| w == SHA256).unwrap();
+        let mut sha384 = tbs.to_vec();
+        sha384[at + SHA256.len() - 1] = 3;
+        assert!(!verify_signature(&resign(&sha384), &parent).unwrap());
     }
 }

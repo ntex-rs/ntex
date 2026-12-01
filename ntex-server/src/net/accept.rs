@@ -926,6 +926,8 @@ mod tests {
         accepts: [AtomicUsize; 2],
         /// Fails the next `accept` call with a resource error.
         fail: AtomicBool,
+        /// Fails the next `accept` call with a connection error.
+        abort: AtomicBool,
     }
 
     impl Probe {
@@ -941,6 +943,10 @@ mod tests {
             if self.fail.swap(false, Ordering::SeqCst) {
                 // the connection stays queued
                 return Err(io::Error::other("injected accept error"));
+            }
+            if self.abort.swap(false, Ordering::SeqCst) {
+                // the connection stays queued
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
             f()
         }
@@ -1105,6 +1111,31 @@ mod tests {
 
         wait_for("connection after timeout", || t.received() == 1).await;
         assert_eq!(t.srv.metrics().listeners[0].resource_errors, 1);
+        t.stop().await;
+    }
+
+    /// STATEMENT: A connection error from `accept` is counted as a
+    /// connection error, not a resource error, and the loop keeps
+    /// accepting from the listener.
+    ///
+    /// HOW:
+    /// - Start an accept loop with a level-triggered listener, resume it
+    ///   and make the next `accept` fail with `ConnectionAborted`.
+    /// - Connect and wait for the delivery of the still queued connection.
+    /// - Check `accept` ran again after the failure and the listener
+    ///   metrics count one connection error and no resource error.
+    #[ntex::test]
+    async fn connection_error_keeps_listener_accepting() {
+        let t = start_probed("acc-conn-error", 1, false).await;
+        t.probe.abort.store(true, Ordering::SeqCst);
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("connection after error", || t.received() == 1).await;
+        assert!(t.probe.accepts(0) >= 2, "accepts: {}", t.probe.accepts(0));
+        let metrics = t.srv.metrics();
+        assert_eq!(metrics.listeners[0].connection_errors, 1);
+        assert_eq!(metrics.listeners[0].resource_errors, 0);
         t.stop().await;
     }
 

@@ -262,12 +262,14 @@ impl Identity {
                 .map_err(|e| Error::InvalidDer(e.to_string()))?
                 .parse2(password)
                 .map_err(invalid)?;
-            let cert = parsed
-                .cert
-                .ok_or_else(|| Error::InvalidIdentity("Certificate is missing".into()))?;
+            // OpenSSL returns `cert` only when it matches the private key, so the key is
+            // checked first: a certificate without a key ends up in `ca`.
             let key = parsed
                 .pkey
                 .ok_or_else(|| Error::InvalidIdentity("Private key is missing".into()))?;
+            let cert = parsed
+                .cert
+                .ok_or_else(|| Error::InvalidIdentity("Certificate is missing".into()))?;
             let key = zeroize::Zeroizing::new(key.private_key_to_pkcs8().map_err(invalid)?);
             let mut chain = vec![Certificate::from_der(cert.to_der().map_err(invalid)?)?];
             chain.extend(
@@ -1052,6 +1054,39 @@ mod tests {
             IdentitySource::Pkcs12File("/nonexistent/x.pfx".into()).load(),
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// STATEMENT: PKCS#12 archives without a certificate or a private key are rejected.
+    ///
+    /// HOW:
+    /// - Build a key-only and a certificate-only archive with OpenSSL.
+    /// - Check both fail with `Error::InvalidIdentity` naming the missing part, although OpenSSL
+    ///   returns a certificate without its private key as a CA certificate.
+    #[cfg(all(unix, feature = "openssl"))]
+    #[test]
+    fn pkcs12_missing_cert_or_key() {
+        use tls_openssl::{pkcs12::Pkcs12, x509::X509};
+
+        let key = testgen::key();
+        let cert = testgen::cert("leaf", false, None, &key, &San::default(), (-1, 10));
+        let cert = X509::from_der(cert.der()).unwrap();
+        let mut key_only = Pkcs12::builder();
+        key_only.pkey(&key.0);
+        let mut cert_only = Pkcs12::builder();
+        cert_only.cert(&cert);
+        for (builder, missing) in [
+            (key_only, "Certificate is missing"),
+            (cert_only, "Private key is missing"),
+        ] {
+            let pfx = builder.build2("pw").unwrap().to_der().unwrap();
+            assert!(
+                matches!(
+                    Identity::from_pkcs12(&pfx, "pw"),
+                    Err(Error::InvalidIdentity(ref e)) if e == missing
+                ),
+                "{missing}"
+            );
+        }
     }
 
     /// STATEMENT: Client identities present ordered intermediates without roots or unrelated certs;

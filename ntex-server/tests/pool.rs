@@ -1014,6 +1014,29 @@ async fn pool_worker_panic_restarts_worker() {
     srv.stop(false).await;
 }
 
+/// STATEMENT: A failed worker is not restarted when the server stops during the restart delay.
+///
+/// HOW:
+/// - Start one worker that panics on item 1, process item 1 and wait until the server is
+///   `Unavailable`, then 50 ms more for the failure to reach the manager.
+/// - Stop the server inside the 250 ms restart delay and wait 500 ms, past its end.
+/// - Expect the service created once and no restart in the metrics.
+#[ntex::test]
+async fn pool_failed_worker_not_restarted_after_stop() {
+    let c = Counters::default();
+    let mut cfg = Cfg::new(&c);
+    cfg.panic_on = Some(1);
+    let srv = pool().workers(1).run(cfg);
+
+    process(&srv, 1).await;
+    wait_status(&srv, ServerStatus::Unavailable).await;
+    sleep(Millis(50)).await;
+    srv.stop(false).await;
+    sleep(Millis(500)).await;
+    assert_eq!(c.created.load(Relaxed), 1);
+    assert_eq!(srv.metrics().workers[0].restarts, 0);
+}
+
 /// STATEMENT: A failed readiness check re-creates the worker's service.
 ///
 /// HOW:

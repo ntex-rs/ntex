@@ -524,11 +524,14 @@ pub(crate) mod tests {
     /// HOW:
     /// - Generate a certificate with multiple SAN kinds with the platform generator.
     /// - Check version, serial, names, SANs, validity order and the debug output.
+    /// - Generate another certificate and check its serial differs.
     #[test]
     fn metadata() {
         let c = sample();
         assert_eq!(c.version(), 3);
-        assert_eq!(c.serial_hex(), "0A0B");
+        let serial = c.serial_hex();
+        assert!(serial.len() == 12 && serial.starts_with("0A0B"), "{serial}");
+        assert_ne!(sample().serial_hex(), serial);
         assert_eq!(c.subject_cn(), Some("Client1"));
         assert_eq!(c.subject(), "CN=Client1");
         assert_eq!(c.issuer(), "CN=Client1");
@@ -546,7 +549,10 @@ pub(crate) mod tests {
         assert!(c.not_before() < SystemTime::now());
         assert!(c.not_before() < c.not_after());
         let dbg = format!("{c:?}");
-        assert!(dbg.contains("serial_number: \"0A0B\""), "{dbg}");
+        assert!(
+            dbg.contains(&format!("serial_number: \"{serial}\"")),
+            "{dbg}"
+        );
         assert!(dbg.contains("127.0.0.1"), "{dbg}");
     }
 
@@ -590,6 +596,8 @@ pub(crate) mod tests {
     ///
     /// HOW:
     /// - Round-trip a generated certificate, parse a bundle, and check malformed inputs fail.
+    /// - Follow a valid certificate with a block missing its END line or with a truncated
+    ///   BEGIN line, and check the bundle fails with the matching error.
     /// - Append bytes to DER and check the parsed certificate retains only its encoding.
     #[test]
     fn pem_roundtrip_and_trailing_data() {
@@ -611,6 +619,20 @@ pub(crate) mod tests {
             Certificate::from_pem(b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"),
             Err(Error::InvalidPem(_))
         ));
+        for (tail, msg) in [
+            (
+                &b"-----BEGIN CERTIFICATE-----\nMIIB\n"[..],
+                "missing END line for CERTIFICATE",
+            ),
+            (b"-----BEGIN CERT", "malformed BEGIN line"),
+        ] {
+            let mut doc = c.to_pem().into_bytes();
+            doc.extend_from_slice(tail);
+            assert!(
+                matches!(Certificate::from_pem_multi(&doc), Err(Error::InvalidPem(ref m)) if m == msg),
+                "{msg}"
+            );
+        }
 
         let mut der = c.der().to_vec();
         let len = der.len();
@@ -622,6 +644,38 @@ pub(crate) mod tests {
             Certificate::from_der(&b"garbage"[..]),
             Err(Error::InvalidDer(_))
         ));
+    }
+
+    /// STATEMENT: The key type is reported for RSA and NIST P-256/P-384/P-521 keys and is absent
+    /// for other curves and algorithms.
+    ///
+    /// HOW:
+    /// - Issue certificates for RSA, P-256, P-384, P-521, secp256k1 and Ed25519 keys from a P-256
+    ///   CA with OpenSSL.
+    /// - Check `Certificate::key_type` of each.
+    #[cfg(all(unix, feature = "openssl"))]
+    #[test]
+    fn key_types() {
+        use tls_openssl::{ec, nid::Nid, pkey::PKey};
+
+        let ec = |nid| {
+            let group = ec::EcGroup::from_curve_name(nid).unwrap();
+            testgen::Key(PKey::from_ec_key(ec::EcKey::generate(&group).unwrap()).unwrap())
+        };
+        let ca_key = testgen::key();
+        let ca = testgen::cert("ca", true, None, &ca_key, &San::default(), (-1, 1));
+        for (key, expected) in [
+            (testgen::rsa_key(), Some(KeyType::Rsa)),
+            (ec(Nid::X9_62_PRIME256V1), Some(KeyType::EcP256)),
+            (ec(Nid::SECP384R1), Some(KeyType::EcP384)),
+            (ec(Nid::SECP521R1), Some(KeyType::EcP521)),
+            (ec(Nid::SECP256K1), None),
+            (testgen::Key(PKey::generate_ed25519().unwrap()), None),
+        ] {
+            let issuer = Some((&ca, &ca_key));
+            let cert = testgen::cert("leaf", false, issuer, &key, &San::default(), (-1, 1));
+            assert_eq!(cert.key_type(), expected);
+        }
     }
 
     fn sequence(body: &[u8]) -> Vec<u8> {
