@@ -2,6 +2,10 @@
 
 ## [4.13.4] - unreleased
 
+* io-uring: Close connections a multishot accept delivers while the reactor
+  shuts down; their completions were only counted and the descriptors leaked.
+  New `Handler::discarded` method receives such completions
+
 * polling, io-uring, iocp: Close a dropped connection's socket that has a
   linger timeout on the dropping thread if the blocking thread pool drops the
   close without running it, which happens when the pool cannot start a worker
