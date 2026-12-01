@@ -1,6 +1,11 @@
 # Changes
 
-## [4.13.4] - unreleased
+## [4.14.0] - unreleased
+
+* Add `Listener::pause()` and `Listener::resume()`; a paused listener leaves
+  new connections in the kernel listen backlog, the io-uring reactor cancels
+  its multishot accept and does not arm a new one until the listener is
+  resumed
 
 * io-uring: Close connections a multishot accept delivers while the reactor
   shuts down; their completions were only counted and the descriptors leaked.
