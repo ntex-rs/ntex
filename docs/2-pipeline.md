@@ -434,6 +434,13 @@ fn release(&self) {
 }
 ```
 
+Readiness is local to the pipeline's thread. While `poll_ready()` keeps a
+check pending, the pipeline polls it with its own waker. Like every `Waker`, it
+is `Send + Sync`, but waking it, or dropping its last clone, on another thread
+panics. If readiness depends on another thread, such as a flag set by a thread
+pool, wait for that thread in a task on the pipeline's thread and wake the
+check from that task.
+
 The [readiness example](https://github.com/ntex-rs/examples/tree/main/service/readiness)
 builds a concurrency limit and a gate on top of `ReadyNotifier`, and prints
 each readiness change so you can follow the scope being invalidated and

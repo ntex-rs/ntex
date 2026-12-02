@@ -7,7 +7,7 @@ use event_listener::{Event, EventListener};
 use ntex_util::{future::Stream, time::Sleep, time::sleep};
 use parking_lot::Mutex;
 
-use crate::{affinity, metrics::AcceptSlot};
+use crate::{affinity, metrics::AcceptSlot, wrk::WorkerKeys};
 
 use super::Token;
 use super::accept::{ERR_TIMEOUT, connection_error};
@@ -114,8 +114,9 @@ impl Reuseport {
         self.event.notify(usize::MAX);
     }
 
-    /// Takes a free slot for the current worker thread.
-    pub(crate) fn local(self: &Arc<Self>) -> Option<LocalAccept> {
+    /// Takes a free slot for the current worker thread, accepts only on the
+    /// listeners whose metrics index is a ready key in `keys`.
+    pub(crate) fn local(self: &Arc<Self>, keys: WorkerKeys) -> Option<LocalAccept> {
         let cpu = affinity::current_cpu();
         let (slot, socks) = {
             let mut inner = self.inner.lock();
@@ -160,13 +161,21 @@ impl Reuseport {
                     lst.set_nonblocking(true)?;
                     let nodelay = super::socket::tcp_nodelay(&lst);
                     let prepared = PREPARED && super::socket::tcp_no_linger(&lst);
-                    Ok((idx, token, nodelay, prepared, ntex_net::tcp_listener(lst)?))
+                    Ok(LocalListener {
+                        idx,
+                        token,
+                        nodelay,
+                        prepared,
+                        paused: false,
+                        lst: ntex_net::tcp_listener(lst)?,
+                    })
                 })
                 .collect::<io::Result<Vec<_>>>()
         });
         match socks {
             Ok(socks) => Some(LocalAccept {
                 socks,
+                keys,
                 next: 0,
                 listener: None,
                 timeout: None,
@@ -206,11 +215,39 @@ impl Drop for SlotGuard {
     }
 }
 
+/// A listener of a worker.
+struct LocalListener {
+    /// Metrics index, also the readiness key.
+    idx: usize,
+    token: Token,
+    /// Inherited `TCP_NODELAY`.
+    nodelay: bool,
+    /// Accepted streams are prepared.
+    prepared: bool,
+    paused: bool,
+    lst: ntex_net::Listener,
+}
+
+impl LocalListener {
+    /// Pauses or resumes taking connections, the kernel queues them while
+    /// the listener is paused.
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            if paused {
+                self.lst.pause();
+            } else {
+                self.lst.resume();
+            }
+        }
+    }
+}
+
 /// Connections accepted on the listeners of one worker.
 pub(crate) struct LocalAccept {
-    /// Listeners with their metrics index, token, inherited `TCP_NODELAY`
-    /// and prepared streams.
-    socks: Vec<(usize, Token, bool, bool, ntex_net::Listener)>,
+    socks: Vec<LocalListener>,
+    /// The keys the worker is ready for.
+    keys: WorkerKeys,
     /// Listener polled first, for fairness.
     next: usize,
     /// Waits for server state changes.
@@ -248,8 +285,18 @@ impl Stream for LocalAccept {
                 this.socks.clear();
                 return Poll::Ready(None);
             }
-            State::Paused => return Poll::Pending,
-            State::Running => {}
+            State::Paused => {
+                for sock in &mut this.socks {
+                    sock.set_paused(true);
+                }
+                return Poll::Pending;
+            }
+            State::Running => {
+                // connections of keys that are not ready stay in the kernel
+                for sock in &mut this.socks {
+                    sock.set_paused(!this.keys.contains(sock.idx));
+                }
+            }
         }
         let Some(metrics) = this.shared().metrics.get().cloned() else {
             return Poll::Pending;
@@ -265,26 +312,30 @@ impl Stream for LocalAccept {
         let num = this.socks.len();
         for n in 0..num {
             let pos = (this.next + n) % num;
-            let (idx, token, nodelay, prepared, ref mut lst) = this.socks[pos];
+            let sock = &mut this.socks[pos];
+            if sock.paused {
+                continue;
+            }
             loop {
-                match lst.poll_accept_stream(cx) {
+                match sock.lst.poll_accept_stream(cx) {
                     Poll::Ready(Ok(stream)) => {
-                        metrics.accepted(idx);
+                        metrics.accepted(sock.idx);
                         this.next = pos + 1;
                         return Poll::Ready(Some(Connection {
                             io: IoStream::Tcp(stream),
-                            token,
-                            nodelay,
-                            prepared,
+                            token: sock.token,
+                            key: sock.idx,
+                            nodelay: sock.nodelay,
+                            prepared: sock.prepared,
                             // only the IOCP reactor uses the address
                             addr: None,
                         }));
                     }
                     Poll::Ready(Err(ref e)) if connection_error(e) => {
-                        metrics.connection_error(idx);
+                        metrics.connection_error(sock.idx);
                     }
                     Poll::Ready(Err(e)) => {
-                        metrics.resource_error(idx);
+                        metrics.resource_error(sock.idx);
                         log::error!("Error accepting connection: {e}");
                         let timeout = sleep(ERR_TIMEOUT);
                         let _ = timeout.poll_elapsed(cx);
@@ -301,7 +352,9 @@ impl Stream for LocalAccept {
 
 #[cfg(test)]
 mod tests {
-    use ntex_util::{future::stream_recv, time::Millis, time::timeout};
+    use std::future::poll_fn;
+
+    use ntex_util::{future::stream_recv, time::Millis, time::sleep, time::timeout};
 
     use super::*;
     use crate::metrics::Metrics;
@@ -315,6 +368,18 @@ mod tests {
 
     async fn next(acc: &mut LocalAccept) -> Option<Option<Connection>> {
         timeout(Millis(100), stream_recv(acc)).await.ok()
+    }
+
+    /// Keys `0..num`, all ready.
+    fn ready(num: usize) -> WorkerKeys {
+        let keys = WorkerKeys::new(num);
+        (0..num).for_each(|key| keys.set(key, true));
+        keys
+    }
+
+    /// Returns `true` if the `ntex_net` listener of `sock` takes no connection.
+    async fn takes_none(sock: &mut LocalListener) -> bool {
+        poll_fn(|cx| Poll::Ready(sock.lst.poll_accept_stream(cx).is_pending())).await
     }
 
     /// STATEMENT: A worker takes a free slot, the slot is freed when its
@@ -334,17 +399,17 @@ mod tests {
         let rp = Arc::new(Reuseport::new(vec![vec![(0, Token(0), lst)]]));
         assert!(format!("{rp:?}").contains("Paused"));
 
-        let acc = rp.local().unwrap();
-        assert!(rp.local().is_none());
+        let acc = rp.local(ready(1)).unwrap();
+        assert!(rp.local(ready(1)).is_none());
         drop(acc);
-        let mut acc = rp.local().unwrap();
+        let mut acc = rp.local(ready(1)).unwrap();
 
         rp.stop();
         assert!(matches!(next(&mut acc).await, Some(None)));
-        assert!(rp.local().is_none());
+        assert!(rp.local(ready(1)).is_none());
         // a stopped server is not resumed
         rp.resume();
-        assert!(rp.local().is_none());
+        assert!(rp.local(ready(1)).is_none());
     }
 
     /// STATEMENT: Connections are accepted only while the server runs and
@@ -364,13 +429,13 @@ mod tests {
         }
         let (lst, addr) = listener();
         let rp = Arc::new(Reuseport::new(vec![vec![(0, Token(0), lst)]]));
-        let mut acc = rp.local().unwrap();
+        let mut acc = rp.local(ready(1)).unwrap();
 
         rp.resume();
         let _c1 = net::TcpStream::connect(addr).unwrap();
         assert!(next(&mut acc).await.is_none());
 
-        let metrics = Metrics::new(1);
+        let metrics = Metrics::new(1, 1);
         metrics.listeners([(String::new(), addr.to_string())]);
         rp.set_metrics(metrics.accept_slot().unwrap());
         assert!(matches!(next(&mut acc).await, Some(Some(_))));
@@ -408,8 +473,8 @@ mod tests {
             (0, Token(0), plain),
             (1, Token(1), lingers),
         ]]));
-        let mut acc = rp.local().unwrap();
-        let metrics = Metrics::new(1);
+        let mut acc = rp.local(ready(2)).unwrap();
+        let metrics = Metrics::new(1, 1);
         metrics.listeners([
             (String::new(), plain_addr.to_string()),
             (String::new(), lingers_addr.to_string()),
@@ -429,5 +494,160 @@ mod tests {
         prepared.sort_by_key(|(token, _)| token.0);
 
         assert_eq!(prepared, [(Token(0), PREPARED), (Token(1), false)]);
+    }
+
+    /// STATEMENT: `LocalAccept` tags each connection with the readiness key
+    /// of its listener, the listener's metrics index.
+    ///
+    /// HOW:
+    /// - Create one slot with two listeners whose metrics index, token and
+    ///   position all differ, set the metrics and resume.
+    /// - Connect to each listener and accept both connections.
+    /// - Check each connection's key is the metrics index of its listener.
+    #[ntex::test]
+    async fn connection_key_is_listener_index() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let (first, first_addr) = listener();
+        let (second, second_addr) = listener();
+        let rp = Arc::new(Reuseport::new(vec![vec![
+            (3, Token(5), first),
+            (7, Token(9), second),
+        ]]));
+        let mut acc = rp.local(ready(8)).unwrap();
+        let metrics = Metrics::new(1, 1);
+        metrics.listeners([
+            (String::new(), first_addr.to_string()),
+            (String::new(), second_addr.to_string()),
+        ]);
+        rp.set_metrics(metrics.accept_slot().unwrap());
+        rp.resume();
+
+        let _c1 = net::TcpStream::connect(first_addr).unwrap();
+        let _c2 = net::TcpStream::connect(second_addr).unwrap();
+        let mut keys = Vec::new();
+        while keys.len() < 2 {
+            let Some(Some(con)) = next(&mut acc).await else {
+                panic!("connection was not accepted");
+            };
+            keys.push((con.token, con.key));
+        }
+        keys.sort_by_key(|(token, _)| token.0);
+
+        assert_eq!(keys, [(Token(5), 3), (Token(9), 7)]);
+    }
+
+    /// STATEMENT: `LocalAccept` does not take connections on a listener whose
+    /// key is not ready, they stay queued, while the other listeners accept,
+    /// and takes them once the key is ready.
+    ///
+    /// HOW:
+    /// - Create one slot with listeners of keys 0 and 1, key 0 not ready, set
+    ///   the metrics and resume.
+    /// - Connect to both; expect only the key 1 connection accepted, no
+    ///   connection counted for key 0, and the key 0 listener paused, also
+    ///   its `ntex_net` listener.
+    /// - Make key 0 ready; expect its connection accepted.
+    /// - Connect to the key 0 listener, let the runtime take the connection,
+    ///   and make key 0 not ready; expect no connection accepted.
+    /// - Make key 0 ready; expect the connection accepted.
+    #[ntex::test]
+    async fn key_not_ready_leaves_connections_queued() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let (first, first_addr) = listener();
+        let (second, second_addr) = listener();
+        let rp = Arc::new(Reuseport::new(vec![vec![
+            (0, Token(0), first),
+            (1, Token(1), second),
+        ]]));
+        let keys = WorkerKeys::new(2);
+        keys.set(1, true);
+        let mut acc = rp.local(keys).unwrap();
+        let metrics = Metrics::new(1, 1);
+        metrics.listeners([
+            (String::new(), first_addr.to_string()),
+            (String::new(), second_addr.to_string()),
+        ]);
+        rp.set_metrics(metrics.accept_slot().unwrap());
+        rp.resume();
+        let key = |con: Option<Option<Connection>>| con.flatten().map(|con| con.key);
+
+        let _c1 = net::TcpStream::connect(first_addr).unwrap();
+        let _c2 = net::TcpStream::connect(second_addr).unwrap();
+        assert_eq!(key(next(&mut acc).await), Some(1));
+        assert!(next(&mut acc).await.is_none());
+        assert_eq!(metrics.snapshot().listeners[0].accepted, 0);
+        assert!(acc.socks[0].paused);
+        assert!(takes_none(&mut acc.socks[0]).await);
+
+        acc.keys.set(0, true);
+        assert_eq!(key(next(&mut acc).await), Some(0));
+        assert!(!acc.socks[0].paused);
+
+        let _c3 = net::TcpStream::connect(first_addr).unwrap();
+        sleep(Millis(50)).await;
+        acc.keys.set(0, false);
+        assert!(next(&mut acc).await.is_none());
+
+        acc.keys.set(0, true);
+        assert_eq!(key(next(&mut acc).await), Some(0));
+        assert_eq!(metrics.snapshot().listeners[0].accepted, 2);
+    }
+
+    /// STATEMENT: While the server is paused, `LocalAccept` pauses every
+    /// listener, also of ready keys, and resumes them when the server
+    /// resumes.
+    ///
+    /// HOW:
+    /// - Create one slot with two listeners of ready keys, set the metrics,
+    ///   resume and accept a connection on the first listener.
+    /// - Pause and poll, then connect to both listeners; expect no connection
+    ///   accepted and both listeners paused, also their `ntex_net` listeners.
+    /// - Resume; expect both connections accepted.
+    #[ntex::test]
+    async fn paused_server_pauses_every_listener() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let (first, first_addr) = listener();
+        let (second, second_addr) = listener();
+        let rp = Arc::new(Reuseport::new(vec![vec![
+            (0, Token(0), first),
+            (1, Token(1), second),
+        ]]));
+        let mut acc = rp.local(ready(2)).unwrap();
+        let metrics = Metrics::new(1, 1);
+        metrics.listeners([
+            (String::new(), first_addr.to_string()),
+            (String::new(), second_addr.to_string()),
+        ]);
+        rp.set_metrics(metrics.accept_slot().unwrap());
+        rp.resume();
+        let _c1 = net::TcpStream::connect(first_addr).unwrap();
+        assert!(matches!(next(&mut acc).await, Some(Some(_))));
+
+        rp.pause();
+        assert!(next(&mut acc).await.is_none());
+        let _c2 = net::TcpStream::connect(first_addr).unwrap();
+        let _c3 = net::TcpStream::connect(second_addr).unwrap();
+        assert!(next(&mut acc).await.is_none());
+        for sock in &mut acc.socks {
+            assert!(sock.paused);
+            assert!(takes_none(sock).await);
+        }
+
+        rp.resume();
+        let mut keys = Vec::new();
+        while keys.len() < 2 {
+            let Some(Some(con)) = next(&mut acc).await else {
+                panic!("connection was not accepted");
+            };
+            keys.push(con.key);
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, [0, 1]);
     }
 }

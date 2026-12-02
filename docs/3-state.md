@@ -205,7 +205,9 @@ relevant change.
 A raw `Ctx::ready` call does not populate an upstream cache. Use `ready(svc)`
 when a child needs independent, persistent readiness.
 
-Readiness checks and their wake sources must run on the pipeline's thread.
+Readiness checks and their wake sources must run on the pipeline's thread; a
+check's waker panics if it is woken from another thread (see
+[Readiness Scopes](./2-pipeline.md#readiness-scopes)).
 
 A child receives the same `&St` as its parent unless you explicitly substitute
 state. A generic wrapper that does not read it can implement `Service<St, Req>`

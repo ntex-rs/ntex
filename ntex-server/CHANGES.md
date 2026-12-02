@@ -1,5 +1,38 @@
 # Changes
 
+## [4.7.0] - unreleased
+
+* A listener whose service is not ready no longer stops the other listeners
+  of a worker: workers check the readiness of each listener's service, the
+  accept loop pauses only a listener that has no ready worker, and new
+  connections for it wait in the kernel listen backlog
+
+* `LoadBalancing::Reuseport`: a worker accepts on a listener only while that
+  listener's service is ready, and pauses the listener otherwise; at the
+  `max_connections` limit or while the server is paused it pauses every
+  listener. Requires ntex-net 4.14.0
+
+* Add readiness keys to `ServerConfiguration`: `keys()`, `key()`,
+  `poll_key_ready()`, `pause_key()` and `resume_key()`. Items are sent only
+  to workers ready for their key, and items of a key that is not ready do
+  not delay items of other keys. The defaults keep a single key
+
+* `Server::process` also rejects an item whose readiness key is not ready.
+  The server status is `Ready` while it is not paused and some key is ready,
+  `ServerConfiguration::pause` and `resume` follow it.
+  `WorkerStatus::Available` means the worker's service is ready, a key of
+  the worker may still be not ready
+
+* When a worker stops being ready for a key, only its queued items of that
+  key are moved, to another worker ready for the key or to the server's
+  queue; its items of other keys stay
+
+* Add `ListenerMetrics::pauses`, `paused_duration` and `backlog` for the
+  accept pauses of a single listener, and `WorkerMetrics::keys` with
+  `KeyMetrics` for the time a worker was not ready for a key.
+  `WorkerMetrics::not_ready` no longer counts listeners whose service is not
+  ready
+
 ## [4.6.5] - 2026-11-30
 
 * Workers skip the socket setup of accepted connections: streams are accepted

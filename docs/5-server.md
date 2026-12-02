@@ -118,9 +118,11 @@ atomics, or locks. For richer process-wide and worker-local state, use
 state](./6-server-app.md) explains that model in detail.
 
 Only workers that report ready receive connections. A worker stops receiving
-new connections if it reaches its connection limit or any registered service
-is not ready. If no worker is available, the accept loop pauses until one
-becomes ready again.
+new connections if it reaches its connection limit. While the service of a
+listener is not ready on a worker, that worker receives no new connections
+for the listener; its other listeners are not affected. If no worker is ready
+for a listener, the accept loop pauses that listener until one becomes ready
+again.
 
 The default limit is 25,600 concurrent connections per worker for this server:
 
@@ -390,7 +392,8 @@ it to another worker when the original worker:
 
 * Fails, for example because its service panics. If no other worker is
   available, queued connections wait in the server for the restarted worker.
-* Is not ready, for example while its service is recreated.
+* Is not ready for the connection's listener, for example while its service
+  is recreated.
 * Is blocked by a task. With two or more workers, the server checks for
   blocked workers every 50 ms. It moves their queued connections while
   another worker is not blocked. See [Stall detection](#stall-detection).
@@ -487,9 +490,10 @@ spread by a hash of their addresses and ports, as are all connections with
 `Affinity::Disabled`. Spread the receive queues, or RPS, over the worker CPUs
 as described in the previous section.
 
-A worker accepts only while it is ready, for example below
-`max_connections()`. Otherwise, new connections wait in its socket's listen
-backlog. The kernel has already chosen the socket, so ntex cannot move them:
+A worker accepts on a listener only while it is below `max_connections()` and
+the listener's service is ready. Otherwise, new connections wait in its
+socket's listen backlog, while its other listeners keep accepting. The kernel
+has already chosen the socket, so ntex cannot move them:
 
 * Utilization and blocked workers are not considered, and
   [Rescheduling](#rescheduling) does not apply. A blocked worker delays the
@@ -658,8 +662,8 @@ too, so account for maintenance windows when interpreting these numbers.
 With `LoadBalancing::Reuseport`, connections accepted by workers never wait
 in `accept_backlog`, and a worker that is not ready does not pause the
 other workers. Only `Server::pause()` counts in `accept_pauses` and
-`accept_paused_duration`. Use the workers' `not_ready_duration` to find
-workers whose sockets hold waiting connections.
+`accept_paused_duration`. Use the workers' `not_ready_duration` and `keys`
+to find workers whose sockets hold waiting connections.
 
 ### Incoming CPU
 
@@ -711,6 +715,9 @@ Listener metrics show where connections arrive and why accepts fail.
 | `accepted` | counter | Connections accepted on the listener. |
 | `connection_errors` | counter | Per-connection accept errors, for example a connection reset before it was accepted. |
 | `resource_errors` | counter | Accept failures caused by resource exhaustion, for example running out of file descriptors. After each one the listener pauses briefly. |
+| `pauses` | counter | Number of times the accept loop stopped accepting on this listener only, because no worker was ready for its service. The other listeners keep accepting, and `accept_pauses` does not count it. |
+| `paused_duration` | duration | Total time the listener was paused on its own, including the current pause. |
+| `backlog` | gauge | Accepted connections of the listener waiting for a ready worker, part of `accept_backlog`. |
 
 Compare the rate of `accepted` across listeners to see where load comes from.
 It gives the connection rate per service.
@@ -730,8 +737,9 @@ Compare worker metrics to check load balancing and find workers at capacity.
 | `id` | label | Worker id. |
 | `items` | counter | Connections (or other items) the worker received. |
 | `active_connections` | gauge | Open connections on the worker. Network servers only. |
-| `not_ready` | counter | Number of times the worker's services stopped being ready, for example on reaching `max_connections()`. |
+| `not_ready` | counter | Number of times the worker stopped being ready, for example on reaching `max_connections()`. A listener whose service is not ready is counted in `keys`. |
 | `not_ready_duration` | duration | Total time the worker was not ready, including the current period. |
+| `keys` | | One `KeyMetrics` entry per readiness key, the listener index in `listeners` for network servers. Its `not_ready` and `not_ready_duration` count the periods in which the worker was ready but the key's service was not. |
 | `restarts` | counter | Number of times the worker was restarted after a failure. |
 | `io`, `io_other` | | I/O statistics, see below. |
 | `page_cache` | | Buffer page cache statistics of the worker thread, see below. |

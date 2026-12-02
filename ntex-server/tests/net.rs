@@ -1,6 +1,6 @@
 //! Network server integration tests.
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::{net, time::Duration};
 
@@ -9,11 +9,12 @@ use ntex::time::{Millis, sleep};
 use ntex::util::Bytes;
 use ntex_io::{Io, IoConfig};
 use ntex_server::net::{
-    AcceptLoop, AcceptorCommand, Affinity, LoadBalancing, ServerBuilder, ServerStatus, TestServer,
-    TestServerBuilder, bind_addr, build, build_test_server, build_with_config, create_tcp_listener,
-    test_server,
+    AcceptLoop, AcceptorCommand, Affinity, KeyMetrics, LoadBalancing, ServerBuilder, ServerStatus,
+    TestServer, TestServerBuilder, bind_addr, build, build_test_server, build_with_config,
+    create_tcp_listener, test_server,
 };
 use ntex_service::{Ctx, Service, cfg::SharedCfg, fn_service};
+use ntex_util::services::inflight::InFlightService;
 
 async fn echo(io: Io) -> Result<(), ()> {
     while let Ok(Some(msg)) = io.recv(&BytesCodec).await {
@@ -943,7 +944,6 @@ async fn test_reuseport_fallback() {
 }
 
 /// Waits until the server has started its workers.
-#[cfg(target_os = "linux")]
 async fn wait_ready(srv: &ntex_server::Server<ntex_server::net::Connection>) {
     ntex::time::timeout(Millis(3000), async {
         while srv.status() != ServerStatus::Ready {
@@ -1129,8 +1129,23 @@ fn reuseport_active() -> bool {
     ntex_net::is_tcp_listener_supported()
 }
 
-/// Opens a connection that sends a message without waiting for the reply.
+/// Returns the number of connections waiting in the kernel's accept queues
+/// of the listening sockets on the port of `addr`.
 #[cfg(target_os = "linux")]
+fn kernel_accept_queue(addr: net::SocketAddr) -> usize {
+    let port = format!(":{:04X}", addr.port());
+    std::fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        // a listening socket (state 0A) reports its accept queue as rx_queue
+        .filter(|f| f[1].ends_with(&port) && f[3] == "0A")
+        .map(|f| usize::from_str_radix(f[4].split_once(':').unwrap().1, 16).unwrap())
+        .sum()
+}
+
+/// Opens a connection that sends a message without waiting for the reply.
 async fn send_hello(addr: net::SocketAddr) -> Io {
     let io = ntex_net::tcp_connect(addr, SharedCfg::default())
         .await
@@ -1142,7 +1157,6 @@ async fn send_hello(addr: net::SocketAddr) -> Io {
 }
 
 /// Waits for the reply to `send_hello`.
-#[cfg(target_os = "linux")]
 async fn recv_hello(io: &Io) {
     let msg = ntex::time::timeout(Millis(5000), io.recv(&BytesCodec))
         .await
@@ -1150,6 +1164,289 @@ async fn recv_hello(io: &Io) {
         .unwrap()
         .unwrap();
     assert_eq!(msg, Bytes::from_static(b"hello"));
+}
+
+/// Echo service that is ready only while its gate is set. A readiness check
+/// that waits for the gate panics once `fail` is set, which fails the worker.
+///
+/// It checks the gate on a timer: the test sets it on another thread, which
+/// must not wake the worker's readiness check.
+#[derive(Clone)]
+struct GatedSrv {
+    gate: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
+}
+
+impl GatedSrv {
+    fn new(ready: bool) -> Self {
+        GatedSrv {
+            gate: Arc::new(AtomicBool::new(ready)),
+            fail: Arc::default(),
+        }
+    }
+}
+
+impl Service<(), Io> for GatedSrv {
+    type Res = ();
+    type Error = ();
+
+    async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+        while !self.gate.load(Relaxed) {
+            assert!(!self.fail.swap(false, Relaxed), "worker failure");
+            sleep(Millis(10)).await;
+        }
+        Ok(())
+    }
+
+    async fn call(&self, io: Io, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+        echo(io).await
+    }
+}
+
+/// Starts one worker with listener A served by `a` and echo listener B,
+/// waits until the server is ready, and returns it with the addresses of A
+/// and B.
+async fn start_gated(
+    lb: LoadBalancing,
+    a: &GatedSrv,
+) -> (
+    ntex_server::Server<ntex_server::net::Connection>,
+    net::SocketAddr,
+    net::SocketAddr,
+) {
+    let (lst_a, addr_a) = local_listener();
+    let (lst_b, addr_b) = local_listener();
+    let a = a.clone();
+    let srv = build()
+        .workers(1)
+        .load_balancing(lb)
+        .disable_signals()
+        .listen("a", lst_a, SharedCfg::default(), async move |_: &()| {
+            a.clone()
+        })
+        .unwrap()
+        .listen("b", lst_b, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        })
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+    (srv, addr_a, addr_b)
+}
+
+/// Checks that listener A, whose service is not ready on the only worker,
+/// does not stop listener B, and is served once its service is ready.
+///
+/// `in_kernel` tells whether A's connection waits in the worker's socket
+/// backlog rather than in the accept thread.
+async fn check_listener_not_ready(lb: LoadBalancing, in_kernel: bool) {
+    let svc = GatedSrv::new(false);
+    let gate = svc.gate.clone();
+    let (srv, addr_a, addr_b) = start_gated(lb, &svc).await;
+
+    let a = send_hello(addr_a).await;
+    let b = send_hello(addr_b).await;
+    recv_hello(&b).await;
+    let res = ntex::time::timeout(Millis(200), a.recv(&BytesCodec)).await;
+    assert!(res.is_err(), "{res:?}");
+    let m = srv.metrics();
+    if in_kernel {
+        assert_eq!(m.listeners[0].accepted, 0);
+    } else {
+        // the accept thread holds the connection and pauses listener A only
+        assert_eq!((m.listeners[0].pauses, m.listeners[0].backlog), (1, 1));
+    }
+    assert_eq!((m.listeners[1].accepted, m.listeners[1].pauses), (1, 0));
+    assert_eq!(m.workers[0].keys[0].not_ready, 1);
+    assert_eq!(m.workers[0].keys[1], KeyMetrics::default());
+
+    gate.store(true, Relaxed);
+    recv_hello(&a).await;
+    let m = srv.metrics();
+    assert_eq!((m.listeners[0].accepted, m.listeners[0].backlog), (1, 0));
+    assert!(m.workers[0].keys[0].not_ready_duration > Duration::ZERO);
+    srv.stop(false).await;
+}
+
+/// STATEMENT: A listener whose service is not ready does not stop the
+/// worker's other listeners: the accept thread holds its connection and
+/// pauses only that listener until the service is ready.
+///
+/// HOW:
+/// - Start one worker with echo listeners A and B, the service of A not
+///   ready, and wait until the server is ready.
+/// - Send a message to A and to B; check that B echoes and A gets no reply
+///   within 200 ms.
+/// - Check that A is paused once with one held connection, B accepted one
+///   connection and is not paused, and the worker counts A's key as not
+///   ready once and B's key never.
+/// - Make A's service ready and check that A echoes, its held connection is
+///   gone and its key's not-ready time is counted.
+#[ntex::test]
+async fn test_listener_not_ready_does_not_block_others() {
+    check_listener_not_ready(LoadBalancing::LeastLoaded, false).await;
+}
+
+/// Checks that listener A, whose service is not ready on the only worker,
+/// stays gated while the worker is restarted, that the restarted worker
+/// serves listener B, and that A is served once its service is ready.
+///
+/// `in_kernel` tells whether A's connections wait in the worker's socket
+/// backlog rather than in the accept thread.
+async fn check_worker_restart(lb: LoadBalancing, in_kernel: bool) {
+    let svc = GatedSrv::new(false);
+    let (srv, addr_a, addr_b) = start_gated(lb, &svc).await;
+
+    let a = send_hello(addr_a).await;
+    svc.fail.store(true, Relaxed);
+    wait_for(|| srv.metrics().workers[0].restarts == 1).await;
+
+    let b = send_hello(addr_b).await;
+    recv_hello(&b).await;
+    let a2 = send_hello(addr_a).await;
+    let res = ntex::time::timeout(Millis(200), a.recv(&BytesCodec)).await;
+    assert!(res.is_err(), "{res:?}");
+    let m = srv.metrics();
+    if in_kernel {
+        assert_eq!(m.listeners[0].accepted, 0);
+    } else {
+        // the first connection is held, the second waits in the kernel, and
+        // listener A was not resumed by the restart
+        assert_eq!((m.listeners[0].accepted, m.listeners[0].backlog), (1, 1));
+        assert_eq!(m.listeners[0].pauses, 1);
+    }
+
+    svc.gate.store(true, Relaxed);
+    recv_hello(&a).await;
+    recv_hello(&a2).await;
+    let m = srv.metrics();
+    assert_eq!((m.listeners[0].accepted, m.listeners[0].backlog), (2, 0));
+    srv.stop(false).await;
+}
+
+/// STATEMENT: A listener whose service is not ready stays paused while its
+/// worker is restarted; the restarted worker serves the other listener, and
+/// the paused listener once its service is ready.
+///
+/// HOW:
+/// - Start one worker with echo listeners A and B, the service of A not
+///   ready, and wait until the server is ready.
+/// - Send a message to A, make the readiness check of A's service panic so
+///   the worker fails, and wait for the restart.
+/// - Send a message to B and check that it echoes.
+/// - Send another message to A; check that A gets no reply within 200 ms,
+///   and that the accept thread holds the first connection of A, did not
+///   accept the second, and paused A only once.
+/// - Make A's service ready and check that both connections of A echo and
+///   no connection is held.
+#[ntex::test]
+async fn test_worker_restart_keeps_listener_gated() {
+    check_worker_restart(LoadBalancing::LeastLoaded, false).await;
+}
+
+/// Checks that listener A, whose service takes one connection at a time,
+/// stops taking connections while its connection is open, that listener B
+/// is still served, and that A is served again once its connection closes.
+///
+/// `in_kernel` tells whether workers accept connections themselves.
+async fn check_listener_limit(lb: LoadBalancing, in_kernel: bool) {
+    let (lst_a, addr_a) = local_listener();
+    let (lst_b, addr_b) = local_listener();
+    let srv = build()
+        .workers(1)
+        .load_balancing(lb)
+        .disable_signals()
+        .listen("a", lst_a, SharedCfg::default(), async |_: &()| {
+            InFlightService::new(1, fn_service(echo))
+        })
+        .unwrap()
+        .listen("b", lst_b, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        })
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    let a1 = send_hello(addr_a).await;
+    recv_hello(&a1).await;
+    let a2 = send_hello(addr_a).await;
+    let b = send_hello(addr_b).await;
+    recv_hello(&b).await;
+    let res = ntex::time::timeout(Millis(200), a2.recv(&BytesCodec)).await;
+    assert!(res.is_err(), "{res:?}");
+    let m = srv.metrics();
+    assert_eq!(
+        (
+            m.workers[0].keys[0].not_ready,
+            m.workers[0].keys[1].not_ready
+        ),
+        (1, 0)
+    );
+    if in_kernel {
+        // a paused listener leaves the connection in the kernel, a listener
+        // that is only not polled may still take it
+        assert_eq!(m.listeners[0].accepted, 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(kernel_accept_queue(addr_a), 1);
+    } else {
+        assert_eq!((m.listeners[0].pauses, m.listeners[1].pauses), (1, 0));
+    }
+
+    a1.close();
+    drop(a1);
+    recv_hello(&a2).await;
+    assert_eq!(srv.metrics().listeners[0].accepted, 2);
+    srv.stop(false).await;
+}
+
+/// STATEMENT: A listener whose service becomes not ready while it serves a
+/// connection is paused alone; the other listener is still served, and the
+/// paused one is resumed once its service is ready again.
+///
+/// HOW:
+/// - Start one worker with echo listener A, whose service takes one
+///   connection at a time, and echo listener B.
+/// - Open a connection to A and check that it echoes, which keeps A's
+///   service busy.
+/// - Send a message on a second connection to A and on a connection to B;
+///   check that B echoes and A gets no reply within 200 ms.
+/// - Check that the worker counts A's key as not ready once and B's key
+///   never, and that only listener A was paused.
+/// - Close the first connection of A and check that the second one echoes.
+#[ntex::test]
+async fn test_listener_limit_pauses_listener() {
+    check_listener_limit(LoadBalancing::LeastLoaded, false).await;
+}
+
+/// STATEMENT: Pausing the server stops accepting on every listener without
+/// pausing any listener on its own, and resuming it serves the waiting
+/// connections.
+///
+/// HOW:
+/// - Start one worker with echo listeners A and B, both ready, and wait
+///   until the server is ready.
+/// - Pause the server, send a message to A and to B, and check that A gets
+///   no reply within 200 ms.
+/// - Resume the server; check that A and B echo, the accept loop was
+///   paused once and neither listener was paused.
+#[ntex::test]
+async fn test_pause_resume_does_not_pause_listeners() {
+    let svc = GatedSrv::new(true);
+    let (srv, addr_a, addr_b) = start_gated(LoadBalancing::LeastLoaded, &svc).await;
+
+    srv.pause().await;
+    let a = send_hello(addr_a).await;
+    let b = send_hello(addr_b).await;
+    let res = ntex::time::timeout(Millis(200), a.recv(&BytesCodec)).await;
+    assert!(res.is_err(), "{res:?}");
+
+    srv.resume().await;
+    recv_hello(&a).await;
+    recv_hello(&b).await;
+    let m = srv.metrics();
+    assert_eq!(m.accept_pauses, 1);
+    assert_eq!((m.listeners[0].pauses, m.listeners[1].pauses), (0, 0));
+    srv.stop(false).await;
 }
 
 /// STATEMENT: With `LoadBalancing::Reuseport`, every worker accepts
@@ -1260,15 +1557,17 @@ async fn test_reuseport_pause_resume() {
     srv.stop(false).await;
 }
 
-/// STATEMENT: A worker at its connection limit stops accepting, so new
-/// connections wait in the listen backlog until a connection closes.
+/// STATEMENT: A server whose only worker is at its connection limit pauses
+/// its listener, so new connections wait in the kernel's listen backlog
+/// until a connection closes.
 ///
 /// HOW:
 /// - Start one worker with `LoadBalancing::Reuseport` and
 ///   `max_connections(1)`.
 /// - Open a connection and check that it echoes.
 /// - Open a second connection that sends a message, and check that it gets
-///   no reply and is not accepted within 300 ms.
+///   no reply and is not accepted within 300 ms; with worker-side accept,
+///   check that it waits in the kernel's accept queue.
 /// - Close the first connection and check that the second one echoes and
 ///   two connections are accepted.
 #[cfg(target_os = "linux")]
@@ -1294,6 +1593,9 @@ async fn test_reuseport_max_connections() {
     let res = ntex::time::timeout(Millis(300), second.recv(&BytesCodec)).await;
     assert!(res.is_err(), "{res:?}");
     assert_eq!(srv.metrics().listeners[0].accepted, 1);
+    if reuseport_active() {
+        assert_eq!(kernel_accept_queue(addr), 1);
+    }
 
     first.close();
     drop(first);
@@ -1335,6 +1637,74 @@ async fn test_reuseport_service_recreated() {
     recv_hello(&io).await;
     assert_eq!(srv.metrics().listeners[0].accepted, 1);
     srv.stop(false).await;
+}
+
+/// STATEMENT: With `LoadBalancing::Reuseport`, a listener whose service is
+/// not ready on a worker leaves its connections in the worker's socket
+/// backlog, while the worker's other listeners keep accepting.
+///
+/// HOW:
+/// - Start one worker with `LoadBalancing::Reuseport`, echo listeners A and
+///   B, the service of A not ready, and wait until the server is ready.
+/// - Send a message to A and to B; check that B echoes and A gets no reply
+///   within 200 ms.
+/// - With worker-side accept, check that A accepted no connection;
+///   otherwise that the accept thread holds it and pauses only A. Check
+///   that B accepted one connection and the worker counts A's key as not
+///   ready once and B's key never.
+/// - Make A's service ready and check that A echoes and its key's
+///   not-ready time is counted.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn test_reuseport_listener_not_ready_does_not_block_others() {
+    check_listener_not_ready(LoadBalancing::Reuseport, reuseport_active()).await;
+}
+
+/// STATEMENT: With `LoadBalancing::Reuseport`, a listener whose service is
+/// not ready stays paused while its worker is restarted; the restarted
+/// worker serves the other listener, and the paused listener once its
+/// service is ready.
+///
+/// HOW:
+/// - Start one worker with `LoadBalancing::Reuseport`, echo listeners A and
+///   B, the service of A not ready, and wait until the server is ready.
+/// - Send a message to A, make the readiness check of A's service panic so
+///   the worker fails, and wait for the restart.
+/// - Send a message to B and check that it echoes.
+/// - Send another message to A and check that A gets no reply within
+///   200 ms. With worker-side accept, check that A accepted no connection;
+///   otherwise that the accept thread holds the first connection of A, did
+///   not accept the second, and paused A only once.
+/// - Make A's service ready and check that both connections of A echo and
+///   no connection is held.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn test_reuseport_worker_restart_keeps_listener_gated() {
+    check_worker_restart(LoadBalancing::Reuseport, reuseport_active()).await;
+}
+
+/// STATEMENT: With `LoadBalancing::Reuseport`, a listener whose service
+/// becomes not ready while it serves a connection is paused, so new
+/// connections wait in the kernel's accept queue, while the other listener
+/// is still served.
+///
+/// HOW:
+/// - Start one worker with `LoadBalancing::Reuseport`, echo listener A,
+///   whose service takes one connection at a time, and echo listener B.
+/// - Open a connection to A and check that it echoes, which keeps A's
+///   service busy.
+/// - Send a message on a second connection to A and on a connection to B;
+///   check that B echoes and A gets no reply within 200 ms.
+/// - Check that the worker counts A's key as not ready once and B's key
+///   never. With worker-side accept, check that A accepted one connection
+///   and the second waits in the kernel's accept queue, which an io-uring
+///   listener that is not polled but still armed would take; otherwise
+///   that only listener A was paused.
+/// - Close the first connection of A and check that the second one echoes.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn test_reuseport_listener_limit_leaves_connections_in_kernel() {
+    check_listener_limit(LoadBalancing::Reuseport, reuseport_active()).await;
 }
 
 /// STATEMENT: Unix domain listeners are served by the accept thread while

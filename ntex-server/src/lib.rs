@@ -16,6 +16,8 @@
     clippy::unused_async
 )]
 
+use std::task::{Context, Poll};
+
 use ntex_service::Service;
 
 mod affinity;
@@ -31,7 +33,9 @@ mod wrk;
 
 pub use self::affinity::Affinity;
 pub use self::balance::LoadBalancing;
-pub use self::metrics::{ListenerMetrics, RuntimeMetrics, ServerMetrics, WorkerMetrics};
+pub use self::metrics::{
+    KeyMetrics, ListenerMetrics, RuntimeMetrics, ServerMetrics, WorkerMetrics,
+};
 pub use self::pool::WorkerPool;
 pub use self::server::Server;
 pub use self::state::{NoConfig, ServerAppConfig};
@@ -64,12 +68,14 @@ pub trait ServerConfiguration: Send + Clone + 'static {
     /// [`Ready`](ServerStatus::Ready) to paused or unavailable.
     ///
     /// The server is paused by [`Server::pause`], and it is unavailable
-    /// while no worker can accept items. Not called when the server stops.
+    /// while no readiness key is ready, see [`pause_key`](Self::pause_key).
+    /// Not called when the server stops.
     fn pause(&self) {}
 
     /// Called when the server status becomes [`Ready`](ServerStatus::Ready).
     ///
-    /// The server is ready while it is not paused and a worker is available.
+    /// The server is ready while it is not paused and some readiness key is
+    /// ready.
     fn resume(&self) {}
 
     /// Called when the server's command loop exits.
@@ -106,7 +112,8 @@ pub trait ServerConfiguration: Send + Clone + 'static {
     /// Called on the worker thread, once the worker's first service is
     /// created. Items of the source are passed to the worker's service like
     /// items sent to the worker. The source is polled only while the service
-    /// is ready, so it is subject to the service's backpressure. It is kept
+    /// is ready, so it is subject to the service's backpressure, but not to
+    /// the readiness of the items' [`key`](Self::key). It is kept
     /// when the service is re-created, and dropped when it ends or the worker
     /// stops. Network servers use it for
     /// [`LoadBalancing::Reuseport`]. The default returns `None`.
@@ -114,6 +121,62 @@ pub trait ServerConfiguration: Send + Clone + 'static {
         &self,
     ) -> Option<std::pin::Pin<Box<dyn ntex_util::future::Stream<Item = Self::Item>>>> {
         None
+    }
+
+    /// Returns the number of readiness keys.
+    ///
+    /// Items are grouped by [`key`](Self::key). Each worker tracks the
+    /// readiness of every key with [`poll_key_ready`](Self::poll_key_ready),
+    /// and items of a key that is not ready do not delay items of other
+    /// keys. Network servers use one key per listener. Must be at least 1
+    /// and must not change. The default returns 1.
+    fn keys(&self) -> usize {
+        1
+    }
+
+    /// Returns the readiness key of `item`, less than [`keys`](Self::keys).
+    ///
+    /// Called on the submitting thread for items sent with
+    /// [`Server::process`] or [`Worker::send`]. The default returns 0.
+    fn key(&self, item: &Self::Item) -> usize {
+        let _ = item;
+        0
+    }
+
+    /// Polls whether the worker service `svc` is ready for items of `key`.
+    ///
+    /// Called on the worker thread once the service itself is ready. Items
+    /// of `key` are passed to the service only while this returns
+    /// `Ready(Ok(()))`. On `Pending`, the waker of `cx` must be woken when
+    /// the key may become ready. An error re-creates the service, like a
+    /// readiness error of the service. The default returns `Ready(Ok(()))`.
+    fn poll_key_ready(
+        &self,
+        svc: &Self::Service,
+        key: usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), ()>> {
+        let _ = (svc, key, cx);
+        Poll::Ready(Ok(()))
+    }
+
+    /// Called when items of `key` cannot be sent to a worker anymore.
+    ///
+    /// A key is ready while some worker is ready for it and no item of the
+    /// key waits in the server's queue for a worker. Keys start not ready;
+    /// for each key, calls of [`resume_key`](Self::resume_key) and
+    /// `pause_key` alternate, starting with `resume_key`. The readiness of a
+    /// key does not depend on the server status, which is still reported
+    /// with [`pause`](Self::pause) and [`resume`](Self::resume).
+    ///
+    /// Called on the server's thread. Not called when the server stops.
+    fn pause_key(&self, key: usize) {
+        let _ = key;
+    }
+
+    /// Called when `key` becomes ready, see [`pause_key`](Self::pause_key).
+    fn resume_key(&self, key: usize) {
+        let _ = key;
     }
 }
 

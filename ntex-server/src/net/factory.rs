@@ -1,3 +1,4 @@
+use std::task::{Context, Poll};
 use std::{io, marker::PhantomData, sync::Arc};
 
 use ntex_io::Io;
@@ -14,7 +15,7 @@ pub(crate) trait NetService {
 
     fn call(&self, _: Io, _: ConnGuard);
 
-    fn ready(&self) -> BoxFuture<'_, Result<(), ()>>;
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), ()>>;
 
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
@@ -99,8 +100,8 @@ impl NetService for ServerService {
         });
     }
 
-    fn ready(&self) -> BoxFuture<'_, Result<(), ()>> {
-        Box::pin(async { self.pipeline.ready().await })
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        self.pipeline.poll_ready(cx)
     }
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {

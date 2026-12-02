@@ -1,6 +1,7 @@
+use std::future::poll_fn;
+use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 use std::task::{Context, Poll, Waker};
 use std::{cell::Cell, cell::RefCell, collections::VecDeque, fmt, mem, pin::pin, rc::Rc};
-use std::{future::poll_fn, sync::Arc};
 
 use async_channel::{Receiver, Sender, unbounded};
 use ntex_rt::{System, signals::PanicSource, signals::Signal};
@@ -9,6 +10,7 @@ use ntex_util::time::{Millis, interval, sleep, timeout};
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::affinity::{self, Placement};
+use crate::wrk::{KeyFn, KeySet};
 use crate::{Server, ServerConfiguration, ServerStatus};
 use crate::{Worker, WorkerId, WorkerPool, WorkerStatus};
 use crate::{balance::Balancer, metrics::Metrics, server::ServerShared};
@@ -24,7 +26,8 @@ pub(crate) struct ServerManager<F: ServerConfiguration>(Rc<Inner<F>>);
 
 #[derive(Debug)]
 pub(crate) enum ServerCommand<T> {
-    Item(T),
+    /// An item and its readiness key.
+    Item(T, usize),
     Pause(oneshot::Sender<()>),
     Resume(oneshot::Sender<()>),
     Signal(Signal),
@@ -37,9 +40,14 @@ pub(crate) enum ServerCommand<T> {
 }
 
 #[derive(Debug)]
-pub(crate) enum Update<T> {
-    Available(Worker<T>),
-    Unavailable(Worker<T>),
+/// The status of a worker or the keys it is ready for have changed.
+///
+/// The command loop reads the worker's current state, so the update covers
+/// the changes made before it is handled.
+pub(crate) struct Update<T> {
+    worker: Worker<T>,
+    /// The update is queued, later changes are not sent until it is handled.
+    queued: Arc<AtomicBool>,
 }
 
 struct Inner<F: ServerConfiguration> {
@@ -52,7 +60,7 @@ struct Inner<F: ServerConfiguration> {
     workers: RefCell<Vec<Worker<F::Item>>>,
     /// Paused with [`Server::pause`].
     paused: Cell<bool>,
-    /// A worker can receive items and no item waits in the backlog.
+    /// Some readiness key is ready, see [`Routing::ready`].
     available: Cell<bool>,
     /// A worker has been available.
     started: Cell<bool>,
@@ -72,10 +80,18 @@ pub(crate) struct Routing<T> {
     /// Called without holding the router's lock, so it can take time or
     /// submit items to the server.
     incoming_cpu: Mutex<IncomingCpu<T>>,
+    /// Ready keys: a worker is ready for the key and no item of the key
+    /// waits in the backlog. Written by the command loop.
+    pub(crate) ready: KeySet,
+    /// Number of readiness keys.
+    keys: usize,
+    /// Readiness key of an item, `None` with a single key.
+    key: Option<KeyFn<T>>,
 }
 
 /// Workers that receive new items, and their load balancer.
 pub(crate) struct Router<T> {
+    /// Running workers, including the ones that are not available.
     workers: Vec<Worker<T>>,
     balancer: Balancer,
     /// The server is stopping, items are not sent to workers.
@@ -92,14 +108,14 @@ type IncomingCpu<T> = Box<dyn Fn(&T) -> Option<usize> + Send>;
 /// An item that was not sent to a worker.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Rejected<T> {
-    /// No worker is available.
+    /// No worker is ready for the item's key.
     NoWorker(T),
     /// The server is stopping.
     Closed(T),
 }
 
 impl<T> Rejected<T> {
-    fn into_inner(self) -> T {
+    pub(crate) fn into_inner(self) -> T {
         match self {
             Rejected::NoWorker(item) | Rejected::Closed(item) => item,
         }
@@ -107,7 +123,13 @@ impl<T> Rejected<T> {
 }
 
 impl<T> Routing<T> {
-    fn new(balancer: Balancer, capacity: usize, incoming_cpu: IncomingCpu<T>) -> Self {
+    fn new(
+        balancer: Balancer,
+        capacity: usize,
+        incoming_cpu: IncomingCpu<T>,
+        keys: usize,
+        key: Option<KeyFn<T>>,
+    ) -> Self {
         Routing {
             router: Mutex::new(Router {
                 workers: Vec::with_capacity(capacity),
@@ -117,6 +139,9 @@ impl<T> Routing<T> {
                 check: None,
             }),
             incoming_cpu: Mutex::new(incoming_cpu),
+            ready: KeySet::new(keys),
+            keys,
+            key,
         }
     }
 
@@ -124,10 +149,25 @@ impl<T> Routing<T> {
         self.router.lock()
     }
 
-    /// Sends `item` to a worker, returns it if the server is stopping or no
-    /// worker is available.
-    pub(crate) fn dispatch(&self, item: T, metrics: &Metrics) -> Result<(), Rejected<T>> {
-        self.dispatch_with(item, metrics, |item| self.incoming_cpu(item))
+    /// Returns the readiness key of `item`, see [`ServerConfiguration::key`].
+    pub(crate) fn key(&self, item: &T) -> usize {
+        self.key.as_ref().map_or(0, |key| key.key(item))
+    }
+
+    /// Returns `true` if a worker is ready for `key`.
+    fn has_worker(&self, key: usize) -> bool {
+        self.lock().workers.iter().any(|wrk| wrk.is_key_ready(key))
+    }
+
+    /// Sends `item` of readiness key `key` to a worker, returns it if the
+    /// server is stopping or no worker is ready for the key.
+    pub(crate) fn dispatch(
+        &self,
+        item: T,
+        key: usize,
+        metrics: &Metrics,
+    ) -> Result<(), Rejected<T>> {
+        self.dispatch_with(item, key, metrics, |item| self.incoming_cpu(item))
     }
 
     /// Returns the incoming CPU of `item` from the configuration's callback.
@@ -137,11 +177,12 @@ impl<T> Routing<T> {
         self.incoming_cpu.try_lock().and_then(|f| f(item))
     }
 
-    /// Sends `item` to a worker, `cpu` returns its incoming CPU and is
-    /// called without holding the router's lock.
+    /// Sends `item` of readiness key `key` to a worker, `cpu` returns its
+    /// incoming CPU and is called without holding the router's lock.
     pub(crate) fn dispatch_with(
         &self,
         item: T,
+        key: usize,
         metrics: &Metrics,
         cpu: impl FnOnce(&T) -> Option<usize>,
     ) -> Result<(), Rejected<T>> {
@@ -156,28 +197,29 @@ impl<T> Routing<T> {
             r.balancer.uses_incoming_cpu(&r.workers)
         };
         let cpu = if uses_cpu { cpu(&item) } else { None };
-        self.lock().dispatch(item, cpu, metrics)
+        self.lock().dispatch(item, key, cpu, metrics)
     }
 
     /// Sends a rescheduled item to a worker, without its incoming CPU.
-    fn redispatch(&self, item: T, metrics: &Metrics) -> Result<(), Rejected<T>> {
-        self.lock().dispatch(item, None, metrics)
+    fn redispatch(&self, item: T, key: usize, metrics: &Metrics) -> Result<(), Rejected<T>> {
+        self.lock().dispatch(item, key, None, metrics)
     }
 }
 
 impl<T> Router<T> {
+    /// Sends `item` to a worker ready for `key`.
     fn dispatch(
         &mut self,
         mut item: T,
+        key: usize,
         cpu: Option<usize>,
         metrics: &Metrics,
     ) -> Result<(), Rejected<T>> {
         if self.closed {
             return Err(Rejected::Closed(item));
         }
-        while !self.workers.is_empty() {
-            let (idx, local) = self.balancer.select(&self.workers, cpu);
-            match self.workers[idx].send(item) {
+        while let Some((idx, local)) = self.balancer.select(&self.workers, key, cpu) {
+            match self.workers[idx].send_keyed(item, key) {
                 Ok(()) => {
                     self.balancer.sent(idx, self.workers.len());
                     if let Some(local) = local {
@@ -233,12 +275,17 @@ impl<F: ServerConfiguration> ServerManager<F> {
 
         let affinity = cfg.affinity;
         let no_signals = cfg.no_signals;
-        let shared = Arc::new(ServerShared::new(Metrics::new(cfg.num)));
+        let keys = factory.keys();
+        debug_assert!(keys > 0, "ServerConfiguration::keys() must be at least 1");
+        let keys = keys.max(1);
+        let shared = Arc::new(ServerShared::new(Metrics::new(cfg.num, keys)));
         let f = factory.clone();
         let router = Arc::new(Routing::new(
             Balancer::new(cfg.balancing),
             cfg.num,
             Box::new(move |item| f.incoming_cpu(item)),
+            keys,
+            KeyFn::new(&factory, keys),
         ));
         let mgr = ServerManager(Rc::new(Inner {
             workers: RefCell::new(Vec::with_capacity(cfg.num)),
@@ -354,18 +401,17 @@ impl<F: ServerConfiguration> ServerManager<F> {
         }
     }
 
-    fn available(&self, wrk: Worker<F::Item>) {
-        let _ = self
-            .0
-            .cmd
-            .try_send(ServerCommand::Worker(Update::Available(wrk)));
-    }
-
-    fn unavailable(&self, wrk: Worker<F::Item>) {
-        let _ = self
-            .0
-            .cmd
-            .try_send(ServerCommand::Worker(Update::Unavailable(wrk)));
+    /// Sends an update of `wrk`, unless one is queued.
+    fn changed(&self, wrk: &Worker<F::Item>, queued: &Arc<AtomicBool>) {
+        // pairs with the command loop's reset, a skipped update's changes
+        // are visible to the queued one
+        if !queued.swap(true, Ordering::AcqRel) {
+            let upd = Update {
+                worker: wrk.clone(),
+                queued: queued.clone(),
+            };
+            let _ = self.0.cmd.try_send(ServerCommand::Worker(upd));
+        }
     }
 
     /// Registers a started or restarted worker.
@@ -405,6 +451,7 @@ fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option
     mgr.register(&wrk);
 
     ntex_rt::spawn_detached(async move {
+        let mut queued = Arc::new(AtomicBool::new(false));
         loop {
             match wrk.status() {
                 WorkerStatus::Failed => {
@@ -419,7 +466,7 @@ fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option
                         HandleCmdState::new(mgr.clone()).stop(graceful, None).await;
                         break;
                     }
-                    mgr.unavailable(wrk.clone());
+                    mgr.changed(&wrk, &queued);
                     sleep(RESTART_DELAY).await;
                     if mgr.stopping() {
                         break;
@@ -433,43 +480,96 @@ fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option
                         placement.clone(),
                         slot.clone(),
                     );
+                    // an update of the failed worker may still be queued
+                    queued = Arc::default();
                     mgr.register(&wrk);
                 }
                 // the server is stopping, the worker is not routed
                 _ if mgr.stopping() => (),
-                WorkerStatus::Available => mgr.available(wrk.clone()),
-                WorkerStatus::Unavailable => mgr.unavailable(wrk.clone()),
+                WorkerStatus::Available | WorkerStatus::Unavailable => {
+                    mgr.changed(&wrk, &queued);
+                }
             }
-            wrk.wait_for_status().await;
+            wrk.wait_for_change().await;
         }
         mgr.unregister(&wrk);
     });
 }
 
+/// Queued items, and whether each item was rescheduled from a worker.
+type Backlog<T> = VecDeque<(T, bool)>;
+
 struct HandleCmdState<F: ServerConfiguration> {
-    /// Items received while no worker was available, and whether the item
-    /// was rescheduled from a worker.
-    backlog: VecDeque<(F::Item, bool)>,
+    /// Items of each readiness key received while no worker was ready for
+    /// the key.
+    backlog: Box<[Backlog<F::Item>]>,
     mgr: ServerManager<F>,
 }
 
 impl<F: ServerConfiguration> HandleCmdState<F> {
     fn new(mgr: ServerManager<F>) -> Self {
         Self {
-            backlog: VecDeque::new(),
+            backlog: (0..mgr.0.router.keys).map(|_| VecDeque::new()).collect(),
             mgr,
         }
     }
 
-    fn process(&mut self, item: F::Item) {
-        // the item is dropped if the server is stopping
-        if let Err(Rejected::NoWorker(item)) =
-            self.mgr.0.router.dispatch(item, &self.mgr.0.shared.metrics)
-        {
+    fn process(&mut self, item: F::Item, key: usize) {
+        let backlog = &mut self.backlog[key];
+        // new items do not overtake the backlog
+        if backlog.is_empty() {
+            // the item is dropped if the server is stopping
+            let Err(Rejected::NoWorker(item)) =
+                self.mgr
+                    .0
+                    .router
+                    .dispatch(item, key, &self.mgr.0.shared.metrics)
+            else {
+                return;
+            };
             log::error!("No workers");
-            self.backlog.push_back((item, false));
-            self.mgr.set_available(false);
+            backlog.push_back((item, false));
+        } else {
+            backlog.push_back((item, false));
         }
+        self.update_key(key);
+        self.update_available();
+    }
+
+    /// Sends the backlog of `key` to the workers while a worker is ready
+    /// for the key, then updates whether the key is ready.
+    ///
+    /// A key is ready if a worker is ready for it and its backlog is empty,
+    /// so new items do not overtake the backlog.
+    fn update_key(&mut self, key: usize) {
+        let routing = &self.mgr.0.router;
+        let metrics = &self.mgr.0.shared.metrics;
+        let backlog = &mut self.backlog[key];
+        let mut ready = routing.has_worker(key);
+        while ready && let Some((item, rescheduled)) = backlog.pop_front() {
+            let res = if rescheduled {
+                routing.redispatch(item, key, metrics)
+            } else {
+                routing.dispatch(item, key, metrics)
+            };
+            if let Err(item) = res {
+                backlog.push_front((item.into_inner(), rescheduled));
+                ready = false;
+            }
+        }
+        // the key is set ready before it is resumed, see `Server::process`
+        if routing.ready.set(key, ready) && !self.mgr.stopping() {
+            if ready {
+                self.mgr.0.factory.resume_key(key);
+            } else {
+                self.mgr.0.factory.pause_key(key);
+            }
+        }
+    }
+
+    /// The server is available while some key is ready.
+    fn update_available(&self) {
+        self.mgr.set_available(!self.mgr.0.router.ready.is_empty());
     }
 
     /// Moves the items queued at blocked workers to other workers.
@@ -491,98 +591,113 @@ impl<F: ServerConfiguration> HandleCmdState<F> {
         if idle || r.closed || !r.balancer.sample(&r.workers) {
             return idle;
         }
+        // the items of a key are moved only if a worker that is not blocked
+        // is ready for the key
+        let targets: Vec<_> = (0..routing.keys)
+            .map(|key| {
+                r.workers
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, wrk)| !r.balancer.is_blocked(idx) && wrk.is_key_ready(key))
+            })
+            .collect();
         let mut items = Vec::new();
         for (idx, wrk) in r.workers.iter().enumerate() {
             if r.balancer.is_blocked(idx) {
-                let taken = wrk.take_queued(false);
-                if !taken.is_empty() {
+                let len = items.len();
+                for key in (0..routing.keys).filter(|&key| targets[key]) {
+                    items.extend(wrk.take_queued(Some(key), false));
+                }
+                if items.len() > len {
                     log::debug!(
                         "Rescheduling {} items of blocked worker {:?}",
-                        taken.len(),
+                        items.len() - len,
                         wrk.name()
                     );
-                    items.extend(taken);
                 }
             }
         }
         metrics.rescheduled(items.len() as u64);
 
-        // the server is unavailable while the backlog is not empty
-        for item in items {
-            if !self.backlog.is_empty() {
-                self.backlog.push_back((item, true));
-            } else if let Err(Rejected::NoWorker(item)) = r.dispatch(item, None, metrics) {
-                self.backlog.push_back((item, true));
+        for (key, item) in items {
+            let backlog = &mut self.backlog[key];
+            if !backlog.is_empty() {
+                backlog.push_back((item, true));
+            } else if let Err(Rejected::NoWorker(item)) = r.dispatch(item, key, None, metrics) {
+                backlog.push_back((item, true));
             }
         }
         drop(router);
-        if !self.backlog.is_empty() {
-            self.mgr.set_available(false);
+        for key in 0..routing.keys {
+            if !self.backlog[key].is_empty() {
+                self.update_key(key);
+            }
         }
+        self.update_available();
         false
     }
 
     fn update_workers(&mut self, upd: Update<F::Item>) {
+        let Update { worker, queued } = upd;
+        // later changes are sent as a new update, the worker's state is read
+        // after the reset
+        queued.swap(false, Ordering::AcqRel);
+        let status = worker.status();
+
         let routing = self.mgr.0.router.clone();
         let mut router = routing.lock();
         let r = &mut *router;
-        match upd {
-            Update::Available(worker) => match r.workers.binary_search(&worker) {
-                Ok(idx) => {
-                    // a restarted worker runs on a new arbiter
-                    if r.workers[idx].arbiter() != worker.arbiter() {
-                        r.balancer.reset(idx);
-                    }
-                    r.workers[idx] = worker;
-                }
-                Err(idx) => {
-                    r.balancer.unpark(idx, worker.name(), worker.arbiter().id());
-                    r.workers.insert(idx, worker);
-                }
-            },
-            Update::Unavailable(worker) => {
-                if let Ok(idx) = r.workers.binary_search(&worker) {
-                    // the worker keeps its runtime and connections, its
-                    // load history stays valid
-                    let wrk = r.workers.remove(idx);
-                    r.balancer.park(idx, wrk.name(), wrk.arbiter().id());
-                }
-                // items the worker has not received are sent to other
-                // workers, the update is stale if the worker is available
-                let status = worker.status();
-                if status != WorkerStatus::Available {
-                    let items = worker.take_queued(status == WorkerStatus::Failed);
-                    if !items.is_empty() {
-                        log::debug!(
-                            "Rescheduling {} items of {status:?} worker {:?}",
-                            items.len(),
-                            worker.name()
-                        );
-                        self.mgr.0.shared.metrics.rescheduled(items.len() as u64);
-                        self.backlog
-                            .extend(items.into_iter().map(|item| (item, true)));
-                    }
+        match (r.workers.binary_search(&worker), status) {
+            (Ok(idx), WorkerStatus::Failed) => {
+                // not a restarted worker
+                if r.workers[idx].arbiter() == worker.arbiter() {
+                    r.workers.remove(idx);
+                    r.balancer.remove(idx);
                 }
             }
+            (Ok(idx), _) => {
+                // a restarted worker runs on a new arbiter
+                if r.workers[idx].arbiter() != worker.arbiter() {
+                    r.balancer.reset(idx);
+                    r.workers[idx] = worker.clone();
+                }
+            }
+            // a new worker is routed once its CPUs are set
+            (Err(idx), WorkerStatus::Available) => {
+                r.balancer.insert(idx);
+                r.workers.insert(idx, worker.clone());
+            }
+            (Err(_), _) => (),
         }
+
+        // items the worker has not received are sent to other workers. taken
+        // under the router's lock, so no item is sent to the worker for a key
+        // it is not ready for afterwards
+        let items = if status == WorkerStatus::Failed {
+            worker.take_queued(None, true)
+        } else {
+            (0..routing.keys)
+                .filter(|&key| !worker.is_key_ready(key))
+                .flat_map(|key| worker.take_queued(Some(key), false))
+                .collect()
+        };
         drop(router);
 
-        // handle backlog, the server is unavailable while it is not empty, so
-        // new items do not overtake it
-        let metrics = &self.mgr.0.shared.metrics;
-        while let Some((item, rescheduled)) = self.backlog.pop_front() {
-            let res = if rescheduled {
-                routing.redispatch(item, metrics)
-            } else {
-                routing.dispatch(item, metrics)
-            };
-            if let Err(item) = res {
-                self.backlog.push_front((item.into_inner(), rescheduled));
-                break;
+        if !items.is_empty() {
+            log::debug!(
+                "Rescheduling {} items of {status:?} worker {:?}",
+                items.len(),
+                worker.name()
+            );
+            self.mgr.0.shared.metrics.rescheduled(items.len() as u64);
+            for (key, item) in items {
+                self.backlog[key].push_back((item, true));
             }
         }
-        let available = self.backlog.is_empty() && !routing.lock().workers.is_empty();
-        self.mgr.set_available(available);
+        for key in 0..routing.keys {
+            self.update_key(key);
+        }
+        self.update_available();
     }
 
     async fn stop(&mut self, graceful: bool, completion: Option<oneshot::Sender<()>>) {
@@ -732,7 +847,7 @@ async fn handle_cmd<F: ServerConfiguration>(
         }
 
         match item {
-            ServerCommand::Item(item) => state.process(item),
+            ServerCommand::Item(item, key) => state.process(item, key),
             ServerCommand::Worker(upd) => state.update_workers(upd),
             ServerCommand::Pause(tx) => {
                 state.mgr.set_paused(true);
@@ -783,13 +898,23 @@ async fn handle_cmd<F: ServerConfiguration>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unused_async_trait_impl)]
-    use std::sync::{OnceLock, Weak, atomic::AtomicUsize, atomic::Ordering, mpsc};
-    use std::time::Duration;
+    use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicUsize, atomic::Ordering, mpsc};
+    use std::time::{Duration, Instant};
 
     use ntex_service::{Ctx, Service};
 
     use super::*;
-    use crate::LoadBalancing;
+    use crate::{LoadBalancing, server::Refused, wrk::tests::Flag};
+
+    async fn wait_for(f: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if f() {
+                return;
+            }
+            sleep(Millis(5)).await;
+        }
+        panic!("condition not met");
+    }
 
     #[derive(Clone)]
     struct Cfg;
@@ -834,13 +959,13 @@ mod tests {
             calls2.fetch_add(1, Ordering::SeqCst);
             if *item == 1 {
                 let r = r2.get().unwrap().upgrade().unwrap();
-                assert_eq!(r.dispatch(2, &Metrics::new(1)), Ok(()));
+                assert_eq!(r.dispatch(2, 0, &Metrics::new(1, 1)), Ok(()));
             }
             Some(0)
         });
         let mut balancer = Balancer::new(LoadBalancing::IncomingCpu);
         balancer.insert(0);
-        let r = Arc::new(Routing::new(balancer, 1, callback));
+        let r = Arc::new(Routing::new(balancer, 1, callback, 1, None));
         r.lock().workers.push(wrk.clone());
         routing.set(Arc::downgrade(&r)).unwrap();
 
@@ -848,7 +973,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let r2 = r.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(r2.dispatch(1, &Metrics::new(1)));
+            let _ = tx.send(r2.dispatch(1, 0, &Metrics::new(1, 1)));
         });
         let res = rx.recv_timeout(Duration::from_secs(5));
         assert_eq!(res, Ok(Ok(())), "dispatch deadlocked");
@@ -875,16 +1000,16 @@ mod tests {
         let callback: IncomingCpu<usize> = Box::new(|_| Some(0));
         let mut balancer = Balancer::new(LoadBalancing::IncomingCpu);
         balancer.insert(0);
-        let r = Routing::new(balancer, 1, callback);
+        let r = Routing::new(balancer, 1, callback, 1, None);
         r.lock().workers.push(wrk.clone());
 
-        let metrics = Metrics::new(1);
+        let metrics = Metrics::new(1, 1);
         let busy = r.incoming_cpu.lock();
-        assert_eq!(r.dispatch(1, &metrics), Ok(()));
+        assert_eq!(r.dispatch(1, 0, &metrics), Ok(()));
         assert_eq!(metrics.snapshot().incoming_cpu_hits, 0);
 
         let calls = AtomicUsize::new(0);
-        let res = r.dispatch_with(2, &metrics, |_| {
+        let res = r.dispatch_with(2, 0, &metrics, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(0)
         });
@@ -908,16 +1033,6 @@ mod tests {
     ///   and the check goes dormant again.
     #[ntex::test]
     async fn reschedule_check_is_dormant_while_idle() {
-        async fn wait_for(f: impl Fn() -> bool) {
-            for _ in 0..400 {
-                if f() {
-                    return;
-                }
-                sleep(Millis(5)).await;
-            }
-            panic!("condition not met");
-        }
-
         let srv = WorkerPool::new()
             .name("test")
             .workers(2)
@@ -1097,6 +1212,213 @@ mod tests {
         assert_eq!(srv.status(), ServerStatus::Stopped);
     }
 
+    /// Configuration with two readiness keys, the key of an item is `item / 100`. An item
+    /// with `item % 100 >= 50` is reported when its processing starts, and finishes once
+    /// a permit is released.
+    #[derive(Clone)]
+    struct KeysCfg {
+        /// Readiness of each key.
+        keys: [Flag; 2],
+        /// Released permits not yet taken.
+        permits: Arc<AtomicUsize>,
+        /// `pause_key` and `resume_key` calls.
+        log: Arc<Mutex<Vec<(&'static str, usize)>>>,
+        /// Receives the processed items.
+        items: mpsc::Sender<usize>,
+    }
+
+    impl KeysCfg {
+        fn new(keys: [bool; 2]) -> (Self, mpsc::Receiver<usize>) {
+            let (items, rx) = mpsc::channel();
+            let cfg = KeysCfg {
+                keys: keys.map(Flag::new),
+                permits: Arc::default(),
+                log: Arc::default(),
+                items,
+            };
+            (cfg, rx)
+        }
+
+        fn log(&self) -> Vec<(&'static str, usize)> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn release(&self) {
+            self.permits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn start(&self) -> Server<usize> {
+            let srv = WorkerPool::new()
+                .name("test")
+                .workers(1)
+                .disable_signals()
+                .run(self.clone());
+            while srv.status() != ServerStatus::Ready {
+                srv.status_changed().await;
+            }
+            srv
+        }
+    }
+
+    struct KeysSrv(KeysCfg);
+
+    impl Service<(), usize> for KeysSrv {
+        type Res = ();
+        type Error = ();
+
+        async fn call(&self, item: usize, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+            let _ = self.0.items.send(item);
+            if item % 100 >= 50 {
+                // the only worker takes the permits
+                while self.0.permits.load(Ordering::SeqCst) == 0 {
+                    sleep(Millis(5)).await;
+                }
+                self.0.permits.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    impl ServerConfiguration for KeysCfg {
+        type Item = usize;
+        type Service = KeysSrv;
+
+        async fn create(&self) -> std::io::Result<KeysSrv> {
+            Ok(KeysSrv(self.clone()))
+        }
+
+        fn keys(&self) -> usize {
+            2
+        }
+
+        fn key(&self, item: &usize) -> usize {
+            item / 100
+        }
+
+        fn poll_key_ready(
+            &self,
+            _: &KeysSrv,
+            key: usize,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), ()>> {
+            self.keys[key].poll(cx).map(Ok)
+        }
+
+        fn pause_key(&self, key: usize) {
+            self.log.lock().unwrap().push(("pause", key));
+        }
+
+        fn resume_key(&self, key: usize) {
+            self.log.lock().unwrap().push(("resume", key));
+        }
+    }
+
+    async fn next(rx: &mpsc::Receiver<usize>) -> usize {
+        for _ in 0..1000 {
+            if let Ok(item) = rx.try_recv() {
+                return item;
+            }
+            sleep(Millis(5)).await;
+        }
+        panic!("no item processed");
+    }
+
+    /// STATEMENT: Items of a key without a ready worker wait in the server's queue and are
+    /// sent in order once a worker is ready for the key, before later items of the key. A
+    /// key that is not ready rejects items, and a paused server rejects items of any key.
+    ///
+    /// HOW:
+    /// - Start a one-worker server with key 0 not ready and key 1 ready; expect only key 1
+    ///   resumed, a key 0 item rejected with `Key`, and a key 1 item processed.
+    /// - Queue two key 0 items. While the server is paused, expect a key 1 item rejected
+    ///   with `Status`.
+    /// - Make key 0 ready, wait until the worker publishes it while the server's thread is
+    ///   blocked, so the server has not handled the change, and queue a third key 0 item.
+    /// - Expect the three items processed in order, key 0 resumed, and a new key 0 item
+    ///   accepted and processed.
+    #[ntex::test]
+    async fn key_queue_is_sent_in_order() {
+        let (cfg, rx) = KeysCfg::new([false, true]);
+        let srv = cfg.start().await;
+        assert_eq!(cfg.log(), [("resume", 1)]);
+        assert_eq!(srv.process_with(1, 0, |_| None), Err(Refused::Key(1)));
+        assert_eq!(srv.process(101), Ok(()));
+        assert_eq!(next(&rx).await, 101);
+
+        assert_eq!(srv.queue(1, 0), Ok(()));
+        assert_eq!(srv.queue(2, 0), Ok(()));
+        // the command loop handles commands in order
+        srv.pause().await;
+        assert_eq!(
+            srv.process_with(102, 1, |_| None),
+            Err(Refused::Status(102))
+        );
+        srv.resume().await;
+
+        cfg.keys[0].set(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !srv.router.lock().workers[0].is_key_ready(0) {
+            assert!(Instant::now() < deadline, "key 0 not published");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(srv.queue(3, 0), Ok(()));
+
+        let items = [next(&rx).await, next(&rx).await, next(&rx).await];
+        assert_eq!(items, [1, 2, 3]);
+        assert_eq!(cfg.log(), [("resume", 1), ("resume", 0)]);
+        assert_eq!(srv.process(4), Ok(()));
+        assert_eq!(next(&rx).await, 4);
+        srv.stop(false).await;
+    }
+
+    /// STATEMENT: When a worker stops being ready for a key, the server moves only that
+    /// key's queued items off the worker, pauses the key, and sends the items again once
+    /// the key is ready.
+    ///
+    /// HOW:
+    /// - Start a one-worker server with both keys ready; expect both resumed.
+    /// - While the worker processes a held item, make key 0 not ready and send one key 0
+    ///   and two key 1 items; all are queued on the worker.
+    /// - Release the held item; the worker takes the first key 1 item, which is held too.
+    ///   Expect key 0 paused, one item rescheduled, key 0 items rejected with `Key`, and
+    ///   key 1 items still accepted.
+    /// - Make key 0 ready and release the held item; expect the remaining items processed
+    ///   and key 0 resumed.
+    #[ntex::test]
+    async fn lost_key_moves_only_its_items() {
+        let (cfg, rx) = KeysCfg::new([true, true]);
+        let srv = cfg.start().await;
+        wait_for(|| cfg.log().len() == 2).await;
+        assert_eq!(cfg.log(), [("resume", 0), ("resume", 1)]);
+
+        assert_eq!(srv.process(150), Ok(()));
+        assert_eq!(next(&rx).await, 150);
+        cfg.keys[0].set(false);
+        for item in [1, 151, 102] {
+            assert_eq!(srv.process(item), Ok(()));
+        }
+
+        cfg.release();
+        assert_eq!(next(&rx).await, 151);
+        wait_for(|| cfg.log().len() == 3).await;
+        assert_eq!(cfg.log()[2], ("pause", 0));
+        assert_eq!(srv.metrics().rescheduled, 1);
+        assert_eq!(srv.process_with(2, 0, |_| None), Err(Refused::Key(2)));
+        assert_eq!(srv.process(103), Ok(()));
+
+        cfg.keys[0].set(true);
+        cfg.release();
+        let mut items = [next(&rx).await, next(&rx).await, next(&rx).await];
+        items.sort_unstable();
+        assert_eq!(items, [1, 102, 103]);
+        wait_for(|| cfg.log().len() == 4).await;
+        assert_eq!(
+            cfg.log(),
+            [("resume", 0), ("resume", 1), ("pause", 0), ("resume", 0)]
+        );
+        srv.stop(false).await;
+    }
+
     /// STATEMENT: `Routing` diagnostics show the worker count and whether
     /// the router is closed.
     ///
@@ -1106,7 +1428,13 @@ mod tests {
     #[ntex::test]
     async fn debug_routing() {
         let callback: IncomingCpu<usize> = Box::new(|_| None);
-        let r = Routing::new(Balancer::new(LoadBalancing::IncomingCpu), 1, callback);
+        let r = Routing::new(
+            Balancer::new(LoadBalancing::IncomingCpu),
+            1,
+            callback,
+            1,
+            None,
+        );
         assert_eq!(
             format!("{r:?}"),
             "Routing { workers: 0, closed: false, .. }"
@@ -1122,28 +1450,36 @@ mod tests {
         assert_eq!(format!("{r:?}"), "Routing { workers: 1, closed: true, .. }");
     }
 
-    /// STATEMENT: `Server::process` returns an item when the router is closed, instead of
-    /// queueing it.
+    /// STATEMENT: `Server::process` returns an item when its key is not ready or the router
+    /// is closed, instead of queueing it.
     ///
     /// HOW:
-    /// - With a ready server and no workers, expect an item queued as a command.
+    /// - With a ready server whose key is not ready, expect an item returned and nothing
+    ///   queued.
+    /// - Make the key ready with no workers; expect an item queued as a command.
     /// - Close the router; expect the next item returned and nothing queued.
     #[test]
     fn process_closed_router() {
-        let shared = Arc::new(ServerShared::new(Metrics::new(1)));
+        let shared = Arc::new(ServerShared::new(Metrics::new(1, 1)));
         shared.set_status(ServerStatus::Ready);
         let callback: IncomingCpu<usize> = Box::new(|_| None);
         let r = Arc::new(Routing::new(
             Balancer::new(LoadBalancing::IncomingCpu),
             1,
             callback,
+            1,
+            None,
         ));
         let (tx, rx) = unbounded();
         let srv = Server::new(tx, shared, r.clone());
 
+        assert_eq!(srv.process(3), Err(3));
+        assert!(rx.try_recv().is_err());
+
         // no worker, the command loop queues the item
+        r.ready.set(0, true);
         assert_eq!(srv.process(1), Ok(()));
-        assert!(matches!(rx.try_recv(), Ok(ServerCommand::Item(1))));
+        assert!(matches!(rx.try_recv(), Ok(ServerCommand::Item(1, 0))));
 
         r.lock().closed = true;
         assert_eq!(srv.process(2), Err(2));

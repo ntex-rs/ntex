@@ -398,6 +398,7 @@ where
             .iter()
             .map(|sock| (sock.1.clone(), sock.2.local_addr().to_string()))
             .collect();
+        let listeners: Arc<[Token]> = self.sockets.iter().map(|sock| sock.0).collect();
         let use_reuseport = self.pool.balancing == LoadBalancing::Reuseport && {
             let supported = cfg!(any(target_os = "linux", target_os = "android"))
                 && ntex_net::is_tcp_listener_supported();
@@ -439,6 +440,7 @@ where
             self.accept.notify(),
             self.state,
             self.services,
+            listeners,
             self.max_conns,
             reuseport.clone(),
         );
