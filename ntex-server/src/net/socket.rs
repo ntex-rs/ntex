@@ -55,6 +55,9 @@ impl Stream {
 pub struct Connection {
     pub(crate) io: Stream,
     pub(crate) token: Token,
+    /// Readiness key, the index of the listener, see
+    /// [`ServerConfiguration::key`](crate::ServerConfiguration::key).
+    pub(crate) key: usize,
     /// `TCP_NODELAY` is inherited from the listener.
     pub(crate) nodelay: bool,
     /// The stream is non-blocking and close-on-exec (not inheritable on

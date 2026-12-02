@@ -1,8 +1,8 @@
 #![allow(clippy::missing_panics_doc)]
+use std::num::NonZeroUsize;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use std::{cell::Cell, fmt, io, thread};
-use std::{collections::VecDeque, num::NonZeroUsize};
+use std::{cell::Cell, fmt, io, mem, thread};
 
 use ntex_polling::{Event, Events, Notifier, PollMode, Poller};
 use ntex_rt::System;
@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::socket::{Connection, Listener, SocketAddr};
 use super::{Server, Token};
-use crate::metrics::AcceptSlot;
+use crate::{metrics::AcceptSlot, server::Refused};
 
 const EXIT_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const ERR_TIMEOUT: Duration = Duration::from_millis(500);
@@ -41,6 +41,10 @@ enum Command {
     Pause,
     Resume,
     Timer,
+    /// Stops accepting on the listeners of a readiness key.
+    PauseKey(usize),
+    /// Accepts on the listeners of a readiness key again.
+    ResumeKey(usize),
 }
 
 /// Completes a stop request once every accept thread has released it.
@@ -92,14 +96,29 @@ impl AcceptNotify {
     ///
     /// A `Stop` command is signaled after every accept thread has stopped.
     pub fn send(&self, cmd: AcceptorCommand) {
-        let handles = self.0.lock().clone();
-        let cmd = match cmd {
+        self.broadcast(&match cmd {
             AcceptorCommand::Stop(tx) => Command::Stop(Arc::new(StopSignal(Some(tx)))),
             AcceptorCommand::Terminate => Command::Terminate,
             AcceptorCommand::Pause => Command::Pause,
             AcceptorCommand::Resume => Command::Resume,
             AcceptorCommand::Timer => Command::Timer,
-        };
+        });
+    }
+
+    /// Stops accepting on the listeners of readiness key `key`, a listener
+    /// index of a loop started with `start_with`.
+    pub(crate) fn pause_key(&self, key: usize) {
+        self.broadcast(&Command::PauseKey(key));
+    }
+
+    /// Accepts on the listeners of readiness key `key` again, after the
+    /// connections held while the key was not ready.
+    pub(crate) fn resume_key(&self, key: usize) {
+        self.broadcast(&Command::ResumeKey(key));
+    }
+
+    fn broadcast(&self, cmd: &Command) {
+        let handles = self.0.lock().clone();
         for h in &handles {
             h.send(cmd.clone());
         }
@@ -205,6 +224,9 @@ impl AcceptLoop {
 
     /// Starts the accept loop on new threads.
     ///
+    /// Connections are submitted with the readiness key of the server's
+    /// configuration; the server queues a connection whose key is not ready.
+    ///
     /// Blocks until the listeners are registered.
     #[allow(clippy::needless_pass_by_value)]
     pub fn start(self, socks: Vec<(Token, Listener)>, srv: Server) {
@@ -219,13 +241,22 @@ impl AcceptLoop {
             .enumerate()
             .map(|(idx, (token, lst))| (idx, token, lst))
             .collect();
-        self.start_with(socks, &srv);
+        // the configuration may not use listeners as readiness keys
+        self.spawn(socks, &srv, Keys::Config);
     }
 
-    /// Starts the accept loop for listeners with their metrics indexes.
+    /// Starts the accept loop for listeners with their metrics indexes,
+    /// which are the readiness keys of the server's configuration.
+    ///
+    /// A connection whose key is not ready is held and its listeners are
+    /// paused until the key is resumed with [`AcceptNotify::resume_key`].
     ///
     /// Blocks until the listeners are registered.
     pub(crate) fn start_with(self, socks: Vec<(usize, Token, Listener)>, srv: &Server) {
+        self.spawn(socks, srv, Keys::Listener);
+    }
+
+    fn spawn(self, socks: Vec<(usize, Token, Listener)>, srv: &Server, keys: Keys) {
         let num = self.inner.len();
         let mut groups: Vec<Vec<(usize, Token, Listener)>> = (0..num).map(|_| Vec::new()).collect();
         for (idx, token, lst) in socks {
@@ -262,6 +293,7 @@ impl AcceptLoop {
                 srv.clone(),
                 name,
                 self.testing,
+                keys,
             );
             started.push(rx_start);
         }
@@ -324,6 +356,15 @@ impl fmt::Debug for AcceptLoop {
     }
 }
 
+/// Source of the readiness keys of accepted connections.
+#[derive(Copy, Clone, Debug)]
+enum Keys {
+    /// The listener's metrics index.
+    Listener,
+    /// The server configuration's [`key`](crate::ServerConfiguration::key).
+    Config,
+}
+
 struct Accept {
     name: String,
     poller: Poller,
@@ -336,10 +377,19 @@ struct Accept {
     srv: Server,
     notify: AcceptHandle,
     testing: bool,
+    keys: Keys,
+    /// Every listener is paused, by a command or because the server is not
+    /// ready.
     backpressure: bool,
-    backlog: VecDeque<Connection>,
-    /// Backlog length last added to the shared metrics.
-    backlog_reported: usize,
+    /// Listeners paused because their readiness key is not ready, by
+    /// listener index.
+    key_paused: Vec<bool>,
+    /// Connection refused by the server, by listener index. Holding one
+    /// pauses the listener's key or the loop, so a listener holds at most
+    /// one.
+    backlog: Vec<Option<Connection>>,
+    /// Backlog lengths last added to the shared metrics, by listener index.
+    backlog_reported: Vec<usize>,
     /// Whether this thread is counted as paused in the shared metrics.
     paused_reported: bool,
     #[cfg(test)]
@@ -357,6 +407,7 @@ impl Accept {
         srv: Server,
         name: String,
         testing: bool,
+        keys: Keys,
     ) {
         log::info!("Starting {name:?} accept loop");
 
@@ -364,7 +415,7 @@ impl Accept {
         let sys = System::current();
         let _ = thread::Builder::new().name(name.clone()).spawn(move || {
             System::set_current(sys);
-            Accept::new(name, tx, rx, poller, notify, socks, srv, testing).poll();
+            Accept::new(name, tx, rx, poller, notify, socks, srv, testing, keys).poll();
         });
     }
 
@@ -378,8 +429,9 @@ impl Accept {
         socks: Vec<(usize, Token, Listener)>,
         srv: Server,
         testing: bool,
+        keys: Keys,
     ) -> Accept {
-        let sockets = socks
+        let sockets: Vec<_> = socks
             .into_iter()
             .map(|(idx, token, sock)| ServerSocketInfo {
                 addr: sock.local_addr(),
@@ -393,6 +445,7 @@ impl Accept {
             })
             .collect();
 
+        let listeners = sockets.iter().map(|info| info.idx + 1).max().unwrap_or(0);
         let mode = if poller.supports_level() {
             PollMode::Level
         } else {
@@ -412,10 +465,12 @@ impl Accept {
             notify,
             srv,
             testing,
+            keys,
             tx: Some(tx),
             backpressure: true,
-            backlog: VecDeque::new(),
-            backlog_reported: 0,
+            key_paused: vec![false; listeners],
+            backlog: (0..listeners).map(|_| None).collect(),
+            backlog_reported: vec![0; listeners],
             paused_reported: false,
             #[cfg(test)]
             probe,
@@ -429,14 +484,110 @@ impl Accept {
         }
     }
 
-    fn report_backlog(&mut self) {
-        let len = self.backlog.len();
-        self.metrics().backlog(self.backlog_reported, len);
-        self.backlog_reported = len;
+    fn report_backlog(&mut self, idx: usize) {
+        let len = usize::from(self.backlog[idx].is_some());
+        let prev = mem::replace(&mut self.backlog_reported[idx], len);
+        self.metrics().backlog(idx, prev, len);
     }
 
     fn metrics(&self) -> &AcceptSlot {
         self.srv.metrics_ref().listeners([])
+    }
+
+    /// Submits a connection to the server.
+    ///
+    /// Returns the connection if the server is not ready, is stopping, or,
+    /// for listener keys, the connection's key is not ready.
+    fn submit(&self, msg: Connection) -> Result<(), Refused<Connection>> {
+        match self.keys {
+            Keys::Listener => {
+                let key = msg.key;
+                self.srv.process_with(msg, key, Connection::incoming_cpu)
+            }
+            Keys::Config => {
+                let key = self.srv.key(&msg);
+                match self.srv.process_with(msg, key, Connection::incoming_cpu) {
+                    // the key is not a listener and nothing resumes it here,
+                    // the server queues it until a worker is ready for it
+                    Err(Refused::Key(msg)) => self.srv.queue(msg, key).map_err(Refused::Closed),
+                    res => res,
+                }
+            }
+        }
+    }
+
+    /// Holds a connection the server refused until it can be submitted
+    /// again.
+    ///
+    /// Pauses the listeners of the connection's key if the key is not
+    /// ready, otherwise every listener.
+    fn hold(&mut self, refused: Refused<Connection>) {
+        log::trace!("Server is unavailable");
+        let (msg, key) = match refused {
+            Refused::Key(msg) => (msg, true),
+            Refused::Status(msg) | Refused::Closed(msg) => (msg, false),
+        };
+        let idx = msg.key;
+        let held = self.backlog[idx].replace(msg);
+        debug_assert!(held.is_none(), "listener {idx} holds a connection");
+        self.report_backlog(idx);
+        if key {
+            self.pause_key(idx);
+        } else {
+            self.backpressure(true);
+        }
+    }
+
+    /// Submits the held connection of listener `idx`.
+    ///
+    /// Returns `false` if the server refused it, see [`Self::hold`].
+    fn flush(&mut self, idx: usize) -> bool {
+        if let Some(msg) = self.backlog[idx].take()
+            && let Err(refused) = self.submit(msg)
+        {
+            self.hold(refused);
+            return false;
+        }
+        self.report_backlog(idx);
+        true
+    }
+
+    /// Stops accepting on the listeners of `idx` until the key is resumed.
+    fn pause_key(&mut self, idx: usize) {
+        // no listener of this thread has this or a larger index
+        let Some(paused) = self.key_paused.get_mut(idx) else {
+            return;
+        };
+        if !mem::replace(paused, true) {
+            log::info!("Pausing listener {idx} of accept loop {:?}", self.name);
+            self.metrics().listener_paused(idx, true);
+            for (key, info) in self.sockets.iter().enumerate() {
+                if info.idx == idx {
+                    self.remove_source(key);
+                }
+            }
+        }
+    }
+
+    /// Submits the held connection of `idx`, then accepts on its
+    /// listeners again.
+    fn resume_key(&mut self, idx: usize) {
+        let Some(paused) = self.key_paused.get_mut(idx) else {
+            return;
+        };
+        if mem::replace(paused, false) {
+            log::info!("Resuming listener {idx} of accept loop {:?}", self.name);
+            self.metrics().listener_paused(idx, false);
+            // a paused loop flushes and arms the listeners when it resumes
+            if !self.backpressure && self.flush(idx) {
+                for (key, info) in self.sockets.iter().enumerate() {
+                    // a listener in error timeout is armed by the timer
+                    if info.idx == idx && info.timeout.get().is_none() {
+                        self.add_source(key);
+                    }
+                }
+            }
+        }
     }
 
     fn poll(mut self) {
@@ -463,10 +614,11 @@ impl Accept {
                 // listeners paused or in error timeout must not be accepted,
                 // the batch may hold their events from before the pause
                 let idx = event.key;
-                let armed = self
-                    .sockets
-                    .get(idx)
-                    .is_some_and(|info| info.registered.get() && info.timeout.get().is_none());
+                let armed = self.sockets.get(idx).is_some_and(|info| {
+                    info.registered.get()
+                        && info.timeout.get().is_none()
+                        && !self.key_paused[info.idx]
+                });
                 if armed && !self.backpressure && self.accept(idx) && self.mode == PollMode::Oneshot
                 {
                     // the event disarmed the one-shot listener
@@ -562,14 +714,17 @@ impl Accept {
     fn process_timer(&mut self) {
         let now = Instant::now();
         for key in 0..self.sockets.len() {
-            let info = &mut self.sockets[key];
+            let info = &self.sockets[key];
             if let Some(inst) = info.timeout.get()
                 && now > inst
                 && !self.backpressure
             {
-                log::info!("Resuming socket listener on {} after timeout", info.addr);
                 info.timeout.take();
-                self.add_source(key);
+                // the listener is armed when its key is resumed
+                if !self.key_paused[info.idx] {
+                    log::info!("Resuming socket listener on {} after timeout", info.addr);
+                    self.add_source(key);
+                }
             }
         }
     }
@@ -605,6 +760,8 @@ impl Accept {
                     Command::Timer => {
                         self.process_timer();
                     }
+                    Command::PauseKey(idx) => self.pause_key(idx),
+                    Command::ResumeKey(idx) => self.resume_key(idx),
                 },
                 Err(err) => {
                     break match err {
@@ -622,22 +779,25 @@ impl Accept {
 
     fn backpressure(&mut self, on: bool) {
         if self.backpressure && !on {
-            // handle backlog
-            while let Some(msg) = self.backlog.pop_front() {
-                if let Err(msg) = self.srv.process_with(msg, Connection::incoming_cpu) {
-                    log::trace!("Server is unavailable");
-                    self.backlog.push_front(msg);
-                    self.report_backlog();
+            // handle the backlog of the listeners that are not paused, a
+            // listener whose key is not ready is paused alone
+            for idx in 0..self.backlog.len() {
+                if self.key_paused[idx] || self.flush(idx) {
+                    continue;
+                }
+                // a failed flush pauses the key if only the key is not ready
+                if !self.key_paused[idx] {
+                    // the server is not ready
                     return;
                 }
             }
-            self.report_backlog();
             self.report_paused(false);
 
             // re-enable acceptors
             self.backpressure = false;
             for (key, info) in self.sockets.iter().enumerate() {
-                if info.timeout.get().is_none() {
+                // a paused key arms its listeners when it is resumed
+                if info.timeout.get().is_none() && !self.key_paused[info.idx] {
                     // socket with timeout will re-register itself after timeout
                     log::info!(
                         "Resuming socket listener on {} after back-pressure",
@@ -674,15 +834,13 @@ impl Accept {
                         let msg = Connection {
                             io,
                             token: info.token,
+                            key: idx,
                             nodelay: info.nodelay,
                             prepared: info.prepared,
                             addr,
                         };
-                        if let Err(msg) = self.srv.process_with(msg, Connection::incoming_cpu) {
-                            log::trace!("Server is unavailable");
-                            self.backlog.push_back(msg);
-                            self.report_backlog();
-                            self.backpressure(true);
+                        if let Err(refused) = self.submit(msg) {
+                            self.hold(refused);
                             return false;
                         }
                     }
@@ -764,11 +922,20 @@ mod tests {
     use ntex_service::{Ctx, Service};
 
     use super::*;
-    use crate::{ServerConfiguration, ServerStatus, WorkerPool};
+    use crate::{ServerConfiguration, ServerStatus, WorkerPool, wrk::tests::Flag};
 
-    /// Configuration whose services count the connections they receive.
+    /// Configuration whose services count the connections they receive and
+    /// record their readiness keys, with the given number of keys, the
+    /// readiness of key 0, which is always ready if `None`, and the accept
+    /// loop it sends key pauses to.
     #[derive(Clone)]
-    struct Cfg(Arc<AtomicUsize>);
+    struct Cfg(
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<usize>>>,
+        usize,
+        Option<Flag>,
+        Option<AcceptNotify>,
+    );
 
     /// STATEMENT: `AcceptLoop` diagnostics show the thread name and the
     /// number of accept threads.
@@ -807,13 +974,14 @@ mod tests {
         }
     }
 
-    struct Srv(Arc<AtomicUsize>);
+    struct Srv(Arc<AtomicUsize>, Arc<Mutex<Vec<usize>>>);
 
     impl Service<(), Connection> for Srv {
         type Res = ();
         type Error = ();
 
-        async fn call(&self, _: Connection, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+        async fn call(&self, con: Connection, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+            self.1.lock().push(con.key);
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -824,7 +992,35 @@ mod tests {
         type Service = Srv;
 
         async fn create(&self) -> io::Result<Srv> {
-            Ok(Srv(self.0.clone()))
+            Ok(Srv(self.0.clone(), self.1.clone()))
+        }
+
+        fn keys(&self) -> usize {
+            self.2
+        }
+
+        fn poll_key_ready(
+            &self,
+            _: &Srv,
+            key: usize,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            match &self.3 {
+                Some(flag) if key == 0 => flag.poll(cx).map(Ok),
+                _ => std::task::Poll::Ready(Ok(())),
+            }
+        }
+
+        fn pause_key(&self, key: usize) {
+            if let Some(notify) = &self.4 {
+                notify.pause_key(key);
+            }
+        }
+
+        fn resume_key(&self, key: usize) {
+            if let Some(notify) = &self.4 {
+                notify.resume_key(key);
+            }
         }
     }
 
@@ -862,7 +1058,7 @@ mod tests {
             .name("test")
             .workers(1)
             .disable_signals()
-            .run(Cfg(received.clone()));
+            .run(Cfg(received.clone(), Arc::default(), 1, None, None));
         while srv.status() != ServerStatus::Ready {
             srv.status_changed().await;
         }
@@ -923,7 +1119,7 @@ mod tests {
         /// Loop iterations, one per poller wake.
         pub(super) wakes: AtomicUsize,
         /// `accept` calls per listener.
-        accepts: [AtomicUsize; 2],
+        accepts: [AtomicUsize; 3],
         /// Fails the next `accept` call with a resource error.
         fail: AtomicBool,
         /// Fails the next `accept` call with a connection error.
@@ -970,18 +1166,32 @@ mod tests {
             .map_or_else(Arc::default, |(_, p)| p.clone())
     }
 
-    /// Accept loop started by `start_probed`.
+    /// Accept loop started by `start_loop`.
     struct Probed {
         srv: Server,
         notify: AcceptNotify,
         addrs: Vec<std::net::SocketAddr>,
-        received: Arc<AtomicUsize>,
+        cfg: Cfg,
         probe: Arc<Probe>,
     }
 
     impl Probed {
         fn received(&self) -> usize {
-            self.received.load(Ordering::SeqCst)
+            self.cfg.0.load(Ordering::SeqCst)
+        }
+
+        /// Readiness keys of the received connections, in order.
+        fn keys(&self) -> Vec<usize> {
+            self.cfg.1.lock().clone()
+        }
+
+        /// Checks the loop wakes at most once in the next 100 ms, so no
+        /// listener with a pending connection is armed.
+        async fn assert_idle(&self) {
+            let wakes = self.probe.wakes();
+            sleep(Millis(100)).await;
+            let woke = self.probe.wakes() - wakes;
+            assert!(woke <= 1, "wakes: {woke}");
         }
 
         async fn stop(self) {
@@ -990,15 +1200,32 @@ mod tests {
         }
     }
 
-    /// Starts a one-worker server and a paused accept loop named `name`
-    /// with `num` listeners and a probe.
-    async fn start_probed(name: &str, num: usize, oneshot: bool) -> Probed {
-        let received = Arc::new(AtomicUsize::new(0));
+    /// Starts a one-worker server for `cfg` and a paused accept loop named
+    /// `name` with a probe and one listener per entry of `idxs`.
+    ///
+    /// With `keyed`, the listeners are registered in the server's metrics,
+    /// the loop is started with `start_with`, the entries are the listener
+    /// indexes and `cfg` sends key pauses to the loop; otherwise it is
+    /// started with `start`.
+    async fn start_loop(
+        name: &str,
+        mut cfg: Cfg,
+        idxs: &[usize],
+        keyed: bool,
+        oneshot: bool,
+    ) -> Probed {
+        let mut accept = AcceptLoop::new();
+        accept.name(name);
+        accept.testing();
+        let notify = accept.notify();
+        if keyed {
+            cfg.4 = Some(notify.clone());
+        }
         let srv = WorkerPool::new()
             .name(name)
             .workers(1)
             .disable_signals()
-            .run(Cfg(received.clone()));
+            .run(cfg.clone());
         while srv.status() != ServerStatus::Ready {
             srv.status_changed().await;
         }
@@ -1013,24 +1240,354 @@ mod tests {
 
         let mut addrs = Vec::new();
         let mut socks = Vec::new();
-        for n in 0..num {
+        for (n, &idx) in idxs.iter().enumerate() {
             let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             addrs.push(lst.local_addr().unwrap());
-            socks.push((Token(n), Listener::from_tcp(lst)));
+            socks.push((idx, Token(n), Listener::from_tcp(lst)));
         }
-        let mut accept = AcceptLoop::new();
-        accept.name(name);
-        accept.testing();
-        let notify = accept.notify();
-        accept.start(socks, srv.clone());
+        if keyed {
+            let num = idxs.iter().max().map_or(0, |idx| idx + 1);
+            srv.metrics_ref()
+                .listeners((0..num).map(|idx| (idx.to_string(), String::new())));
+            accept.start_with(socks, &srv);
+        } else {
+            let socks = socks.into_iter().map(|(_, t, lst)| (t, lst)).collect();
+            accept.start(socks, srv.clone());
+        }
 
         Probed {
             srv,
             notify,
             addrs,
-            received,
+            cfg,
             probe,
         }
+    }
+
+    /// Starts a one-worker server with one readiness key and a paused
+    /// accept loop named `name` with `num` listeners and a probe.
+    async fn start_probed(name: &str, num: usize, oneshot: bool) -> Probed {
+        let cfg = Cfg(Arc::default(), Arc::default(), 1, None, None);
+        let idxs: Vec<_> = (0..num).collect();
+        start_loop(name, cfg, &idxs, false, oneshot).await
+    }
+
+    /// Starts a one-worker server with two readiness keys, key 0 gated by
+    /// `key0`, and a paused accept loop named `name`, started with
+    /// `start_with`, with a probe and one listener per listener index of
+    /// `idxs`.
+    async fn start_keyed(name: &str, idxs: &[usize], key0: &Flag) -> Probed {
+        let cfg = Cfg(Arc::default(), Arc::default(), 2, Some(key0.clone()), None);
+        start_loop(name, cfg, idxs, true, false).await
+    }
+
+    /// STATEMENT: The accept loop tags each connection with the readiness
+    /// key of its listener, the listener's metrics index.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start_with` for two listeners whose
+    ///   metrics index, token and position all differ, and resume it.
+    /// - Connect to the second listener, then to the first, waiting for each
+    ///   delivery.
+    /// - Check the service received the metrics index of each listener as
+    ///   the key.
+    #[ntex::test]
+    async fn connection_key_is_listener_index() {
+        let cfg = Cfg(Arc::default(), Arc::default(), 6, None, None);
+        let srv = WorkerPool::new()
+            .name("acc-key")
+            .workers(1)
+            .disable_signals()
+            .run(cfg.clone());
+        while srv.status() != ServerStatus::Ready {
+            srv.status_changed().await;
+        }
+
+        let mut addrs = Vec::new();
+        let mut socks = Vec::new();
+        for (idx, token) in [(3, 7), (5, 2)] {
+            let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(lst.local_addr().unwrap());
+            socks.push((idx, Token(token), Listener::from_tcp(lst)));
+        }
+        let mut accept = AcceptLoop::new();
+        accept.name("acc-key");
+        accept.testing();
+        let notify = accept.notify();
+        accept.start_with(socks, &srv);
+        notify.send(AcceptorCommand::Resume);
+
+        let _c1 = std::net::TcpStream::connect(addrs[1]).unwrap();
+        wait_for("first connection", || cfg.0.load(Ordering::SeqCst) == 1).await;
+        let _c2 = std::net::TcpStream::connect(addrs[0]).unwrap();
+        wait_for("second connection", || cfg.0.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(*cfg.1.lock(), [5, 3]);
+
+        notify.send(AcceptorCommand::Terminate);
+        srv.stop(false).await;
+    }
+
+    /// STATEMENT: `AcceptLoop::start` submits connections with the
+    /// configuration's readiness key, not their listener's index.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `AcceptLoop::start` for two listeners of
+    ///   a server whose configuration has one readiness key, and resume it.
+    /// - Connect to the second listener, whose index is not a key of the
+    ///   configuration.
+    /// - Check the service receives the connection.
+    #[ntex::test]
+    async fn start_uses_configuration_key() {
+        let t = start_probed("acc-cfg-key", 2, false).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c = std::net::TcpStream::connect(t.addrs[1]).unwrap();
+        wait_for("connection", || t.received() == 1).await;
+        t.stop().await;
+    }
+
+    /// STATEMENT: A connection whose listener's key is not ready is held and
+    /// pauses every listener of that key, found by listener index, while the
+    /// accept loop keeps accepting on the other listeners; once the key is
+    /// ready, the held connection is delivered and the listeners are armed
+    /// again. The listener metrics report the key pause and the held
+    /// connection.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start_with` for listeners A and A2 of
+    ///   key 0, at positions 0 and 2, and B of key 1, with key 0 not ready,
+    ///   and resume it.
+    /// - Connect to A and wait until the connection is held.
+    /// - Connect to A2, then to B; expect only B's connection delivered,
+    ///   with key 1.
+    /// - Check, 100 ms later, the loop woke at most once more, `accept` ran
+    ///   once on A and never on A2, and the loop itself was never paused.
+    /// - Expect one pause and a backlog of 1 for listener index 0, and no
+    ///   pause or backlog for listener index 1.
+    /// - Make key 0 ready; expect A's, then A2's connection delivered, an
+    ///   empty backlog, and still one pause of listener index 0 whose
+    ///   duration is not zero and no longer grows.
+    #[ntex::test]
+    async fn listener_key_not_ready_does_not_stop_other_listeners() {
+        let key0 = Flag::new(false);
+        let t = start_keyed("acc-key-ready", &[0, 1, 0], &key0).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _a = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("held connection", || t.srv.metrics().accept_backlog == 1).await;
+        let _a2 = std::net::TcpStream::connect(t.addrs[2]).unwrap();
+        let _b = std::net::TcpStream::connect(t.addrs[1]).unwrap();
+        wait_for("second listener", || t.received() == 1).await;
+        assert_eq!(t.keys(), [1]);
+
+        t.assert_idle().await;
+        assert_eq!(t.probe.accepts(0), 1);
+        assert_eq!(t.probe.accepts(2), 0);
+        let m = t.srv.metrics();
+        assert_eq!(m.accept_pauses, 0);
+        let lst = &m.listeners;
+        assert_eq!((lst[0].pauses, lst[0].backlog), (1, 1));
+        assert_eq!((lst[1].pauses, lst[1].backlog), (0, 0));
+
+        key0.set(true);
+        wait_for("key listeners", || t.received() == 3).await;
+        assert_eq!(t.keys(), [1, 0, 0]);
+        let m = t.srv.metrics();
+        assert_eq!(m.accept_backlog, 0);
+        let lst = &m.listeners[0];
+        assert_eq!((lst.pauses, lst.backlog), (1, 0));
+        assert!(lst.paused_duration > Duration::ZERO);
+        sleep(Millis(20)).await;
+        assert_eq!(
+            t.srv.metrics().listeners[0].paused_duration,
+            lst.paused_duration
+        );
+        t.stop().await;
+    }
+
+    /// STATEMENT: Events of a batch for a listener whose key was paused
+    /// earlier in the same batch are not accepted.
+    ///
+    /// HOW:
+    /// - Start a paused accept loop with `start_with` for listeners A and A2
+    ///   of key 0, at positions 0 and 2, and B of key 1, with key 0 not
+    ///   ready.
+    /// - Connect to A and A2 and resume the loop, so both are reported in
+    ///   one batch.
+    /// - Connect to B and wait for its delivery, which comes in a later
+    ///   batch.
+    /// - Check `accept` ran once on A or A2, not on both, and one connection
+    ///   is held.
+    /// - Make key 0 ready; expect both connections delivered.
+    #[ntex::test]
+    async fn batch_skips_listeners_of_paused_key() {
+        let key0 = Flag::new(false);
+        let t = start_keyed("acc-key-batch", &[0, 1, 0], &key0).await;
+
+        let _a = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        let _a2 = std::net::TcpStream::connect(t.addrs[2]).unwrap();
+        sleep(Millis(50)).await;
+        t.notify.send(AcceptorCommand::Resume);
+        wait_for("held connection", || t.srv.metrics().accept_backlog == 1).await;
+        let _b = std::net::TcpStream::connect(t.addrs[1]).unwrap();
+        wait_for("second listener", || t.received() == 1).await;
+        assert_eq!(t.probe.accepts(0) + t.probe.accepts(2), 1);
+        assert_eq!(t.srv.metrics().accept_backlog, 1);
+
+        key0.set(true);
+        wait_for("key listeners", || t.received() == 3).await;
+        assert_eq!(t.keys(), [1, 0, 0]);
+        t.stop().await;
+    }
+
+    /// STATEMENT: A connection refused because the server is not ready
+    /// pauses the whole accept loop and no key; when the loop is resumed,
+    /// a held connection whose key is not ready pauses only that key and
+    /// the other listeners are armed again.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start_with` for listener A of key 0 and
+    ///   B of key 1, with key 0 not ready, and resume it.
+    /// - Pause the server, connect to A, and wait until the connection is
+    ///   held with the loop paused.
+    /// - Connect to B and again to A, resume the server, then the loop;
+    ///   expect B's connection delivered while the first A connection stays
+    ///   held, and one loop pause.
+    /// - Check the loop wakes at most once in the next 100 ms and `accept`
+    ///   did not run on A again.
+    /// - Make key 0 ready; expect both A connections delivered.
+    #[ntex::test]
+    async fn server_refusal_pauses_loop_not_key() {
+        let key0 = Flag::new(false);
+        let t = start_keyed("acc-key-status", &[0, 1], &key0).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        t.srv.pause().await;
+        let _a = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("paused loop", || {
+            let m = t.srv.metrics();
+            m.accept_backlog == 1 && m.accept_pauses == 1
+        })
+        .await;
+
+        let _b = std::net::TcpStream::connect(t.addrs[1]).unwrap();
+        let _a2 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        t.srv.resume().await;
+        t.notify.send(AcceptorCommand::Resume);
+        wait_for("second listener", || t.received() == 1).await;
+        assert_eq!(t.keys(), [1]);
+        let m = t.srv.metrics();
+        assert_eq!(m.accept_backlog, 1);
+        assert_eq!(m.accept_pauses, 1);
+        t.assert_idle().await;
+        assert_eq!(t.probe.accepts(0), 1);
+
+        key0.set(true);
+        wait_for("first listener", || t.received() == 3).await;
+        assert_eq!(t.keys(), [1, 0, 0]);
+        t.stop().await;
+    }
+
+    /// STATEMENT: A key resumed while the accept loop is paused keeps its
+    /// held connection until the loop is resumed.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start_with` for listener A of key 0 and
+    ///   B of key 1, with key 0 not ready, and resume it.
+    /// - Connect to A, wait until the connection is held, and pause the
+    ///   loop.
+    /// - Make key 0 ready and wait until the server reports it ready; check,
+    ///   100 ms later, the connection is still held.
+    /// - Resume the loop; expect the connection delivered.
+    #[ntex::test]
+    async fn key_resumed_while_loop_paused() {
+        let key0 = Flag::new(false);
+        let t = start_keyed("acc-key-paused", &[0, 1], &key0).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _a = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("held connection", || t.srv.metrics().accept_backlog == 1).await;
+        t.notify.send(AcceptorCommand::Pause);
+
+        key0.set(true);
+        wait_for("ready key", || t.srv.router.ready.contains(0)).await;
+        sleep(Millis(100)).await;
+        assert_eq!(t.received(), 0);
+        assert_eq!(t.srv.metrics().accept_backlog, 1);
+
+        t.notify.send(AcceptorCommand::Resume);
+        wait_for("held connection", || t.received() == 1).await;
+        t.stop().await;
+    }
+
+    /// STATEMENT: A listener whose key is paused during its error timeout
+    /// is not armed when the timeout ends, only when the key is resumed.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start_with` for listener A of key 0 and
+    ///   B of key 1, both ready, resume it, and make the next `accept` fail
+    ///   with a resource error.
+    /// - Connect to A and wait for the failed `accept`.
+    /// - Make key 0 not ready and connect to B, so the worker sees the
+    ///   change; wait for B's delivery and until the server reports key 0
+    ///   not ready.
+    /// - Check, from 700 ms after the failure, past the error timeout, the
+    ///   loop wakes at most once in 100 ms and `accept` did not run on A
+    ///   again.
+    /// - Make key 0 ready; expect A's connection delivered.
+    #[ntex::test]
+    async fn timer_does_not_arm_paused_key() {
+        let key0 = Flag::new(true);
+        let t = start_keyed("acc-key-timer", &[0, 1], &key0).await;
+        t.probe.fail.store(true, Ordering::SeqCst);
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _a = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("failed accept", || t.probe.accepts(0) == 1).await;
+        let failed = Instant::now();
+
+        key0.set(false);
+        let _b = std::net::TcpStream::connect(t.addrs[1]).unwrap();
+        wait_for("second listener", || t.received() == 1).await;
+        wait_for("not ready key", || !t.srv.router.ready.contains(0)).await;
+        sleep(Duration::from_millis(700).saturating_sub(failed.elapsed())).await;
+        t.assert_idle().await;
+        assert_eq!(t.probe.accepts(0), 1);
+        assert_eq!(t.received(), 1);
+
+        key0.set(true);
+        wait_for("first listener", || t.received() == 2).await;
+        assert_eq!(t.keys(), [1, 0]);
+        t.stop().await;
+    }
+
+    /// STATEMENT: With `AcceptLoop::start`, a connection whose
+    /// configuration key is not ready is queued by the server and the
+    /// listener keeps accepting.
+    ///
+    /// HOW:
+    /// - Start an accept loop with `start` for a server with two readiness
+    ///   keys, whose items have key 0, with key 0 not ready, and resume it.
+    /// - Connect twice and wait until `accept` drained the listener after
+    ///   both connections.
+    /// - Check nothing was delivered or held by the loop.
+    /// - Make key 0 ready; expect both connections delivered.
+    #[ntex::test]
+    async fn start_queues_connection_of_key_not_ready() {
+        let key0 = Flag::new(false);
+        let cfg = Cfg(Arc::default(), Arc::default(), 2, Some(key0.clone()), None);
+        let t = start_loop("acc-cfg-queue", cfg, &[0], false, false).await;
+        t.notify.send(AcceptorCommand::Resume);
+
+        let _c1 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        let _c2 = std::net::TcpStream::connect(t.addrs[0]).unwrap();
+        wait_for("drained listener", || t.probe.accepts(0) >= 3).await;
+        assert_eq!(t.received(), 0);
+        assert_eq!(t.srv.metrics().accept_backlog, 0);
+
+        key0.set(true);
+        wait_for("queued connections", || t.received() == 2).await;
+        t.stop().await;
     }
 
     /// STATEMENT: Listeners are not armed while the accept loop is paused,

@@ -13,8 +13,8 @@ mod socket;
 mod test;
 
 pub use crate::{
-    Affinity, ListenerMetrics, LoadBalancing, NoConfig, RuntimeMetrics, ServerAppConfig,
-    ServerMetrics, ServerStatus, WorkerMetrics,
+    Affinity, KeyMetrics, ListenerMetrics, LoadBalancing, NoConfig, RuntimeMetrics,
+    ServerAppConfig, ServerMetrics, ServerStatus, WorkerMetrics,
 };
 
 pub use self::accept::{AcceptLoop, AcceptNotify, AcceptorCommand};
@@ -66,7 +66,8 @@ mod tests {
     ///
     /// HOW:
     /// - Configure one named listener and check its token, backlog and socket name in diagnostics.
-    /// - Build the stream server and worker service, checking the factory count and token routing.
+    /// - Build the stream server and worker service, checking the factory count, token routing
+    ///   and the listener's readiness key.
     /// - Check the `ServiceRuntime` passed to `on_worker_start` lists the listener entry.
     #[ntex::test]
     async fn debug_network_services() {
@@ -92,12 +93,13 @@ mod tests {
         assert!(debug.contains("name: \"debug-listener\""));
         assert!(debug.contains("Token(7)"));
 
-        let (_, _sockets, factory) = config.into_factory();
+        let (_, sockets, factory) = config.into_factory();
         let accept = AcceptLoop::new();
         let server = StreamServer::new(
             accept.notify(),
             std::sync::Arc::new(NoConfig),
             vec![factory],
+            sockets.iter().map(|sock| sock.0).collect(),
             DEFAULT_MAX_CONNS,
             None,
         );
@@ -108,6 +110,7 @@ mod tests {
         let service = server.create().await.unwrap();
         let debug = format!("{service:?}");
         assert!(debug.starts_with("StreamService { tokens: {Token(7): (0, "));
+        assert!(debug.contains("keys: [Some(0)]"), "{debug}");
         assert!(debug.contains("conns: Counter("));
         assert!(debug.contains("count: Cell { value: 0 }"));
 

@@ -1,7 +1,8 @@
 use std::hash::{BuildHasher, RandomState};
+use std::mem;
 use std::time::{Duration, Instant};
 
-use ntex_rt::{Arbiter, Id};
+use ntex_rt::Arbiter;
 use ntex_util::HashMap;
 
 use crate::Worker;
@@ -46,9 +47,12 @@ pub enum LoadBalancing {
     /// Every TCP listener is replicated with `SO_REUSEPORT`, one socket per
     /// worker, and each worker accepts on its own socket on its own thread,
     /// so connections do not pass through an accept thread. A worker accepts
-    /// only while its service is ready, e.g. below the
+    /// on a listener only while the listener's service is ready and the
+    /// worker is below the
     /// [`max_connections`](crate::net::ServerBuilder::max_connections) limit,
-    /// otherwise connections wait in its socket's listen backlog.
+    /// otherwise new connections wait in its socket's listen backlog. With
+    /// the `io-uring` runtime, the few connections the runtime took before
+    /// that wait in the worker.
     ///
     /// The kernel chooses the socket of a new connection. A socket of a
     /// worker placed on a CPU has `SO_INCOMING_CPU` set to that CPU, so the
@@ -183,8 +187,8 @@ pub(crate) struct Balancer {
     local: HashMap<usize, Vec<usize>>,
     /// `local` must be rebuilt.
     local_stale: bool,
-    /// Load state of unavailable workers by name, with their arbiter.
-    parked: HashMap<String, (Id, State)>,
+    /// Eligible workers of the least loaded choice, kept to not allocate.
+    scratch: Vec<usize>,
 }
 
 impl Balancer {
@@ -198,30 +202,13 @@ impl Balancer {
             rng: RandomState::new().hash_one(0u64) | 1,
             local: HashMap::default(),
             local_stale: true,
-            parked: HashMap::default(),
+            scratch: Vec::new(),
         }
     }
 
-    #[cfg(test)]
     /// A worker is inserted at `idx`.
     pub(crate) fn insert(&mut self, idx: usize) {
-        self.insert_state(idx, State::default());
-    }
-
-    /// A worker that became available again is inserted at `idx`.
-    ///
-    /// Its load state is kept from when it became unavailable, unless the
-    /// worker was restarted on a new arbiter since then.
-    pub(crate) fn unpark(&mut self, idx: usize, name: &str, arbiter: Id) {
-        let state = match self.parked.remove(name) {
-            Some((id, state)) if id == arbiter => state,
-            _ => State::default(),
-        };
-        self.insert_state(idx, state);
-    }
-
-    fn insert_state(&mut self, idx: usize, state: State) {
-        self.states.insert(idx, state);
+        self.states.insert(idx, State::default());
         self.refreshed = None;
         self.local_stale = true;
     }
@@ -236,15 +223,6 @@ impl Balancer {
     /// The worker at `idx` is removed.
     pub(crate) fn remove(&mut self, idx: usize) {
         self.states.remove(idx);
-        self.refreshed = None;
-        self.local_stale = true;
-    }
-
-    /// The worker at `idx` became unavailable and is removed, its load state
-    /// is kept for [`unpark`](Self::unpark).
-    pub(crate) fn park(&mut self, idx: usize, name: &str, arbiter: Id) {
-        let state = self.states.remove(idx);
-        self.parked.insert(name.to_owned(), (arbiter, state));
         self.refreshed = None;
         self.local_stale = true;
     }
@@ -267,43 +245,57 @@ impl Balancer {
         !self.local.is_empty()
     }
 
-    /// Returns the index of the worker for the next item, and whether it was
-    /// chosen for the incoming CPU of the item if that CPU is set.
+    /// Returns the index of the worker for the next item of `key`, and
+    /// whether it was chosen for the incoming CPU of the item if that CPU is
+    /// set.
     ///
-    /// `workers` must not be empty.
+    /// Chooses among the workers ready for `key`, returns `None` if there is
+    /// none.
     pub(crate) fn select<T>(
         &mut self,
         workers: &[Worker<T>],
+        key: usize,
         cpu: Option<usize>,
-    ) -> (usize, Option<bool>) {
+    ) -> Option<(usize, Option<bool>)> {
+        if workers.is_empty() {
+            return None;
+        }
+        let eligible = |idx: usize| workers[idx].is_key_ready(key);
         match self.mode {
-            LoadBalancing::RoundRobin => (self.round_robin(workers.len()), None),
+            LoadBalancing::RoundRobin => Some((self.round_robin(workers.len(), eligible)?, None)),
             LoadBalancing::LeastLoaded | LoadBalancing::IncomingCpu | LoadBalancing::Reuseport => {
                 let now = Instant::now();
                 self.refresh(now, |idx| Sample::of(workers[idx].arbiter(), now));
                 let load = |idx: usize| workers[idx].load();
-                let idx = self.least_loaded(load);
+                let idx = self.least_loaded(load, eligible)?;
                 match cpu {
                     Some(cpu) if self.uses_incoming_cpu(workers) => {
-                        let local = self.local_worker(cpu, idx, load);
-                        (local.unwrap_or(idx), Some(local.is_some()))
+                        let local = self.local_worker(cpu, idx, load, eligible);
+                        Some((local.unwrap_or(idx), Some(local.is_some())))
                     }
-                    _ => (idx, None),
+                    _ => Some((idx, None)),
                 }
             }
         }
     }
 
-    /// Next worker in turn that is not blocked, `len` workers.
-    fn round_robin(&mut self, len: usize) -> usize {
+    /// Next eligible worker in turn that is not blocked, or else the next
+    /// eligible worker, `len` workers.
+    fn round_robin(&mut self, len: usize, eligible: impl Fn(usize) -> bool) -> Option<usize> {
         if self.next >= len {
             self.next = len - 1;
         }
-        // blocked flags are refreshed by `sample`
-        (0..len)
-            .map(|i| (self.next + i) % len)
-            .find(|&i| !self.is_blocked(i))
-            .unwrap_or(self.next)
+        let mut blocked = None;
+        for idx in (0..len).map(|i| (self.next + i) % len) {
+            if eligible(idx) {
+                // blocked flags are refreshed by `sample`
+                if !self.is_blocked(idx) {
+                    return Some(idx);
+                }
+                blocked.get_or_insert(idx);
+            }
+        }
+        blocked
     }
 
     /// Refreshes the load state of the workers.
@@ -342,25 +334,64 @@ impl Balancer {
         }
     }
 
-    /// Power of two choices among the workers that are not blocked.
-    fn least_loaded(&mut self, load: impl Fn(usize) -> usize) -> usize {
+    /// Power of two choices among the eligible workers that are not blocked,
+    /// or else among the eligible workers.
+    ///
+    /// Returns `None` if no worker is eligible.
+    fn least_loaded(
+        &mut self,
+        load: impl Fn(usize) -> usize,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let all = self.ready.is_empty();
         let len = if all { self.states.len() } else { self.ready.len() };
-        if len < 2 {
-            return if all { 0 } else { self.ready[0] };
+        if len == 0 {
+            return None;
+        }
+        // a draw of a worker that is not eligible is retried once, then the
+        // eligible workers are collected
+        for _ in 0..2 {
+            let (a, b) = self.pair(len);
+            let (a, b) = if all {
+                (a, b)
+            } else {
+                (self.ready[a], self.ready[b])
+            };
+            if eligible(a) && eligible(b) {
+                return Some(self.less_loaded(a, b, &load));
+            }
         }
 
+        let mut pool = mem::take(&mut self.scratch);
+        pool.clear();
+        pool.extend(self.ready.iter().copied().filter(|&idx| eligible(idx)));
+        if pool.is_empty() {
+            pool.extend((0..self.states.len()).filter(|&idx| eligible(idx)));
+        }
+        let idx = (!pool.is_empty()).then(|| {
+            let (a, b) = self.pair(pool.len());
+            self.less_loaded(pool[a], pool[b], &load)
+        });
+        self.scratch = pool;
+        idx
+    }
+
+    /// Returns two different random indexes in `0..len`, or `(0, 0)` if
+    /// `len` is less than 2.
+    fn pair(&mut self, len: usize) -> (usize, usize) {
+        if len < 2 {
+            return (0, 0);
+        }
         let a = self.random(len);
         let mut b = self.random(len - 1);
         if b >= a {
             b += 1;
         }
-        let (a, b) = if all {
-            (a, b)
-        } else {
-            (self.ready[a], self.ready[b])
-        };
+        (a, b)
+    }
 
+    /// Returns the less loaded of the workers at `a` and `b`.
+    fn less_loaded(&self, a: usize, b: usize, load: impl Fn(usize) -> usize) -> usize {
         let (ua, ub) = (self.states[a].util, self.states[b].util);
         if (ua - ub).abs() > UTIL_SLACK {
             if ua < ub { a } else { b }
@@ -392,13 +423,14 @@ impl Balancer {
         self.local.extend(siblings);
     }
 
-    /// Returns the least loaded worker for the incoming `cpu`, unless it is
-    /// busier than `other`, the least loaded choice.
+    /// Returns the least loaded eligible worker for the incoming `cpu`,
+    /// unless it is busier than `other`, the least loaded choice.
     fn local_worker(
         &self,
         cpu: usize,
         other: usize,
         load: impl Fn(usize) -> usize,
+        eligible: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         let util = |idx: usize| self.states[idx].util;
         let best = self
@@ -406,7 +438,7 @@ impl Balancer {
             .get(&cpu)?
             .iter()
             .copied()
-            .filter(|&idx| !self.states[idx].blocked)
+            .filter(|&idx| !self.states[idx].blocked && eligible(idx))
             .min_by(|&a, &b| {
                 util(a)
                     .total_cmp(&util(b))
@@ -603,14 +635,14 @@ mod tests {
         let mut b = balancer(3);
         b.refresh(t, |i| sample(0, i != 2));
         for _ in 0..100 {
-            assert_eq!(b.least_loaded(|_| 0), 2);
+            assert_eq!(b.least_loaded(|_| 0, |_| true).unwrap(), 2);
         }
 
         // all workers are blocked
         b.refresh(t + REFRESH, |_| sample(0, true));
         let mut seen = [false; 3];
         for _ in 0..100 {
-            seen[b.least_loaded(|_| 0)] = true;
+            seen[b.least_loaded(|_| 0, |_| true).unwrap()] = true;
         }
         assert_eq!(seen, [true; 3]);
     }
@@ -628,7 +660,7 @@ mod tests {
         b.refresh(t, |i| sample(0, i == 1));
         let mut seen = Vec::new();
         for _ in 0..4 {
-            let idx = b.round_robin(3);
+            let idx = b.round_robin(3, |_| true).unwrap();
             b.sent(idx, 3);
             seen.push(idx);
         }
@@ -636,7 +668,7 @@ mod tests {
 
         // all workers are blocked
         b.refresh(t + REFRESH, |_| sample(0, true));
-        assert_eq!(b.round_robin(3), 0);
+        assert_eq!(b.round_robin(3, |_| true).unwrap(), 0);
     }
 
     /// STATEMENT: Least-loaded selection prefers a less utilized worker even with a higher
@@ -656,7 +688,11 @@ mod tests {
         assert!(b.states[0].util > b.states[1].util + UTIL_SLACK);
         for _ in 0..100 {
             // utilization wins over load
-            assert_eq!(b.least_loaded(|i| if i == 0 { 0 } else { 100 }), 1);
+            assert_eq!(
+                b.least_loaded(|i| if i == 0 { 0 } else { 100 }, |_| true)
+                    .unwrap(),
+                1
+            );
         }
     }
 
@@ -675,7 +711,7 @@ mod tests {
         b.refresh(t + MS * 100, |i| sample([10, 11, 12, 13][i], false));
         let mut seen = [0; 4];
         for _ in 0..1000 {
-            seen[b.least_loaded(|i| [5, 1, 2, 3][i])] += 1;
+            seen[b.least_loaded(|i| [5, 1, 2, 3][i], |_| true).unwrap()] += 1;
         }
         // the most loaded worker never wins a comparison
         assert_eq!(seen[0], 0);
@@ -694,7 +730,7 @@ mod tests {
     fn single_worker() {
         let mut b = balancer(1);
         b.refresh(Instant::now(), |_| sample(0, true));
-        assert_eq!(b.least_loaded(|_| 0), 0);
+        assert_eq!(b.least_loaded(|_| 0, |_| true).unwrap(), 0);
     }
 
     /// STATEMENT: A replaced worker starts with a fresh load state and the
@@ -726,6 +762,64 @@ mod tests {
         assert_eq!(b.ready, [0, 1]);
     }
 
+    /// STATEMENT: Round robin picks only eligible workers, prefers an eligible worker that is
+    /// not blocked, and picks none when no worker is eligible.
+    ///
+    /// HOW:
+    /// - Make worker 1 not eligible and send 4 items; expect workers `[0, 2, 0, 2]`.
+    /// - Block worker 0 with workers 0 and 2 eligible; expect worker 2 twice.
+    /// - Make only the blocked worker 0 eligible; expect worker 0.
+    /// - Make no worker eligible; expect none.
+    #[test]
+    fn round_robin_picks_eligible_workers() {
+        let t = Instant::now();
+        let mut b = balancer(3);
+        b.refresh(t, |_| sample(0, false));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let idx = b.round_robin(3, |i| i != 1).unwrap();
+            b.sent(idx, 3);
+            seen.push(idx);
+        }
+        assert_eq!(seen, [0, 2, 0, 2]);
+
+        b.refresh(t + REFRESH, |i| sample(0, i == 0));
+        for _ in 0..2 {
+            let idx = b.round_robin(3, |i| i != 1).unwrap();
+            b.sent(idx, 3);
+            assert_eq!(idx, 2);
+        }
+        assert_eq!(b.round_robin(3, |i| i == 0), Some(0));
+        assert_eq!(b.round_robin(3, |_| false), None);
+    }
+
+    /// STATEMENT: Least-loaded selection compares only eligible workers, prefers eligible
+    /// workers that are not blocked, and picks none when no worker is eligible.
+    ///
+    /// HOW:
+    /// - With 4 workers of equal utilization and loads `[0, 0, 5, 1]`, make workers 2 and 3
+    ///   eligible; expect the less loaded worker 3 in 100 picks.
+    /// - Block worker 3 and make workers 2 and 3 eligible; expect worker 2 in 100 picks.
+    /// - Make only the blocked worker 3 eligible; expect worker 3.
+    /// - Make no worker eligible; expect none.
+    #[test]
+    fn least_loaded_picks_eligible_workers() {
+        let t = Instant::now();
+        let mut b = balancer(4);
+        b.refresh(t, |_| sample(0, false));
+        let load = |i: usize| [0, 0, 5, 1][i];
+        for _ in 0..100 {
+            assert_eq!(b.least_loaded(load, |i| i >= 2), Some(3));
+        }
+
+        b.refresh(t + REFRESH, |i| sample(0, i == 3));
+        for _ in 0..100 {
+            assert_eq!(b.least_loaded(load, |i| i >= 2), Some(2));
+        }
+        assert_eq!(b.least_loaded(load, |i| i == 3), Some(3));
+        assert_eq!(b.least_loaded(load, |_| false), None);
+    }
+
     /// STATEMENT: Round robin stays within the worker list after workers are
     /// removed.
     ///
@@ -739,46 +833,9 @@ mod tests {
         let mut b = balancer(3);
         b.sent(1, 3);
         b.remove(2);
-        assert_eq!(b.round_robin(2), 1);
+        assert_eq!(b.round_robin(2, |_| true).unwrap(), 1);
         b.sent(1, 2);
-        assert_eq!(b.round_robin(2), 0);
-    }
-
-    /// STATEMENT: A worker parked and unparked on the same arbiter keeps its load state; on a
-    /// new arbiter it starts over.
-    ///
-    /// HOW:
-    /// - Make worker 0 busier than worker 1 by more than `UTIL_SLACK`.
-    /// - Park and unpark it on the same arbiter; expect the same utilization and worker 1
-    ///   still picked.
-    /// - Park it and unpark on another arbiter; expect zero utilization and no parked state.
-    #[ntex::test]
-    async fn keeps_state_of_unavailable_workers() {
-        let (a1, a2) = (ntex_rt::Arbiter::new(), ntex_rt::Arbiter::new());
-        let t = Instant::now();
-        let mut b = balancer(2);
-        b.refresh(t, |_| sample(0, false));
-        b.refresh(t + MS * 100, |i| {
-            sample(if i == 0 { 100 } else { 10 }, false)
-        });
-        let util = b.states[0].util;
-        assert!(util > b.states[1].util + UTIL_SLACK);
-
-        // the busy worker becomes unavailable and available again
-        b.park(0, "w0", a1.id());
-        b.unpark(0, "w0", a1.id());
-        assert!((b.states[0].util - util).abs() < f64::EPSILON);
-        for _ in 0..100 {
-            assert_eq!(b.least_loaded(|i| [1, 100][i]), 1);
-        }
-
-        // a restarted worker starts over
-        b.park(0, "w0", a1.id());
-        b.unpark(0, "w0", a2.id());
-        assert!(b.states[0].util.abs() < f64::EPSILON);
-        assert!(b.parked.is_empty());
-        a1.stop();
-        a2.stop();
+        assert_eq!(b.round_robin(2, |_| true).unwrap(), 0);
     }
 
     /// STATEMENT: CPU mapping assigns each CPU to the workers placed on it, and sibling CPUs
@@ -815,8 +872,8 @@ mod tests {
         assert_eq!(b.local.len(), 1);
     }
 
-    /// STATEMENT: The worker on the incoming CPU is used unless it is blocked or much busier
-    /// than the least-loaded choice.
+    /// STATEMENT: The worker on the incoming CPU is used unless it is blocked, not eligible,
+    /// or much busier than the least-loaded choice.
     ///
     /// HOW:
     /// - Expect the worker on the CPU, the less utilized of two on a CPU, and none for an
@@ -826,6 +883,8 @@ mod tests {
     /// - Expect none when its load exceeds the other choice's by more than half plus a slack,
     ///   and the local worker otherwise.
     /// - Expect none when the local worker is blocked.
+    /// - Expect the less utilized eligible worker on a CPU, and none when no worker on the
+    ///   CPU is eligible.
     #[test]
     fn local_worker() {
         let t = Instant::now();
@@ -836,27 +895,33 @@ mod tests {
         let load = |_| 10;
 
         // the worker on the incoming CPU is preferred
-        assert_eq!(b.local_worker(0, 1, load), Some(0));
+        assert_eq!(b.local_worker(0, 1, load, |_| true), Some(0));
         // the least utilized of the workers on the CPU
-        assert_eq!(b.local_worker(2, 2, load), Some(3));
+        assert_eq!(b.local_worker(2, 2, load, |_| true), Some(3));
         // no worker on the CPU
-        assert_eq!(b.local_worker(7, 1, load), None);
+        assert_eq!(b.local_worker(7, 1, load, |_| true), None);
         // utilization exceeds the other choice by more than the slack
         assert!(b.states[3].util > b.states[1].util + LOCAL_UTIL_SLACK);
-        assert_eq!(b.local_worker(2, 1, load), None);
+        assert_eq!(b.local_worker(2, 1, load, |_| true), None);
         b.map_cpus([&[0][..], &[1], &[2], &[3]].into_iter());
-        assert_eq!(b.local_worker(2, 1, load), None);
-        assert_eq!(b.local_worker(2, 2, load), Some(2));
+        assert_eq!(b.local_worker(2, 1, load, |_| true), None);
+        assert_eq!(b.local_worker(2, 2, load, |_| true), Some(2));
 
         // load exceeds the other choice by more than half plus the slack
         let load = |i: usize| [100, 10, 0, 0][i];
-        assert_eq!(b.local_worker(0, 1, load), None);
+        assert_eq!(b.local_worker(0, 1, load, |_| true), None);
         let load = |i: usize| [100, 56, 0, 0][i];
-        assert_eq!(b.local_worker(0, 1, load), Some(0));
+        assert_eq!(b.local_worker(0, 1, load, |_| true), Some(0));
 
         // blocked worker
         b.refresh(t + MS * 200, |i| sample([10, 0, 100, 90][i], i == 0));
-        assert_eq!(b.local_worker(0, 1, |_| 0), None);
+        assert_eq!(b.local_worker(0, 1, |_| 0, |_| true), None);
+
+        // workers that are not eligible
+        b.map_cpus([&[0][..], &[1], &[2], &[2]].into_iter());
+        assert_eq!(b.local_worker(2, 2, |_| 0, |_| true), Some(3));
+        assert_eq!(b.local_worker(2, 2, |_| 0, |i| i != 3), Some(2));
+        assert_eq!(b.local_worker(1, 1, |_| 0, |i| i != 1), None);
     }
 
     /// STATEMENT: The balancer's random generator covers the whole range below `n`.

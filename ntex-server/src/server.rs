@@ -10,6 +10,25 @@ use ntex_rt::signals::Signal;
 use crate::manager::{Rejected, Routing, ServerCommand};
 use crate::{ServerStatus, metrics::Metrics};
 
+/// An item that [`Server::process_with`] did not accept, by reason.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refused<T> {
+    /// The server status is not [`Ready`](ServerStatus::Ready).
+    Status(T),
+    /// The item's readiness key is not ready.
+    Key(T),
+    /// The server is stopping or its command loop is gone.
+    Closed(T),
+}
+
+impl<T> Refused<T> {
+    pub(crate) fn into_inner(self) -> T {
+        match self {
+            Refused::Status(item) | Refused::Key(item) | Refused::Closed(item) => item,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ServerShared {
     /// Change counter in the high bits, [`ServerStatus`] in the low byte.
@@ -101,41 +120,62 @@ impl<T> Server<T> {
     /// [`LoadBalancing`](crate::LoadBalancing).
     ///
     /// Returns the item unchanged if the server status is not
-    /// [`Ready`](ServerStatus::Ready) or the server cannot accept it, so
-    /// items submitted right after start or while no worker is available are
-    /// rejected.
+    /// [`Ready`](ServerStatus::Ready), its readiness key is not ready, see
+    /// [`ServerConfiguration::pause_key`](crate::ServerConfiguration::pause_key),
+    /// or the server cannot accept it. So items submitted right after start
+    /// or while no worker is ready for their key are rejected.
     pub fn process(&self, item: T) -> Result<(), T> {
-        self.process_with(item, |item| self.router.incoming_cpu(item))
+        let key = self.key(&item);
+        self.process_with(item, key, |item| self.router.incoming_cpu(item))
+            .map_err(Refused::into_inner)
     }
 
-    /// Submits an item like [`process`](Self::process), `cpu` returns the
-    /// incoming CPU of the item instead of the configuration's callback.
+    /// Submits an item of readiness key `key` like
+    /// [`process`](Self::process), `cpu` returns the incoming CPU of the
+    /// item instead of the configuration's callback.
     ///
     /// Unlike the callback, `cpu` may run concurrently on several threads.
     pub(crate) fn process_with(
         &self,
         item: T,
+        key: usize,
         cpu: impl FnOnce(&T) -> Option<usize>,
-    ) -> Result<(), T> {
+    ) -> Result<(), Refused<T>> {
         if self.shared.status() != ServerStatus::Ready {
-            return Err(item);
+            return Err(Refused::Status(item));
         }
-        let item = match self.router.dispatch_with(item, &self.shared.metrics, cpu) {
-            Ok(()) => return Ok(()),
+        if !self.router.ready.contains(key) {
+            return Err(Refused::Key(item));
+        }
+        match self
+            .router
+            .dispatch_with(item, key, &self.shared.metrics, cpu)
+        {
+            Ok(()) => Ok(()),
             // the server started stopping after the status check
-            Err(Rejected::Closed(item)) => return Err(item),
-            Err(Rejected::NoWorker(item)) => item,
-        };
-        // no worker is available, the command loop queues the item
-        if let Err(e) = self.cmd.try_send(ServerCommand::Item(item)) {
-            if let ServerCommand::Item(item) = e.into_inner() {
-                Err(item)
-            } else {
-                panic!()
-            }
-        } else {
-            Ok(())
+            Err(Rejected::Closed(item)) => Err(Refused::Closed(item)),
+            // no worker is ready for the key anymore
+            Err(Rejected::NoWorker(item)) => self.queue(item, key).map_err(Refused::Closed),
         }
+    }
+
+    /// Returns the readiness key of `item`, see
+    /// [`ServerConfiguration::key`](crate::ServerConfiguration::key).
+    pub(crate) fn key(&self, item: &T) -> usize {
+        self.router.key(item)
+    }
+
+    /// Queues an item of readiness key `key` in the command loop, which
+    /// sends it to a worker once one is ready for the key.
+    ///
+    /// Returns the item if the command loop is gone.
+    pub(crate) fn queue(&self, item: T, key: usize) -> Result<(), T> {
+        self.cmd
+            .try_send(ServerCommand::Item(item, key))
+            .map_err(|e| match e.into_inner() {
+                ServerCommand::Item(item, _) => item,
+                _ => unreachable!(),
+            })
     }
 
     /// Returns the current server status.

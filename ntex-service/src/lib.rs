@@ -210,8 +210,12 @@ pub trait Service<St, Req> {
     /// call to drive background progress.
     ///
     /// Readiness checks and their wake sources run on the pipeline's thread.
-    /// This local-only requirement does not apply to task wakers supplied to
-    /// [`Self::call`] or [`Self::shutdown`].
+    /// A check that [`Pipeline::poll_ready`] keeps pending is polled with a
+    /// pipeline-owned waker: waking it, or dropping its last clone, on another
+    /// thread panics, although it is `Send + Sync`. If readiness depends on
+    /// another thread, wait for it in a task on the pipeline's thread and wake
+    /// the check from that task. This local-only requirement does not apply to
+    /// task wakers supplied to [`Self::call`] or [`Self::shutdown`].
     ///
     /// Readiness may inspect [`Ctx::st`], but it describes the shared gate, not
     /// a reservation for one request or state value. State-taking pipeline
