@@ -2,7 +2,8 @@
 //!
 //! Use [`sleep`], [`deadline`] or [`interval`] for asynchronous waits. To run a
 //! short synchronous callback without polling a timer future, retain a
-//! [`CallbackTimer`].
+//! [`CallbackTimer`]. [`sleep_precise`] and [`timeout_precise`] wait with
+//! millisecond precision.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -131,11 +132,21 @@ impl CallbackTimer {
 /// No work is performed while awaiting the returned [`Sleep`]. Timers have a
 /// granularity of approximately 16 milliseconds by default, see
 /// [`Builder::timer_resolution`](ntex_rt::Builder::timer_resolution), and are
-/// not suitable for high-resolution timing. A zero duration still waits for at
-/// least one timer tick.
+/// not suitable for high-resolution timing, use [`sleep_precise`] instead. A
+/// zero duration still waits for at least one timer tick.
 #[inline]
 pub fn sleep<T: Into<Millis>>(dur: T) -> Sleep {
     Sleep::new(dur.into())
+}
+
+/// Waits until `dur` has elapsed, with millisecond precision.
+///
+/// The returned [`Sleep`] completes within a millisecond after `dur`, plus the
+/// latency of the runtime, see [`Sleep::precise`]. A zero duration waits for
+/// 1 ms.
+#[inline]
+pub fn sleep_precise<T: Into<Millis>>(dur: T) -> Sleep {
+    Sleep::precise(dur.into())
 }
 
 /// Waits until `dur` has elapsed.
@@ -171,6 +182,21 @@ where
     U: Into<Millis>,
 {
     Timeout::new_with_delay(future, Sleep::new(dur.into()))
+}
+
+/// Requires a future to complete before `dur` has elapsed, with millisecond
+/// precision.
+///
+/// Same as [`timeout`], but the timeout elapses within a millisecond after
+/// `dur`, see [`Sleep::precise`]. A zero duration is an active timeout of
+/// 1 ms.
+#[inline]
+pub fn timeout_precise<T, U>(dur: U, future: T) -> Timeout<T>
+where
+    T: Future,
+    U: Into<Millis>,
+{
+    Timeout::new_with_delay(future, Sleep::precise(dur.into()))
 }
 
 /// Requires a future to complete before `dur` has elapsed.
@@ -225,6 +251,25 @@ impl Sleep {
     pub fn new(duration: Millis) -> Sleep {
         Sleep {
             hnd: TimerHandle::new(u64::from(cmp::max(duration.0, 1))),
+        }
+    }
+
+    /// Creates a new sleep future on the precise timer wheel.
+    ///
+    /// The future completes within a millisecond after `duration` at any
+    /// delay, plus the latency of the runtime, independent of
+    /// [`Builder::timer_resolution`](ntex_rt::Builder::timer_resolution).
+    /// [`reset`](Self::reset) keeps the timer on the precise wheel. Durations
+    /// longer than about 36 hours are clamped, and a zero duration is rounded
+    /// up to 1 ms.
+    ///
+    /// Precise timers wake the runtime more often, see
+    /// [`TimerHandle::precise`]; prefer [`new`](Self::new) for timeouts that do
+    /// not need the precision.
+    #[inline]
+    pub fn precise(duration: Millis) -> Sleep {
+        Sleep {
+            hnd: TimerHandle::precise(u64::from(cmp::max(duration.0, 1))),
         }
     }
 
@@ -927,5 +972,73 @@ mod tests {
         <Deadline as NotSend<_>>::check();
         <Interval as NotSend<_>>::check();
         <CallbackTimer as NotSend<_>>::check();
+    }
+
+    /// STATEMENT: Precise sleeps are not rounded to the default 16 ms resolution, a zero
+    /// duration waits for 1 ms, and a reset keeps the precision.
+    ///
+    /// HOW:
+    /// - Await a zero precise sleep and check it took at least 1 ms.
+    /// - Await 20 sequential 1 ms precise sleeps, then reset one 10 s precise sleep to 1 ms and
+    ///   await it 20 times.
+    /// - Check each series takes at least 20 ms and, except on Windows, whose waits are coarse,
+    ///   less than 200 ms; the default wheel needs about 320 ms.
+    #[ntex::test]
+    async fn test_sleep_precise() {
+        let start = Instant::now();
+        sleep_precise(Millis(0)).await;
+        assert!(start.elapsed() >= time::Duration::from_millis(1));
+
+        let start = Instant::now();
+        for _ in 0..20 {
+            sleep_precise(Millis(1)).await;
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed >= time::Duration::from_millis(20), "{elapsed:?}");
+        #[cfg(not(windows))]
+        assert!(elapsed < time::Duration::from_millis(200), "{elapsed:?}");
+
+        let fut = Sleep::precise(Millis(10_000));
+        let start = Instant::now();
+        for _ in 0..20 {
+            fut.reset(Millis(1));
+            fut.wait().await;
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed >= time::Duration::from_millis(20), "{elapsed:?}");
+        #[cfg(not(windows))]
+        assert!(elapsed < time::Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    /// STATEMENT: Precise timeouts are not rounded to the default 16 ms resolution, a zero
+    /// duration is an active timeout, and a future that completes in time wins.
+    ///
+    /// HOW:
+    /// - Check a 50 ms sleep completes under a 200 ms precise timeout.
+    /// - Check a pending future times out under a zero precise timeout.
+    /// - Run 20 sequential 1 ms precise timeouts of pending futures; check each times out and
+    ///   all take at least 20 ms and, except on Windows, less than 200 ms.
+    #[ntex::test]
+    async fn test_timeout_precise() {
+        assert_eq!(
+            timeout_precise(Millis(200), sleep(Millis(50))).await,
+            Ok(())
+        );
+        assert_eq!(
+            timeout_precise(Millis(0), std::future::pending::<()>()).await,
+            Err(())
+        );
+
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(
+                timeout_precise(Millis(1), std::future::pending::<()>()).await,
+                Err(())
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed >= time::Duration::from_millis(20), "{elapsed:?}");
+        #[cfg(not(windows))]
+        assert!(elapsed < time::Duration::from_millis(200), "{elapsed:?}");
     }
 }
