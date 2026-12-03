@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt};
 
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,20 +128,6 @@ impl Placement {
 /// (`SO_INCOMING_CPU`). Not supported on other platforms.
 pub(crate) fn incoming_cpu(stream: &std::net::TcpStream) -> Option<usize> {
     sys::incoming_cpu(stream).map(sys::index)
-}
-
-thread_local! {
-    static CURRENT_CPU: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Sets the index of the CPU the current worker thread is placed on.
-pub(crate) fn set_current_cpu(cpu: Option<usize>) {
-    CURRENT_CPU.with(|c| c.set(cpu));
-}
-
-/// Returns the index of the CPU the current worker thread is placed on.
-pub(crate) fn current_cpu() -> Option<usize> {
-    CURRENT_CPU.with(Cell::get)
 }
 
 /// Sets `SO_INCOMING_CPU` of the listener, so `SO_REUSEPORT` sends

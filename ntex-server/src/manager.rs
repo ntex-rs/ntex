@@ -799,13 +799,10 @@ impl HandleCmdState {
     }
 
     async fn stop(&mut self, graceful: bool, completion: Option<oneshot::Sender<()>>) {
-        // another stop is in progress or has completed
-        if self.mgr.stopping() {
-            if let Some(tx) = completion {
-                self.mgr.add_stop_notify(tx);
-            }
-            return;
-        }
+        // callers check `stopping()` first, with no await in between: while
+        // stopping, the command loop answers `Stop` itself, and a failed
+        // worker does not stop the server again
+        debug_assert!(!self.mgr.stopping());
 
         log::info!(
             "Stopping {:?} server, graceful({graceful})",

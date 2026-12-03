@@ -23,11 +23,17 @@ struct Counters {
     shutdown: Arc<AtomicUsize>,
     items: Arc<Mutex<Vec<usize>>>,
     threads: Arc<Mutex<Vec<(usize, String)>>>,
+    /// Ends of the calls (`"call"`) and of the service shutdowns (`"shutdown"`), in order.
+    events: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Counters {
     fn items(&self) -> Vec<usize> {
         self.items.lock().unwrap().clone()
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.events.lock().unwrap().clone()
     }
 
     /// Items with the name of the worker thread that processed them.
@@ -56,7 +62,11 @@ struct Cfg {
     block_on: Option<(usize, Duration)>,
     /// The incoming CPU of items is `item % 1000`.
     incoming_cpu: bool,
+    /// Duration of each call, after the item is recorded.
+    call_delay: Millis,
     items: Option<mpsc::Sender<usize>>,
+    /// Receives the endpoint's handle when the server starts.
+    started: Option<mpsc::Sender<EndpointHandle<usize>>>,
 }
 
 impl Cfg {
@@ -71,7 +81,9 @@ impl Cfg {
             panic_on: None,
             block_on: None,
             incoming_cpu: false,
+            call_delay: Millis::ZERO,
             items: None,
+            started: None,
         }
     }
 }
@@ -118,6 +130,10 @@ impl Service<(), usize> for Srv {
             .to_string();
         self.cfg.c.threads.lock().unwrap().push((item, name));
         self.block(item);
+        if !self.cfg.call_delay.is_zero() {
+            sleep(self.cfg.call_delay).await;
+        }
+        self.cfg.c.events.lock().unwrap().push("call");
         if let Some(ref tx) = self.cfg.items {
             let _ = tx.send(item);
         }
@@ -129,6 +145,7 @@ impl Service<(), usize> for Srv {
             sleep(self.cfg.shutdown_delay).await;
         }
         self.cfg.c.shutdown.fetch_add(1, Relaxed);
+        self.cfg.c.events.lock().unwrap().push("shutdown");
     }
 }
 
@@ -146,6 +163,12 @@ impl Endpoint for Cfg {
         }
         self.c.created.fetch_add(1, Relaxed);
         Ok(Srv { cfg: self.clone() })
+    }
+
+    fn start(&self, handle: EndpointHandle<usize>) {
+        if let Some(ref tx) = self.started {
+            let _ = tx.send(handle);
+        }
     }
 
     fn pause(&self) {
@@ -1143,6 +1166,87 @@ fn pool_builder() {
     assert!(s.contains("\"test\"") && s.contains("num: 3"), "{s}");
 }
 
+/// STATEMENT: An endpoint handle is ready only while its pool has started, the server is
+/// `Ready` and a worker is ready for the endpoint; before start it rejects items. Its
+/// `Debug` output shows its id and whether its pool has started.
+///
+/// HOW:
+/// - Register an endpoint and one whose readiness never completes with a one-worker pool;
+///   before start expect neither handle ready, `process` to return the item, and the second
+///   handle formatted as id 1, not started.
+/// - Start the pool; expect only the first handle ready, and an item processed through it,
+///   and the second handle formatted as started.
+/// - Pause the server; expect neither handle ready. Resume it; expect only the first ready.
+/// - Stop the server; expect neither handle ready.
+#[ntex::test]
+async fn pool_endpoint_handle_readiness() {
+    let c = Counters::default();
+    let mut pool = pool().workers(1);
+    let h1 = pool.endpoint(Cfg::new(&c));
+    let mut cfg = Cfg::new(&c);
+    cfg.pending_ready = true;
+    let h2 = pool.endpoint(cfg);
+    assert!(!h1.is_ready() && !h2.is_ready());
+    assert_eq!(h1.process(1), Err(1));
+    assert_eq!(
+        format!("{h2:?}"),
+        "EndpointHandle { id: 1, started: false }"
+    );
+
+    let srv = pool.start();
+    wait_for(|| h1.is_ready()).await;
+    assert!(!h2.is_ready());
+    assert_eq!(format!("{h2:?}"), "EndpointHandle { id: 1, started: true }");
+    process(&h1, 2).await;
+    wait_for(|| c.items() == [2]).await;
+
+    srv.pause().await;
+    assert!(!h1.is_ready() && !h2.is_ready());
+    srv.resume().await;
+    wait_for(|| h1.is_ready()).await;
+    assert!(!h2.is_ready());
+
+    srv.stop(false).await;
+    assert!(!h1.is_ready() && !h2.is_ready());
+}
+
+/// STATEMENT: A cloned pool has the settings and endpoints of the original, but handles of
+/// its own, so each pool's items go only through the handles of that pool.
+///
+/// HOW:
+/// - Register an endpoint that reports the handle it gets at start with a 3-worker pool
+///   named `pool`, and clone the pool.
+/// - Start the clone; expect 3 workers, the original handle to reject an item, and the
+///   reported handle to process one on a worker thread named after `pool`.
+/// - Start the original; expect its handle to process an item, and 6 services created.
+#[ntex::test]
+async fn pool_clone_has_own_handles() {
+    let c = Counters::default();
+    let (tx, rx) = mpsc::channel();
+    let mut cfg = Cfg::new(&c);
+    cfg.started = Some(tx);
+    let mut pool = pool().workers(3);
+    let h = pool.endpoint(cfg);
+    let clone = pool.clone();
+
+    let srv2 = clone.start();
+    wait_status(&srv2, ServerStatus::Ready).await;
+    let h2 = rx.try_recv().unwrap();
+    assert_eq!(srv2.metrics().workers.len(), 3);
+    assert_eq!(h.process(1), Err(1));
+    process(&h2, 2).await;
+    wait_for(|| c.items() == [2]).await;
+    let threads = c.threads();
+    assert!(threads[0].1.starts_with("pool:worker:"), "{threads:?}");
+
+    let srv = pool.start();
+    process(&h, 3).await;
+    wait_for(|| c.items() == [2, 3]).await;
+    wait_for(|| c.created.load(Relaxed) == 6).await;
+    srv.stop(false).await;
+    srv2.stop(false).await;
+}
+
 /// STATEMENT: A `Worker` reports its name and status, delivers items, compares and hashes
 /// by identity, and stops its service.
 ///
@@ -1225,6 +1329,28 @@ async fn worker_stop_timeout() {
     let (mut wrk, _h) = worker("wrk:stop", cfg);
     assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
     assert!(!wrk.stop(Millis(50)).await);
+}
+
+/// STATEMENT: A graceful worker stop waits for the call in flight to finish before it shuts
+/// the service down.
+///
+/// HOW:
+/// - Start a worker whose calls take 200 ms and wait until it is `Available`.
+/// - Send an item and wait until its call has started.
+/// - Stop the worker with a 5 s timeout; expect `true`, and the call to end before the
+///   service shutdown.
+#[ntex::test]
+async fn worker_stop_waits_for_call() {
+    let c = Counters::default();
+    let mut cfg = Cfg::new(&c);
+    cfg.call_delay = Millis(200);
+
+    let (mut wrk, h) = worker("wrk:call", cfg);
+    assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+    assert!(h.send(&wrk, 1).is_ok());
+    wait_for(|| c.items() == [1]).await;
+    assert!(wrk.stop(Millis(5000)).await);
+    assert_eq!(c.events(), ["call", "shutdown"]);
 }
 
 /// STATEMENT: A service creation failure is reported as the `Failed` worker status.

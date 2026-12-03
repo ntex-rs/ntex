@@ -832,9 +832,9 @@ async fn reply_tag(io: Io) -> Result<(), ()> {
 /// HOW:
 /// - Register, with one worker, a set created with the configuration `SET` of a bound
 ///   address, an address bound with `OWN-BIND`, a TCP listener with `OWN-LISTEN` and, on
-///   Unix, a socket path with `OWN-UDS` and a Unix listener; next to it a set created with
-///   `Listeners::new` of a bound address. The services reply with the connection's tag, the
-///   first set's factory counts its calls.
+///   Unix, a socket path with `OWN-UDS`, a Unix listener, and a Unix listener with
+///   `OWN-ULISTEN`; next to it a set created with `Listeners::new` of a bound address. The
+///   services reply with the connection's tag, the first set's factory counts its calls.
 /// - Expect each listener's own tag, `SET` from the members without one and the default tag
 ///   from the other set.
 /// - Expect one factory call, two endpoints, and bytes written in the worker's I/O metrics
@@ -852,13 +852,16 @@ async fn test_listeners_cfg() {
         .unwrap()
         .listen_cfg(lst, SharedCfg::new("OWN-LISTEN"));
     #[cfg(unix)]
-    let (path1, path2) = (uds_path("lcfg1"), uds_path("lcfg2"));
+    let (path1, path2, path3) = (uds_path("lcfg1"), uds_path("lcfg2"), uds_path("lcfg3"));
     #[cfg(unix)]
     let set = {
-        let _ = std::fs::remove_file(&path2);
-        let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
+        let listen = |path: &std::path::Path| {
+            let _ = std::fs::remove_file(path);
+            std::os::unix::net::UnixListener::bind(path).unwrap()
+        };
         set.bind_uds_cfg(&path1, SharedCfg::new("OWN-UDS"))
-            .listen_uds(lst)
+            .listen_uds(listen(&path2))
+            .listen_uds_cfg(listen(&path3), SharedCfg::new("OWN-ULISTEN"))
     };
 
     let created = Arc::new(AtomicUsize::new(0));
@@ -891,6 +894,7 @@ async fn test_listeners_cfg() {
     {
         assert_eq!(read_uds_tag(&path1).unwrap(), b"OWN-UDS");
         assert_eq!(read_uds_tag(&path2).unwrap(), b"SET");
+        assert_eq!(read_uds_tag(&path3).unwrap(), b"OWN-ULISTEN");
     }
     let tags = [
         "SET",
@@ -898,6 +902,8 @@ async fn test_listeners_cfg() {
         "OWN-LISTEN",
         #[cfg(unix)]
         "OWN-UDS",
+        #[cfg(unix)]
+        "OWN-ULISTEN",
     ];
     assert_eq!(created.load(Relaxed), 1);
     assert_eq!(srv.metrics().endpoints.len(), 2);
@@ -1397,11 +1403,12 @@ async fn test_max_connections_limits_only_network_endpoints() {
     srv.stop(false).await;
 }
 
-/// STATEMENT: `ServerBuilder` and `AcceptLoop` `Debug` output shows their names, and an
-/// accept loop takes commands before it runs.
+/// STATEMENT: `ServerBuilder` and `AcceptLoop` `Debug` output shows their names and the
+/// builder's endpoints, and an accept loop takes commands before it runs.
 ///
 /// HOW:
-/// - Format a builder named `dbg`; expect `"dbg"` and `dbg:accept`.
+/// - Format a builder named `dbg` with a bound endpoint `web` and an external endpoint
+///   `jobs`; expect `"dbg"`, `dbg:accept`, `web` with its listener address, and `jobs`.
 /// - Format an accept loop named `acc`; expect `acc:accept`.
 /// - Send a timer command to the loop that is not running; expect no panic.
 #[ntex::test]
@@ -1411,9 +1418,22 @@ async fn test_builder_debug() {
         .workers(2)
         .affinity(Affinity::Disabled)
         .stop_runtime()
-        .disable_signals();
+        .disable_signals()
+        .bind(
+            "web",
+            "127.0.0.1:0",
+            SharedCfg::default(),
+            async |_: &()| fn_service(async |_: Io| Ok::<_, ()>(())),
+        )
+        .unwrap()
+        .endpoint(Jobs::default());
     let s = format!("{builder:?}");
     assert!(s.contains("\"dbg\"") && s.contains("dbg:accept"), "{s}");
+    assert!(
+        s.contains("endpoints: [Net(\"web\", [(TcpListener { addr: 127.0.0.1:"),
+        "{s}"
+    );
+    assert!(s.contains("External(\"jobs\")]"), "{s}");
 
     let mut accept = AcceptLoop::default();
     accept.name("acc");

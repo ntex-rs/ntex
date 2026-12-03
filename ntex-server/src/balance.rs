@@ -763,13 +763,14 @@ mod tests {
     }
 
     /// STATEMENT: Round robin picks only eligible workers, prefers an eligible worker that is
-    /// not blocked, and picks none when no worker is eligible.
+    /// not blocked, and picks none when no worker is eligible or there is no worker.
     ///
     /// HOW:
     /// - Make worker 1 not eligible and send 4 items; expect workers `[0, 2, 0, 2]`.
     /// - Block worker 0 with workers 0 and 2 eligible; expect worker 2 twice.
     /// - Make only the blocked worker 0 eligible; expect worker 0.
     /// - Make no worker eligible; expect none.
+    /// - Select from an empty worker list in `RoundRobin` mode; expect none.
     #[test]
     fn round_robin_picks_eligible_workers() {
         let t = Instant::now();
@@ -791,6 +792,9 @@ mod tests {
         }
         assert_eq!(b.round_robin(3, |i| i == 0), Some(0));
         assert_eq!(b.round_robin(3, |_| false), None);
+
+        let mut b = Balancer::new(LoadBalancing::RoundRobin);
+        assert_eq!(b.select(&[], 0, None), None);
     }
 
     /// STATEMENT: Least-loaded selection compares only eligible workers, prefers eligible
