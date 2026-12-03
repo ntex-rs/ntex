@@ -82,8 +82,8 @@ at least one address binds. Use a concrete `SocketAddr` when you need exactly
 one listener.
 
 The builder's `backlog()` setting applies only to listeners created by later
-`bind()` and `configure()` calls. It cannot change an existing listener's
-backlog.
+`bind()`, `listeners()` and `configure()` calls. It cannot change an existing
+listener's backlog.
 
 On Unix, `bind_uds()` creates a Unix domain socket, while `listen_uds()` uses
 an existing listener. Before binding, `bind_uds()` removes any existing file
@@ -93,12 +93,45 @@ You can register several listeners and protocols on one server. Keep service
 names clear and unique when using modular `configure()` callbacks. Those
 callbacks attach worker services to listeners by name.
 
-Each `bind()`, `bind_uds()`, `listen()`, and `listen_uds()` call registers
-one endpoint of the server, and so does each service name of a `configure()`
-callback. The listeners of an endpoint, for example the addresses of a host
-name passed to `bind()`, share its service and its readiness. Endpoints are
-independent: an endpoint whose service is not ready does not delay the
-connections of the others.
+Each `bind()`, `bind_uds()`, `listen()`, `listen_uds()`, and `listeners()`
+call registers one endpoint of the server, and so does each service name of a
+`configure()` callback. The listeners of an endpoint, for example the
+addresses of a host name passed to `bind()`, share its service and its
+readiness. Endpoints are independent: an endpoint whose service is not ready
+does not delay the connections of the others.
+
+To serve several listeners with one service, collect them in a `Listeners`
+set and register it with `listeners()`. A set can mix addresses, existing TCP
+listeners and, on Unix, socket paths and existing Unix domain listeners. Each
+worker then has one service for all of them:
+
+```rust,no_run
+use ntex::http::{HttpService, Response};
+use ntex::server::Listeners;
+
+#[ntex::main]
+async fn main() -> std::io::Result<()> {
+    let set = Listeners::new()
+        .bind("127.0.0.1:8080")?
+        .listen(std::net::TcpListener::bind("127.0.0.1:8081")?)
+        .bind_uds("/tmp/app.sock");
+
+    ntex::server::build()
+        .listeners("http", set, ntex::SharedCfg::default(), async |_| {
+            HttpService::new(async |_| {
+                Ok::<_, std::io::Error>(Response::Ok().body("Hello world!"))
+            })
+        })?
+        .run()
+        .await
+}
+```
+
+The set only records the listeners. `listeners()` creates the sockets, in
+the order they were added and with the builder's `backlog()`. It fails if the
+set is empty or one of its sockets cannot be created; then it registers
+nothing and removes the socket files it created. In a `configure()` callback,
+`ServiceConfig::listeners()` adds a set to a service name.
 
 ## Workers and service factories
 
@@ -745,9 +778,9 @@ accepted by workers with `LoadBalancing::Reuseport` are never rescheduled.
 ### Endpoints
 
 An endpoint is a group of listeners that share a service: one per `bind()`,
-`bind_uds()`, `listen()` or `listen_uds()` call and one per `configure()`
-service name. Endpoints added with `ServerBuilder::endpoint()` are listed
-too.
+`bind_uds()`, `listen()`, `listen_uds()` or `listeners()` call and one per
+`configure()` service name. Endpoints added with `ServerBuilder::endpoint()`
+are listed too.
 `ServerMetrics::endpoints` has one `EndpointMetrics` entry per endpoint, in
 registration order.
 
@@ -771,7 +804,7 @@ Listener metrics show where connections arrive and why accepts fail.
 | Metric | Kind | Meaning |
 |--------|------|---------|
 | `name`, `addr` | label | Service name and address passed to `bind()`. |
-| `endpoint` | label | Index of the listener's endpoint in `ServerMetrics::endpoints`. The listeners of one `bind()` call share an endpoint. |
+| `endpoint` | label | Index of the listener's endpoint in `ServerMetrics::endpoints`. The listeners of one `bind()` or `listeners()` call share an endpoint. |
 | `accepted` | counter | Connections accepted on the listener. |
 | `connection_errors` | counter | Per-connection accept errors, for example a connection reset before it was accepted. |
 | `resource_errors` | counter | Accept failures caused by resource exhaustion, for example running out of file descriptors. After each one the listener pauses briefly. |

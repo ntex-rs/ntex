@@ -11,6 +11,7 @@ use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig
 use super::accept::{AcceptLoop, replicate};
 use super::config::ServiceConfig;
 use super::factory::{self, NetFactory};
+use super::listeners::Listeners;
 use super::reuseport::{Reuseport, Sockets};
 use super::service::{NetEndpoint, NetShared};
 use super::socket::Listener;
@@ -279,19 +280,19 @@ where
         Ok(self)
     }
 
-    #[allow(clippy::needless_pass_by_value)]
     /// Binds TCP listeners and registers a service factory.
     ///
     /// A listener is created for every address resolved from `addr`. Binding
     /// succeeds if at least one of them binds; addresses that fail to bind
     /// are skipped. The listeners are one endpoint of the server, see
-    /// [`Endpoint`](crate::Endpoint).
+    /// [`Endpoint`](crate::Endpoint). Use [`listeners`](Self::listeners) to
+    /// serve more listeners with the same service.
     ///
     /// `cfg` is the I/O configuration for accepted connections. `factory` is
     /// called once per worker with that worker's application state and
     /// returns the connection service.
     pub fn bind<F, S, I>(
-        mut self,
+        self,
         name: impl AsRef<str>,
         addr: impl net::ToSocketAddrs,
         cfg: impl Into<SharedCfg>,
@@ -302,13 +303,7 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        let sockets = bind_addr(addr, self.backlog)?;
-        self.endpoints.push(EndpointDef::Net {
-            name: name.as_ref().to_string(),
-            listeners: sockets.into_iter().map(Listener::from_tcp).collect(),
-            factory: factory::create_factory_service(cfg.into(), factory),
-        });
-        Ok(self)
+        self.listeners(name, Listeners::new().bind(addr)?, cfg, factory)
     }
 
     #[cfg(unix)]
@@ -329,19 +324,7 @@ where
         I: IntoService<S, Cfg::State, Io> + 'static,
         S: Service<Cfg::State, Io> + 'static,
     {
-        use std::os::unix::net::UnixListener;
-
-        // The path must not exist when we try to bind.
-        // Try to remove it to avoid bind error.
-        if let Err(e) = std::fs::remove_file(addr.as_ref()) {
-            // NotFound is expected and not an issue. Anything else is.
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e);
-            }
-        }
-
-        let lst = UnixListener::bind(addr)?;
-        self.listen_uds(name, lst, cfg.into(), factory)
+        self.listeners(name, Listeners::new().bind_uds(addr), cfg, factory)
     }
 
     #[cfg(unix)]
@@ -351,7 +334,7 @@ where
     /// through systemd. The listener is switched to non-blocking mode. See
     /// [`bind`](Self::bind) for `cfg` and `factory`.
     pub fn listen_uds<F, I, S>(
-        mut self,
+        self,
         name: impl AsRef<str>,
         lst: std::os::unix::net::UnixListener,
         cfg: impl Into<SharedCfg>,
@@ -362,12 +345,7 @@ where
         I: IntoService<S, Cfg::State, Io> + 'static,
         S: Service<Cfg::State, Io> + 'static,
     {
-        self.endpoints.push(EndpointDef::Net {
-            name: name.as_ref().to_string(),
-            listeners: vec![Listener::from_uds(lst)],
-            factory: factory::create_factory_service(cfg.into(), factory),
-        });
-        Ok(self)
+        self.listeners(name, Listeners::new().listen_uds(lst), cfg, factory)
     }
 
     /// Registers a service factory for an existing TCP listener.
@@ -375,7 +353,7 @@ where
     /// The listener is switched to non-blocking mode. See
     /// [`bind`](Self::bind) for `cfg` and `factory`.
     pub fn listen<F, S, I>(
-        mut self,
+        self,
         name: impl AsRef<str>,
         lst: net::TcpListener,
         cfg: impl Into<SharedCfg>,
@@ -386,9 +364,38 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
+        self.listeners(name, Listeners::new().listen(lst), cfg, factory)
+    }
+
+    /// Registers a service factory for a set of listeners.
+    ///
+    /// The listeners of the set are created now, in the order they were
+    /// added, with the builder's [`backlog`](Self::backlog). They are one
+    /// endpoint of the server: each worker serves all of them with one
+    /// service, see [`Listeners`]. See [`bind`](Self::bind) for `cfg` and
+    /// `factory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the set is empty or one of its listeners cannot be
+    /// created. Nothing is registered then: the set's listeners are closed,
+    /// and the socket files created for it are removed.
+    pub fn listeners<F, S, I>(
+        mut self,
+        name: impl AsRef<str>,
+        set: Listeners,
+        cfg: impl Into<SharedCfg>,
+        factory: F,
+    ) -> io::Result<Self>
+    where
+        F: AsyncFn(&Cfg::State) -> I + Send + Clone + 'static,
+        S: Service<Cfg::State, Io> + 'static,
+        I: IntoService<S, Cfg::State, Io> + 'static,
+    {
+        let listeners = set.create(self.backlog)?;
         self.endpoints.push(EndpointDef::Net {
             name: name.as_ref().to_string(),
-            listeners: vec![Listener::from_tcp(lst)],
+            listeners,
             factory: factory::create_factory_service(cfg.into(), factory),
         });
         Ok(self)

@@ -5,7 +5,7 @@ use ntex_service::{IntoService, Pipeline, Service, cfg::SharedCfg};
 use ntex_util::{HashMap, future::BoxFuture};
 
 use super::factory::{Created, NetFactory, ServerService};
-use super::{ServerAppConfig, builder::bind_addr, socket::Listener};
+use super::{ServerAppConfig, listeners::Listeners, socket::Listener};
 use crate::WorkerCtx;
 
 /// Name, listeners and service factory of a configured endpoint.
@@ -78,10 +78,7 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
     /// [`ServiceRuntime::service`]. Listeners registered under the same name
     /// share its endpoint.
     pub fn bind(&self, name: impl AsRef<str>, addr: impl net::ToSocketAddrs) -> io::Result<&Self> {
-        let mut inner = self.0.borrow_mut();
-        let sockets = bind_addr(addr, inner.backlog)?;
-        inner.add(name.as_ref(), sockets.into_iter().map(Listener::from_tcp));
-        Ok(self)
+        self.listeners(name, Listeners::new().bind(addr)?)
     }
 
     /// Registers an existing TCP listener under the specified name.
@@ -94,6 +91,24 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
             .borrow_mut()
             .add(name.as_ref(), [Listener::from_tcp(lst)]);
         self
+    }
+
+    /// Registers a set of listeners under the specified name.
+    ///
+    /// The listeners of the set are created now, using the builder's backlog,
+    /// see [`ServerBuilder::listeners`](super::ServerBuilder::listeners). The
+    /// service for `name` is attached later with [`ServiceRuntime::service`].
+    /// Listeners registered under the same name share its endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the set is empty or one of its listeners cannot be
+    /// created. Nothing is registered then.
+    pub fn listeners(&self, name: impl AsRef<str>, set: Listeners) -> io::Result<&Self> {
+        let mut inner = self.0.borrow_mut();
+        let listeners = set.create(inner.backlog)?;
+        inner.add(name.as_ref(), listeners);
+        Ok(self)
     }
 
     /// Registers an asynchronous worker configuration callback.
@@ -179,9 +194,10 @@ impl<Cfg: Clone + 'static> ServiceRuntime<Cfg> {
     /// Attaches a service to the listeners registered under `name`.
     ///
     /// The name must be registered during the configuration stage with
-    /// [`ServiceConfig::bind`] or [`ServiceConfig::listen`]. `cfg` is the I/O
-    /// configuration for connections accepted by those listeners. Attaching
-    /// a service to the same name again replaces the previous one.
+    /// [`ServiceConfig::bind`], [`ServiceConfig::listen`] or
+    /// [`ServiceConfig::listeners`]. `cfg` is the I/O configuration for
+    /// connections accepted by those listeners. Attaching a service to the
+    /// same name again replaces the previous one.
     ///
     /// # Panics
     ///

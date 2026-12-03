@@ -7,6 +7,7 @@ mod accept;
 mod builder;
 mod config;
 mod factory;
+mod listeners;
 mod reuseport;
 mod service;
 mod socket;
@@ -21,6 +22,7 @@ pub use crate::{
 pub use self::accept::{AcceptLoop, AcceptNotify, AcceptorCommand};
 pub use self::builder::{ServerBuilder, bind_addr, create_tcp_listener};
 pub use self::config::{ServiceConfig, ServiceRuntime};
+pub use self::listeners::Listeners;
 pub use self::socket::{Connection, Stream};
 pub use self::test::{TestServer, TestServerBuilder, build_test_server, test_server};
 

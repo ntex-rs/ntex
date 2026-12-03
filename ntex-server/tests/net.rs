@@ -2,16 +2,16 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
-use std::{net, time::Duration};
+use std::{cell::Cell, net, rc::Rc, time::Duration};
 
 use ntex::codec::BytesCodec;
 use ntex::time::{Millis, sleep};
 use ntex::util::Bytes;
 use ntex_io::{Io, IoConfig};
 use ntex_server::net::{
-    AcceptLoop, AcceptorCommand, Affinity, Endpoint, EndpointHandle, LoadBalancing, ServerBuilder,
-    ServerMetrics, ServerStatus, TestServer, TestServerBuilder, WorkerCtx, bind_addr, build,
-    build_test_server, build_with_config, create_tcp_listener, test_server,
+    AcceptLoop, AcceptorCommand, Affinity, Endpoint, EndpointHandle, Listeners, LoadBalancing,
+    ServerBuilder, ServerMetrics, ServerStatus, TestServer, TestServerBuilder, WorkerCtx,
+    bind_addr, build, build_test_server, build_with_config, create_tcp_listener, test_server,
 };
 use ntex_service::{Ctx, Service, cfg::SharedCfg, fn_service};
 use ntex_util::services::inflight::InFlightService;
@@ -645,6 +645,184 @@ async fn test_bind_uds_error() {
     });
     assert!(res.is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Returns a socket path in the temporary directory, unique to this process.
+#[cfg(unix)]
+fn uds_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ntex-server-{}-{name}.sock", std::process::id()))
+}
+
+/// Reads the reply of the Unix domain socket server at `path` until it
+/// closes the connection.
+#[cfg(unix)]
+fn read_uds_tag(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    let mut conn = std::os::unix::net::UnixStream::connect(path)?;
+    conn.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut buf = Vec::new();
+    conn.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// STATEMENT: The listeners of a `Listeners` set are one endpoint, served on a worker by one
+/// service.
+///
+/// HOW:
+/// - Register a set of a bound address, an existing TCP listener and, on Unix, a socket path
+///   and an existing Unix listener, with one worker and a factory that counts its calls.
+/// - The service replies with the number of connections it has served; connect to each
+///   listener in turn and expect the replies 1, 2, 3 and 4 (1 and 2 without Unix sockets).
+/// - Expect one factory call, and metrics with one endpoint named `set` that every listener
+///   belongs to.
+#[ntex::test]
+async fn test_listeners_one_endpoint() {
+    let addr1 = TestServer::unused_addr();
+    let (lst, addr2) = local_listener();
+    let set = Listeners::new().bind(addr1).unwrap().listen(lst);
+    #[cfg(unix)]
+    let (path1, path2) = (uds_path("set1"), uds_path("set2"));
+    #[cfg(unix)]
+    let set = {
+        let _ = std::fs::remove_file(&path2);
+        let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
+        set.bind_uds(&path1).listen_uds(lst)
+    };
+
+    let created = Arc::new(AtomicUsize::new(0));
+    let created2 = created.clone();
+    let srv = build()
+        .workers(1)
+        .disable_signals()
+        .listeners("set", set, SharedCfg::default(), async move |_: &()| {
+            created2.fetch_add(1, Relaxed);
+            let served = Rc::new(Cell::new(0usize));
+            fn_service(move |io: Io| {
+                served.set(served.get() + 1);
+                let reply = Bytes::copy_from_slice(served.get().to_string().as_bytes());
+                async move {
+                    let _ = io.send(reply, &BytesCodec).await;
+                    Ok::<_, ()>(())
+                }
+            })
+        })
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    assert_eq!(read_tag(addr1).unwrap(), b"1");
+    assert_eq!(read_tag(addr2).unwrap(), b"2");
+    #[cfg(unix)]
+    {
+        assert_eq!(read_uds_tag(&path1).unwrap(), b"3");
+        assert_eq!(read_uds_tag(&path2).unwrap(), b"4");
+    }
+    assert_eq!(created.load(Relaxed), 1);
+    let m = srv.metrics();
+    assert_eq!(m.endpoints.len(), 1);
+    assert_eq!(m.endpoints[0].name, "set");
+    assert_eq!(m.listeners.len(), if cfg!(unix) { 4 } else { 2 });
+    assert!(
+        m.listeners
+            .iter()
+            .all(|l| l.name == "set" && l.endpoint == 0),
+        "{:?}",
+        m.listeners
+    );
+    srv.stop(false).await;
+}
+
+/// STATEMENT: Registering a `Listeners` set fails if the set is empty or one of its listeners
+/// cannot be created, and a failed registration removes only the socket files it created.
+///
+/// HOW:
+/// - Register an empty set; expect `InvalidInput`.
+/// - On Unix, register a set of an existing Unix listener, a socket path and an address that
+///   is in use; expect an error, the socket path removed and the existing listener's socket
+///   file kept.
+#[ntex::test]
+async fn test_listeners_errors() {
+    let res = build().listeners(
+        "set",
+        Listeners::new(),
+        SharedCfg::default(),
+        async |_: &()| fn_service(echo),
+    );
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    #[cfg(unix)]
+    {
+        let (path1, path2) = (uds_path("err1"), uds_path("err2"));
+        let _ = std::fs::remove_file(&path2);
+        let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
+        let (_used, addr) = local_listener();
+        let set = Listeners::new()
+            .listen_uds(lst)
+            .bind_uds(&path1)
+            .bind(addr)
+            .unwrap();
+        let res = build().listeners("set", set, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        });
+        assert!(res.is_err());
+        assert!(!path1.exists());
+        assert!(path2.exists());
+        std::fs::remove_file(&path2).unwrap();
+    }
+}
+
+/// STATEMENT: In `configure`, a `Listeners` set and other listeners registered under the same
+/// name are one endpoint, served by the name's service.
+///
+/// HOW:
+/// - In `configure`, register a set of an existing TCP listener and, on Unix, a socket path
+///   under `app`, bind another address under `app` and attach a tag service to `app`.
+/// - Expect the tag from every listener, and metrics with one endpoint that every listener
+///   belongs to.
+#[ntex::test]
+async fn test_configure_listeners() {
+    let (lst, addr1) = local_listener();
+    let addr2 = TestServer::unused_addr();
+    #[cfg(unix)]
+    let path = uds_path("cfg");
+    #[cfg(unix)]
+    let p = path.clone();
+    let srv = build()
+        .workers(1)
+        .disable_signals()
+        .configure(async move |cfg| {
+            let set = Listeners::new().listen(lst);
+            #[cfg(unix)]
+            let set = set.bind_uds(&p);
+            cfg.listeners("app", set)?
+                .bind("app", addr2)?
+                .on_worker_start(async |rt| {
+                    rt.service(
+                        "app",
+                        SharedCfg::default(),
+                        fn_service(async |io| write_tag(io, b"app").await),
+                    );
+                    Ok(())
+                });
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    assert_eq!(read_tag(addr1).unwrap(), b"app");
+    assert_eq!(read_tag(addr2).unwrap(), b"app");
+    #[cfg(unix)]
+    assert_eq!(read_uds_tag(&path).unwrap(), b"app");
+    let m = srv.metrics();
+    assert_eq!(m.endpoints.len(), 1);
+    assert_eq!(m.listeners.len(), if cfg!(unix) { 3 } else { 2 });
+    assert!(
+        m.listeners.iter().all(|l| l.endpoint == 0),
+        "{:?}",
+        m.listeners
+    );
+    srv.stop(false).await;
 }
 
 /// STATEMENT: A paused server stops accepting connections but keeps existing ones, and
@@ -1364,6 +1542,55 @@ async fn test_acceptors_uds_single_thread() {
     srv.stop(false).await;
 }
 
+/// STATEMENT: With `LoadBalancing::Reuseport`, a `Listeners` set of a TCP address and a Unix
+/// socket stays one endpoint: the TCP listener is replicated for the workers, the Unix socket
+/// is served through the accept thread, and both reach the set's service.
+///
+/// HOW:
+/// - Start two workers with `Reuseport` and a set of a bound address and a socket path.
+/// - Check that one accept thread runs and that two sockets listen on the TCP port if workers
+///   accept connections themselves, one otherwise.
+/// - Check that both listeners echo, and the metrics show one endpoint with both listeners.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn test_reuseport_mixed_listeners() {
+    let addr = TestServer::unused_addr();
+    let path = uds_path("rpmix");
+    let set = Listeners::new().bind(addr).unwrap().bind_uds(&path);
+    let srv = build()
+        .name("rpmix")
+        .workers(2)
+        .load_balancing(LoadBalancing::Reuseport)
+        .disable_signals()
+        .listeners("set", set, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        })
+        .unwrap()
+        .run();
+    assert_eq!(accept_threads("rpmix"), ["rpmix:accept"]);
+    let copies = if reuseport_active() { 2 } else { 1 };
+    assert_eq!(listen_sockets(addr.port()), copies);
+    wait_ready(&srv).await;
+
+    let io = ntex_net::tcp_connect(addr, SharedCfg::default())
+        .await
+        .unwrap();
+    ntex::time::timeout(Millis(5000), check_echo(&io))
+        .await
+        .unwrap();
+    let io = ntex_net::unix_connect(&path, SharedCfg::default())
+        .await
+        .unwrap();
+    ntex::time::timeout(Millis(5000), check_echo(&io))
+        .await
+        .unwrap();
+    let m = srv.metrics();
+    assert_eq!(m.endpoints.len(), 1);
+    let eps: Vec<_> = m.listeners.iter().map(|l| l.endpoint).collect();
+    assert_eq!(eps, [0, 0]);
+    srv.stop(false).await;
+}
+
 /// Returns whether workers accept connections themselves with
 /// `LoadBalancing::Reuseport` on the current runtime.
 #[cfg(target_os = "linux")]
@@ -1527,6 +1754,61 @@ async fn check_listener_not_ready(lb: LoadBalancing, in_kernel: bool) {
 #[ntex::test]
 async fn test_listener_not_ready_does_not_block_others() {
     check_listener_not_ready(LoadBalancing::LeastLoaded, false).await;
+}
+
+/// STATEMENT: The listeners of a `Listeners` set share their service's readiness: while it is
+/// not ready, the accept thread pauses every listener of the set, and other endpoints are
+/// served.
+///
+/// HOW:
+/// - Start one worker with a set of a bound address and an existing listener, whose service
+///   is not ready, and an echo listener B.
+/// - Send a message to the set's first listener and wait until the accept thread holds the
+///   connection; then send a message to the set's second listener and to B.
+/// - Check that B echoes and the set's connections get no reply within 200 ms; both set
+///   listeners belong to endpoint 0 and are paused once, the second one accepted nothing.
+/// - Make the service ready and check that both set connections echo.
+#[ntex::test]
+async fn test_listeners_share_readiness() {
+    let svc = GatedSrv::new(false);
+    let gate = svc.gate.clone();
+    let addr1 = TestServer::unused_addr();
+    let (lst2, addr2) = local_listener();
+    let (lst_b, addr_b) = local_listener();
+    let set = Listeners::new().bind(addr1).unwrap().listen(lst2);
+    let srv = build()
+        .workers(1)
+        .disable_signals()
+        .listeners("set", set, SharedCfg::default(), async move |_: &()| {
+            svc.clone()
+        })
+        .unwrap()
+        .listen("b", lst_b, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        })
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    let a1 = send_hello(addr1).await;
+    wait_for(|| srv.metrics().listeners[0].backlog == 1).await;
+    let a2 = send_hello(addr2).await;
+    let b = send_hello(addr_b).await;
+    recv_hello(&b).await;
+    for io in [&a1, &a2] {
+        let res = ntex::time::timeout(Millis(200), io.recv(&BytesCodec)).await;
+        assert!(res.is_err(), "{res:?}");
+    }
+    let m = srv.metrics();
+    let l = &m.listeners;
+    assert_eq!((l[0].endpoint, l[0].pauses, l[0].accepted), (0, 1, 1));
+    assert_eq!((l[1].endpoint, l[1].pauses, l[1].accepted), (0, 1, 0));
+    assert_eq!((l[2].endpoint, l[2].pauses, l[2].accepted), (1, 0, 1));
+
+    gate.store(true, Relaxed);
+    recv_hello(&a1).await;
+    recv_hello(&a2).await;
+    srv.stop(false).await;
 }
 
 /// Checks that listener A, whose service is not ready on the only worker,

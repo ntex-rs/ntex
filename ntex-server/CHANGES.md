@@ -28,6 +28,10 @@
   `configure()`. `net::StreamServer` is removed, and `AcceptLoop::start()`
   takes an `EndpointHandle<Connection>`
 
+* Add `net::Listeners` to serve TCP and Unix domain socket listeners with one
+  endpoint and one service per worker: `ServerBuilder::listeners()` and
+  `ServiceConfig::listeners()` register a set
+
 * Add `ServerBuilder::endpoint()` to serve other endpoints, e.g. UDP sockets
   or jobs, on the workers of a network server. `max_connections()` does not
   apply to them

@@ -2,9 +2,9 @@
 //!
 //! [`ServerPool`] runs the services of its [`Endpoint`]s across one or more
 //! worker threads. The [`net`] module builds TCP and Unix domain socket
-//! servers on top of that pool, with one endpoint per bind or listen call
-//! and per configured service name. [`Server`] is the controller used to
-//! pause, resume, stop, or await a running server.
+//! servers on top of that pool, with one endpoint per bind, listen or
+//! listeners call and per configured service name. [`Server`] is the
+//! controller used to pause, resume, stop, or await a running server.
 
 #![deny(clippy::pedantic)]
 #![allow(
