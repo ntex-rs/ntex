@@ -2,6 +2,13 @@
 
 ## [4.12.1] - unreleased
 
+* web: `HttpServer` serves its plain HTTP listeners, added with `bind`,
+  `listen`, `bind_uds` and `listen_uds`, as one server endpoint: each worker
+  creates one application for all of them instead of one per listener, and
+  each listener keeps the `SharedCfg` of its call. Each TLS call adds one
+  endpoint for all its addresses. Endpoints are named `ntex-web-{tag}` after
+  the configuration tag
+
 * web: A pooled request's previous head is returned to the head pool without
   being cleared a second time, and returning a request or a message head to
   its pool takes one thread-local lookup

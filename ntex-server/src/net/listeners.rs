@@ -233,13 +233,13 @@ impl Listeners {
                     Ok(())
                 }
             };
-            if let Err(e) = res {
-                #[cfg(unix)]
-                for idx in created {
+            #[cfg(unix)]
+            if res.is_err() {
+                for &idx in &created {
                     listeners[idx].0.remove_source();
                 }
-                return Err(e);
             }
+            res?;
         }
         Ok((self.cfg, listeners))
     }

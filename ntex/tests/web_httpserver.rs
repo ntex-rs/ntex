@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+#[cfg(any(unix, all(feature = "openssl", feature = "rustls")))]
+use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
 use std::{sync::mpsc, thread, time::Duration};
 
 #[cfg(feature = "openssl")]
@@ -589,6 +591,206 @@ async fn test_listen_rustls() {
     let client = client().await;
     let response = client.get(format!("https://{addr}")).send().await.unwrap();
     assert!(response.status().is_success());
+
+    srv.stop(false).await;
+    thread::sleep(Duration::from_millis(25));
+    sys.stop();
+}
+
+/// Responds with the tag of the connection's I/O configuration.
+#[cfg(any(unix, all(feature = "openssl", feature = "rustls")))]
+async fn conn_tag(req: web::HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().body(req.io().map_or("none", |io| io.tag()))
+}
+
+/// Sends GET `url` with `client` and checks the connection's configuration tag.
+#[cfg(any(unix, all(feature = "openssl", feature = "rustls")))]
+async fn assert_tag(client: &ntex::client::Client, url: String, tag: &str) {
+    let response = client.get(url.clone()).send().await.unwrap();
+    assert!(response.status().is_success(), "{url}");
+    assert_eq!(response.body().await.unwrap(), tag, "{url}");
+}
+
+/// Returns `(listener address, endpoint name)` of every listener, sorted.
+#[cfg(all(feature = "openssl", feature = "rustls"))]
+fn listener_endpoints(srv: &ntex::server::Server) -> Vec<(String, String)> {
+    let m = srv.metrics();
+    let mut res: Vec<_> = m
+        .listeners
+        .iter()
+        .map(|l| {
+            assert_eq!(l.name, m.endpoints[l.endpoint].name);
+            (l.addr.clone(), l.name.clone())
+        })
+        .collect();
+    res.sort();
+    res
+}
+
+/// STATEMENT: The plain HTTP listeners of an `HttpServer` are one endpoint with one
+/// application per worker, and each listener's connections use the I/O configuration of
+/// the call that added it.
+///
+/// HOW:
+/// - Start a one-worker server with `bind`, `listen`, `bind_uds` (over a stale file) and
+///   `listen_uds`, tagged `A` to `D`, and a route that returns the tag of the connection's
+///   configuration.
+/// - Request each listener and check its tag.
+/// - Check that the application factory ran once, and that the metrics show one endpoint
+///   `ntex-web-A` (named after the first listener's tag) with all four listeners.
+#[ntex::test]
+#[cfg(unix)]
+async fn test_plain_listeners_one_endpoint() {
+    let addr1 = TestServer::unused_addr();
+    let lst2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = lst2.local_addr().unwrap();
+    let (path3, path4) = ("/tmp/uds-test-set3", "/tmp/uds-test-set4");
+    // a stale file at the `bind_uds` path is replaced
+    let _ = std::fs::remove_file(path3);
+    std::fs::write(path3, b"").unwrap();
+    let _ = std::fs::remove_file(path4);
+    let lst4 = std::os::unix::net::UnixListener::bind(path4).unwrap();
+    let apps = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+
+    let apps2 = apps.clone();
+    thread::spawn(move || {
+        let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
+
+        sys.run(move || {
+            let srv = HttpServer::new(async move |_| {
+                apps2.fetch_add(1, Ordering::Relaxed);
+                App::new().service(web::resource("/").route(web::to(conn_tag)))
+            })
+            .workers(1)
+            .graceful_shutdown_timeout(Seconds(1))
+            .stop_runtime()
+            .disable_signals()
+            .bind(addr1, SharedCfg::new("A"))
+            .unwrap()
+            .listen(lst2, SharedCfg::new("B"))
+            .unwrap()
+            .bind_uds(path3, SharedCfg::new("C"))
+            .unwrap()
+            .listen_uds(lst4, SharedCfg::new("D"))
+            .unwrap()
+            .run();
+            let _ = tx.send((srv, ntex::rt::System::current()));
+            Ok(())
+        })
+    });
+    let (srv, sys) = rx.recv().unwrap();
+
+    let client = ntex::client::Client::new();
+    assert_tag(&client, format!("http://{addr1}"), "A").await;
+    assert_tag(&client, format!("http://{addr2}"), "B").await;
+    for (path, tag) in [(path3, "C"), (path4, "D")] {
+        let client = ntex::client::Client::builder()
+            .connector(async move |st: &SharedCfg, _| {
+                Ok(rt::unix_connect(path, st.clone())
+                    .await
+                    .map_err(ntex::connect::ConnectError::from)?)
+            })
+            .build(SharedCfg::default());
+        assert_tag(&client, "http://localhost".to_string(), tag).await;
+    }
+
+    assert_eq!(apps.load(Ordering::Relaxed), 1);
+    let m = srv.metrics();
+    let names: Vec<_> = m.endpoints.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["ntex-web-A"]);
+    assert_eq!(m.listeners.len(), 4);
+    assert!(
+        m.listeners
+            .iter()
+            .all(|l| l.endpoint == 0 && l.name == "ntex-web-A")
+    );
+
+    srv.stop(false).await;
+    sleep(Duration::from_millis(25)).await;
+    sys.stop();
+}
+
+/// STATEMENT: Each TLS call of an `HttpServer` adds its own endpoint, with all addresses of
+/// the call, next to the one endpoint of the plain HTTP listeners.
+///
+/// HOW:
+/// - Start a one-worker server with `bind` (tag `P`) and `listen` (tag `P2`),
+///   `bind_openssl` of two addresses (tag `O`) and `listen_rustls` (tag `R`), with a route
+///   that returns the tag of the connection's configuration.
+/// - Request each listener over HTTP or HTTPS and check its tag.
+/// - Check that the application factory ran three times, and that the metrics show the
+///   endpoints `ntex-web-P` (both plain listeners), `ntex-web-O` (both OpenSSL addresses)
+///   and `ntex-web-R`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", feature = "rustls"))]
+async fn test_tls_listeners_own_endpoints() {
+    let plain1 = TestServer::unused_addr();
+    let lst2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain2 = lst2.local_addr().unwrap();
+    let ossl = [TestServer::unused_addr(), TestServer::unused_addr()];
+    let lst_rustls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rustls = lst_rustls.local_addr().unwrap();
+    let apps = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+
+    let apps2 = apps.clone();
+    thread::spawn(move || {
+        let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
+        let builder = ssl_acceptor().unwrap();
+        let config = rustls_utils::tls_acceptor();
+
+        sys.run(move || {
+            let srv = HttpServer::new(async move |_| {
+                apps2.fetch_add(1, Ordering::Relaxed);
+                App::new().service(web::resource("/").route(web::to(conn_tag)))
+            })
+            .workers(1)
+            .graceful_shutdown_timeout(Seconds(1))
+            .stop_runtime()
+            .disable_signals()
+            .bind(plain1, SharedCfg::new("P"))
+            .unwrap()
+            .bind_openssl(&ossl[..], builder, SharedCfg::new("O"))
+            .unwrap()
+            .listen(lst2, SharedCfg::new("P2"))
+            .unwrap()
+            .listen_rustls(lst_rustls, SharedCfg::new("R"), config)
+            .unwrap()
+            .run();
+            let _ = tx.send((srv, ntex::rt::System::current()));
+            Ok(())
+        })
+    });
+    let (srv, sys) = rx.recv().unwrap();
+
+    let http = ntex::client::Client::new();
+    assert_tag(&http, format!("http://{plain1}"), "P").await;
+    assert_tag(&http, format!("http://{plain2}"), "P2").await;
+    let https = client().await;
+    for addr in ossl {
+        assert_tag(&https, format!("https://{addr}"), "O").await;
+    }
+    assert_tag(&https, format!("https://{rustls}"), "R").await;
+
+    assert_eq!(apps.load(Ordering::Relaxed), 3);
+    let mut names: Vec<_> = srv
+        .metrics()
+        .endpoints
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ntex-web-O", "ntex-web-P", "ntex-web-R"]);
+    let mut expected = vec![
+        (plain1.to_string(), "ntex-web-P".to_string()),
+        (plain2.to_string(), "ntex-web-P".to_string()),
+        (ossl[0].to_string(), "ntex-web-O".to_string()),
+        (ossl[1].to_string(), "ntex-web-O".to_string()),
+        (rustls.to_string(), "ntex-web-R".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(listener_endpoints(&srv), expected);
 
     srv.stop(false).await;
     thread::sleep(Duration::from_millis(25));

@@ -7,7 +7,9 @@ use tls_rustls::ServerConfig as RustlsServerConfig;
 
 use crate::error::IntoFailure;
 use crate::http::{self, Request, Response, ResponseError};
-use crate::server::{Affinity, LoadBalancing, NoConfig, Server, ServerAppConfig, ServerBuilder};
+use crate::server::{
+    Affinity, Listeners, LoadBalancing, NoConfig, Server, ServerAppConfig, ServerBuilder,
+};
 use crate::service::{IntoServiceFactory, Service, ServiceFactory, State, fn_service};
 use crate::{SharedCfg, time::Seconds};
 
@@ -18,6 +20,14 @@ struct Config {
 /// An HTTP Server.
 ///
 /// Create new http server with application factory.
+///
+/// The plain HTTP listeners, added with [`bind`](Self::bind),
+/// [`listen`](Self::listen), `bind_uds` and `listen_uds`, are one endpoint of
+/// the server: each worker serves them with one application, and they share
+/// its readiness. Each call of a TLS method, such as `bind_openssl` or
+/// `bind_rustls`, adds an endpoint of its own. An endpoint is named
+/// `ntex-web-{tag}` after the tag of its I/O configuration; the plain
+/// endpoint after the configuration of its first listener.
 ///
 /// ```rust,no_run
 /// use ntex::web::{self, App, HttpResponse, HttpServer};
@@ -48,6 +58,8 @@ where
     factory: F,
     config: Arc<Mutex<Config>>,
     backlog: i32,
+    /// Plain HTTP listeners and their endpoint name, registered by `run()`.
+    plain: Option<(String, Listeners)>,
     builder: ServerBuilder<Cfg>,
     _t: PhantomData<Sf>,
 }
@@ -68,6 +80,7 @@ where
             factory,
             config: Arc::new(Mutex::new(Config { host: None })),
             backlog: 1024,
+            plain: None,
             builder: ServerBuilder::default(),
             _t: PhantomData,
         }
@@ -95,6 +108,7 @@ where
             factory,
             config: Arc::new(Mutex::new(Config { host: None })),
             backlog: 1024,
+            plain: None,
             builder: ServerBuilder::new(cfg),
             _t: PhantomData,
         }
@@ -288,26 +302,25 @@ where
     ///
     /// `HttpServer` does not change any configuration for `TcpListener`,
     /// it needs to be configured before passing it to `listen()` method.
-    pub fn listen(mut self, lst: net::TcpListener, cfg: impl Into<SharedCfg>) -> io::Result<Self> {
-        let factory = self.factory.clone();
-        let addr = lst.local_addr().unwrap();
+    ///
+    /// The listener is served with the other plain HTTP listeners, see
+    /// [`bind`](Self::bind).
+    pub fn listen(self, lst: net::TcpListener, cfg: impl Into<SharedCfg>) -> io::Result<Self> {
+        Ok(self.add_plain(cfg.into(), |set, cfg| set.listen_cfg(lst, cfg)))
+    }
 
-        self.builder = self.builder.listen(
-            format!("ntex-web-service-{addr}"),
-            lst,
-            cfg.into(),
-            async move |st| {
-                let state = st.clone();
-                fn_service(async move |req| {
-                    Ok(State {
-                        req,
-                        state: state.clone(),
-                    })
-                })
-                .and_then(http::HttpService::new(factory(st).await))
-            },
-        )?;
-        Ok(self)
+    /// Adds a listener with the I/O configuration `cfg` to the plain HTTP set.
+    fn add_plain(
+        mut self,
+        cfg: SharedCfg,
+        add: impl FnOnce(Listeners, SharedCfg) -> Listeners,
+    ) -> Self {
+        let (name, set) = self
+            .plain
+            .take()
+            .unwrap_or_else(|| (endpoint_name(&cfg), Listeners::new()));
+        self.plain = Some((name, add(set, cfg)));
+        self
     }
 
     #[cfg(feature = "openssl")]
@@ -320,38 +333,37 @@ where
         cfg: impl Into<SharedCfg>,
         builder: SslAcceptorBuilder,
     ) -> io::Result<Self> {
-        self.listen_openssl_inner(lst, cfg.into(), openssl_acceptor(builder)?)
+        self.openssl_set(vec![lst], cfg.into(), openssl_acceptor(builder)?)
     }
 
     #[cfg(feature = "openssl")]
-    fn listen_openssl_inner(
+    /// Registers `lsts` as one OpenSSL endpoint.
+    fn openssl_set(
         mut self,
-        lst: net::TcpListener,
+        lsts: Vec<net::TcpListener>,
         cfg: SharedCfg,
         acceptor: SslAcceptor,
     ) -> io::Result<Self> {
         let factory = self.factory.clone();
-        let addr = lst.local_addr().unwrap();
+        let name = endpoint_name(&cfg);
+        let set = lsts
+            .into_iter()
+            .fold(Listeners::with_cfg(cfg), Listeners::listen);
 
-        self.builder = self.builder.listen(
-            format!("ntex-web-service-{addr}"),
-            lst,
-            cfg,
-            async move |st| {
-                let state = st.clone();
+        self.builder = self.builder.listeners(name, set, async move |st| {
+            let state = st.clone();
 
-                http::openssl(
-                    acceptor.clone(),
-                    fn_service(async move |req| {
-                        Ok(State {
-                            req,
-                            state: state.clone(),
-                        })
+            http::openssl(
+                acceptor.clone(),
+                fn_service(async move |req| {
+                    Ok(State {
+                        req,
+                        state: state.clone(),
                     })
-                    .and_then(http::HttpService::new(factory(st).await)),
-                )
-            },
-        )?;
+                })
+                .and_then(http::HttpService::new(factory(st).await)),
+            )
+        })?;
         Ok(self)
     }
 
@@ -365,44 +377,45 @@ where
         cfg: impl Into<SharedCfg>,
         config: RustlsServerConfig,
     ) -> io::Result<Self> {
-        self.listen_rustls_inner(lst, cfg.into(), config)
+        self.rustls_set(vec![lst], cfg.into(), config)
     }
 
     #[cfg(feature = "rustls")]
-    fn listen_rustls_inner(
+    /// Registers `lsts` as one rustls endpoint.
+    fn rustls_set(
         mut self,
-        lst: net::TcpListener,
+        lsts: Vec<net::TcpListener>,
         cfg: SharedCfg,
         config: RustlsServerConfig,
     ) -> io::Result<Self> {
         let factory = self.factory.clone();
-        let addr = lst.local_addr().unwrap();
+        let name = endpoint_name(&cfg);
+        let set = lsts
+            .into_iter()
+            .fold(Listeners::with_cfg(cfg), Listeners::listen);
 
-        self.builder = self.builder.listen(
-            format!("ntex-web-rustls-service-{addr}"),
-            lst,
-            cfg,
-            async move |st| {
-                let state = st.clone();
-                http::rustls(
-                    config.clone(),
-                    http::ALPN_PROTOS,
-                    fn_service(async move |req| {
-                        Ok(State {
-                            req,
-                            state: state.clone(),
-                        })
+        self.builder = self.builder.listeners(name, set, async move |st| {
+            let state = st.clone();
+            http::rustls(
+                config.clone(),
+                http::ALPN_PROTOS,
+                fn_service(async move |req| {
+                    Ok(State {
+                        req,
+                        state: state.clone(),
                     })
-                    .and_then(http::HttpService::new(factory(st).await)),
-                )
-            },
-        )?;
+                })
+                .and_then(http::HttpService::new(factory(st).await)),
+            )
+        })?;
         Ok(self)
     }
 
     /// The socket address to bind.
     ///
     /// To bind multiple addresses this method can be called multiple times.
+    /// The listeners are created now. They are served with the other plain
+    /// HTTP listeners, and their connections use the I/O configuration `cfg`.
     pub fn bind<A: net::ToSocketAddrs>(
         mut self,
         addr: A,
@@ -447,7 +460,7 @@ where
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
     pub fn bind_openssl<A>(
-        mut self,
+        self,
         addr: A,
         builder: SslAcceptorBuilder,
         cfg: impl Into<SharedCfg>,
@@ -458,12 +471,7 @@ where
         let cfg = cfg.into();
         let sockets = self.bind2(addr)?;
         let acceptor = openssl_acceptor(builder)?;
-
-        for lst in sockets {
-            self = self.listen_openssl_inner(lst, cfg.clone(), acceptor.clone())?;
-        }
-
-        Ok(self)
+        self.openssl_set(sockets, cfg, acceptor)
     }
 
     #[cfg(feature = "rustls")]
@@ -471,72 +479,48 @@ where
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
     pub fn bind_rustls<A: net::ToSocketAddrs>(
-        mut self,
+        self,
         addr: A,
         config: &RustlsServerConfig,
         cfg: impl Into<SharedCfg>,
     ) -> io::Result<Self> {
         let cfg = cfg.into();
         let sockets = self.bind2(addr)?;
-        for lst in sockets {
-            self = self.listen_rustls_inner(lst, cfg.clone(), config.clone())?;
-        }
-        Ok(self)
+        self.rustls_set(sockets, cfg, config.clone())
     }
 
     #[cfg(unix)]
     /// Start listening for unix domain connections on existing listener.
     ///
-    /// This method is available only on Unix.
+    /// The listener is served with the other plain HTTP listeners, see
+    /// [`bind`](Self::bind). This method is available only on Unix.
     pub fn listen_uds(
-        mut self,
+        self,
         lst: std::os::unix::net::UnixListener,
         cfg: impl Into<SharedCfg>,
     ) -> io::Result<Self> {
-        let factory = self.factory.clone();
-        let addr = format!("ntex-web-service-{:?}", lst.local_addr()?);
-
-        self.builder = self
-            .builder
-            .listen_uds(addr, lst, cfg.into(), async move |st| {
-                let state = st.clone();
-                fn_service(async move |req| {
-                    Ok(State {
-                        req,
-                        state: state.clone(),
-                    })
-                })
-                .and_then(http::HttpService::new(factory(st).await))
-            })?;
-        Ok(self)
+        Ok(self.add_plain(cfg.into(), |set, cfg| set.listen_uds_cfg(lst, cfg)))
     }
 
     #[cfg(unix)]
     /// Start listening for incoming unix domain connections.
     ///
-    /// This method is available only on Unix.
-    pub fn bind_uds<A>(mut self, addr: A, cfg: impl Into<SharedCfg>) -> io::Result<Self>
+    /// Any existing file at `addr` is removed before binding. The listener is
+    /// created now and served with the other plain HTTP listeners, see
+    /// [`bind`](Self::bind). This method is available only on Unix.
+    pub fn bind_uds<A>(self, addr: A, cfg: impl Into<SharedCfg>) -> io::Result<Self>
     where
         A: AsRef<std::path::Path>,
     {
-        let factory = self.factory.clone();
-
-        self.builder = self.builder.bind_uds(
-            format!("ntex-web-service-{:?}", addr.as_ref().display()),
-            addr,
-            cfg.into(),
-            async move |st| {
-                let state = st.clone();
-                fn_service(async move |req| {
-                    Ok(State {
-                        req,
-                        state: state.clone(),
-                    })
-                })
-                .and_then(http::HttpService::new(factory(st).await))
-            },
-        )?;
-        Ok(self)
+        let path = addr.as_ref();
+        // the path must not exist when binding, NotFound is expected
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        let lst = std::os::unix::net::UnixListener::bind(path)?;
+        self.listen_uds(lst, cfg)
     }
 }
 
@@ -553,9 +537,8 @@ where
 {
     /// Start listening for incoming connections.
     ///
-    /// This method starts number of http workers in separate threads.
-    /// For each address this method starts separate thread which does
-    /// `accept()` in a loop.
+    /// This method starts number of http workers in separate threads and
+    /// registers the plain HTTP listeners as one endpoint.
     ///
     /// # Panics
     ///
@@ -574,9 +557,31 @@ where
     ///         .await
     /// }
     /// ```
-    pub fn run(self) -> Server {
+    pub fn run(mut self) -> Server {
+        if let Some((name, set)) = self.plain.take() {
+            let factory = self.factory.clone();
+            self.builder = self
+                .builder
+                .listeners(name, set, async move |st| {
+                    let state = st.clone();
+                    fn_service(async move |req| {
+                        Ok(State {
+                            req,
+                            state: state.clone(),
+                        })
+                    })
+                    .and_then(http::HttpService::new(factory(st).await))
+                })
+                // the set holds created listeners only
+                .expect("Cannot register plain HTTP listeners");
+        }
         self.builder.run()
     }
+}
+
+/// Endpoint name for listeners with the I/O configuration `cfg`.
+fn endpoint_name(cfg: &SharedCfg) -> String {
+    format!("ntex-web-{}", cfg.tag())
 }
 
 #[cfg(feature = "openssl")]

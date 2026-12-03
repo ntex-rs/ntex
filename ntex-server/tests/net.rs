@@ -887,13 +887,18 @@ async fn test_listeners_cfg() {
         read_tag(addr3).unwrap(),
         SharedCfg::default().tag().as_bytes()
     );
-    let mut tags = vec!["SET", "OWN-BIND", "OWN-LISTEN"];
     #[cfg(unix)]
     {
         assert_eq!(read_uds_tag(&path1).unwrap(), b"OWN-UDS");
         assert_eq!(read_uds_tag(&path2).unwrap(), b"SET");
-        tags.push("OWN-UDS");
     }
+    let tags = [
+        "SET",
+        "OWN-BIND",
+        "OWN-LISTEN",
+        #[cfg(unix)]
+        "OWN-UDS",
+    ];
     assert_eq!(created.load(Relaxed), 1);
     assert_eq!(srv.metrics().endpoints.len(), 2);
     let written = |tag: &str| {
