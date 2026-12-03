@@ -276,9 +276,10 @@ impl Runtime {
     /// Returns the instant the next bucket of either wheel is due.
     fn timer_deadline(&self) -> Option<Instant> {
         let deadline = self.timer.next_deadline();
-        match (deadline, self.precise.get().and_then(|t| t.next_deadline())) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        if let Some(precise) = self.precise.get().and_then(|t| t.next_deadline()) {
+            Some(deadline.map_or(precise, |d| d.min(precise)))
+        } else {
+            deadline
         }
     }
 

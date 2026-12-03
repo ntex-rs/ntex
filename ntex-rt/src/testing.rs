@@ -75,8 +75,11 @@ impl Runner for TestRunner {
     fn block_on(&self, fut: BlockFuture) -> Result<(), Box<dyn Any + Send>> {
         #[cfg(feature = "tokio")]
         {
+            // Park in the I/O driver, as ntex-net's tokio runtime does. Without it
+            // tokio parks on a condvar, whose timeouts macOS coalesces for low-QoS
+            // processes (CI runners): a 1 ms sleep takes about 20 ms there.
             let rt = tok_io::runtime::Builder::new_current_thread()
-                .enable_time()
+                .enable_all()
                 .build()
                 .unwrap();
             tok_io::task::LocalSet::new().block_on(&rt, fut);

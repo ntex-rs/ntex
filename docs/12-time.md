@@ -102,6 +102,9 @@ One driver task per thread serves all timers on its wheel. It sleeps until
 the earliest non-empty bucket is due, then wakes every timer in that bucket.
 The driver advances the wheel clock to the bucket's *scheduled* time, even
 if it woke up late, so one late wakeup does not shift later timers' deadlines.
+Arming a timer also moves the clock forward to the current time, but not past
+a bucket that is still due. A short timer armed after the wheel sat idle for
+minutes therefore still lands on level 0.
 
 The driver starts with the first timer. A thread that never uses timers never
 wakes up for them. When the runtime stops, every pending timer is marked as
@@ -176,19 +179,27 @@ same granularity as before.
 ### Precise timers
 
 When only a few timers need millisecond precision, keep the default
-resolution and arm those timers on the precise wheel. [`sleep_precise`] and
-[`timeout_precise`] work like [`sleep`] and [`timeout`], and
-[`Sleep::precise`] creates such a sleep for a hand-written future:
+resolution and arm those timers on the precise wheel. [`sleep_precise`] works
+like [`sleep`], and [`Sleep::precise`], [`Deadline::precise`],
+[`Interval::precise`], [`Timeout::precise`] and [`CallbackTimer::precise`]
+create the other timers on the precise wheel:
 
 ```rust
-use ntex::time::{Millis, sleep_precise, timeout_precise};
+use ntex::time::{Interval, Millis, Timeout, sleep_precise};
 
 #[ntex::main]
 async fn main() {
     // completes 5 ms from now, at most about 1 ms later
     sleep_precise(Millis(5)).await;
 
-    let res = timeout_precise(Millis(3), std::future::pending::<()>()).await;
+    // the first tick completes immediately, later ticks every 2 ms
+    let int = Interval::precise(Millis(2));
+    for _ in 0..3 {
+        int.tick().await;
+    }
+
+    // fails 3 ms from now and drops the 10 ms sleep
+    let res = Timeout::precise(Millis(3), sleep_precise(Millis(10))).await;
     assert_eq!(res, Err(()));
 }
 ```
@@ -199,8 +210,9 @@ default wheel, the precise wheel cascades. A timer is first stored in a
 bucket rounded *down* to its level's granularity. When that bucket comes due,
 the timer moves to a finer level, until it reaches the 1 ms bucket of its
 expiry. A precise timer therefore never fires early, and fires within a
-millisecond after its delay at any delay. A zero duration waits 1 ms, and
-delays longer than about 36 hours are clamped.
+millisecond after its delay at any delay. A zero duration waits 1 ms (a zero
+[`Deadline`] never completes, as on the default wheel), and delays longer than
+about 36 hours are clamped.
 
 The precision costs more work than the default wheel:
 
@@ -210,9 +222,11 @@ The precision costs more work than the default wheel:
 
 Use precise timers for the few delays where 16 ms matters, and keep the
 default wheel for timeouts and keep-alives that are usually cancelled. The
-runtime and the operating system add their own wake-up latency. On Windows,
-waits commonly round to the system timer interrupt, about 15.6 ms by
-default.
+runtime and the operating system add their own wake-up latency. With the
+tokio runtime, the precise wheel waits on a tokio timer, which rounds its
+deadline up to its own 1 ms tick, so precise timers fire up to about 1 ms
+later than on the other runtimes. On Windows, waits commonly round to the
+system timer interrupt, about 15.6 ms by default.
 
 ## `Millis` and `Seconds`
 
@@ -466,7 +480,9 @@ async fn main() {
 
 If the future and timer become ready during the same poll, the future wins.
 Like `sleep`, a zero-duration `timeout` waits one timer tick. It fails almost
-immediately unless the future is already ready.
+immediately unless the future is already ready. For a time limit with
+millisecond precision, use [`Timeout::precise`]; see
+[Precise timers](#precise-timers).
 
 Use [`timeout_checked`] when the limit comes from configuration. It treats
 zero as "no timeout" and runs the future without a time limit:
@@ -683,9 +699,12 @@ whether the callback ran. Track execution in your own state if it matters.
 [`ntex::time`]: https://docs.ntex.rs/api/ntex/time/index.html
 [`Builder::timer_resolution`]: https://docs.ntex.rs/api/ntex/rt/struct.Builder.html#method.timer_resolution
 [`CallbackTimer`]: https://docs.ntex.rs/api/ntex/time/struct.CallbackTimer.html
+[`CallbackTimer::precise`]: https://docs.ntex.rs/api/ntex/time/struct.CallbackTimer.html#method.precise
 [`Deadline`]: https://docs.ntex.rs/api/ntex/time/struct.Deadline.html
+[`Deadline::precise`]: https://docs.ntex.rs/api/ntex/time/struct.Deadline.html#method.precise
 [`deadline`]: https://docs.ntex.rs/api/ntex/time/fn.deadline.html
 [`Interval`]: https://docs.ntex.rs/api/ntex/time/struct.Interval.html
+[`Interval::precise`]: https://docs.ntex.rs/api/ntex/time/struct.Interval.html#method.precise
 [`interval`]: https://docs.ntex.rs/api/ntex/time/fn.interval.html
 [`KeepAlive`]: https://docs.ntex.rs/api/ntex/util/keepalive/struct.KeepAlive.html
 [`Millis`]: https://docs.ntex.rs/api/ntex/time/struct.Millis.html
@@ -700,8 +719,8 @@ whether the callback ran. Track execution in your own state if it matters.
 [`Stream`]: https://docs.ntex.rs/api/ntex/util/trait.Stream.html
 [`system_time`]: https://docs.ntex.rs/api/ntex/time/fn.system_time.html
 [`timeout`]: https://docs.ntex.rs/api/ntex/time/fn.timeout.html
+[`Timeout::precise`]: https://docs.ntex.rs/api/ntex/time/struct.Timeout.html#method.precise
 [`timeout_checked`]: https://docs.ntex.rs/api/ntex/time/fn.timeout_checked.html
-[`timeout_precise`]: https://docs.ntex.rs/api/ntex/time/fn.timeout_precise.html
 [`Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
 [`Instant::now`]: https://doc.rust-lang.org/std/time/struct.Instant.html#method.now
 [`std::time::Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
