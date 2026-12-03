@@ -21,10 +21,11 @@ use crate::{ServerStatus, Worker, metrics::WorkerSlot};
 /// the items of an endpoint only to that endpoint's service, so an endpoint
 /// whose service is not ready does not delay the items of other endpoints.
 /// Network servers register one endpoint per
-/// [`bind`](crate::net::ServerBuilder::bind) or
-/// [`listen`](crate::net::ServerBuilder::listen) call and per service name of
-/// [`configure`](crate::net::ServerBuilder::configure), and other endpoints
-/// with [`ServerBuilder::endpoint`](crate::net::ServerBuilder::endpoint).
+/// [`bind`](crate::net::ServerBuilder::bind),
+/// [`listen`](crate::net::ServerBuilder::listen) or
+/// [`listeners`](crate::net::ServerBuilder::listeners) call and per service
+/// name of [`configure`](crate::net::ServerBuilder::configure), and other
+/// endpoints with [`ServerBuilder::endpoint`](crate::net::ServerBuilder::endpoint).
 ///
 /// Items are submitted with [`EndpointHandle::process`], which sends them to
 /// a worker ready for the endpoint, see
