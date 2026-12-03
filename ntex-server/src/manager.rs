@@ -13,7 +13,7 @@ use crate::affinity::{self, Placement};
 use crate::endpoint::{EndpointOps, IncomingCpuFn};
 use crate::server::{ServerRef, ServerShared};
 use crate::wrk::KeySet;
-use crate::{Server, ServerStatus, Worker, WorkerId, WorkerPool, WorkerStatus};
+use crate::{Server, ServerPool, ServerStatus, Worker, WorkerId, WorkerStatus};
 use crate::{balance::Balancer, metrics::Metrics};
 
 const STOP_DELAY: Millis = Millis(250);
@@ -56,7 +56,7 @@ struct Inner {
     endpoints: Vec<Box<dyn EndpointOps>>,
     /// Whether each endpoint is open, see [`Endpoint::pause`](crate::Endpoint::pause).
     open: Box<[Cell<bool>]>,
-    cfg: WorkerPool,
+    cfg: ServerPool,
     shared: Arc<ServerShared>,
     router: Arc<Routing>,
     /// All running workers, including unavailable ones.
@@ -400,7 +400,7 @@ impl<T: Send + 'static> RouteOps for Route<T> {
 }
 
 impl ServerManager {
-    pub(crate) fn start(mut cfg: WorkerPool) -> Server {
+    pub(crate) fn start(mut cfg: ServerPool) -> Server {
         log::info!("Starting {:?} {} workers", cfg.name, cfg.num);
 
         let (tx, rx) = unbounded();
@@ -408,7 +408,7 @@ impl ServerManager {
         let endpoints = mem::take(&mut cfg.endpoints);
         assert!(
             !endpoints.is_empty(),
-            "WorkerPool should have at least one endpoint"
+            "ServerPool should have at least one endpoint"
         );
         let affinity = cfg.affinity;
         let no_signals = cfg.no_signals;
@@ -1050,7 +1050,7 @@ mod tests {
 
     /// Starts a worker for one [`Ep`] endpoint and waits until it is available.
     async fn worker() -> Worker {
-        let mut pool = WorkerPool::new();
+        let mut pool = ServerPool::new();
         pool.endpoint(Ep);
         let mut wrk = Worker::start("test".into(), &pool, None);
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
@@ -1156,7 +1156,7 @@ mod tests {
     ///   and the check goes dormant again.
     #[ntex::test]
     async fn reschedule_check_is_dormant_while_idle() {
-        let mut pool = WorkerPool::new().name("test").workers(2).disable_signals();
+        let mut pool = ServerPool::new().name("test").workers(2).disable_signals();
         let handle = pool.endpoint(Ep);
         let srv = pool.start();
         while srv.status() != ServerStatus::Ready {
@@ -1240,7 +1240,7 @@ mod tests {
 
     async fn ready_server(graceful_cfg: bool) -> (Server, Arc<AtomicUsize>) {
         let shutdowns = Arc::new(AtomicUsize::new(0));
-        let mut pool = WorkerPool::new().name("test").workers(1).disable_signals();
+        let mut pool = ServerPool::new().name("test").workers(1).disable_signals();
         if graceful_cfg {
             pool = pool.graceful_shutdown();
         }
@@ -1364,7 +1364,7 @@ mod tests {
                 log: StdMutex::default(),
                 items,
             });
-            let mut pool = WorkerPool::new().name("test").workers(1).disable_signals();
+            let mut pool = ServerPool::new().name("test").workers(1).disable_signals();
             let handles = [0, 1].map(|id| pool.endpoint(KeysEp { id, st: st.clone() }));
             let srv = pool.start();
             while srv.status() != ServerStatus::Ready {

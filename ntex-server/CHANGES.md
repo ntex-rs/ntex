@@ -3,10 +3,12 @@
 ## [4.7.0] - 2026-12-03
 
 * `ServerConfiguration` is replaced by `Endpoint`: a source of items with its
-  own service on every worker. A `WorkerPool` runs any number of endpoints:
-  `WorkerPool::endpoint()` registers one and returns its `EndpointHandle`,
-  and `WorkerPool::start()` starts the workers and returns the server;
-  `WorkerPool::run()` is removed
+  own service on every worker. A `ServerPool` runs any number of endpoints:
+  `ServerPool::endpoint()` registers one and returns its `EndpointHandle`,
+  and `ServerPool::start()` starts the workers and returns the server;
+  `run()` is removed
+
+* Rename `WorkerPool` to `ServerPool`
 
 * `Server` is no longer generic over the item type, and `net::Server` is the
   same type. `Server::process()` is replaced by `EndpointHandle::process()`;

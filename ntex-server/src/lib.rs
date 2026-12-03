@@ -1,6 +1,6 @@
 //! Worker-based server infrastructure for ntex.
 //!
-//! [`WorkerPool`] runs the services of its [`Endpoint`]s across one or more
+//! [`ServerPool`] runs the services of its [`Endpoint`]s across one or more
 //! worker threads. The [`net`] module builds TCP and Unix domain socket
 //! servers on top of that pool, with one endpoint per bind or listen call
 //! and per configured service name. [`Server`] is the controller used to
@@ -36,7 +36,7 @@ pub use self::metrics::{
     EndpointMetrics, ListenerMetrics, RuntimeMetrics, ServerMetrics, WorkerEndpointMetrics,
     WorkerMetrics,
 };
-pub use self::pool::WorkerPool;
+pub use self::pool::ServerPool;
 pub use self::server::Server;
 pub use self::state::{NoConfig, ServerAppConfig};
 pub use self::status::ServerStatus;

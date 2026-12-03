@@ -6,8 +6,8 @@ use std::{io, time::Duration};
 
 use ntex::time::{Millis, sleep};
 use ntex_server::{
-    Affinity, Endpoint, EndpointHandle, LoadBalancing, Server, ServerStatus, Worker, WorkerCtx,
-    WorkerPool, WorkerStatus,
+    Affinity, Endpoint, EndpointHandle, LoadBalancing, Server, ServerPool, ServerStatus, Worker,
+    WorkerCtx, WorkerStatus,
 };
 use ntex_service::{Ctx, Service};
 
@@ -169,20 +169,20 @@ impl Endpoint for Cfg {
     }
 }
 
-fn pool() -> WorkerPool {
-    WorkerPool::new().name("pool").disable_signals()
+fn pool() -> ServerPool {
+    ServerPool::new().name("pool").disable_signals()
 }
 
 /// Registers `cfg` with `pool` and starts it, returns the server with the endpoint's
 /// handle.
-fn start(mut pool: WorkerPool, cfg: Cfg) -> (Server, EndpointHandle<usize>) {
+fn start(mut pool: ServerPool, cfg: Cfg) -> (Server, EndpointHandle<usize>) {
     let h = pool.endpoint(cfg);
     (pool.start(), h)
 }
 
 /// Starts a worker for the endpoint `cfg`, returns it with the endpoint's handle.
 fn worker(name: &str, cfg: Cfg) -> (Worker, EndpointHandle<usize>) {
-    let mut pool = WorkerPool::new();
+    let mut pool = ServerPool::new();
     let h = pool.endpoint(cfg);
     (Worker::start(name.to_string(), &pool, None), h)
 }
@@ -912,7 +912,7 @@ async fn pool_status() {
 async fn pool_signals_release_stopped_server() {
     let c = Counters::default();
     let (srv, _h) = start(
-        WorkerPool::new()
+        ServerPool::new()
             .name("pool")
             .workers(1)
             .affinity(Affinity::Disabled),
@@ -1127,14 +1127,14 @@ fn pool_stop_runtime() {
     assert_eq!(c.items(), vec![1]);
 }
 
-/// STATEMENT: `WorkerPool` `Debug` output shows the configured name and worker count.
+/// STATEMENT: `ServerPool` `Debug` output shows the configured name and worker count.
 ///
 /// HOW:
 /// - Configure a pool named `test` with 3 workers.
 /// - Format it and expect the output to contain `"test"` and `num: 3`.
 #[test]
 fn pool_builder() {
-    let pool = WorkerPool::default()
+    let pool = ServerPool::default()
         .name("test")
         .workers(3)
         .affinity(Affinity::Disabled)
@@ -1304,10 +1304,10 @@ async fn pool_await_after_stop_on_failure() {
 /// never becomes ready.
 ///
 /// HOW:
-/// - Call `WorkerPool::workers(0)`.
+/// - Call `ServerPool::workers(0)`.
 /// - Expect a panic naming the one-worker requirement.
 #[test]
 #[should_panic(expected = "at least one worker")]
 fn zero_workers_are_rejected() {
-    let _ = WorkerPool::new().workers(0);
+    let _ = ServerPool::new().workers(0);
 }

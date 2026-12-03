@@ -13,7 +13,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Millis = Millis::from_secs(30);
 /// Each worker serves every endpoint registered with
 /// [`endpoint`](Self::endpoint). A clone has the same settings and endpoints,
 /// with new handles.
-pub struct WorkerPool {
+pub struct ServerPool {
     pub(crate) num: usize,
     pub(crate) name: String,
     pub(crate) no_signals: bool,
@@ -26,19 +26,19 @@ pub struct WorkerPool {
     pub(crate) endpoints: Vec<Box<dyn EndpointOps>>,
 }
 
-impl Default for WorkerPool {
+impl Default for ServerPool {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl WorkerPool {
+impl ServerPool {
     #[must_use]
-    /// Creates a worker pool with default settings.
+    /// Creates a server pool with default settings.
     pub fn new() -> Self {
         let num = crate::affinity::cpu_count();
 
-        WorkerPool {
+        ServerPool {
             num,
             name: "ntex".to_string(),
             no_signals: false,
@@ -194,15 +194,15 @@ impl WorkerPool {
     pub fn start(self) -> Server {
         assert!(
             !self.endpoints.is_empty(),
-            "WorkerPool should have at least one endpoint"
+            "ServerPool should have at least one endpoint"
         );
         ServerManager::start(self)
     }
 }
 
-impl Clone for WorkerPool {
+impl Clone for ServerPool {
     fn clone(&self) -> Self {
-        WorkerPool {
+        ServerPool {
             num: self.num,
             name: self.name.clone(),
             no_signals: self.no_signals,
@@ -217,10 +217,10 @@ impl Clone for WorkerPool {
     }
 }
 
-impl fmt::Debug for WorkerPool {
+impl fmt::Debug for ServerPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let endpoints: Vec<_> = self.endpoints.iter().map(|ep| ep.name()).collect();
-        f.debug_struct("WorkerPool")
+        f.debug_struct("ServerPool")
             .field("num", &self.num)
             .field("name", &self.name)
             .field("no_signals", &self.no_signals)

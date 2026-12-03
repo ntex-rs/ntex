@@ -13,10 +13,10 @@ use crate::wrk::{Runner, RunnerOps};
 use crate::{ServerStatus, Worker, metrics::WorkerSlot};
 
 /// A kind of items served by the workers of a
-/// [`WorkerPool`](crate::WorkerPool).
+/// [`ServerPool`](crate::ServerPool).
 ///
 /// An endpoint is registered with
-/// [`WorkerPool::endpoint`](crate::WorkerPool::endpoint) before the pool
+/// [`ServerPool::endpoint`](crate::ServerPool::endpoint) before the pool
 /// starts. Each worker creates its own service for every endpoint, and passes
 /// the items of an endpoint only to that endpoint's service, so an endpoint
 /// whose service is not ready does not delay the items of other endpoints.
@@ -207,7 +207,7 @@ impl fmt::Debug for WorkerCtx {
 }
 
 /// Handle of an endpoint registered with
-/// [`WorkerPool::endpoint`](crate::WorkerPool::endpoint).
+/// [`ServerPool::endpoint`](crate::ServerPool::endpoint).
 ///
 /// Submits items of the endpoint once the pool has started. Clones refer to
 /// the same endpoint.

@@ -926,7 +926,7 @@ mod tests {
     use ntex_service::{BindCtx, Ctx, ReadyNotifier, Service};
 
     use super::*;
-    use crate::{Endpoint, Server, ServerStatus, WorkerCtx, WorkerPool};
+    use crate::{Endpoint, Server, ServerPool, ServerStatus, WorkerCtx};
     use crate::{server::ServerShared, wrk::tests::Flag};
 
     /// State shared by the endpoints of a test server.
@@ -1267,7 +1267,7 @@ mod tests {
             notify: handle.is_none().then(|| notify.clone()),
             ..EpState::default()
         });
-        let mut pool = WorkerPool::new().name(name).workers(1).disable_signals();
+        let mut pool = ServerPool::new().name(name).workers(1).disable_signals();
         let handles: Vec<_> = (0..endpoints)
             .map(|id| pool.endpoint(Ep { id, st: st.clone() }))
             .collect();

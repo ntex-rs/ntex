@@ -1,14 +1,13 @@
-# Worker pool design
+# Server Pool Design
 
-This document describes how `ntex-server` runs a pool of workers: how items
+This chapter describes how `ntex-server` runs a pool of workers: how items
 reach a worker, how readiness is tracked, and how workers fail, restart and
-stop. It covers the generic layer: `WorkerPool`, `Endpoint`, `EndpointHandle`,
+stop. It covers the generic layer: `ServerPool`, `Endpoint`, `EndpointHandle`,
 `Server` and `Worker`. A network server registers its listeners as endpoints
 of this layer and is not described here.
 
-User-facing behavior is documented in the API docs and in the
-[server guide](../docs/5-server.md). This document explains the mechanisms
-behind it.
+User-facing behavior is documented in the API docs and in
+[Server](5-server.md). This chapter explains the mechanisms behind it.
 
 ## Overview
 
@@ -29,7 +28,7 @@ EndpointHandle::process
 
 | Component | Runs on | Role |
 |---|---|---|
-| `WorkerPool` | caller | Builder; registers endpoints, `start()` starts the server and returns a `Server`. |
+| `ServerPool` | caller | Builder; registers endpoints, `start()` starts the server and returns a `Server`. |
 | `Endpoint` | see [Endpoint contract](#endpoint-contract) | User type; creates its service on each worker and receives lifecycle hooks. |
 | `EndpointHandle` | any submitting thread | Submits the items of one endpoint. |
 | Command loop | thread that called `start()` | Owns the server state: worker set, per-endpoint backlog, status, open endpoints, stop. |
@@ -63,7 +62,7 @@ endpoints' hooks.
 
 An endpoint is a kind of item with its own service on every worker. Every
 worker runs every endpoint of its pool. Endpoints are registered with
-`WorkerPool::endpoint` before the pool starts and are numbered in
+`ServerPool::endpoint` before the pool starts and are numbered in
 registration order. The number indexes the worker queues, the readiness bits,
 the backlogs and the metrics. A pool without endpoints does not start.
 
@@ -74,9 +73,9 @@ Endpoints are isolated from each other:
   delays only its own endpoint's items on that worker.
 - The server keeps a backlog and an open state per endpoint.
 
-`WorkerPool::endpoint` returns a typed `EndpointHandle<E::Item>`; the `Server`
+`ServerPool::endpoint` returns a typed `EndpointHandle<E::Item>`; the `Server`
 controller is untyped. Handles submit items once the pool has started and
-refuse them before. A clone of a `WorkerPool` gets new handles, so a handle
+refuse them before. A clone of a `ServerPool` gets new handles, so a handle
 always belongs to one pool.
 
 ### Endpoint contract
@@ -110,6 +109,102 @@ the endpoints of the worker. Besides the worker's name and CPU it holds
 values shared between the endpoints' services on the worker, keyed by type
 and id, for example a connection limit common to several endpoints. The
 values live as long as the worker.
+
+### Example
+
+The `Squares` endpoint below squares numbers on a pool of two workers. Each
+worker creates its own `Square` service, which sends its results to the
+application through an `async_channel` channel. The items and the endpoint
+must be `Send`; the services are not. `ServerPool` is exported by the
+`ntex-server` crate, so the application depends on `ntex-server` and
+`async-channel` as well as `ntex`.
+
+```rust,no_run
+use std::io;
+
+use ntex::{Ctx, Service};
+use ntex_server::{Endpoint, ServerPool, ServerStatus, WorkerCtx};
+
+/// Squares numbers on the workers and sends the results back.
+#[derive(Clone)]
+struct Squares {
+    results: async_channel::Sender<(String, u64)>,
+}
+
+/// The service of `Squares` on one worker.
+struct Square {
+    worker: String,
+    results: async_channel::Sender<(String, u64)>,
+}
+
+impl Service<(), u64> for Square {
+    type Res = ();
+    type Error = ();
+
+    async fn call(&self, n: u64, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+        let _ = self.results.send((self.worker.clone(), n * n)).await;
+        Ok(())
+    }
+}
+
+impl Endpoint for Squares {
+    type Item = u64;
+    type Service = Square;
+
+    fn name(&self) -> &str {
+        "squares"
+    }
+
+    async fn create(&self, wrk: &WorkerCtx) -> io::Result<Square> {
+        Ok(Square {
+            worker: wrk.name().to_string(),
+            results: self.results.clone(),
+        })
+    }
+}
+
+#[ntex::main]
+async fn main() -> io::Result<()> {
+    let (tx, rx) = async_channel::unbounded();
+
+    let mut pool = ServerPool::new().name("squares").workers(2);
+    let squares = pool.endpoint(Squares { results: tx });
+    let server = pool.start();
+
+    // the pool has one endpoint, so `Ready` means a worker is ready for it;
+    // items submitted before are refused
+    while server.status() != ServerStatus::Ready {
+        server.status_changed().await;
+    }
+
+    let mut sent = 0;
+    for n in 1..=10 {
+        match squares.process(n) {
+            Ok(()) => sent += 1,
+            Err(n) => println!("{n} refused"),
+        }
+    }
+    for _ in 0..sent {
+        let (worker, square) = rx.recv().await.unwrap();
+        println!("{worker}: {square}");
+    }
+
+    server.stop(true).await;
+    Ok(())
+}
+```
+
+`EndpointHandle::process` sends each number to a worker ready for the
+endpoint, chosen by the pool's load balancing. It returns the number instead
+while the server is not `Ready` or no worker is ready for the endpoint, see
+[Submitting items](#submitting-items). The handle is `Send` and `Clone`, so
+items can be submitted from any thread. The application waits for every
+result before it stops the pool, because items still queued on a worker are
+dropped when the worker stops, see [Stop](#stop).
+
+A network server runs such an endpoint on its own workers when it is
+registered with `ServerBuilder::endpoint()`, see
+[Custom endpoints](5-server.md#custom-endpoints).
 
 ## Server status
 
@@ -630,13 +725,13 @@ The design relies on these ordering rules:
 
 | File | Contents |
 |---|---|
-| `src/lib.rs` | crate root, re-exports |
-| `src/endpoint.rs` | `Endpoint`, `Source`, `StreamSource`, `WorkerCtx`, `EndpointHandle`, type-erased endpoints and queues |
-| `src/pool.rs` | `WorkerPool` |
-| `src/server.rs` | `Server`, item submission, server status word |
-| `src/status.rs` | `ServerStatus` |
-| `src/manager.rs` | command loop, supervisors, router, per-endpoint backlog, open endpoints, stop, signals |
-| `src/balance.rs` | `LoadBalancing`, balancer, load samples |
-| `src/wrk.rs` | `Worker`, worker status and endpoint bits, runners, worker loop |
-| `src/affinity.rs` | `Affinity`, CPU topology, placement plan |
-| `src/metrics.rs` | server, worker and endpoint metrics |
+| `ntex-server/src/lib.rs` | crate root, re-exports |
+| `ntex-server/src/endpoint.rs` | `Endpoint`, `Source`, `StreamSource`, `WorkerCtx`, `EndpointHandle`, type-erased endpoints and queues |
+| `ntex-server/src/pool.rs` | `ServerPool` |
+| `ntex-server/src/server.rs` | `Server`, item submission, server status word |
+| `ntex-server/src/status.rs` | `ServerStatus` |
+| `ntex-server/src/manager.rs` | command loop, supervisors, router, per-endpoint backlog, open endpoints, stop, signals |
+| `ntex-server/src/balance.rs` | `LoadBalancing`, balancer, load samples |
+| `ntex-server/src/wrk.rs` | `Worker`, worker status and endpoint bits, runners, worker loop |
+| `ntex-server/src/affinity.rs` | `Affinity`, CPU topology, placement plan |
+| `ntex-server/src/metrics.rs` | server, worker and endpoint metrics |
