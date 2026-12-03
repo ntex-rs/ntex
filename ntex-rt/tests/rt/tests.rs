@@ -2615,6 +2615,113 @@ fn dropped_runtime_timers_are_stale() {
     });
 }
 
+/// STATEMENT: The runtime waits for the earlier of its two wheels and expires precise timers
+/// in its poll.
+///
+/// HOW:
+/// - Arm a 10 s timer on the default 16 ms wheel, then spawn a task that waits on an
+///   `ARM_DELAY` precise timer and poll once.
+/// - Check `next_deadline` is the precise wheel's and the `Pending` timeout ends no earlier
+///   than the precise timer and at most 1 ms after it.
+/// - Poll and sleep for the reported timeouts until the task completes, checking no timeout
+///   exceeds `ARM_DELAY` plus 1 ms; check it waited at least `ARM_DELAY` and the default timer
+///   is still pending.
+#[test]
+fn poll_drives_precise_timers() {
+    let rt = Runtime::new(Box::new(NoopNotify));
+    CURRENT_RUNTIME.set(&rt, || {
+        let long = crate::time::TimerHandle::new(10_000);
+        assert!(rt.precise.get().is_none());
+
+        let start = Instant::now();
+        let task = rt.spawn(async {
+            let hnd = crate::time::TimerHandle::precise(ARM_DELAY);
+            poll_fn(|cx| hnd.poll_elapsed(cx)).await;
+        });
+        let res = rt.poll();
+        let end = Instant::now();
+        let precise = rt.precise.get().unwrap().next_deadline();
+        assert!(precise.is_some());
+        assert_eq!(rt.next_deadline(), precise);
+        match res {
+            PollResult::Pending(Some(timeout)) => {
+                assert!(
+                    end + timeout >= start + Duration::from_millis(ARM_DELAY),
+                    "{timeout:?}"
+                );
+                assert!(
+                    timeout <= Duration::from_millis(ARM_DELAY + 1),
+                    "{timeout:?}"
+                );
+            }
+            res => panic!("unexpected {res:?}"),
+        }
+
+        loop {
+            assert!(start.elapsed() < WAIT);
+            let res = rt.poll();
+            if task.is_finished() {
+                break;
+            }
+            match res {
+                PollResult::Pending(Some(timeout)) => {
+                    assert!(
+                        timeout <= Duration::from_millis(ARM_DELAY + 1),
+                        "{timeout:?}"
+                    );
+                    thread::sleep(timeout);
+                }
+                PollResult::Pending(None) | PollResult::PollAgain => (),
+                PollResult::Ready => unreachable!(),
+            }
+        }
+        assert!(start.elapsed() >= Duration::from_millis(ARM_DELAY));
+        assert!(!long.is_elapsed());
+    });
+}
+
+/// STATEMENT: Precise timer handles of a dropped native runtime are stale and never reach
+/// another runtime.
+///
+/// HOW:
+/// - Arm a precise timer and a panicking precise callback in one runtime, check only its
+///   precise wheel has a deadline, then drop the runtime.
+/// - Check both report elapsed, and resets do nothing outside a runtime and inside a
+///   second runtime, which creates no precise wheel.
+/// - Drop the handles inside the second runtime without a panic.
+#[test]
+fn dropped_runtime_precise_timers_are_stale() {
+    let rt = Runtime::new(Box::new(NoopNotify));
+    let (hnd, cb) = CURRENT_RUNTIME.set(&rt, || {
+        (
+            crate::time::TimerHandle::precise(10_000),
+            crate::time::CallbackHandle::precise(10_000, || panic!("callback after drop")),
+        )
+    });
+    assert!(rt.precise.get().unwrap().next_deadline().is_some());
+    assert!(rt.timer.next_deadline().is_none());
+    drop(rt);
+
+    assert!(hnd.is_elapsed());
+    assert!(cb.is_elapsed());
+    hnd.reset(1);
+    cb.reset(1);
+    assert!(hnd.is_elapsed());
+    assert!(cb.is_elapsed());
+
+    let rt = Runtime::new(Box::new(NoopNotify));
+    CURRENT_RUNTIME.set(&rt, || {
+        hnd.reset(1);
+        cb.reset(1);
+        assert!(hnd.is_elapsed());
+        assert!(cb.is_elapsed());
+        assert!(rt.precise.get().is_none());
+        drop(hnd);
+        drop(cb);
+        assert_eq!(rt.poll(), PollResult::Pending(None));
+    });
+}
+
 /// Spawns a task that arms a lazy deadline `delay` from now and stores the
 /// effective deadline once it expires, returns the deadline and the slot.
 fn spawn_lazy_waiter(rt: &Runtime, delay: Duration) -> (Instant, Rc<Cell<Option<Instant>>>) {

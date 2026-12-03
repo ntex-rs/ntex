@@ -194,7 +194,10 @@ impl Builder {
     /// Timers of the `ntex` time utilities fire on ticks of this length, a
     /// timer may fire up to one tick late. A finer resolution reduces the
     /// latency of short timers but wakes the timer driver more often and
-    /// shrinks the range of each wheel level.
+    /// shrinks the range of each wheel level. Timers that need millisecond
+    /// precision can use the separate 1 ms wheel instead, see
+    /// [`TimerHandle::precise`](crate::time::TimerHandle::precise); this
+    /// setting does not affect it.
     ///
     /// The resolution must be a power of two between 1 and 16. The default
     /// is 16. Each thread reads the setting when its first timer is armed

@@ -1,6 +1,9 @@
 # Changes
 
-## [4.10.4] - unreleased
+## [4.11.0] - 2026-12-03
+
+* Add a precise timer wheel with 1 ms precision at any delay,
+  `TimerHandle::precise()` and `CallbackHandle::precise()` arm timers on it
 
 * `spawn_blocking()` runs the work in place when called from a thread-local
   destructor after the thread's system storage was destroyed, instead of
