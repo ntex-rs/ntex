@@ -722,8 +722,10 @@ can resolve to multiple socket addresses as well. Choose explicit interface
 addresses when you need predictable exposure; loopback listeners are not
 reachable from other machines.
 
-The factory is used for each listener on each worker. Do not assume mutable
-state constructed inside that closure is shared between listeners. Put
+The plain listeners of an `HttpServer` share one application per worker: the
+factory runs once per worker for all of them, and once more for each
+`bind_openssl` or `bind_rustls` call. Do not assume mutable state constructed
+inside that closure is shared between HTTP and HTTPS listeners. Put
 worker-wide resources in `HttpServer::with_config` state, or clone a
 process-wide `Arc` into every application.
 
