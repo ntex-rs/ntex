@@ -30,7 +30,10 @@
 
 * Add `net::Listeners` to serve TCP and Unix domain socket listeners with one
   endpoint and one service per worker: `ServerBuilder::listeners()` and
-  `ServiceConfig::listeners()` register a set
+  `ServiceConfig::listeners()` register a set. A listener added with
+  `bind_cfg()`, `listen_cfg()`, `bind_uds_cfg()` or `listen_uds_cfg()` has its
+  own I/O configuration, the others use the set's, see
+  `Listeners::with_cfg()`
 
 * Add `ServerBuilder::endpoint()` to serve other endpoints, e.g. UDP sockets
   or jobs, on the workers of a network server. `max_connections()` does not

@@ -103,21 +103,28 @@ does not delay the connections of the others.
 To serve several listeners with one service, collect them in a `Listeners`
 set and register it with `listeners()`. A set can mix addresses, existing TCP
 listeners and, on Unix, socket paths and existing Unix domain listeners. Each
-worker then has one service for all of them:
+worker then has one service for all of them.
+
+Each listener has an I/O configuration for its connections. `bind_cfg()`,
+`listen_cfg()`, `bind_uds_cfg()` and `listen_uds_cfg()` add a listener with
+its own `SharedCfg`. The other listeners use the set's configuration:
+`SharedCfg::default()` for `Listeners::new()`, or the one passed to
+`Listeners::with_cfg()`:
 
 ```rust,no_run
 use ntex::http::{HttpService, Response};
-use ntex::server::Listeners;
+use ntex::{SharedCfg, server::Listeners};
 
 #[ntex::main]
 async fn main() -> std::io::Result<()> {
-    let set = Listeners::new()
-        .bind("127.0.0.1:8080")?
-        .listen(std::net::TcpListener::bind("127.0.0.1:8081")?)
-        .bind_uds("/tmp/app.sock");
+    let set = Listeners::with_cfg(SharedCfg::new("PUBLIC"))
+        .bind("0.0.0.0:8080")?
+        .listen(std::net::TcpListener::bind("0.0.0.0:8081")?)
+        .bind_uds("/tmp/app.sock")
+        .bind_cfg("127.0.0.1:9090", SharedCfg::new("ADMIN"))?;
 
     ntex::server::build()
-        .listeners("http", set, ntex::SharedCfg::default(), async |_| {
+        .listeners("http", set, async |_| {
             HttpService::new(async |_| {
                 Ok::<_, std::io::Error>(Response::Ok().body("Hello world!"))
             })
@@ -131,7 +138,9 @@ The set only records the listeners. `listeners()` creates the sockets, in
 the order they were added and with the builder's `backlog()`. It fails if the
 set is empty or one of its sockets cannot be created; then it registers
 nothing and removes the socket files it created. In a `configure()` callback,
-`ServiceConfig::listeners()` adds a set to a service name.
+`ServiceConfig::listeners()` adds a set to a service name. The configuration
+passed to `ServiceRuntime::service()` applies to the listeners added with
+`ServiceConfig::bind()` and `listen()`, not to the listeners of a set.
 
 ## Workers and service factories
 

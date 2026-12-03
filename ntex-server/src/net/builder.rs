@@ -11,7 +11,7 @@ use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig
 use super::accept::{AcceptLoop, replicate};
 use super::config::ServiceConfig;
 use super::factory::{self, NetFactory};
-use super::listeners::Listeners;
+use super::listeners::{ListenerCfg, Listeners};
 use super::reuseport::{Reuseport, Sockets};
 use super::service::{NetEndpoint, NetShared};
 use super::socket::Listener;
@@ -36,7 +36,7 @@ enum EndpointDef<Cfg> {
     /// Listeners served by one service.
     Net {
         name: String,
-        listeners: Vec<Listener>,
+        listeners: Vec<ListenerCfg>,
         factory: Box<dyn NetFactory<Cfg>>,
     },
     /// An endpoint registered with [`ServerBuilder::endpoint`], the closure
@@ -303,7 +303,7 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        self.listeners(name, Listeners::new().bind(addr)?, cfg, factory)
+        self.listeners(name, Listeners::with_cfg(cfg).bind(addr)?, factory)
     }
 
     #[cfg(unix)]
@@ -324,7 +324,7 @@ where
         I: IntoService<S, Cfg::State, Io> + 'static,
         S: Service<Cfg::State, Io> + 'static,
     {
-        self.listeners(name, Listeners::new().bind_uds(addr), cfg, factory)
+        self.listeners(name, Listeners::with_cfg(cfg).bind_uds(addr), factory)
     }
 
     #[cfg(unix)]
@@ -345,7 +345,7 @@ where
         I: IntoService<S, Cfg::State, Io> + 'static,
         S: Service<Cfg::State, Io> + 'static,
     {
-        self.listeners(name, Listeners::new().listen_uds(lst), cfg, factory)
+        self.listeners(name, Listeners::with_cfg(cfg).listen_uds(lst), factory)
     }
 
     /// Registers a service factory for an existing TCP listener.
@@ -364,7 +364,7 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        self.listeners(name, Listeners::new().listen(lst), cfg, factory)
+        self.listeners(name, Listeners::with_cfg(cfg).listen(lst), factory)
     }
 
     /// Registers a service factory for a set of listeners.
@@ -372,8 +372,8 @@ where
     /// The listeners of the set are created now, in the order they were
     /// added, with the builder's [`backlog`](Self::backlog). They are one
     /// endpoint of the server: each worker serves all of them with one
-    /// service, see [`Listeners`]. See [`bind`](Self::bind) for `cfg` and
-    /// `factory`.
+    /// service, see [`Listeners`]. Each listener's connections use its I/O
+    /// configuration from the set. See [`bind`](Self::bind) for `factory`.
     ///
     /// # Errors
     ///
@@ -384,7 +384,6 @@ where
         mut self,
         name: impl AsRef<str>,
         set: Listeners,
-        cfg: impl Into<SharedCfg>,
         factory: F,
     ) -> io::Result<Self>
     where
@@ -392,11 +391,11 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        let listeners = set.create(self.backlog)?;
+        let (cfg, listeners) = set.create(self.backlog)?;
         self.endpoints.push(EndpointDef::Net {
             name: name.as_ref().to_string(),
             listeners,
-            factory: factory::create_factory_service(cfg.into(), factory),
+            factory: factory::create_factory_service(cfg, factory),
         });
         Ok(self)
     }
@@ -504,6 +503,8 @@ where
         let base = self.pool.endpoints.len();
         let workers = self.pool.num;
         let mut names = Vec::new();
+        // own configuration of each listener, by listener index
+        let mut cfgs = Vec::new();
         let mut slots: Vec<Sockets> = (0..workers).map(|_| Vec::new()).collect();
         let mut accept_socks = Vec::new();
         for (pos, def) in self.endpoints.iter_mut().enumerate() {
@@ -514,10 +515,11 @@ where
                 continue;
             };
             let ep = base + pos;
-            for lst in mem::take(listeners) {
+            for (lst, cfg) in mem::take(listeners) {
                 let idx = names.len();
                 log::info!("Starting \"{name}\" service on {lst}");
                 names.push((name.clone(), lst.local_addr().to_string(), ep));
+                cfgs.push((ep, cfg));
                 if use_reuseport && let Listener::Tcp(_) = lst {
                     let copies = replicate(&lst, workers - 1, self.backlog);
                     if copies.len() == workers - 1
@@ -547,6 +549,7 @@ where
             self.accept.notify(),
             self.max_conns,
             reuseport.clone(),
+            cfgs,
         ));
         let mut first = true;
         for (pos, def) in self.endpoints.into_iter().enumerate() {

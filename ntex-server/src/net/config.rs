@@ -5,11 +5,12 @@ use ntex_service::{IntoService, Pipeline, Service, cfg::SharedCfg};
 use ntex_util::{HashMap, future::BoxFuture};
 
 use super::factory::{Created, NetFactory, ServerService};
-use super::{ServerAppConfig, listeners::Listeners, socket::Listener};
+use super::listeners::{ListenerCfg, Listeners};
+use super::{ServerAppConfig, socket::Listener};
 use crate::WorkerCtx;
 
 /// Name, listeners and service factory of a configured endpoint.
-pub(super) type NamedEndpoint<Cfg> = (String, Vec<Listener>, Box<dyn NetFactory<Cfg>>);
+pub(super) type NamedEndpoint<Cfg> = (String, Vec<ListenerCfg>, Box<dyn NetFactory<Cfg>>);
 
 /// Listener and worker configuration used by [`ServerBuilder::configure`].
 ///
@@ -26,7 +27,7 @@ pub(super) struct ServiceConfigInner<Cfg: ServerAppConfig> {
     on_start_set: bool,
     on_start: Vec<Box<dyn OnWorkerStart<Cfg::State>>>,
     /// Listeners of each name, in registration order of the names.
-    sockets: Vec<(String, Vec<Listener>)>,
+    sockets: Vec<(String, Vec<ListenerCfg>)>,
     backlog: i32,
 }
 
@@ -40,7 +41,7 @@ impl<Cfg: ServerAppConfig> fmt::Debug for ServiceConfigInner<Cfg> {
 }
 
 impl<Cfg: ServerAppConfig> ServiceConfigInner<Cfg> {
-    fn add(&mut self, name: &str, listeners: impl IntoIterator<Item = Listener>) {
+    fn add(&mut self, name: &str, listeners: impl IntoIterator<Item = ListenerCfg>) {
         // listeners registered under a name again are served by its endpoint
         if let Some((_, socks)) = self.sockets.iter_mut().find(|(n, _)| n == name) {
             socks.extend(listeners);
@@ -78,7 +79,11 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
     /// [`ServiceRuntime::service`]. Listeners registered under the same name
     /// share its endpoint.
     pub fn bind(&self, name: impl AsRef<str>, addr: impl net::ToSocketAddrs) -> io::Result<&Self> {
-        self.listeners(name, Listeners::new().bind(addr)?)
+        let mut inner = self.0.borrow_mut();
+        // without a configuration of their own, the listeners use the service's
+        let (_, listeners) = Listeners::new().bind(addr)?.create(inner.backlog)?;
+        inner.add(name.as_ref(), listeners);
+        Ok(self)
     }
 
     /// Registers an existing TCP listener under the specified name.
@@ -89,7 +94,7 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
     pub fn listen(&self, name: impl AsRef<str>, lst: net::TcpListener) -> &Self {
         self.0
             .borrow_mut()
-            .add(name.as_ref(), [Listener::from_tcp(lst)]);
+            .add(name.as_ref(), [(Listener::from_tcp(lst), None)]);
         self
     }
 
@@ -100,14 +105,22 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
     /// service for `name` is attached later with [`ServiceRuntime::service`].
     /// Listeners registered under the same name share its endpoint.
     ///
+    /// A listener uses its own I/O configuration, or the set's configuration if
+    /// it has none, not the one passed to [`ServiceRuntime::service`].
+    ///
     /// # Errors
     ///
     /// Returns an error if the set is empty or one of its listeners cannot be
     /// created. Nothing is registered then.
     pub fn listeners(&self, name: impl AsRef<str>, set: Listeners) -> io::Result<&Self> {
         let mut inner = self.0.borrow_mut();
-        let listeners = set.create(inner.backlog)?;
-        inner.add(name.as_ref(), listeners);
+        let (cfg, listeners) = set.create(inner.backlog)?;
+        inner.add(
+            name.as_ref(),
+            listeners
+                .into_iter()
+                .map(|(lst, own)| (lst, Some(own.unwrap_or_else(|| cfg.clone())))),
+        );
         Ok(self)
     }
 
@@ -196,8 +209,10 @@ impl<Cfg: Clone + 'static> ServiceRuntime<Cfg> {
     /// The name must be registered during the configuration stage with
     /// [`ServiceConfig::bind`], [`ServiceConfig::listen`] or
     /// [`ServiceConfig::listeners`]. `cfg` is the I/O configuration for
-    /// connections accepted by those listeners. Attaching a service to the
-    /// same name again replaces the previous one.
+    /// connections accepted by the listeners registered with
+    /// [`ServiceConfig::bind`] and [`ServiceConfig::listen`]; the listeners of
+    /// a [`Listeners`] set use their own or the set's configuration. Attaching
+    /// a service to the same name again replaces the previous one.
     ///
     /// # Panics
     ///

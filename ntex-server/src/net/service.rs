@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::{fmt, future::poll_fn, io, rc::Rc};
 
 use ntex_io::{IoConfig, IoMetricsGroup};
-use ntex_service::{BindCtx, Ctx, Service};
+use ntex_service::{BindCtx, Ctx, Service, cfg::SharedCfg};
 use ntex_util::services::{Counter, counter::CounterGuard};
 
 use crate::endpoint::{Endpoint, EndpointHandle, Source, WorkerCtx};
@@ -15,9 +15,14 @@ use super::factory::{Created, NetFactory};
 use super::reuseport::{LocalSlot, Reuseport};
 use super::socket::Connection;
 
+/// Endpoint id and own I/O configuration of each listener of a builder, by
+/// listener index.
+pub(crate) type ListenerCfgs = Arc<[(usize, Option<SharedCfg>)]>;
+
 /// State shared by the endpoints of a [`ServerBuilder`](super::ServerBuilder).
 pub(crate) struct NetShared<Cfg> {
     state: Cfg,
+    cfgs: ListenerCfgs,
     accept: AcceptNotify,
     /// Maximum number of connections per worker.
     max_conns: usize,
@@ -35,9 +40,11 @@ impl<Cfg> NetShared<Cfg> {
         accept: AcceptNotify,
         max_conns: usize,
         reuseport: Option<Arc<Reuseport>>,
+        cfgs: Vec<(usize, Option<SharedCfg>)>,
     ) -> Self {
         NetShared {
             state,
+            cfgs: cfgs.into(),
             accept,
             max_conns,
             reuseport,
@@ -157,10 +164,17 @@ impl<Cfg: ServerAppConfig> Endpoint for NetEndpoint<Cfg> {
         let svc = self.factory.create(st, wrk).await?;
         if let Some((_, ref cfg)) = svc {
             // listener connections have their own metrics
-            IoMetricsGroup::current().register(&cfg.get::<IoConfig>());
+            let group = IoMetricsGroup::current();
+            group.register(&cfg.get::<IoConfig>());
+            for (_, cfg) in self.shared.cfgs.iter().filter(|(ep, _)| *ep == self.id) {
+                if let Some(cfg) = cfg {
+                    group.register(&cfg.get::<IoConfig>());
+                }
+            }
         }
         Ok(ListenerService {
             svc,
+            cfgs: self.shared.cfgs.clone(),
             conns: worker.conns.clone(),
             metrics: wrk.metrics.clone(),
             first: self.first,
@@ -280,6 +294,9 @@ impl Drop for ConnGuard {
 /// always ready, its connections are dropped.
 pub(crate) struct ListenerService {
     svc: Created,
+    /// Listeners with their own I/O configuration use it instead of the
+    /// service's.
+    cfgs: ListenerCfgs,
     /// The worker's connections, a clone with its own waker.
     conns: Counter,
     metrics: Option<Arc<WorkerSlot>>,
@@ -339,6 +356,11 @@ impl Service<(), Connection> for ListenerService {
             log::error!("Cannot get handler service for connection: {con:?}");
             return Err(());
         };
+        let cfg = self
+            .cfgs
+            .get(con.listener)
+            .and_then(|(_, own)| own.as_ref())
+            .unwrap_or(cfg);
         let stream = con
             .io
             .convert(con.nodelay, con.prepared, con.addr, cfg.clone())
@@ -428,6 +450,7 @@ mod tests {
             AcceptLoop::new().notify(),
             DEFAULT_MAX_CONNS,
             None,
+            Vec::new(),
         ));
         config
             .into_endpoints()
