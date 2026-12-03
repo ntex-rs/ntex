@@ -185,7 +185,7 @@ impl<Cfg: ServerAppConfig> Endpoint for NetEndpoint<Cfg> {
     fn source(&self, wrk: &WorkerCtx) -> Option<Box<dyn Source<Connection>>> {
         let rp = self.shared.reuseport.as_ref()?;
         let worker = self.worker(wrk);
-        let slot = worker.slot.get_or_init(|| rp.local().map(Rc::new));
+        let slot = worker.slot.get_or_init(|| rp.local(wrk.cpu()).map(Rc::new));
         Some(Box::new(LocalSlot::source(slot.as_ref()?, self.id)?))
     }
 
@@ -572,5 +572,42 @@ mod tests {
             assert!(ep.create(&wrk).await.unwrap().svc.is_some());
         }
         assert_eq!(count(), (2, 4));
+    }
+
+    /// STATEMENT: The reuseport source of a worker placed on a CPU sets that
+    /// CPU as the incoming CPU of the worker's listeners.
+    ///
+    /// HOW:
+    /// - Create a reuseport slot with a listener of endpoint 0, keep a clone
+    ///   of the listener and check its `SO_INCOMING_CPU` is not 1.
+    /// - Take the source of endpoint 0 on a worker placed on CPU 1.
+    /// - Check the listener's `SO_INCOMING_CPU` is 1.
+    #[cfg(target_os = "linux")]
+    #[ntex::test]
+    async fn reuseport_source_sets_worker_cpu() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        lst.set_nonblocking(true).unwrap();
+        let sock = lst.try_clone().unwrap();
+        let incoming_cpu = || socket2::SockRef::from(&sock).cpu_affinity().unwrap();
+        assert_ne!(incoming_cpu(), 1);
+
+        let config = ServiceConfig::<NoConfig>::new(64);
+        config.listen("a", std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let (name, _, factory) = config.into_endpoints().pop().unwrap();
+        let shared = Arc::new(NetShared::new(
+            NoConfig,
+            AcceptLoop::new().notify(),
+            DEFAULT_MAX_CONNS,
+            Some(Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]]))),
+            Vec::new(),
+        ));
+        let ep = NetEndpoint::new(shared, 0, true, &name, factory);
+
+        let wrk = WorkerCtx::new("w".to_owned(), Some(1), None);
+        assert!(ep.source(&wrk).is_some());
+        assert_eq!(incoming_cpu(), 1);
     }
 }

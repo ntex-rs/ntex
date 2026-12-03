@@ -712,16 +712,18 @@ async fn test_plain_listeners_one_endpoint() {
 }
 
 /// STATEMENT: Each TLS call of an `HttpServer` adds its own endpoint, with all addresses of
-/// the call, next to the one endpoint of the plain HTTP listeners.
+/// the call, next to the one endpoint of the plain HTTP listeners; an endpoint is named after
+/// its configuration tag, or `ntex-web` with the default configuration.
 ///
 /// HOW:
 /// - Start a one-worker server with `bind` (tag `P`) and `listen` (tag `P2`),
-///   `bind_openssl` of two addresses (tag `O`) and `listen_rustls` (tag `R`), with a route
-///   that returns the tag of the connection's configuration.
+///   `bind_openssl` of two addresses (tag `O`), `listen_rustls` (tag `R`) and
+///   `listen_openssl` with the default configuration, with a route that returns the tag of
+///   the connection's configuration.
 /// - Request each listener over HTTP or HTTPS and check its tag.
-/// - Check that the application factory ran three times, and that the metrics show the
-///   endpoints `ntex-web-P` (both plain listeners), `ntex-web-O` (both OpenSSL addresses)
-///   and `ntex-web-R`.
+/// - Check that the application factory ran four times, and that the metrics show the
+///   endpoints `ntex-web-P` (both plain listeners), `ntex-web-O` (both OpenSSL addresses),
+///   `ntex-web-R` and `ntex-web`.
 #[ntex::test]
 #[cfg(all(feature = "openssl", feature = "rustls"))]
 async fn test_tls_listeners_own_endpoints() {
@@ -731,6 +733,8 @@ async fn test_tls_listeners_own_endpoints() {
     let ossl = [TestServer::unused_addr(), TestServer::unused_addr()];
     let lst_rustls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let rustls = lst_rustls.local_addr().unwrap();
+    let lst_default = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let default = lst_default.local_addr().unwrap();
     let apps = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = mpsc::channel();
 
@@ -738,6 +742,7 @@ async fn test_tls_listeners_own_endpoints() {
     thread::spawn(move || {
         let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
         let builder = ssl_acceptor().unwrap();
+        let builder_default = ssl_acceptor().unwrap();
         let config = rustls_utils::tls_acceptor();
 
         sys.run(move || {
@@ -757,6 +762,8 @@ async fn test_tls_listeners_own_endpoints() {
             .unwrap()
             .listen_rustls(lst_rustls, SharedCfg::new("R"), config)
             .unwrap()
+            .listen_openssl(lst_default, SharedCfg::default(), builder_default)
+            .unwrap()
             .run();
             let _ = tx.send((srv, ntex::rt::System::current()));
             Ok(())
@@ -772,8 +779,10 @@ async fn test_tls_listeners_own_endpoints() {
         assert_tag(&https, format!("https://{addr}"), "O").await;
     }
     assert_tag(&https, format!("https://{rustls}"), "R").await;
+    let default_tag = SharedCfg::default().tag();
+    assert_tag(&https, format!("https://{default}"), default_tag).await;
 
-    assert_eq!(apps.load(Ordering::Relaxed), 3);
+    assert_eq!(apps.load(Ordering::Relaxed), 4);
     let mut names: Vec<_> = srv
         .metrics()
         .endpoints
@@ -781,13 +790,17 @@ async fn test_tls_listeners_own_endpoints() {
         .map(|e| e.name)
         .collect();
     names.sort();
-    assert_eq!(names, ["ntex-web-O", "ntex-web-P", "ntex-web-R"]);
+    assert_eq!(
+        names,
+        ["ntex-web", "ntex-web-O", "ntex-web-P", "ntex-web-R"]
+    );
     let mut expected = vec![
         (plain1.to_string(), "ntex-web-P".to_string()),
         (plain2.to_string(), "ntex-web-P".to_string()),
         (ossl[0].to_string(), "ntex-web-O".to_string()),
         (ossl[1].to_string(), "ntex-web-O".to_string()),
         (rustls.to_string(), "ntex-web-R".to_string()),
+        (default.to_string(), "ntex-web".to_string()),
     ];
     expected.sort();
     assert_eq!(listener_endpoints(&srv), expected);

@@ -113,9 +113,8 @@ impl Reuseport {
         self.event.notify(usize::MAX);
     }
 
-    /// Takes a free slot for the current worker thread.
-    pub(crate) fn local(self: &Arc<Self>) -> Option<LocalSlot> {
-        let cpu = affinity::current_cpu();
+    /// Takes a free slot for the current worker thread, placed on `cpu`.
+    pub(crate) fn local(self: &Arc<Self>, cpu: Option<usize>) -> Option<LocalSlot> {
         let (slot, socks) = {
             let mut inner = self.inner.lock();
             if inner.state == State::Stopped {
@@ -376,7 +375,7 @@ mod tests {
 
     /// Takes a free slot.
     fn local(rp: &Arc<Reuseport>) -> Rc<LocalSlot> {
-        Rc::new(rp.local().unwrap())
+        Rc::new(rp.local(None).unwrap())
     }
 
     /// Polls `src` with the service readiness `ready`, `None` if it returns
@@ -432,18 +431,18 @@ mod tests {
         let src = slot.source(0).unwrap();
         assert!(slot.source(0).is_none());
         assert!(slot.source(1).is_none());
-        assert!(rp.local().is_none());
+        assert!(rp.local(None).is_none());
         drop(slot);
-        assert!(rp.local().is_none());
+        assert!(rp.local(None).is_none());
         drop(src);
         let mut src = local(&rp).source(0).unwrap();
 
         rp.stop();
         assert!(matches!(next(&mut src, true).await, Some(None)));
-        assert!(rp.local().is_none());
+        assert!(rp.local(None).is_none());
         // a stopped server is not resumed
         rp.resume();
-        assert!(rp.local().is_none());
+        assert!(rp.local(None).is_none());
     }
 
     /// STATEMENT: Connections are accepted only while the server runs and

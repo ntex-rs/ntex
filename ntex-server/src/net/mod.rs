@@ -68,6 +68,9 @@ mod tests {
     /// - Build the name's endpoint and check its id, name and shared builder state.
     /// - Create the endpoint's worker service and check it has the name's I/O configuration
     ///   and logs the worker shutdown.
+    /// - Format the worker context before and after the create; expect its name and no CPU,
+    ///   and two shared values only after the create: the builder's per-worker state and the
+    ///   configure group's services.
     /// - Check the `ServiceRuntime` passed to `on_worker_start` lists the name.
     #[ntex::test]
     async fn debug_network_services() {
@@ -115,7 +118,15 @@ mod tests {
              max_conns: 25600, reuseport: None, open: 0, stopped: false, terminated: false } }"
         );
         let wrk = WorkerCtx::new("test".to_owned(), None, None);
+        assert_eq!(
+            format!("{wrk:?}"),
+            "WorkerCtx { name: \"test\", cpu: None, shared: 0 }"
+        );
         let service = endpoint.create(&wrk).await.unwrap();
+        assert_eq!(
+            format!("{wrk:?}"),
+            "WorkerCtx { name: \"test\", cpu: None, shared: 2 }"
+        );
         let debug = format!("{service:?}");
         assert!(debug.starts_with("ListenerService { cfg: Some("), "{debug}");
         assert!(debug.ends_with("first: true }"), "{debug}");

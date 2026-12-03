@@ -7,7 +7,7 @@
   creates one application for all of them instead of one per listener, and
   each listener keeps the `SharedCfg` of its call. Each TLS call adds one
   endpoint for all its addresses. Endpoints are named `ntex-web-{tag}` after
-  the configuration tag
+  the configuration tag, or `ntex-web` with the default configuration
 
 * web: A pooled request's previous head is returned to the head pool without
   being cleared a second time, and returning a request or a message head to

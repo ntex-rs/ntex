@@ -26,8 +26,9 @@ struct Config {
 /// the server: each worker serves them with one application, and they share
 /// its readiness. Each call of a TLS method, such as `bind_openssl` or
 /// `bind_rustls`, adds an endpoint of its own. An endpoint is named
-/// `ntex-web-{tag}` after the tag of its I/O configuration; the plain
-/// endpoint after the configuration of its first listener.
+/// `ntex-web-{tag}` after the tag of its I/O configuration, or `ntex-web`
+/// with the default configuration; the plain endpoint after the
+/// configuration of its first listener.
 ///
 /// ```rust,no_run
 /// use ntex::web::{self, App, HttpResponse, HttpServer};
@@ -581,7 +582,12 @@ where
 
 /// Endpoint name for listeners with the I/O configuration `cfg`.
 fn endpoint_name(cfg: &SharedCfg) -> String {
-    format!("ntex-web-{}", cfg.tag())
+    let tag = cfg.tag();
+    if tag == SharedCfg::default().tag() {
+        "ntex-web".to_string()
+    } else {
+        format!("ntex-web-{tag}")
+    }
 }
 
 #[cfg(feature = "openssl")]

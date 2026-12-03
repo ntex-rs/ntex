@@ -111,7 +111,6 @@ impl Worker {
             if let Some(placement) = placement {
                 if placement.apply() {
                     log::info!("Set affinity to {placement} for worker {n2:?}");
-                    crate::affinity::set_current_cpu(placement.cpus().first().copied());
                     // the worker is not available before init completes,
                     // the balancer reads the CPUs once it is
                     let _ = cpus2.set(placement.cpus().into());
@@ -957,7 +956,7 @@ pub(crate) mod tests {
     #![allow(clippy::unused_async_trait_impl)]
     use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
     use std::task::{Wake, Waker};
-    use std::{collections::VecDeque, time::Duration};
+    use std::{collections::VecDeque, time::Duration, time::Instant};
 
     use ntex_service::{BindCtx, Ctx, ReadyNotifier, Service};
 
@@ -1206,6 +1205,8 @@ pub(crate) mod tests {
         ready: Vec<Flag>,
         /// Number of upcoming readiness errors.
         fail: Vec<AtomicUsize>,
+        /// Number of upcoming service creation errors, of every endpoint.
+        fail_create: AtomicUsize,
         /// Number of created services, also the id of the last one.
         created: Vec<AtomicUsize>,
         /// Id of the service that processed the last item.
@@ -1225,6 +1226,7 @@ pub(crate) mod tests {
                 start: Flag::new(true),
                 ready: ready.iter().map(|ready| Flag::new(*ready)).collect(),
                 fail: counters(),
+                fail_create: AtomicUsize::new(0),
                 created: counters(),
                 served: counters(),
                 shutdown: AtomicUsize::new(0),
@@ -1235,6 +1237,7 @@ pub(crate) mod tests {
                     ep,
                     st: st.clone(),
                     source: None,
+                    stream: None,
                 })
                 .collect();
             (st, eps, rx)
@@ -1249,6 +1252,8 @@ pub(crate) mod tests {
         ep: usize,
         st: Arc<KeyState>,
         source: Option<TestSource>,
+        /// Source of the items of the channel, used instead of `source`.
+        stream: Option<Receiver<usize>>,
     }
 
     struct KeySrv {
@@ -1308,6 +1313,10 @@ pub(crate) mod tests {
 
         async fn create(&self, _: &WorkerCtx) -> io::Result<KeySrv> {
             poll_fn(|cx| self.st.start.poll(cx)).await;
+            if self.st.fail_create.load(Ordering::SeqCst) > 0 {
+                self.st.fail_create.fetch_sub(1, Ordering::SeqCst);
+                return Err(io::Error::other("create failed"));
+            }
             Ok(KeySrv {
                 ep: self.ep,
                 id: self.st.created[self.ep].fetch_add(1, Ordering::SeqCst) + 1,
@@ -1317,6 +1326,9 @@ pub(crate) mod tests {
         }
 
         fn source(&self, _: &WorkerCtx) -> Option<Box<dyn Source<usize>>> {
+            if let Some(ref rx) = self.stream {
+                return Some(Box::new(crate::StreamSource(Box::pin(rx.clone()))));
+            }
             Some(Box::new(self.source.clone()?))
         }
     }
@@ -1564,6 +1576,82 @@ pub(crate) mod tests {
         let polls = src.0.lock().unwrap().1;
         assert_eq!(polls[0], 1);
         assert!(polls[1] > 0);
+    }
+
+    /// STATEMENT: A `StreamSource` takes items from its stream only while its endpoint's
+    /// service is ready, and the worker drops the source once the stream ends and keeps
+    /// processing the endpoint's queued items.
+    ///
+    /// HOW:
+    /// - Start a worker with one endpoint that is not ready and a `StreamSource` over a
+    ///   channel, and wait until it is `Available`.
+    /// - Send item 1 to the channel and wait 100 ms; expect no item processed and item 1
+    ///   still in the channel.
+    /// - Make the endpoint ready; expect item 1 processed, then item 2 sent to the channel.
+    /// - Close the channel; expect one receiver fewer once the worker dropped the source,
+    ///   then a queued item 3 processed.
+    #[ntex::test]
+    async fn stream_source_is_polled_only_while_ready() {
+        let (st, mut eps, rx) = KeyState::new(&[false]);
+        let (tx, stream) = unbounded();
+        eps[0].stream = Some(stream);
+        let (mut wrk, h) = start(eps, None, None);
+        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+
+        tx.try_send(1).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(tx.len(), 1);
+
+        st.ready[0].set(true);
+        assert_eq!(recv(&rx), 1);
+        tx.try_send(2).unwrap();
+        assert_eq!(recv(&rx), 2);
+
+        let receivers = tx.receiver_count();
+        tx.close();
+        for _ in 0..500 {
+            if tx.receiver_count() < receivers {
+                break;
+            }
+            sleep(Millis(10)).await;
+        }
+        assert_eq!(tx.receiver_count(), receivers - 1);
+        assert!(h[0].send(&wrk, 3).is_ok());
+        assert_eq!(recv(&rx), 3);
+        wrk.stop(Millis::ZERO).await;
+    }
+
+    /// STATEMENT: When re-creating a service fails, the worker creates it again a second
+    /// later; meanwhile the endpoint is not ready, its items wait, and the worker stays
+    /// `Available`.
+    ///
+    /// HOW:
+    /// - Start a worker with one ready endpoint and wait until it is `Available`.
+    /// - Make the next service creation fail, then send the item that makes the next
+    ///   readiness check fail and item 1; expect the first processed.
+    /// - Expect the endpoint not ready and the worker `Available`.
+    /// - Expect item 1 processed at least 900 ms after the first item, by the second
+    ///   service, and the endpoint ready again.
+    #[ntex::test]
+    async fn failed_recreate_is_retried() {
+        let (st, eps, rx) = KeyState::new(&[true]);
+        let (mut wrk, h) = start(eps, None, None);
+        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+
+        st.fail_create.store(1, Ordering::SeqCst);
+        assert!(h[0].send(&wrk, FAIL).is_ok());
+        assert!(h[0].send(&wrk, 1).is_ok());
+        assert_eq!(recv(&rx), FAIL);
+        let failed = Instant::now();
+        wait_until(&mut wrk, |w| !w.is_key_ready(0)).await;
+        assert_eq!(wrk.status(), WorkerStatus::Available);
+
+        assert_eq!(recv(&rx), 1);
+        assert!(failed.elapsed() >= Duration::from_millis(900));
+        assert_eq!(st.fail_create.load(Ordering::SeqCst), 0);
+        assert_eq!(st.served[0].load(Ordering::SeqCst), 2);
+        wait_until(&mut wrk, |w| w.is_key_ready(0)).await;
+        wrk.stop(Millis::ZERO).await;
     }
 
     /// STATEMENT: A worker counts the items and not-ready periods of each endpoint and the
