@@ -498,6 +498,7 @@ async fn main() -> std::io::Result<()> {
 - [HTTP/2 with ntex-h2](https://docs.ntex.rs/14-h2.html): standalone HTTP/2 client and server, `ServiceConfig`, pooled and single-connection clients, streams and resets, `Capacity` and flow control, publish and control services
 - [MQTT with ntex-mqtt](https://docs.ntex.rs/15-mqtt.html): MQTT 3.1.1 and 5 clients and servers, `MqttServiceConfig`, publishing and acks, streaming payloads, flow control, subscriptions, routing, `MqttSink`, protocol and control services
 - [Timers and Time Utilities](https://docs.ntex.rs/12-time.html): timer wheel design and precision, `Millis` and `Seconds`, `sleep`, `deadline`, `timeout`, `interval`, and callback timers
+- [Server Pool Design](https://docs.ntex.rs/16-server-pool.html): how `ntex-server` runs its workers: endpoints, readiness, routing and load balancing, worker queues, failure and restart, shutdown, and an example of a custom endpoint run on a `ServerPool`
 
 ## API
 

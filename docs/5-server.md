@@ -14,7 +14,9 @@ each worker accepts connections on its own listener. See
 
 The server manages sockets and workers without knowing the connection's
 protocol. Each worker's service decides how to handle the resulting `Io`,
-whether it carries HTTP, MQTT, or a custom protocol.
+whether it carries HTTP, MQTT, or a custom protocol. The workers belong to a
+generic `ServerPool`; [Server Pool Design](16-server-pool.md) explains how
+they run their services, route items, and fail, restart, and stop.
 
 For encrypted connections, put a TLS acceptor before the protocol service.
 Neither the listener nor the protocol implementation needs backend-specific
@@ -219,6 +221,10 @@ The endpoint gets no application state, and `max_connections()` does not
 apply to it: its items are not counted, and a worker at the limit still takes
 them. The API documentation of `ServerBuilder::endpoint()` has a complete
 example.
+
+Endpoints also run without a network server, on a `ServerPool` from the
+`ntex-server` crate. [Server Pool Design](16-server-pool.md#example) has an
+example and describes how the workers run endpoints.
 
 ## Worker placement and load balancing
 

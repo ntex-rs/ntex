@@ -27,6 +27,7 @@
 - [Securing Connections with TLS](10-tls.md)
 - [Byte Buffers](9-bytes.md)
 - [Timers and Time Utilities](12-time.md)
+- [Server Pool Design](16-server-pool.md)
 - [Cookbook](cookbook.md)
 
 # Migration

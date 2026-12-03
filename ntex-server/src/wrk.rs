@@ -12,7 +12,7 @@ use ntex_util::future::{Either, Stream, join_all, select, stream_recv};
 use ntex_util::time::{Millis, Sleep, sleep, timeout_checked};
 
 use crate::endpoint::{Endpoint, EndpointOps, QueueOps, Source, TypedQueue, WorkerCtx};
-use crate::{WorkerPool, affinity::Placement, metrics::WorkerSlot};
+use crate::{ServerPool, affinity::Placement, metrics::WorkerSlot};
 
 const STOP_TIMEOUT: Millis = Millis(3000);
 
@@ -83,10 +83,10 @@ impl Worker {
     /// # Panics
     ///
     /// Panics if no endpoint is registered with `pool`.
-    pub fn start(name: String, pool: &WorkerPool, cpu: Option<usize>) -> Worker {
+    pub fn start(name: String, pool: &ServerPool, cpu: Option<usize>) -> Worker {
         assert!(
             !pool.endpoints.is_empty(),
-            "WorkerPool should have at least one endpoint"
+            "ServerPool should have at least one endpoint"
         );
         let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
         Self::start_with(name, endpoints, cpu.map(Placement::cpu), None)
@@ -1132,7 +1132,7 @@ pub(crate) mod tests {
         placement: Option<Placement>,
         metrics: Option<Arc<WorkerSlot>>,
     ) -> (Worker, Vec<EndpointHandle<E::Item>>) {
-        let mut pool = WorkerPool::new();
+        let mut pool = ServerPool::new();
         let handles = endpoints.into_iter().map(|ep| pool.endpoint(ep)).collect();
         let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
         let wrk = Worker::start_with("test".into(), endpoints, placement, metrics);

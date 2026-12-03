@@ -20,7 +20,7 @@ pub struct ServerMetrics {
     /// Per-worker metrics, indexed by worker id.
     pub workers: Vec<WorkerMetrics>,
     /// Per-endpoint metrics, in registration order, see
-    /// [`WorkerPool::endpoint`](crate::WorkerPool::endpoint).
+    /// [`ServerPool::endpoint`](crate::ServerPool::endpoint).
     pub endpoints: Vec<EndpointMetrics>,
     /// Per-listener metrics, empty for servers without listeners.
     pub listeners: Vec<ListenerMetrics>,

@@ -6,7 +6,7 @@ use ntex_service::{IntoService, Service, cfg::SharedCfg};
 use ntex_util::time::Millis;
 use socket2::{Domain, SockAddr, Socket, Type};
 
-use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig, WorkerPool};
+use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig, ServerPool};
 
 use super::accept::{AcceptLoop, replicate};
 use super::config::ServiceConfig;
@@ -27,7 +27,7 @@ pub struct ServerBuilder<Cfg = NoConfig> {
     accept: AcceptLoop,
     acceptors: usize,
     max_conns: usize,
-    pool: WorkerPool,
+    pool: ServerPool,
 }
 
 /// An endpoint registered on the builder.
@@ -42,7 +42,7 @@ enum EndpointDef<Cfg> {
     /// registers it with the worker pool and returns its index.
     External {
         name: String,
-        register: Box<dyn FnOnce(&mut WorkerPool) -> usize + Send>,
+        register: Box<dyn FnOnce(&mut ServerPool) -> usize + Send>,
     },
 }
 
@@ -85,7 +85,7 @@ where
             state: cfg,
             endpoints: Vec::new(),
             backlog: 2048,
-            pool: WorkerPool::default().name(sys.name()),
+            pool: ServerPool::default().name(sys.name()),
         }
     }
 
@@ -205,7 +205,7 @@ where
     #[must_use]
     /// Sets the CPU affinity of worker threads.
     ///
-    /// See [`WorkerPool::affinity`].
+    /// See [`ServerPool::affinity`].
     pub fn affinity(mut self, affinity: Affinity) -> Self {
         self.pool = self.pool.affinity(affinity);
         self
@@ -214,7 +214,7 @@ where
     #[must_use]
     /// Sets how new connections are distributed between workers.
     ///
-    /// See [`WorkerPool::load_balancing`].
+    /// See [`ServerPool::load_balancing`].
     pub fn load_balancing(mut self, balancing: LoadBalancing) -> Self {
         self.pool = self.pool.load_balancing(balancing);
         self
@@ -582,7 +582,7 @@ impl<Cfg> fmt::Debug for ServerBuilder<Cfg> {
             .field("accept", &self.accept)
             .field("acceptors", &self.acceptors)
             .field("max_conns", &self.max_conns)
-            .field("worker-pool", &self.pool)
+            .field("pool", &self.pool)
             .finish()
     }
 }
