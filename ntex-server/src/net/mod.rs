@@ -106,6 +106,7 @@ mod tests {
             AcceptLoop::new().notify(),
             DEFAULT_MAX_CONNS,
             None,
+            Vec::new(),
         ));
         let endpoint = NetEndpoint::new(shared, 0, true, &name, factory);
         assert_eq!(

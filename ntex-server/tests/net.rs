@@ -693,7 +693,7 @@ async fn test_listeners_one_endpoint() {
     let srv = build()
         .workers(1)
         .disable_signals()
-        .listeners("set", set, SharedCfg::default(), async move |_: &()| {
+        .listeners("set", set, async move |_: &()| {
             created2.fetch_add(1, Relaxed);
             let served = Rc::new(Cell::new(0usize));
             fn_service(move |io: Io| {
@@ -741,12 +741,7 @@ async fn test_listeners_one_endpoint() {
 ///   file kept.
 #[ntex::test]
 async fn test_listeners_errors() {
-    let res = build().listeners(
-        "set",
-        Listeners::new(),
-        SharedCfg::default(),
-        async |_: &()| fn_service(echo),
-    );
+    let res = build().listeners("set", Listeners::new(), async |_: &()| fn_service(echo));
     assert_eq!(res.err().unwrap().kind(), io::ErrorKind::InvalidInput);
 
     #[cfg(unix)]
@@ -760,9 +755,7 @@ async fn test_listeners_errors() {
             .bind_uds(&path1)
             .bind(addr)
             .unwrap();
-        let res = build().listeners("set", set, SharedCfg::default(), async |_: &()| {
-            fn_service(echo)
-        });
+        let res = build().listeners("set", set, async |_: &()| fn_service(echo));
         assert!(res.is_err());
         assert!(!path1.exists());
         assert!(path2.exists());
@@ -822,6 +815,148 @@ async fn test_configure_listeners() {
         "{:?}",
         m.listeners
     );
+    srv.stop(false).await;
+}
+
+/// Replies with the tag of the connection's I/O configuration.
+async fn reply_tag(io: Io) -> Result<(), ()> {
+    let tag = io.tag();
+    write_tag(io, tag.as_bytes()).await
+}
+
+/// STATEMENT: A listener of a `Listeners` set serves its connections with its own I/O
+/// configuration, or with the set's configuration if it has none; a set created with
+/// `Listeners::new` uses the default configuration, and every listener configuration has its
+/// own I/O metrics on the worker.
+///
+/// HOW:
+/// - Register, with one worker, a set created with the configuration `SET` of a bound
+///   address, an address bound with `OWN-BIND`, a TCP listener with `OWN-LISTEN` and, on
+///   Unix, a socket path with `OWN-UDS` and a Unix listener; next to it a set created with
+///   `Listeners::new` of a bound address. The services reply with the connection's tag, the
+///   first set's factory counts its calls.
+/// - Expect each listener's own tag, `SET` from the members without one and the default tag
+///   from the other set.
+/// - Expect one factory call, two endpoints, and bytes written in the worker's I/O metrics
+///   of `SET` and of every listener's own configuration.
+#[ntex::test]
+async fn test_listeners_cfg() {
+    let addr1 = TestServer::unused_addr();
+    let addr2 = TestServer::unused_addr();
+    let addr3 = TestServer::unused_addr();
+    let (lst, addr4) = local_listener();
+    let set = Listeners::with_cfg(SharedCfg::new("SET"))
+        .bind(addr1)
+        .unwrap()
+        .bind_cfg(addr2, SharedCfg::new("OWN-BIND"))
+        .unwrap()
+        .listen_cfg(lst, SharedCfg::new("OWN-LISTEN"));
+    #[cfg(unix)]
+    let (path1, path2) = (uds_path("lcfg1"), uds_path("lcfg2"));
+    #[cfg(unix)]
+    let set = {
+        let _ = std::fs::remove_file(&path2);
+        let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
+        set.bind_uds_cfg(&path1, SharedCfg::new("OWN-UDS"))
+            .listen_uds(lst)
+    };
+
+    let created = Arc::new(AtomicUsize::new(0));
+    let created2 = created.clone();
+    let srv = build()
+        .workers(1)
+        .disable_signals()
+        .listeners("set", set, async move |_: &()| {
+            created2.fetch_add(1, Relaxed);
+            fn_service(reply_tag)
+        })
+        .unwrap()
+        .listeners(
+            "plain",
+            Listeners::new().bind(addr3).unwrap(),
+            async |_: &()| fn_service(reply_tag),
+        )
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    assert_eq!(read_tag(addr1).unwrap(), b"SET");
+    assert_eq!(read_tag(addr2).unwrap(), b"OWN-BIND");
+    assert_eq!(read_tag(addr4).unwrap(), b"OWN-LISTEN");
+    assert_eq!(
+        read_tag(addr3).unwrap(),
+        SharedCfg::default().tag().as_bytes()
+    );
+    let mut tags = vec!["SET", "OWN-BIND", "OWN-LISTEN"];
+    #[cfg(unix)]
+    {
+        assert_eq!(read_uds_tag(&path1).unwrap(), b"OWN-UDS");
+        assert_eq!(read_uds_tag(&path2).unwrap(), b"SET");
+        tags.push("OWN-UDS");
+    }
+    assert_eq!(created.load(Relaxed), 1);
+    assert_eq!(srv.metrics().endpoints.len(), 2);
+    let written = |tag: &str| {
+        srv.metrics().workers[0]
+            .io
+            .iter()
+            .find(|m| m.tag == tag)
+            .map_or(0, |m| m.io.bytes_written)
+    };
+    for tag in tags {
+        wait_for(|| written(tag) > 0).await;
+    }
+    srv.stop(false).await;
+}
+
+/// STATEMENT: In `configure`, a listener of a `Listeners` set uses its own I/O configuration,
+/// else the set's, while listeners added with `ServiceConfig::bind` and `ServiceConfig::listen`
+/// use the configuration of the service attached to their name.
+///
+/// HOW:
+/// - In `configure`, register under `app` a set created with the configuration `SET` of a TCP
+///   listener and a TCP listener with `OWN`, a set created with `Listeners::new` of a TCP
+///   listener, a TCP listener with `ServiceConfig::listen` and an address with
+///   `ServiceConfig::bind`; attach to `app` a service with `SVC` that replies with the
+///   connection's tag.
+/// - Expect the tags `SET`, `OWN`, the default tag, `SVC` and `SVC`.
+#[ntex::test]
+async fn test_configure_listeners_cfg() {
+    let (lst1, addr1) = local_listener();
+    let (lst2, addr2) = local_listener();
+    let (lst3, addr3) = local_listener();
+    let (lst4, addr4) = local_listener();
+    let addr5 = TestServer::unused_addr();
+    let srv = build()
+        .workers(1)
+        .disable_signals()
+        .configure(async move |cfg| {
+            let set = Listeners::with_cfg(SharedCfg::new("SET"))
+                .listen(lst1)
+                .listen_cfg(lst2, SharedCfg::new("OWN"));
+            cfg.listeners("app", set)?
+                .listeners("app", Listeners::new().listen(lst3))?
+                .listen("app", lst4)
+                .bind("app", addr5)?
+                .on_worker_start(async |rt| {
+                    rt.service("app", SharedCfg::new("SVC"), fn_service(reply_tag));
+                    Ok(())
+                });
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    assert_eq!(read_tag(addr1).unwrap(), b"SET");
+    assert_eq!(read_tag(addr2).unwrap(), b"OWN");
+    assert_eq!(
+        read_tag(addr3).unwrap(),
+        SharedCfg::default().tag().as_bytes()
+    );
+    assert_eq!(read_tag(addr4).unwrap(), b"SVC");
+    assert_eq!(read_tag(addr5).unwrap(), b"SVC");
     srv.stop(false).await;
 }
 
@@ -1542,29 +1677,36 @@ async fn test_acceptors_uds_single_thread() {
     srv.stop(false).await;
 }
 
-/// STATEMENT: With `LoadBalancing::Reuseport`, a `Listeners` set of a TCP address and a Unix
-/// socket stays one endpoint: the TCP listener is replicated for the workers, the Unix socket
-/// is served through the accept thread, and both reach the set's service.
+/// STATEMENT: With `LoadBalancing::Reuseport`, a `Listeners` set of a TCP address and Unix
+/// sockets stays one endpoint: the TCP listener is replicated for the workers, the Unix
+/// sockets are served through the accept thread, all reach the set's service, and each uses
+/// its own or the set's I/O configuration.
 ///
 /// HOW:
-/// - Start two workers with `Reuseport` and a set of a bound address and a socket path.
+/// - Start two workers with `Reuseport` and a set with the configuration `SET` of a socket
+///   path, an address bound with `TCP` and a socket path with `UDS`; the service replies with
+///   the connection's tag.
 /// - Check that one accept thread runs and that two sockets listen on the TCP port if workers
 ///   accept connections themselves, one otherwise.
-/// - Check that both listeners echo, and the metrics show one endpoint with both listeners.
+/// - Expect `TCP` from four connections to the address, `SET` and `UDS` from the socket
+///   paths, and metrics with one endpoint that every listener belongs to.
 #[cfg(target_os = "linux")]
 #[ntex::test]
 async fn test_reuseport_mixed_listeners() {
     let addr = TestServer::unused_addr();
-    let path = uds_path("rpmix");
-    let set = Listeners::new().bind(addr).unwrap().bind_uds(&path);
+    let (path1, path2) = (uds_path("rpmix1"), uds_path("rpmix2"));
+    // the TCP listener is not the first one, its own configuration is found by its index
+    let set = Listeners::with_cfg(SharedCfg::new("SET"))
+        .bind_uds(&path1)
+        .bind_cfg(addr, SharedCfg::new("TCP"))
+        .unwrap()
+        .bind_uds_cfg(&path2, SharedCfg::new("UDS"));
     let srv = build()
         .name("rpmix")
         .workers(2)
         .load_balancing(LoadBalancing::Reuseport)
         .disable_signals()
-        .listeners("set", set, SharedCfg::default(), async |_: &()| {
-            fn_service(echo)
-        })
+        .listeners("set", set, async |_: &()| fn_service(reply_tag))
         .unwrap()
         .run();
     assert_eq!(accept_threads("rpmix"), ["rpmix:accept"]);
@@ -1572,22 +1714,15 @@ async fn test_reuseport_mixed_listeners() {
     assert_eq!(listen_sockets(addr.port()), copies);
     wait_ready(&srv).await;
 
-    let io = ntex_net::tcp_connect(addr, SharedCfg::default())
-        .await
-        .unwrap();
-    ntex::time::timeout(Millis(5000), check_echo(&io))
-        .await
-        .unwrap();
-    let io = ntex_net::unix_connect(&path, SharedCfg::default())
-        .await
-        .unwrap();
-    ntex::time::timeout(Millis(5000), check_echo(&io))
-        .await
-        .unwrap();
+    for _ in 0..4 {
+        assert_eq!(read_tag(addr).unwrap(), b"TCP");
+    }
+    assert_eq!(read_uds_tag(&path1).unwrap(), b"SET");
+    assert_eq!(read_uds_tag(&path2).unwrap(), b"UDS");
     let m = srv.metrics();
     assert_eq!(m.endpoints.len(), 1);
     let eps: Vec<_> = m.listeners.iter().map(|l| l.endpoint).collect();
-    assert_eq!(eps, [0, 0]);
+    assert_eq!(eps, [0, 0, 0]);
     srv.stop(false).await;
 }
 
@@ -1779,9 +1914,7 @@ async fn test_listeners_share_readiness() {
     let srv = build()
         .workers(1)
         .disable_signals()
-        .listeners("set", set, SharedCfg::default(), async move |_: &()| {
-            svc.clone()
-        })
+        .listeners("set", set, async move |_: &()| svc.clone())
         .unwrap()
         .listen("b", lst_b, SharedCfg::default(), async |_: &()| {
             fn_service(echo)

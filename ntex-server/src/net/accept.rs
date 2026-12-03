@@ -841,6 +841,7 @@ impl Accept {
                             nodelay: info.nodelay,
                             prepared: info.prepared,
                             addr,
+                            listener: idx,
                         };
                         if let Err(refused) = self.submit(id, msg) {
                             self.hold(idx, id, refused);

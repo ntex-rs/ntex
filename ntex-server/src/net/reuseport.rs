@@ -336,6 +336,7 @@ impl Source<Connection> for ListenerSource {
                             prepared: sock.prepared,
                             // only the IOCP reactor uses the address
                             addr: None,
+                            listener: sock.idx,
                         }));
                     }
                     Poll::Ready(Err(ref e)) if connection_error(e) => {

@@ -60,6 +60,8 @@ pub struct Connection {
     pub(crate) prepared: bool,
     /// Peer address returned by `accept`, if known.
     pub(crate) addr: Option<net::SocketAddr>,
+    /// Metrics index of the listener that accepted the connection.
+    pub(crate) listener: usize,
 }
 
 impl Connection {
