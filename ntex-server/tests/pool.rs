@@ -6,8 +6,8 @@ use std::{io, time::Duration};
 
 use ntex::time::{Millis, sleep};
 use ntex_server::{
-    Affinity, LoadBalancing, Server, ServerConfiguration, ServerStatus, Worker, WorkerPool,
-    WorkerStatus,
+    Affinity, Endpoint, EndpointHandle, LoadBalancing, Server, ServerStatus, Worker, WorkerCtx,
+    WorkerPool, WorkerStatus,
 };
 use ntex_service::{Ctx, Service};
 
@@ -36,7 +36,7 @@ impl Counters {
     }
 }
 
-/// Test pool configuration.
+/// Test endpoint.
 #[derive(Clone)]
 struct Cfg {
     c: Counters,
@@ -132,11 +132,11 @@ impl Service<(), usize> for Srv {
     }
 }
 
-impl ServerConfiguration for Cfg {
+impl Endpoint for Cfg {
     type Item = usize;
     type Service = Srv;
 
-    async fn create(&self) -> io::Result<Srv> {
+    async fn create(&self, _: &WorkerCtx) -> io::Result<Srv> {
         if !self.create_delay.is_zero() {
             sleep(self.create_delay).await;
         }
@@ -173,10 +173,24 @@ fn pool() -> WorkerPool {
     WorkerPool::new().name("pool").disable_signals()
 }
 
+/// Registers `cfg` with `pool` and starts it, returns the server with the endpoint's
+/// handle.
+fn start(mut pool: WorkerPool, cfg: Cfg) -> (Server, EndpointHandle<usize>) {
+    let h = pool.endpoint(cfg);
+    (pool.start(), h)
+}
+
+/// Starts a worker for the endpoint `cfg`, returns it with the endpoint's handle.
+fn worker(name: &str, cfg: Cfg) -> (Worker, EndpointHandle<usize>) {
+    let mut pool = WorkerPool::new();
+    let h = pool.endpoint(cfg);
+    (Worker::start(name.to_string(), &pool, None), h)
+}
+
 /// Submits an item, retrying while the server has no available worker.
-async fn process(srv: &Server<usize>, item: usize) {
+async fn process(h: &EndpointHandle<usize>, item: usize) {
     for _ in 0..500 {
-        if srv.process(item).is_ok() {
+        if h.process(item).is_ok() {
             return;
         }
         sleep(Millis(10)).await;
@@ -185,7 +199,7 @@ async fn process(srv: &Server<usize>, item: usize) {
 }
 
 /// Waits until the server has the status.
-async fn wait_status(srv: &Server<usize>, status: ServerStatus) {
+async fn wait_status(srv: &Server, status: ServerStatus) {
     let wait = async {
         loop {
             let changed = srv.status_changed();
@@ -211,7 +225,7 @@ async fn wait_for(f: impl Fn() -> bool) {
 }
 
 /// STATEMENT: A worker pool processes items across its workers, rejects items while paused
-/// or stopped, and runs the configuration's lifecycle hooks once per event.
+/// or stopped, and runs the endpoint's lifecycle hooks once per event.
 ///
 /// HOW:
 /// - Process 10 items on 2 workers; expect all items, 2 services and a resume.
@@ -222,13 +236,13 @@ async fn wait_for(f: impl Fn() -> bool) {
 #[ntex::test]
 async fn pool_process_items() {
     let c = Counters::default();
-    let srv = pool()
-        .workers(2)
-        .graceful_shutdown_timeout(Millis(500))
-        .run(Cfg::new(&c));
+    let (srv, h) = start(
+        pool().workers(2).graceful_shutdown_timeout(Millis(500)),
+        Cfg::new(&c),
+    );
 
     for i in 0..10 {
-        process(&srv, i).await;
+        process(&h, i).await;
     }
     wait_for(|| c.items().len() == 10).await;
     wait_for(|| c.created.load(Relaxed) == 2).await;
@@ -236,10 +250,10 @@ async fn pool_process_items() {
 
     // a paused server rejects items
     srv.pause().await;
-    assert_eq!(srv.process(100), Err(100));
+    assert_eq!(h.process(100), Err(100));
     assert!(c.pause.load(Relaxed) >= 1);
     srv.resume().await;
-    process(&srv, 11).await;
+    process(&h, 11).await;
     wait_for(|| c.items().len() == 11).await;
 
     let m = srv.metrics();
@@ -259,7 +273,7 @@ async fn pool_process_items() {
     wait_for(|| c.terminate.load(Relaxed) == 1).await;
 
     // the server is gone
-    assert_eq!(srv.process(12), Err(12));
+    assert_eq!(h.process(12), Err(12));
     srv.stop(true).await;
     srv.pause().await;
     srv.resume().await;
@@ -279,15 +293,15 @@ async fn pool_dispatch_on_submitting_thread() {
     let (tx, rx) = mpsc::channel();
     let mut cfg = Cfg::new(&c);
     cfg.items = Some(tx);
-    let srv = pool().workers(2).run(cfg);
-    process(&srv, 0).await;
+    let (srv, h) = start(pool().workers(2), cfg);
+    process(&h, 0).await;
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(0));
 
     // blocks this thread
-    let srv2 = srv.clone();
+    let h2 = h.clone();
     std::thread::spawn(move || {
         for i in 1..=10 {
-            assert_eq!(srv2.process(i), Ok(()));
+            assert_eq!(h2.process(i), Ok(()));
         }
     })
     .join()
@@ -313,20 +327,20 @@ async fn pool_least_loaded_skips_blocked_worker() {
     let mut cfg = Cfg::new(&c);
     cfg.block_on = Some((0, Duration::from_millis(1000)));
     // least loaded balancing is the default for items without incoming CPU
-    let srv = pool().workers(2).run(cfg);
+    let (srv, h) = start(pool().workers(2), cfg);
     wait_for(|| c.created.load(Relaxed) == 2).await;
     // tokio does not report runtime turns, a blocked worker is detected
     // by its missing latency samples, wait for the first sample
     sleep(Millis(250)).await;
 
     // blocks one worker
-    process(&srv, 0).await;
+    process(&h, 0).await;
     wait_for(|| c.threads().len() == 1).await;
     let blocked = c.threads()[0].1.clone();
     sleep(Millis(300)).await;
 
     for i in 1..=20 {
-        process(&srv, i).await;
+        process(&h, i).await;
     }
     wait_for(|| c.threads().len() == 21).await;
     let threads = c.threads();
@@ -354,12 +368,12 @@ async fn pool_least_loaded_uses_recovered_worker() {
     let mut cfg = Cfg::new(&c);
     cfg.block_on = Some((0, Duration::from_millis(600)));
     cfg.items = Some(tx);
-    let srv = pool().workers(2).run(cfg);
+    let (srv, h) = start(pool().workers(2), cfg);
     wait_for(|| c.created.load(Relaxed) == 2).await;
     // wait for the first latency sample, see above
     sleep(Millis(250)).await;
 
-    process(&srv, 0).await;
+    process(&h, 0).await;
     wait_for(|| c.threads().len() == 1).await;
     let blocked = c.threads()[0].1.clone();
     wait_for(|| rx.try_recv() == Ok(0)).await;
@@ -367,7 +381,7 @@ async fn pool_least_loaded_uses_recovered_worker() {
     sleep(Millis(150)).await;
 
     for i in 1..=20 {
-        process(&srv, i).await;
+        process(&h, i).await;
         sleep(Millis(10)).await;
     }
     wait_for(|| c.threads().len() == 21).await;
@@ -391,17 +405,17 @@ async fn pool_reschedules_blocked_worker_queue() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.block_on = Some((0, Duration::from_millis(2000)));
-    let srv = pool()
-        .workers(2)
-        .load_balancing(LoadBalancing::RoundRobin)
-        .run(cfg);
+    let (srv, h) = start(
+        pool().workers(2).load_balancing(LoadBalancing::RoundRobin),
+        cfg,
+    );
     wait_for(|| c.created.load(Relaxed) == 2).await;
     // wait for the first latency sample, see above
     sleep(Millis(250)).await;
 
     // the items are queued at both workers before the block is detected
     for i in 0..=10 {
-        process(&srv, i).await;
+        process(&h, i).await;
     }
     wait_for(|| c.threads().len() == 11).await;
     let threads = c.threads();
@@ -429,10 +443,10 @@ async fn pool_reschedules_failed_worker_queue() {
     let mut cfg = Cfg::new(&c);
     cfg.panic_on = Some(0);
     cfg.block_on = Some((0, Duration::from_millis(200)));
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
 
     for i in 0..=5 {
-        process(&srv, i).await;
+        process(&h, i).await;
     }
     wait_for(|| c.items().len() == 5).await;
     assert_eq!(c.items(), [1, 2, 3, 4, 5]);
@@ -514,18 +528,20 @@ async fn pool_incoming_cpu() {
         let c = Counters::default();
         let mut cfg = Cfg::new(&c);
         cfg.incoming_cpu = true;
-        let srv = pool()
-            .workers(2)
-            .affinity(Affinity::Cpu)
-            .load_balancing(balancing)
-            .run(cfg);
+        let (srv, h) = start(
+            pool()
+                .workers(2)
+                .affinity(Affinity::Cpu)
+                .load_balancing(balancing),
+            cfg,
+        );
         wait_for(|| c.created.load(Relaxed) == 2).await;
 
         let mut total = 0;
         for round in 0..3 {
             for &cpu in &cpus {
                 // idle workers, the worker on the CPU is not busier
-                process(&srv, round * 1000 + cpu).await;
+                process(&h, round * 1000 + cpu).await;
                 total += 1;
                 wait_for(|| c.items().len() == total).await;
             }
@@ -584,21 +600,21 @@ async fn pool_incoming_cpu_backlog() {
     let mut cfg = Cfg::new(&c);
     cfg.incoming_cpu = true;
     cfg.panic_on = Some(PANIC);
-    let srv = pool().workers(2).affinity(Affinity::Cpu).run(cfg);
+    let (srv, h) = start(pool().workers(2).affinity(Affinity::Cpu), cfg);
     wait_for(|| c.created.load(Relaxed) == 2).await;
     wait_status(&srv, ServerStatus::Ready).await;
 
     // blocks the command loop, the failed workers are not restarted and the
     // server stays ready, the items that find no worker wait in the backlog
-    let srv2 = srv.clone();
+    let h2 = h.clone();
     let total = std::thread::spawn(move || {
         for _ in 0..2 {
-            assert_eq!(srv2.process(PANIC), Ok(()));
+            assert_eq!(h2.process(PANIC), Ok(()));
             std::thread::sleep(Duration::from_millis(200));
         }
         allowed_cpus()
             .into_iter()
-            .filter(|&cpu| srv2.process(cpu).is_ok())
+            .filter(|&cpu| h2.process(cpu).is_ok())
             .count()
     })
     .join()
@@ -632,10 +648,10 @@ async fn pool_runtime_metrics() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.block_on = Some((1, Duration::from_millis(1500)));
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
     let rt = || srv.metrics().workers[0].runtime.clone();
 
-    process(&srv, 0).await;
+    process(&h, 0).await;
     wait_for(|| c.items().len() == 1).await;
     wait_for(|| rt().latency.is_some_and(|l| l.histogram.count() > 0)).await;
     let m = rt();
@@ -649,7 +665,7 @@ async fn pool_runtime_metrics() {
     }
 
     // a blocked worker is reported as stalled
-    process(&srv, 1).await;
+    process(&h, 1).await;
     wait_for(|| c.items().len() == 2).await;
     if turns {
         assert!(rt().current_turn.is_some());
@@ -676,9 +692,9 @@ async fn pool_affinity() {
         Affinity::Soft,
     ] {
         let c = Counters::default();
-        let srv = pool().workers(num).affinity(mode).run(Cfg::new(&c));
+        let (srv, h) = start(pool().workers(num).affinity(mode), Cfg::new(&c));
         for i in 0..num {
-            process(&srv, i).await;
+            process(&h, i).await;
         }
         wait_for(|| c.items().len() == num).await;
         wait_for(|| c.created.load(Relaxed) == num).await;
@@ -697,8 +713,8 @@ async fn pool_non_graceful_stop() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.shutdown_delay = Millis(50);
-    let srv = pool().workers(1).run(cfg);
-    process(&srv, 1).await;
+    let (srv, h) = start(pool().workers(1), cfg);
+    process(&h, 1).await;
 
     srv.stop(false).await;
     assert_eq!(c.stop.load(Relaxed), 1);
@@ -714,11 +730,11 @@ async fn pool_non_graceful_stop() {
 #[ntex::test]
 async fn pool_zero_shutdown_timeout() {
     let c = Counters::default();
-    let srv = pool()
-        .workers(1)
-        .graceful_shutdown_timeout(Millis::ZERO)
-        .run(Cfg::new(&c));
-    process(&srv, 1).await;
+    let (srv, h) = start(
+        pool().workers(1).graceful_shutdown_timeout(Millis::ZERO),
+        Cfg::new(&c),
+    );
+    process(&h, 1).await;
     srv.stop(true).await;
     wait_for(|| c.shutdown.load(Relaxed) == 1).await;
 }
@@ -733,12 +749,14 @@ async fn pool_graceful_timeout_expires() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.shutdown_delay = Millis(5000);
-    let srv = pool()
-        .workers(1)
-        .graceful_shutdown()
-        .graceful_shutdown_timeout(Millis(100))
-        .run(cfg);
-    process(&srv, 1).await;
+    let (srv, h) = start(
+        pool()
+            .workers(1)
+            .graceful_shutdown()
+            .graceful_shutdown_timeout(Millis(100)),
+        cfg,
+    );
+    process(&h, 1).await;
 
     let start = std::time::Instant::now();
     srv.stop(true).await;
@@ -757,10 +775,10 @@ async fn pool_stop_unavailable_worker() {
         let c = Counters::default();
         let mut cfg = Cfg::new(&c);
         cfg.pending_ready = true;
-        let srv = pool()
-            .workers(1)
-            .graceful_shutdown_timeout(Millis(500))
-            .run(cfg);
+        let (srv, _h) = start(
+            pool().workers(1).graceful_shutdown_timeout(Millis(500)),
+            cfg,
+        );
         wait_for(|| srv.metrics().workers[0].not_ready == 1).await;
 
         srv.stop(graceful).await;
@@ -779,7 +797,7 @@ async fn pool_stop_initializing_worker() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.create_delay = Millis(300);
-    let srv = pool().workers(1).run(cfg);
+    let (srv, _h) = start(pool().workers(1), cfg);
     sleep(Millis(50)).await;
 
     srv.stop(true).await;
@@ -798,9 +816,9 @@ async fn pool_restarts_failed_worker() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.fail_create = 1;
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
 
-    process(&srv, 1).await;
+    process(&h, 1).await;
     wait_for(|| c.items().len() == 1).await;
     assert_eq!(c.create_failures.load(Relaxed), 1);
     assert_eq!(c.created.load(Relaxed), 1);
@@ -820,11 +838,7 @@ async fn pool_stop_on_failure() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.fail_create = 1;
-    let srv = pool()
-        .workers(1)
-        .stop_on_panic()
-        .graceful_shutdown()
-        .run(cfg);
+    let (srv, _h) = start(pool().workers(1).stop_on_panic().graceful_shutdown(), cfg);
 
     ntex::time::timeout(Millis(5000), srv)
         .await
@@ -850,18 +864,18 @@ async fn pool_status() {
     cfg.create_delay = Millis(100);
     cfg.shutdown_delay = Millis(200);
     cfg.panic_on = Some(1);
-    let srv = pool()
-        .workers(1)
-        .graceful_shutdown_timeout(Millis(1000))
-        .run(cfg);
+    let (srv, h) = start(
+        pool().workers(1).graceful_shutdown_timeout(Millis(1000)),
+        cfg,
+    );
     assert_eq!(srv.status(), ServerStatus::Starting);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     assert_eq!(srv.status_changed().await, ServerStatus::Ready);
     assert_eq!(c.resume.load(Relaxed), 1);
 
     srv.pause().await;
     assert_eq!(srv.status(), ServerStatus::Paused);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     assert_eq!(c.pause.load(Relaxed), 1);
     srv.resume().await;
     assert_eq!(srv.status(), ServerStatus::Ready);
@@ -869,9 +883,9 @@ async fn pool_status() {
 
     // the failed worker is restarted
     let changed = srv.status_changed();
-    assert_eq!(srv.process(1), Ok(()));
+    assert_eq!(h.process(1), Ok(()));
     assert_eq!(changed.await, ServerStatus::Unavailable);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     assert_eq!(c.pause.load(Relaxed), 2);
     assert_eq!(srv.status_changed().await, ServerStatus::Ready);
     assert_eq!(c.resume.load(Relaxed), 3);
@@ -879,12 +893,12 @@ async fn pool_status() {
     let changed = srv.status_changed();
     let stop = srv.stop(true);
     assert_eq!(changed.await, ServerStatus::Stopping);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     assert_eq!(srv.status_changed().await, ServerStatus::Stopped);
     stop.await;
     assert_eq!(srv.status(), ServerStatus::Stopped);
     assert_eq!(srv.status_changed().await, ServerStatus::Stopped);
-    // the configuration is stopped, not paused
+    // the endpoint is stopped, not paused
     assert_eq!(c.pause.load(Relaxed), 2);
     assert_eq!(c.shutdown.load(Relaxed), 1);
 }
@@ -893,15 +907,17 @@ async fn pool_status() {
 ///
 /// HOW:
 /// - Start a pool with signals enabled, wait until ready, stop it and drop the handle.
-/// - Expect the configuration's shared counter to be released within 2 s.
+/// - Expect the endpoint's shared counter to be released within 2 s.
 #[ntex::test]
 async fn pool_signals_release_stopped_server() {
     let c = Counters::default();
-    let srv = WorkerPool::new()
-        .name("pool")
-        .workers(1)
-        .affinity(Affinity::Disabled)
-        .run(Cfg::new(&c));
+    let (srv, _h) = start(
+        WorkerPool::new()
+            .name("pool")
+            .workers(1)
+            .affinity(Affinity::Disabled),
+        Cfg::new(&c),
+    );
     wait_status(&srv, ServerStatus::Ready).await;
     srv.stop(true).await;
     drop(srv);
@@ -915,7 +931,7 @@ async fn pool_signals_release_stopped_server() {
         sleep(Millis(10)).await;
     }
     ntex::rt::System::current().disable_signals();
-    assert!(released, "the stopped server's factory is still alive");
+    assert!(released, "the stopped server's endpoint is still alive");
 }
 
 /// STATEMENT: A paused server stays paused while a failed worker is restarted.
@@ -929,11 +945,11 @@ async fn pool_pause_survives_worker_restart() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.panic_on = Some(1);
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
     wait_status(&srv, ServerStatus::Ready).await;
     assert_eq!(c.resume.load(Relaxed), 1);
 
-    assert_eq!(srv.process(1), Ok(()));
+    assert_eq!(h.process(1), Ok(()));
     srv.pause().await;
     assert_eq!(srv.status(), ServerStatus::Paused);
 
@@ -947,7 +963,7 @@ async fn pool_pause_survives_worker_restart() {
     sleep(Millis(100)).await;
     assert_eq!(srv.status(), ServerStatus::Paused);
     assert_eq!(c.resume.load(Relaxed), 1);
-    assert_eq!(srv.process(2), Err(2));
+    assert_eq!(h.process(2), Err(2));
 
     srv.resume().await;
     assert_eq!(srv.status(), ServerStatus::Ready);
@@ -967,25 +983,25 @@ async fn pool_pause_while_starting() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.create_delay = Millis(300);
-    let srv = pool().workers(2).run(cfg);
+    let (srv, h) = start(pool().workers(2), cfg);
 
     srv.pause().await;
     assert_eq!(srv.status(), ServerStatus::Paused);
     srv.resume().await;
     assert_eq!(srv.status(), ServerStatus::Starting);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     srv.pause().await;
 
     wait_for(|| c.created.load(Relaxed) == 2).await;
     sleep(Millis(100)).await;
     assert_eq!(srv.status(), ServerStatus::Paused);
-    assert_eq!(srv.process(0), Err(0));
+    assert_eq!(h.process(0), Err(0));
     assert_eq!(c.resume.load(Relaxed), 0);
 
     srv.resume().await;
     assert_eq!(srv.status(), ServerStatus::Ready);
     assert_eq!(c.resume.load(Relaxed), 1);
-    process(&srv, 0).await;
+    process(&h, 0).await;
     wait_for(|| c.items() == [0]).await;
     srv.stop(false).await;
     assert_eq!(c.pause.load(Relaxed), 0);
@@ -1002,11 +1018,11 @@ async fn pool_worker_panic_restarts_worker() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.panic_on = Some(1);
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
 
-    process(&srv, 1).await;
+    process(&h, 1).await;
     wait_for(|| c.created.load(Relaxed) == 2).await;
-    process(&srv, 2).await;
+    process(&h, 2).await;
     wait_for(|| c.items().contains(&2)).await;
     let m = srv.metrics();
     assert_eq!(m.workers[0].restarts, 1);
@@ -1026,9 +1042,9 @@ async fn pool_failed_worker_not_restarted_after_stop() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.panic_on = Some(1);
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
 
-    process(&srv, 1).await;
+    process(&h, 1).await;
     wait_status(&srv, ServerStatus::Unavailable).await;
     sleep(Millis(50)).await;
     srv.stop(false).await;
@@ -1047,9 +1063,9 @@ async fn pool_ready_failure_recreates_service() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.fail_ready = 1;
-    let srv = pool().workers(1).run(cfg);
+    let (srv, h) = start(pool().workers(1), cfg);
 
-    process(&srv, 1).await;
+    process(&h, 1).await;
     wait_for(|| c.items().len() == 1).await;
     assert_eq!(c.created.load(Relaxed), 2);
     // the failed service has been shut down
@@ -1074,7 +1090,7 @@ async fn worker_stop_while_recreating_service() {
     cfg.create_delay = Millis(300);
     cfg.fail_ready = 1;
 
-    let wrk: Worker<usize> = Worker::start("wrk:recreate".to_string(), cfg, None);
+    let (wrk, _h) = worker("wrk:recreate", cfg);
     wait_for(|| c.ready_failures.load(Relaxed) == 1).await;
     assert_eq!(c.created.load(Relaxed), 1);
 
@@ -1095,13 +1111,12 @@ fn pool_stop_runtime() {
     let c2 = c.clone();
     let sys = ntex::rt::System::new("stop-runtime", ntex::rt::DefaultRuntime);
     let res = sys.run(move || {
-        let srv = pool()
-            .workers(1)
-            .affinity(Affinity::Cpu)
-            .stop_runtime()
-            .run(Cfg::new(&c2));
+        let (srv, h) = start(
+            pool().workers(1).affinity(Affinity::Cpu).stop_runtime(),
+            Cfg::new(&c2),
+        );
         ntex::rt::spawn(async move {
-            process(&srv, 1).await;
+            process(&h, 1).await;
             wait_for(|| c2.items().len() == 1).await;
             srv.stop(true).await;
         });
@@ -1144,19 +1159,19 @@ async fn worker_lifecycle() {
     let mut cfg = Cfg::new(&c);
     cfg.items = Some(tx);
 
-    let mut wrk = Worker::start("wrk:0".to_string(), cfg.clone(), None);
+    let (mut wrk, h) = worker("wrk:0", cfg.clone());
     assert_eq!(wrk.name(), "wrk:0");
     assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
     assert!(format!("{wrk:?}").contains("wrk:0"));
 
-    assert!(wrk.send(1).is_ok());
+    assert!(h.send(&wrk, 1).is_ok());
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
 
-    let wrk2 = Worker::start("wrk:1".to_string(), cfg, None);
+    let (wrk2, _h2) = worker("wrk:1", cfg);
     assert_eq!(wrk, wrk.clone());
     assert_ne!(wrk, wrk2);
     assert!(wrk < wrk2);
-    let hash = |w: &Worker<usize>| {
+    let hash = |w: &Worker| {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
         h.finish()
@@ -1169,7 +1184,7 @@ async fn worker_lifecycle() {
     while wrk.wait_for_status().await != WorkerStatus::Failed {}
     assert_eq!(wrk.wait_for_status().await, WorkerStatus::Failed);
     assert_eq!(wrk.status(), WorkerStatus::Failed);
-    wait_for(|| wrk.send(2).is_err()).await;
+    wait_for(|| h.send(&wrk, 2).is_err()).await;
     // the worker is already gone
     assert!(wrk.stop(Millis(1000)).await);
 
@@ -1189,7 +1204,7 @@ async fn worker_stop_before_start() {
     let mut cfg = Cfg::new(&c);
     cfg.create_delay = Millis(5000);
 
-    let wrk: Worker<usize> = Worker::start("wrk:slow".to_string(), cfg, None);
+    let (wrk, _h) = worker("wrk:slow", cfg);
     assert_eq!(wrk.status(), WorkerStatus::Unavailable);
     sleep(Millis(50)).await;
     assert!(!wrk.stop(Millis(100)).await);
@@ -1207,7 +1222,7 @@ async fn worker_stop_timeout() {
     let mut cfg = Cfg::new(&c);
     cfg.shutdown_delay = Millis(5000);
 
-    let mut wrk: Worker<usize> = Worker::start("wrk:stop".to_string(), cfg, None);
+    let (mut wrk, _h) = worker("wrk:stop", cfg);
     assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
     assert!(!wrk.stop(Millis(50)).await);
 }
@@ -1224,7 +1239,7 @@ async fn worker_create_failure() {
     let mut cfg = Cfg::new(&c);
     cfg.fail_create = 1;
 
-    let mut wrk: Worker<usize> = Worker::start("wrk:fail".to_string(), cfg, None);
+    let (mut wrk, _h) = worker("wrk:fail", cfg);
     let mut failed = false;
     for _ in 0..10 {
         if wrk.wait_for_status().await == WorkerStatus::Failed {
@@ -1245,8 +1260,8 @@ async fn worker_create_failure() {
 #[ntex::test]
 async fn pool_await_after_stop() {
     let c = Counters::default();
-    let srv = pool().workers(1).run(Cfg::new(&c));
-    process(&srv, 1).await;
+    let (srv, h) = start(pool().workers(1), Cfg::new(&c));
+    process(&h, 1).await;
 
     // stop is in progress while the server is awaited
     let stop = srv.stop(true);
@@ -1271,7 +1286,7 @@ async fn pool_await_after_stop_on_failure() {
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.fail_create = 1;
-    let srv = pool().workers(1).stop_on_panic().run(cfg);
+    let (srv, _h) = start(pool().workers(1).stop_on_panic(), cfg);
 
     wait_for(|| c.stop.load(Relaxed) == 1).await;
     sleep(Millis(100)).await;

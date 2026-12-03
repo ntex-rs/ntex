@@ -1,37 +1,67 @@
 # Changes
 
-## [4.7.0] - unreleased
+## [4.7.0] - 2026-12-03
 
-* A listener whose service is not ready no longer stops the other listeners
-  of a worker: workers check the readiness of each listener's service, the
-  accept loop pauses only a listener that has no ready worker, and new
-  connections for it wait in the kernel listen backlog
+* `ServerConfiguration` is replaced by `Endpoint`: a source of items with its
+  own service on every worker. A `WorkerPool` runs any number of endpoints:
+  `WorkerPool::endpoint()` registers one and returns its `EndpointHandle`,
+  and `WorkerPool::start()` starts the workers and returns the server;
+  `WorkerPool::run()` is removed
 
-* `LoadBalancing::Reuseport`: a worker accepts on a listener only while that
-  listener's service is ready, and pauses the listener otherwise; at the
-  `max_connections` limit or while the server is paused it pauses every
-  listener. Requires ntex-net 4.14.0
+* `Server` is no longer generic over the item type, and `net::Server` is the
+  same type. `Server::process()` is replaced by `EndpointHandle::process()`;
+  an endpoint receives its handle in `Endpoint::start()`
 
-* Add readiness keys to `ServerConfiguration`: `keys()`, `key()`,
-  `poll_key_ready()`, `pause_key()` and `resume_key()`. Items are sent only
-  to workers ready for their key, and items of a key that is not ready do
-  not delay items of other keys. The defaults keep a single key
+* `Worker` is no longer generic: `Worker::start()` takes the pool and starts
+  a worker for its endpoints, and `Worker::send()` is replaced by
+  `EndpointHandle::send()`
 
-* `Server::process` also rejects an item whose readiness key is not ready.
-  The server status is `Ready` while it is not paused and some key is ready,
-  `ServerConfiguration::pause` and `resume` follow it.
-  `WorkerStatus::Available` means the worker's service is ready, a key of
-  the worker may still be not ready
+* `ServerConfiguration::local_items()` is replaced by `Endpoint::source()`
+  and the `Source` trait, `StreamSource` adapts a `Stream`.
+  `Endpoint::create()` receives the worker's `WorkerCtx`, which shares state
+  between the endpoints of a worker
 
-* When a worker stops being ready for a key, only its queued items of that
-  key are moved, to another worker ready for the key or to the server's
-  queue; its items of other keys stay
+* Network servers register one endpoint for each `bind()`, `bind_uds()`,
+  `listen()` and `listen_uds()` call and for each service name of
+  `configure()`. `net::StreamServer` is removed, and `AcceptLoop::start()`
+  takes an `EndpointHandle<Connection>`
 
-* Add `ListenerMetrics::pauses`, `paused_duration` and `backlog` for the
-  accept pauses of a single listener, and `WorkerMetrics::keys` with
-  `KeyMetrics` for the time a worker was not ready for a key.
-  `WorkerMetrics::not_ready` no longer counts listeners whose service is not
-  ready
+* Add `ServerBuilder::endpoint()` to serve other endpoints, e.g. UDP sockets
+  or jobs, on the workers of a network server. `max_connections()` does not
+  apply to them
+
+* A worker runs the service of each endpoint separately: an endpoint whose
+  service is not ready, or is busy with an item, does not delay the items of
+  other endpoints. Items are sent only to workers ready for their endpoint.
+  The accept loop pauses only the listeners of an endpoint that has no ready
+  worker, and new connections for them wait in the kernel listen backlog
+
+* `LoadBalancing::Reuseport`: a worker accepts on a listener only while the
+  service of the listener's endpoint is ready, and pauses the listener
+  otherwise; at the `max_connections` limit or while the server is paused it
+  pauses every listener. Requires ntex-net 4.14.0
+
+* The server status is `Ready` while it is not paused and some endpoint is
+  ready. `Endpoint::pause()` and `resume()` are called per endpoint: an
+  endpoint is paused while the server is paused or no worker is ready for
+  it. `WorkerStatus::Available` means the worker has created its services;
+  an endpoint of the worker may still be not ready
+
+* When a worker stops being ready for an endpoint, only its queued items of
+  that endpoint are moved, to another worker ready for the endpoint or to the
+  server's queue; its items of other endpoints stay
+
+* When a service fails its readiness check, only the service of that
+  endpoint is re-created. A network server keeps the worker's application
+  state, and runs the `ServiceConfig::on_worker_start()` callbacks again for
+  a configured name
+
+* Add `ServerMetrics::endpoints` with `EndpointMetrics`,
+  `WorkerMetrics::endpoints` with `WorkerEndpointMetrics`, and
+  `ListenerMetrics::endpoint`. Add `ListenerMetrics::pauses`,
+  `paused_duration` and `backlog` for the accept pauses of a single listener.
+  `WorkerMetrics::not_ready` counts only the periods in which the worker is
+  ready for no endpoint
 
 ## [4.6.5] - 2026-11-30
 

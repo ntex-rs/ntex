@@ -13,19 +13,16 @@ mod socket;
 mod test;
 
 pub use crate::{
-    Affinity, KeyMetrics, ListenerMetrics, LoadBalancing, NoConfig, RuntimeMetrics,
-    ServerAppConfig, ServerMetrics, ServerStatus, WorkerMetrics,
+    Affinity, Endpoint, EndpointHandle, EndpointMetrics, ListenerMetrics, LoadBalancing, NoConfig,
+    RuntimeMetrics, Server, ServerAppConfig, ServerMetrics, ServerStatus, Source, StreamSource,
+    WorkerCtx, WorkerEndpointMetrics, WorkerMetrics,
 };
 
 pub use self::accept::{AcceptLoop, AcceptNotify, AcceptorCommand};
 pub use self::builder::{ServerBuilder, bind_addr, create_tcp_listener};
 pub use self::config::{ServiceConfig, ServiceRuntime};
-pub use self::service::StreamServer;
 pub use self::socket::{Connection, Stream};
 pub use self::test::{TestServer, TestServerBuilder, build_test_server, test_server};
-
-/// Controller for a running network server.
-pub type Server = crate::Server<Connection>;
 
 /// Identifier assigned to a registered listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,17 +62,22 @@ mod tests {
     /// STATEMENT: Network server diagnostics describe listener configuration and worker services.
     ///
     /// HOW:
-    /// - Configure one named listener and check its token, backlog and socket name in diagnostics.
-    /// - Build the stream server and worker service, checking the factory count, token routing
-    ///   and the listener's readiness key.
-    /// - Check the `ServiceRuntime` passed to `on_worker_start` lists the listener entry.
+    /// - Configure one named listener and check its backlog and name in diagnostics.
+    /// - Build the name's endpoint and check its id, name and shared builder state.
+    /// - Create the endpoint's worker service and check it has the name's I/O configuration
+    ///   and logs the worker shutdown.
+    /// - Check the `ServiceRuntime` passed to `on_worker_start` lists the name.
     #[ntex::test]
     async fn debug_network_services() {
-        use crate::ServerConfiguration;
+        use std::sync::{Arc, Mutex};
+
         use ntex_service::cfg::SharedCfg;
 
-        let runtime_debug = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let config = ServiceConfig::<NoConfig>::new(Token(7), 64);
+        use super::service::{NetEndpoint, NetShared};
+        use crate::{Endpoint, WorkerCtx};
+
+        let runtime_debug = Arc::new(Mutex::new(String::new()));
+        let config = ServiceConfig::<NoConfig>::new(64);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         config.listen("debug-listener", listener);
         let rt_debug = runtime_debug.clone();
@@ -89,39 +91,34 @@ mod tests {
             Ok(())
         });
         let debug = format!("{config:?}");
-        assert!(debug.contains("ServiceConfigInner { token: Token(8), backlog: 64, sockets: ["));
-        assert!(debug.contains("name: \"debug-listener\""));
-        assert!(debug.contains("Token(7)"));
-
-        let (_, sockets, factory) = config.into_factory();
-        let accept = AcceptLoop::new();
-        let server = StreamServer::new(
-            accept.notify(),
-            std::sync::Arc::new(NoConfig),
-            vec![factory],
-            sockets.iter().map(|sock| sock.0).collect(),
-            DEFAULT_MAX_CONNS,
-            None,
-        );
-        assert_eq!(
-            format!("{server:?}"),
-            "StreamServer { services: 1, max_conns: 25600, reuseport: None }"
-        );
-        let service = server.create().await.unwrap();
-        let debug = format!("{service:?}");
-        assert!(debug.starts_with("StreamService { tokens: {Token(7): (0, "));
-        assert!(debug.contains("keys: [Some(0)]"), "{debug}");
-        assert!(debug.contains("conns: Counter("));
-        assert!(debug.contains("count: Cell { value: 0 }"));
-
-        let debug = runtime_debug.lock().unwrap().clone();
         assert!(
-            debug.starts_with(
-                "ServiceRuntime { names: {\"debug-listener\": Entry { idx: 0, \
-                 name: \"debug-listener\", tokens: [(Token(7), "
-            ),
+            debug.contains("ServiceConfigInner { backlog: 64, sockets: [(\"debug-listener\", ["),
             "{debug}"
         );
+
+        let mut endpoints = config.into_endpoints();
+        assert_eq!(endpoints.len(), 1);
+        let (name, _, factory) = endpoints.remove(0);
+        let shared = Arc::new(NetShared::new(
+            NoConfig,
+            AcceptLoop::new().notify(),
+            DEFAULT_MAX_CONNS,
+            None,
+        ));
+        let endpoint = NetEndpoint::new(shared, 0, true, &name, factory);
+        assert_eq!(
+            format!("{endpoint:?}"),
+            "NetEndpoint { id: 0, name: \"debug-listener\", shared: NetShared { \
+             max_conns: 25600, reuseport: None, open: 0, stopped: false, terminated: false } }"
+        );
+        let wrk = WorkerCtx::new("test".to_owned(), None, None);
+        let service = endpoint.create(&wrk).await.unwrap();
+        let debug = format!("{service:?}");
+        assert!(debug.starts_with("ListenerService { cfg: Some("), "{debug}");
+        assert!(debug.ends_with("first: true }"), "{debug}");
+
+        let debug = runtime_debug.lock().unwrap().clone();
+        assert_eq!(debug, "ServiceRuntime { names: [\"debug-listener\"] }");
     }
 
     /// STATEMENT: `Token::next` returns the current token and advances to the next one.

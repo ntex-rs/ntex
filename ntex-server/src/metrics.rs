@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
-use std::{cell::RefCell, panic::Location, time::Duration, time::Instant};
+use std::{panic::Location, time::Duration, time::Instant};
 
 use ntex_bytes::{PageCacheMetrics, PageCacheSnapshot};
 use ntex_io::{IoConfigMetrics, IoMetricsGroup, IoMetricsSnapshot};
@@ -19,6 +19,9 @@ use crate::WorkerId;
 pub struct ServerMetrics {
     /// Per-worker metrics, indexed by worker id.
     pub workers: Vec<WorkerMetrics>,
+    /// Per-endpoint metrics, in registration order, see
+    /// [`WorkerPool::endpoint`](crate::WorkerPool::endpoint).
+    pub endpoints: Vec<EndpointMetrics>,
     /// Per-listener metrics, empty for servers without listeners.
     pub listeners: Vec<ListenerMetrics>,
     /// Number of times the accept loop stopped accepting connections, because
@@ -51,21 +54,21 @@ pub struct ServerMetrics {
 pub struct WorkerMetrics {
     /// Worker id.
     pub id: WorkerId,
-    /// Number of items, connections for network servers, the worker received.
+    /// Number of items, connections for network servers, the worker received,
+    /// the sum over its endpoints.
     pub items: u64,
     /// Number of open connections, network servers only.
     pub active_connections: usize,
-    /// Number of times the worker service stopped being ready, e.g. it reached
-    /// the maximum number of connections.
+    /// Number of times the worker stopped being ready for every endpoint,
+    /// e.g. it reached the maximum number of connections and serves only
+    /// network endpoints.
     pub not_ready: u64,
-    /// Total time the worker service was not ready, including the current
-    /// period.
+    /// Total time the worker was ready for no endpoint, including the
+    /// current period.
     pub not_ready_duration: Duration,
-    /// Per-key readiness of the worker service, indexed by readiness key, see
-    /// [`ServerConfiguration::keys`](crate::ServerConfiguration::keys). For
-    /// network servers the key is the index of the listener in
-    /// [`ServerMetrics::listeners`].
-    pub keys: Vec<KeyMetrics>,
+    /// Metrics of the worker for each endpoint, indexed like
+    /// [`ServerMetrics::endpoints`].
+    pub endpoints: Vec<WorkerEndpointMetrics>,
     /// Number of times the worker was restarted after a failure.
     pub restarts: u64,
     /// I/O statistics of connections created on the worker, one entry per
@@ -85,18 +88,36 @@ pub struct WorkerMetrics {
     pub runtime: RuntimeMetrics,
 }
 
-/// Readiness of a worker service for one readiness key.
-///
-/// The worker checks its keys only while the service itself is ready, see
-/// [`WorkerMetrics::not_ready`]. Until the next check, a key keeps the state
-/// of its last check. A stopped worker is not counted as not ready.
+/// Metrics of a single endpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct KeyMetrics {
-    /// Number of times the service stopped being ready for the key, e.g. the
-    /// service of a listener is not ready.
+pub struct EndpointMetrics {
+    /// Endpoint name, see [`Endpoint::name`](crate::Endpoint::name). For
+    /// network servers, the service name of the endpoint's listeners.
+    pub name: String,
+    /// Number of times the endpoint was paused, because no worker was ready
+    /// for it or the server was paused, see
+    /// [`Endpoint::pause`](crate::Endpoint::pause).
+    pub pauses: u64,
+    /// Total time the endpoint was paused, including the current pause.
+    pub paused_duration: Duration,
+}
+
+/// Metrics of a worker for one endpoint, see [`WorkerMetrics::endpoints`].
+///
+/// The worker is not ready for the endpoint while the endpoint's service is
+/// not ready or is being re-created. For network endpoints this includes
+/// reaching the maximum number of connections. A stopped worker is not
+/// counted as not ready.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkerEndpointMetrics {
+    /// Number of items of the endpoint the worker received.
+    pub items: u64,
+    /// Number of times the worker stopped being ready for the endpoint, e.g.
+    /// the service of a listener is not ready.
     pub not_ready: u64,
-    /// Total time the service was not ready for the key, including the
+    /// Total time the worker was not ready for the endpoint, including the
     /// current period.
     pub not_ready_duration: Duration,
 }
@@ -147,6 +168,8 @@ pub struct ListenerMetrics {
     pub name: String,
     /// Local address of the listener.
     pub addr: String,
+    /// Index of the listener's endpoint in [`ServerMetrics::endpoints`].
+    pub endpoint: usize,
     /// Number of accepted connections.
     pub accepted: u64,
     /// Number of per-connection accept errors, e.g. the connection was reset
@@ -156,15 +179,15 @@ pub struct ListenerMetrics {
     /// descriptors. The listener stops accepting for a short time after each.
     pub resource_errors: u64,
     /// Number of times the accept loop stopped accepting on the listener,
-    /// because no worker was ready for its service.
+    /// because no worker was ready for its endpoint.
     ///
     /// Pauses of the whole accept loop are counted in
     /// [`ServerMetrics::accept_pauses`]. Listeners of workers with
     /// [`LoadBalancing::Reuseport`](crate::LoadBalancing::Reuseport) are not
-    /// paused by the accept loop, see [`WorkerMetrics::keys`].
+    /// paused by the accept loop, see [`WorkerMetrics::endpoints`].
     pub pauses: u64,
     /// Total time the accept loop did not accept on the listener because no
-    /// worker was ready for its service, including the current pause.
+    /// worker was ready for its endpoint, including the current pause.
     pub paused_duration: Duration,
     /// Number of accepted connections of the listener waiting in the accept
     /// loop for an available worker.
@@ -269,25 +292,51 @@ impl SharedPeriod {
 pub(crate) struct Metrics {
     epoch: Instant,
     workers: Box<[Arc<WorkerSlot>]>,
+    endpoints: Box<[EndpointSlot]>,
     accept: OnceLock<Arc<AcceptSlot>>,
     incoming_cpu_hits: AtomicU64,
     incoming_cpu_misses: AtomicU64,
     rescheduled: AtomicU64,
 }
 
+#[derive(Debug)]
+struct EndpointSlot {
+    name: String,
+    /// Written by the server's thread only.
+    paused: Period,
+}
+
 impl Metrics {
-    /// Creates the metrics of `workers` workers with `keys` readiness keys.
-    pub(crate) fn new(workers: usize, keys: usize) -> Self {
+    /// Creates the metrics of `workers` workers and of the named endpoints.
+    pub(crate) fn new<I>(workers: usize, endpoints: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
         let epoch = Instant::now();
+        let endpoints: Box<[_]> = endpoints
+            .into_iter()
+            .map(|name| EndpointSlot {
+                name,
+                paused: Period::default(),
+            })
+            .collect();
         Self {
             epoch,
             workers: (0..workers)
-                .map(|_| Arc::new(WorkerSlot::new(epoch, keys)))
+                .map(|_| Arc::new(WorkerSlot::new(epoch, endpoints.len())))
                 .collect(),
+            endpoints,
             accept: OnceLock::new(),
             incoming_cpu_hits: AtomicU64::new(0),
             incoming_cpu_misses: AtomicU64::new(0),
             rescheduled: AtomicU64::new(0),
+        }
+    }
+
+    /// Endpoint `id` was paused or resumed, called on the server's thread.
+    pub(crate) fn endpoint_paused(&self, id: usize, paused: bool) {
+        if let Some(ep) = self.endpoints.get(id) {
+            ep.paused.set(self.epoch, paused);
         }
     }
 
@@ -311,21 +360,23 @@ impl Metrics {
         self.workers.get(id.0).cloned()
     }
 
-    /// Registers the listeners, in accept loop order.
+    /// Registers the listeners with their names, addresses and endpoint ids,
+    /// in accept loop order.
     ///
     /// Only the first call has an effect.
     pub(crate) fn listeners<I>(&self, listeners: I) -> &AcceptSlot
     where
-        I: IntoIterator<Item = (String, String)>,
+        I: IntoIterator<Item = (String, String, usize)>,
     {
         self.accept.get_or_init(|| {
             Arc::new(AcceptSlot {
                 epoch: self.epoch,
                 listeners: listeners
                     .into_iter()
-                    .map(|(name, addr)| ListenerSlot {
+                    .map(|(name, addr, endpoint)| ListenerSlot {
                         name,
                         addr,
+                        endpoint,
                         ..Default::default()
                     })
                     .collect(),
@@ -347,12 +398,13 @@ impl Metrics {
             .enumerate()
             .map(|(id, w)| {
                 let (not_ready, not_ready_duration) = w.not_ready.get(self.epoch);
-                let keys = w
-                    .keys
+                let endpoints: Vec<_> = w
+                    .endpoints
                     .iter()
-                    .map(|k| {
-                        let (not_ready, not_ready_duration) = k.get(self.epoch);
-                        KeyMetrics {
+                    .map(|ep| {
+                        let (not_ready, not_ready_duration) = ep.not_ready.get(self.epoch);
+                        WorkerEndpointMetrics {
+                            items: ep.items.load(Ordering::Relaxed),
                             not_ready,
                             not_ready_duration,
                         }
@@ -360,11 +412,11 @@ impl Metrics {
                     .collect();
                 WorkerMetrics {
                     id: WorkerId(id),
-                    items: w.items.load(Ordering::Relaxed),
+                    items: endpoints.iter().map(|ep| ep.items).sum(),
                     active_connections: w.active.load(Ordering::Relaxed),
                     not_ready,
                     not_ready_duration,
-                    keys,
+                    endpoints,
                     restarts: w.restarts.load(Ordering::Relaxed),
                     io: w.io.snapshot(),
                     io_other: w.io.other().snapshot(),
@@ -376,6 +428,18 @@ impl Metrics {
 
         let mut metrics = ServerMetrics {
             workers,
+            endpoints: self
+                .endpoints
+                .iter()
+                .map(|ep| {
+                    let (pauses, paused_duration) = ep.paused.get(self.epoch);
+                    EndpointMetrics {
+                        name: ep.name.clone(),
+                        pauses,
+                        paused_duration,
+                    }
+                })
+                .collect(),
             incoming_cpu_hits: self.incoming_cpu_hits.load(Ordering::Relaxed),
             incoming_cpu_misses: self.incoming_cpu_misses.load(Ordering::Relaxed),
             rescheduled: self.rescheduled.load(Ordering::Relaxed),
@@ -392,6 +456,7 @@ impl Metrics {
                     ListenerMetrics {
                         name: l.name.clone(),
                         addr: l.addr.clone(),
+                        endpoint: l.endpoint,
                         accepted: l.accepted.load(Ordering::Relaxed),
                         connection_errors: l.connection_errors.load(Ordering::Relaxed),
                         resource_errors: l.resource_errors.load(Ordering::Relaxed),
@@ -411,15 +476,20 @@ impl Metrics {
 #[repr(align(64))]
 pub(crate) struct WorkerSlot {
     epoch: Instant,
-    items: AtomicU64,
     active: AtomicUsize,
     not_ready: Period,
-    /// Not-ready periods of the readiness keys.
-    keys: Box<[Period]>,
+    endpoints: Box<[WorkerEndpointSlot]>,
     restarts: AtomicU64,
     io: Arc<IoMetricsGroup>,
     page_cache: Arc<PageCacheMetrics>,
     runtime: Mutex<RuntimeSlot>,
+}
+
+/// Metrics of a worker for one endpoint, written by the worker thread.
+#[derive(Debug, Default)]
+struct WorkerEndpointSlot {
+    items: AtomicU64,
+    not_ready: Period,
 }
 
 /// Runtime of the worker and the totals of the runtimes it replaced.
@@ -472,18 +542,15 @@ fn runtime_metrics(arb: &Arbiter) -> RuntimeMetrics {
     }
 }
 
-thread_local! {
-    static CURRENT_WORKER: RefCell<Option<Arc<WorkerSlot>>> = const { RefCell::new(None) };
-}
-
 impl WorkerSlot {
-    fn new(epoch: Instant, keys: usize) -> Self {
+    fn new(epoch: Instant, endpoints: usize) -> Self {
         Self {
             epoch,
-            items: AtomicU64::new(0),
             active: AtomicUsize::new(0),
             not_ready: Period::default(),
-            keys: (0..keys).map(|_| Period::default()).collect(),
+            endpoints: (0..endpoints)
+                .map(|_| WorkerEndpointSlot::default())
+                .collect(),
             restarts: AtomicU64::new(0),
             io: IoMetricsGroup::new(),
             page_cache: PageCacheMetrics::new(),
@@ -521,43 +588,38 @@ impl WorkerSlot {
         m
     }
 
-    /// Metrics slot of the worker running on the current thread.
-    pub(crate) fn current() -> Option<Arc<WorkerSlot>> {
-        CURRENT_WORKER.with(|w| w.borrow().clone())
-    }
-
     /// Installs the slot for the current thread, connections created on the
     /// thread afterwards report I/O statistics to the slot, the thread's page
     /// cache reports to the slot.
-    pub(crate) fn set_current(slot: Option<Arc<WorkerSlot>>) {
-        if let Some(ref slot) = slot {
-            IoMetricsGroup::set_current(slot.io.clone());
-            PageCacheMetrics::set_current(slot.page_cache.clone());
-        }
-        CURRENT_WORKER.with(|w| *w.borrow_mut() = slot);
+    pub(crate) fn set_current(&self) {
+        IoMetricsGroup::set_current(self.io.clone());
+        PageCacheMetrics::set_current(self.page_cache.clone());
     }
 
-    pub(crate) fn item(&self) {
-        self.items.fetch_add(1, Ordering::Relaxed);
+    /// The worker received an item of endpoint `id`.
+    pub(crate) fn item(&self, id: usize) {
+        if let Some(ep) = self.endpoints.get(id) {
+            ep.items.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn ready(&self, ready: bool) {
         self.not_ready.set(self.epoch, !ready);
     }
 
-    /// Reports the readiness of `key`, checked while the worker is ready.
-    pub(crate) fn key_ready(&self, key: usize, ready: bool) {
-        if let Some(k) = self.keys.get(key) {
-            k.set(self.epoch, !ready);
+    /// Reports the readiness of endpoint `id`.
+    pub(crate) fn endpoint_ready(&self, id: usize, ready: bool) {
+        if let Some(ep) = self.endpoints.get(id) {
+            ep.not_ready.set(self.epoch, !ready);
         }
     }
 
     /// The worker stopped, it is no longer counted as not ready, for itself
-    /// or for any key.
+    /// or for any endpoint.
     pub(crate) fn stopped(&self) {
         self.ready(true);
-        for k in &self.keys {
-            k.set(self.epoch, false);
+        for ep in &self.endpoints {
+            ep.not_ready.set(self.epoch, false);
         }
     }
 
@@ -591,10 +653,11 @@ pub(crate) struct AcceptSlot {
 struct ListenerSlot {
     name: String,
     addr: String,
+    endpoint: usize,
     accepted: AtomicU64,
     connection_errors: AtomicU64,
     resource_errors: AtomicU64,
-    /// Open while any accept thread pauses the listener for its key.
+    /// Open while any accept thread pauses the listener for its endpoint.
     paused: SharedPeriod,
     backlog: AtomicUsize,
 }
@@ -729,29 +792,37 @@ mod tests {
         writer.join().unwrap();
     }
 
-    /// STATEMENT: A metrics snapshot reports worker and listener counters, and keeps the first
-    /// listener registration.
+    /// STATEMENT: A metrics snapshot reports worker, endpoint and listener counters, sums a
+    /// worker's items over its endpoints, and keeps the first listener registration.
     ///
     /// HOW:
-    /// - Record items, connections and a restart on worker 1; expect no worker 2.
-    /// - Record accept events on listener 0, an error on a missing listener, and backlogs on
-    ///   listener 0 and on a missing listener; register listeners twice.
-    /// - Expect default worker 0 with one default key, the worker 1 counts, one listener with
-    ///   its name, address, counts and backlog, the backlogs of both listeners in the total,
-    ///   and no pauses.
+    /// - Create metrics of 2 workers and endpoints "a" and "b".
+    /// - Record items of endpoints 0 and 1 and of a missing endpoint, connections and a
+    ///   restart on worker 1; expect no worker 2.
+    /// - Pause endpoint 1 and a missing endpoint.
+    /// - Record accept events on listener 0 of endpoint 1, an error on a missing listener, and
+    ///   backlogs on listener 0 and on a missing listener; register listeners twice.
+    /// - Expect default worker 0 with two default endpoint entries, the worker 1 counts with
+    ///   items 1 and 2 per endpoint and 3 in total, the endpoint names with one pause of
+    ///   endpoint 1, one listener with its name, address, endpoint, counts and backlog, the
+    ///   backlogs of both listeners in the total, and no accept pauses.
     #[test]
     fn snapshot() {
-        let m = Metrics::new(2, 1);
+        let m = Metrics::new(2, ["a".to_string(), "b".to_string()]);
         let w = m.worker(WorkerId(1)).unwrap();
         assert!(m.worker(WorkerId(2)).is_none());
-        w.item();
-        w.item();
+        w.item(0);
+        w.item(1);
+        w.item(1);
+        w.item(2);
         w.conn_opened();
         w.conn_opened();
         w.conn_closed();
         w.restart();
+        m.endpoint_paused(1, true);
+        m.endpoint_paused(2, true);
 
-        let acc = m.listeners([("srv".to_string(), "127.0.0.1:1".to_string())]);
+        let acc = m.listeners([("srv".to_string(), "127.0.0.1:1".to_string(), 1)]);
         acc.accepted(0);
         acc.connection_error(0);
         acc.resource_error(0);
@@ -765,17 +836,26 @@ mod tests {
         let s = m.snapshot();
         assert_eq!(s.workers.len(), 2);
         let w0 = WorkerMetrics {
-            keys: vec![KeyMetrics::default()],
+            endpoints: vec![WorkerEndpointMetrics::default(); 2],
             ..Default::default()
         };
         assert_eq!(s.workers[0], w0);
         assert_eq!(s.workers[1].id, WorkerId(1));
-        assert_eq!(s.workers[1].items, 2);
+        let items: Vec<_> = s.workers[1].endpoints.iter().map(|ep| ep.items).collect();
+        assert_eq!(items, [1, 2]);
+        assert_eq!(s.workers[1].items, 3);
         assert_eq!(s.workers[1].active_connections, 1);
         assert_eq!(s.workers[1].restarts, 1);
+        let eps: Vec<_> = s
+            .endpoints
+            .iter()
+            .map(|ep| (ep.name.as_str(), ep.pauses))
+            .collect();
+        assert_eq!(eps, [("a", 0), ("b", 1)]);
         assert_eq!(s.listeners.len(), 1);
         assert_eq!(s.listeners[0].name, "srv");
         assert_eq!(s.listeners[0].addr, "127.0.0.1:1");
+        assert_eq!(s.listeners[0].endpoint, 1);
         assert_eq!(s.listeners[0].accepted, 1);
         assert_eq!(s.listeners[0].connection_errors, 1);
         assert_eq!(s.listeners[0].resource_errors, 1);
@@ -795,10 +875,10 @@ mod tests {
     /// - Pause a missing listener; expect no change.
     #[test]
     fn listener_pause_is_shared() {
-        let m = Metrics::new(1, 1);
+        let m = Metrics::new(1, [String::new()]);
         let acc = m.listeners([
-            ("a".to_string(), "127.0.0.1:1".to_string()),
-            ("b".to_string(), "127.0.0.1:2".to_string()),
+            ("a".to_string(), "127.0.0.1:1".to_string(), 0),
+            ("b".to_string(), "127.0.0.1:2".to_string(), 0),
         ]);
         acc.listener_paused(0, true);
         acc.listener_paused(0, true);
@@ -842,7 +922,7 @@ mod tests {
             ntex::time::sleep(ntex::time::Millis(100)).await;
         };
 
-        let m = Metrics::new(1, 1);
+        let m = Metrics::new(1, [String::new()]);
         let w = m.worker(WorkerId(0)).unwrap();
         assert_eq!(w.runtime_metrics(), RuntimeMetrics::default());
 

@@ -16,11 +16,10 @@ pub enum ServerStatus {
     /// The server stays paused until [`Server::resume`](crate::Server::resume)
     /// is called, even if workers restart or become available.
     Paused,
-    /// No readiness key is ready, e.g. all workers are restarting or not
-    /// ready.
+    /// No endpoint is ready, e.g. all workers are restarting or not ready.
     ///
-    /// The server becomes ready again once a key is ready, see
-    /// [`ServerConfiguration::pause_key`](crate::ServerConfiguration::pause_key).
+    /// The server becomes ready again once an endpoint is ready, see
+    /// [`Endpoint::pause`](crate::Endpoint::pause).
     Unavailable,
     /// The server is stopping its workers.
     Stopping,

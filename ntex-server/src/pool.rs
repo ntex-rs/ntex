@@ -1,12 +1,18 @@
+use std::fmt;
+
 use ntex_util::time::Millis;
 
-use crate::{Affinity, LoadBalancing, Server, ServerConfiguration, manager::ServerManager};
+use crate::endpoint::{EndpointEntry, EndpointOps};
+use crate::{Affinity, Endpoint, EndpointHandle, LoadBalancing, Server, manager::ServerManager};
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Millis = Millis::from_secs(30);
 
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone)]
 /// Builder for a pool of server workers.
+///
+/// Each worker serves every endpoint registered with
+/// [`endpoint`](Self::endpoint). A clone has the same settings and endpoints,
+/// with new handles.
 pub struct WorkerPool {
     pub(crate) num: usize,
     pub(crate) name: String,
@@ -17,6 +23,7 @@ pub struct WorkerPool {
     pub(crate) graceful_shutdown_timeout: Millis,
     pub(crate) affinity: Affinity,
     pub(crate) balancing: LoadBalancing,
+    pub(crate) endpoints: Vec<Box<dyn EndpointOps>>,
 }
 
 impl Default for WorkerPool {
@@ -41,6 +48,7 @@ impl WorkerPool {
             graceful_shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             affinity: Affinity::default(),
             balancing: LoadBalancing::IncomingCpu,
+            endpoints: Vec::new(),
         }
     }
 
@@ -168,8 +176,61 @@ impl WorkerPool {
         self
     }
 
-    /// Starts processing incoming items and returns a server controller.
-    pub fn run<F: ServerConfiguration>(self, factory: F) -> Server<F::Item> {
-        ServerManager::start(self, factory)
+    /// Registers an endpoint and returns its handle.
+    ///
+    /// Every worker of the pool creates a service for the endpoint, see
+    /// [`Endpoint`]. The handle submits items once the pool has started.
+    pub fn endpoint<E: Endpoint>(&mut self, endpoint: E) -> EndpointHandle<E::Item> {
+        let (entry, handle) = EndpointEntry::new(endpoint, self.endpoints.len());
+        self.endpoints.push(Box::new(entry));
+        handle
+    }
+
+    /// Starts the workers and returns a server controller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no endpoint is registered.
+    pub fn start(self) -> Server {
+        assert!(
+            !self.endpoints.is_empty(),
+            "WorkerPool should have at least one endpoint"
+        );
+        ServerManager::start(self)
+    }
+}
+
+impl Clone for WorkerPool {
+    fn clone(&self) -> Self {
+        WorkerPool {
+            num: self.num,
+            name: self.name.clone(),
+            no_signals: self.no_signals,
+            stop_runtime: self.stop_runtime,
+            stop_on_panic: self.stop_on_panic,
+            graceful_shutdown: self.graceful_shutdown,
+            graceful_shutdown_timeout: self.graceful_shutdown_timeout,
+            affinity: self.affinity.clone(),
+            balancing: self.balancing,
+            endpoints: self.endpoints.iter().map(|ep| ep.fresh()).collect(),
+        }
+    }
+}
+
+impl fmt::Debug for WorkerPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let endpoints: Vec<_> = self.endpoints.iter().map(|ep| ep.name()).collect();
+        f.debug_struct("WorkerPool")
+            .field("num", &self.num)
+            .field("name", &self.name)
+            .field("no_signals", &self.no_signals)
+            .field("stop_runtime", &self.stop_runtime)
+            .field("stop_on_panic", &self.stop_on_panic)
+            .field("graceful_shutdown", &self.graceful_shutdown)
+            .field("graceful_shutdown_timeout", &self.graceful_shutdown_timeout)
+            .field("affinity", &self.affinity)
+            .field("balancing", &self.balancing)
+            .field("endpoints", &endpoints)
+            .finish()
     }
 }

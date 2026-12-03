@@ -65,7 +65,8 @@ creates one.
 server to stop. The future always resolves to `Ok(())`. It reports completion,
 not the health of every connection or worker.
 
-`run()` panics if you have not registered a listener.
+`run()` panics if you have not registered a listener or an
+[endpoint](#custom-endpoints).
 
 ## Binding and existing listeners
 
@@ -90,6 +91,13 @@ You can register several listeners and protocols on one server. Keep service
 names clear and unique when using modular `configure()` callbacks. Those
 callbacks attach worker services to listeners by name.
 
+Each `bind()`, `bind_uds()`, `listen()`, and `listen_uds()` call registers
+one endpoint of the server, and so does each service name of a `configure()`
+callback. The listeners of an endpoint, for example the addresses of a host
+name passed to `bind()`, share its service and its readiness. Endpoints are
+independent: an endpoint whose service is not ready does not delay the
+connections of the others.
+
 ## Workers and service factories
 
 By default, the server starts one worker for each available logical CPU. Set a
@@ -106,7 +114,9 @@ without workers could never become ready or dispatch connections.
 Each worker runs on its own arbiter thread and owns its own service instance.
 The factory you pass to `bind()` runs for every worker. Its setup must be safe
 to repeat. It may run again after a worker restarts or a readiness failure
-causes a service to be recreated.
+causes a service to be recreated. A readiness failure recreates only the
+service of that endpoint, which keeps the worker's application state; a
+restarted worker creates new state.
 
 The factory must be `Send`, `Clone`, and `'static`. The service it creates
 stays on one worker, so it does not need to implement `Send` or `Sync`. You can
@@ -118,11 +128,11 @@ atomics, or locks. For richer process-wide and worker-local state, use
 state](./6-server-app.md) explains that model in detail.
 
 Only workers that report ready receive connections. A worker stops receiving
-new connections if it reaches its connection limit. While the service of a
-listener is not ready on a worker, that worker receives no new connections
-for the listener; its other listeners are not affected. If no worker is ready
-for a listener, the accept loop pauses that listener until one becomes ready
-again.
+new connections if it reaches its connection limit. While the service of an
+endpoint is not ready on a worker, that worker receives no new connections
+for the endpoint; its other endpoints are not affected. If no worker is ready
+for an endpoint, the accept loop pauses the endpoint's listeners until one
+becomes ready again.
 
 The default limit is 25,600 concurrent connections per worker for this server:
 
@@ -179,14 +189,36 @@ Read `Server::status()` to check whether the server can accept connections.
 Use `Server::status_changed()` to wait for the next change, for example in a
 supervisor or health check. The states are:
 
-* `Starting` until a worker becomes available, then `Ready`.
-* `Unavailable` while no worker is available.
+* `Starting` until a worker is ready for some endpoint, then `Ready`.
+* `Unavailable` while no worker is ready for any endpoint.
 * `Paused` after `Server::pause()`, until you call `Server::resume()`.
 * `Stopping`, followed by `Stopped`, when the server stops.
 
-Listeners accept connections only while the server is `Ready`. This status
-describes acceptance, not the health of every worker. Changes in quick
-succession may produce a single notification with the latest status.
+Listeners accept connections only while the server is `Ready` and a worker
+is ready for their endpoint. This status describes acceptance, not the
+health of every worker or endpoint. Changes in quick succession may produce
+a single notification with the latest status.
+
+## Custom endpoints
+
+A server can also serve items that do not come from its listeners, for
+example UDP datagrams, messages from a queue, or periodic jobs. Implement
+`Endpoint` for them and register it with `ServerBuilder::endpoint()`. The
+endpoint shares the server's workers, load balancing, pause, and shutdown.
+
+Each worker creates the endpoint's service with `Endpoint::create()`. Once
+the server has started, `Endpoint::start()` receives an `EndpointHandle`.
+Submit items from any thread with `EndpointHandle::process()`. It returns
+the item while the server is paused or no worker is ready for the endpoint;
+`Endpoint::pause()` and `Endpoint::resume()` report those changes, so a
+producer can stop reading in the meantime. A worker can also produce items
+on its own thread, for example from a socket it owns, through
+`Endpoint::source()`.
+
+The endpoint gets no application state, and `max_connections()` does not
+apply to it: its items are not counted, and a worker at the limit still takes
+them. The API documentation of `ServerBuilder::endpoint()` has a complete
+example.
 
 ## Worker placement and load balancing
 
@@ -317,10 +349,11 @@ With `LoadBalancing::Reuseport`, the kernel chooses instead, see
 into an ntex `Io` and registers it with its own runtime. All later I/O for
 that connection runs on the same worker.
 
-Items submitted with `Server::process()` follow the same dispatch rules on
-the submitting thread. While no worker is available, items wait in the
-server's command loop until a worker is ready. That loop runs on the thread
-that started the server.
+Items that [custom endpoints](#custom-endpoints) submit with
+`EndpointHandle::process()` follow the same dispatch rules on the submitting
+thread. Queued items of a worker that stops being ready, which no other
+worker can take, wait in the server's command loop until a worker is ready.
+That loop runs on the thread that started the server.
 
 Only ready workers receive connections. See
 [Workers and service factories](#workers-and-service-factories) for readiness
@@ -370,8 +403,7 @@ applies to:
 * Loopback connections on Windows.
 * Platforms other than Windows, Linux, and Android.
 * `Affinity::Disabled`.
-* Custom `ServerConfiguration` implementations that do not override
-  `incoming_cpu()`.
+* Items of custom endpoints that do not override `Endpoint::incoming_cpu()`.
 
 A worker whose placement could not be applied is never preferred as local.
 Connections that arrive while no worker is available wait in the server.
@@ -392,7 +424,7 @@ it to another worker when the original worker:
 
 * Fails, for example because its service panics. If no other worker is
   available, queued connections wait in the server for the restarted worker.
-* Is not ready for the connection's listener, for example while its service
+* Is not ready for the connection's endpoint, for example while its service
   is recreated.
 * Is blocked by a task. With two or more workers, the server checks for
   blocked workers every 50 ms. It moves their queued connections while
@@ -515,7 +547,7 @@ The accept thread still handles:
 * A TCP listener that cannot be replicated, for example when binding a copy
   fails. ntex logs `Cannot replicate <addr>, using an accept thread`.
 
-Those connections, and items from `Server::process()`, are balanced like
+Those connections, and the items of custom endpoints, are balanced like
 `IncomingCpu`.
 
 ### Choosing the settings
@@ -662,8 +694,8 @@ too, so account for maintenance windows when interpreting these numbers.
 With `LoadBalancing::Reuseport`, connections accepted by workers never wait
 in `accept_backlog`, and a worker that is not ready does not pause the
 other workers. Only `Server::pause()` counts in `accept_pauses` and
-`accept_paused_duration`. Use the workers' `not_ready_duration` and `keys`
-to find workers whose sockets hold waiting connections.
+`accept_paused_duration`. Use the workers' `not_ready_duration` and
+`endpoints` to find workers whose sockets hold waiting connections.
 
 ### Incoming CPU
 
@@ -704,6 +736,27 @@ means workers are blocked often. Check `latency.stalls` for stalls and
 `current_task` for the blocking code in [Runtime](#runtime). Connections
 accepted by workers with `LoadBalancing::Reuseport` are never rescheduled.
 
+### Endpoints
+
+An endpoint is a group of listeners that share a service: one per `bind()`,
+`bind_uds()`, `listen()` or `listen_uds()` call and one per `configure()`
+service name. Endpoints added with `ServerBuilder::endpoint()` are listed
+too.
+`ServerMetrics::endpoints` has one `EndpointMetrics` entry per endpoint, in
+registration order.
+
+| Metric | Kind | Meaning |
+|--------|------|---------|
+| `name` | label | Service name of the listeners, or the name of an added endpoint. |
+| `pauses` | counter | Number of times the endpoint was paused, because no worker was ready for it or the server was paused. |
+| `paused_duration` | duration | Total time the endpoint was paused, including the current pause. |
+
+While an endpoint is paused, the accept loop does not accept on its
+listeners and `ServerBuilder::endpoint()` endpoints reject new items. A
+growing `paused_duration` on one endpoint while the others keep running
+points to its service. Compare the endpoint's entry in the workers'
+`endpoints` to see whether every worker is affected or only some.
+
 ### Listeners
 
 Listener metrics show where connections arrive and why accepts fail.
@@ -712,10 +765,11 @@ Listener metrics show where connections arrive and why accepts fail.
 | Metric | Kind | Meaning |
 |--------|------|---------|
 | `name`, `addr` | label | Service name and address passed to `bind()`. |
+| `endpoint` | label | Index of the listener's endpoint in `ServerMetrics::endpoints`. The listeners of one `bind()` call share an endpoint. |
 | `accepted` | counter | Connections accepted on the listener. |
 | `connection_errors` | counter | Per-connection accept errors, for example a connection reset before it was accepted. |
 | `resource_errors` | counter | Accept failures caused by resource exhaustion, for example running out of file descriptors. After each one the listener pauses briefly. |
-| `pauses` | counter | Number of times the accept loop stopped accepting on this listener only, because no worker was ready for its service. The other listeners keep accepting, and `accept_pauses` does not count it. |
+| `pauses` | counter | Number of times the accept loop stopped accepting on this listener only, because no worker was ready for its endpoint. The listeners of other endpoints keep accepting, and `accept_pauses` does not count it. |
 | `paused_duration` | duration | Total time the listener was paused on its own, including the current pause. |
 | `backlog` | gauge | Accepted connections of the listener waiting for a ready worker, part of `accept_backlog`. |
 
@@ -735,11 +789,11 @@ Compare worker metrics to check load balancing and find workers at capacity.
 | Metric | Kind | Meaning |
 |--------|------|---------|
 | `id` | label | Worker id. |
-| `items` | counter | Connections (or other items) the worker received. |
+| `items` | counter | Connections (or other items) the worker received, the sum over its endpoints. |
 | `active_connections` | gauge | Open connections on the worker. Network servers only. |
-| `not_ready` | counter | Number of times the worker stopped being ready, for example on reaching `max_connections()`. A listener whose service is not ready is counted in `keys`. |
-| `not_ready_duration` | duration | Total time the worker was not ready, including the current period. |
-| `keys` | | One `KeyMetrics` entry per readiness key, the listener index in `listeners` for network servers. Its `not_ready` and `not_ready_duration` count the periods in which the worker was ready but the key's service was not. |
+| `not_ready` | counter | Number of times the worker stopped being ready for every endpoint, for example on reaching `max_connections()` when it has no endpoints added with `ServerBuilder::endpoint()`. An endpoint whose service alone is not ready is counted in `endpoints`. |
+| `not_ready_duration` | duration | Total time the worker was ready for no endpoint, including the current period. |
+| `endpoints` | | One `WorkerEndpointMetrics` entry per endpoint, indexed like `ServerMetrics::endpoints`. Its `items` counts the endpoint's items the worker received. Its `not_ready` and `not_ready_duration` count the periods in which the worker was not ready for the endpoint, because the endpoint's service was not ready or was being re-created. For network endpoints this includes reaching `max_connections()`. |
 | `restarts` | counter | Number of times the worker was restarted after a failure. |
 | `io`, `io_other` | | I/O statistics, see below. |
 | `page_cache` | | Buffer page cache statistics of the worker thread, see below. |
