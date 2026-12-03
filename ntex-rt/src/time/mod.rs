@@ -15,7 +15,10 @@
 //! and keeps it until the wheel is stopped. The wheel clock `elapsed` is the
 //! unit of the last processed expiry, and `elapsed_time` is the [`Instant`]
 //! that corresponds to it. Timer deadlines are converted to units relative to
-//! this pair.
+//! this pair. When a timer is armed, the clock first moves forward to the
+//! current time, but stops before the earliest occupied bucket. A timer's
+//! level then depends only on its delay, not on how long ago a bucket last
+//! expired.
 //!
 //! # Levels
 //!
@@ -238,30 +241,43 @@ fn with_precise<R>(f: impl FnOnce(&Rc<Timer>) -> R) -> R {
 /// Returns `None` for a stale handle, whose wheel is not reachable from the
 /// current context, for example after its runtime has been dropped.
 fn with_slot<R>(hnd: NonZeroU64, f: impl FnOnce(&Rc<Timer>, usize) -> R) -> Option<R> {
-    let mut f = Some(f);
-    let mut call = |timer: &Rc<Timer>| timer.slot(hnd).map(|slot| (f.take().unwrap())(timer, slot));
-    let precise = (hnd.get() >> 32) as u32 & PRECISE_ID != 0;
+    // the precise path is separate, the default path stays small enough to inline
+    if (hnd.get() >> 32) as u32 & PRECISE_ID != 0 {
+        return with_precise_slot(hnd, f);
+    }
 
+    let mut f = Some(f);
     if Runtime::has_current()
         && let Some(res) = Runtime::with_current(|rt| {
-            if precise {
-                rt.precise.get().and_then(&mut call)
-            } else {
-                call(&rt.timer)
-            }
+            rt.timer
+                .slot(hnd)
+                .map(|slot| (f.take().unwrap())(&rt.timer, slot))
         })
     {
         return Some(res);
     }
     // the wheel is already destroyed if the handle is dropped by another
     // thread-local destructor
-    if precise {
-        PRECISE.try_with(|timer| timer.get().and_then(&mut call))
-    } else {
-        TIMER.try_with(&mut call)
+    TIMER
+        .try_with(|t| t.slot(hnd).map(|slot| (f.take().unwrap())(t, slot)))
+        .ok()
+        .flatten()
+}
+
+/// [`with_slot`] for a handle of a precise wheel.
+fn with_precise_slot<R>(hnd: NonZeroU64, f: impl FnOnce(&Rc<Timer>, usize) -> R) -> Option<R> {
+    let mut f = Some(f);
+    let mut call = |timer: &Rc<Timer>| timer.slot(hnd).map(|slot| (f.take().unwrap())(timer, slot));
+
+    if Runtime::has_current()
+        && let Some(res) = Runtime::with_current(|rt| rt.precise.get().and_then(&mut call))
+    {
+        return Some(res);
     }
-    .ok()
-    .flatten()
+    PRECISE
+        .try_with(|timer| timer.get().and_then(&mut call))
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug)]
@@ -300,8 +316,10 @@ impl TimerHandle {
     /// The timer elapses within a millisecond after `millis` at any delay,
     /// plus the latency of the runtime, and independent of
     /// [`Builder::timer_resolution`](crate::Builder::timer_resolution).
-    /// Resets keep the timer on the precise wheel. Delays longer than about
-    /// 36 hours are clamped.
+    /// With the `tokio` feature, the wheel waits on a Tokio timer, which
+    /// rounds up to its own 1 ms tick, so the timer can elapse up to about
+    /// 1 ms later. Resets keep the timer on the precise wheel. Delays longer
+    /// than about 36 hours are clamped.
     ///
     /// The precise wheel is created when its first timer is armed. It wakes
     /// the runtime for every millisecond in which a precise timer is due,
@@ -439,13 +457,17 @@ pub(crate) struct Timer {
     id: u32,
     /// Resolution of the wheel clock, overrides the system resolution.
     resolution: Option<u8>,
-    /// Wheel clock in units, the expiry that was processed last.
+    /// Wheel clock in units, the expiry that was processed last, or the unit
+    /// the clock moved to when a timer was armed (before any occupied bucket).
     elapsed: Cell<u64>,
     /// Instant that corresponds to `elapsed`, the scheduled time of the last
     /// processed expiry. Set lazily when the wheel is idle.
     elapsed_time: Cell<Option<Instant>>,
     /// Expiry of the earliest occupied bucket, `u64::MAX` if the wheel is empty.
     next_expiry: Cell<u64>,
+    /// Deadline of the expiry it was computed for, see [`Timer::due_time`].
+    /// Cleared when the clock stops.
+    deadline: Cell<Option<(u64, Instant)>>,
     flags: Cell<Flags>,
     /// Incremented on reset, drivers of an older generation are stale.
     generation: Cell<u64>,
@@ -517,6 +539,18 @@ struct Cascade {
     pending: Vec<usize>,
 }
 
+impl Cascade {
+    /// Records the expiry of the timer.
+    // out of line, so placing a timer on the default wheel stays small enough to inline
+    #[inline(never)]
+    fn set_expiry(&mut self, hnd: usize, expiry: u64) {
+        if self.expiries.len() <= hnd {
+            self.expiries.resize(hnd + 1, 0);
+        }
+        self.expiries[hnd] = expiry;
+    }
+}
+
 struct WheelGuard<'a> {
     slot: &'a Cell<Option<Box<Wheel>>>,
     wheel: Option<Box<Wheel>>,
@@ -585,6 +619,7 @@ impl Timer {
             elapsed: Cell::new(0),
             elapsed_time: Cell::new(None),
             next_expiry: Cell::new(u64::MAX),
+            deadline: Cell::new(None),
             flags: Cell::new(Flags::empty()),
             generation: Cell::new(0),
             units: Cell::new(None),
@@ -714,7 +749,7 @@ impl Timer {
         if expiry == u64::MAX {
             None
         } else {
-            Some(self.expiry_time(expiry))
+            Some(self.due_time(expiry))
         }
     }
 
@@ -735,7 +770,7 @@ impl Timer {
                 return Processed::Idle;
             }
 
-            let deadline = self.expiry_time(expiry);
+            let deadline = self.due_time(expiry);
             if deadline > now {
                 return Processed::Next(deadline);
             }
@@ -775,6 +810,7 @@ impl Timer {
         } else {
             self.next_expiry.set(u64::MAX);
             self.elapsed_time.set(None);
+            self.deadline.set(None);
         }
         callbacks
     }
@@ -811,6 +847,34 @@ impl Timer {
             let elapsed_time = Instant::now();
             self.elapsed_time.set(Some(elapsed_time));
             elapsed_time
+        }
+    }
+
+    /// Moves the wheel clock forward by the whole units of `since`, the
+    /// milliseconds that passed since `elapsed_time`, but not to the earliest
+    /// occupied bucket, so a new timer gets the level of its delay. Returns
+    /// the milliseconds the clock moved.
+    ///
+    /// The clock otherwise moves only when a bucket expires, and a delay
+    /// measured from a lagging clock lands on a coarse level. No occupied
+    /// bucket expires at or before the new clock, so this is the state after
+    /// processing an empty bucket, and the deadlines of the occupied buckets
+    /// do not change.
+    fn forward_clock(&self, elapsed_time: Instant, since: u64, units: u8) -> u64 {
+        let elapsed = self.elapsed.get();
+        // the clock is the last processed expiry, the earliest bucket is not processed
+        let clk = cmp::min(
+            elapsed.saturating_add(to_units(since, units)),
+            self.next_expiry.get().saturating_sub(1),
+        );
+        if clk > elapsed {
+            let moved = to_millis(clk - elapsed, units);
+            self.elapsed.set(clk);
+            self.elapsed_time
+                .set(Some(elapsed_time + Duration::from_millis(moved)));
+            moved
+        } else {
+            0
         }
     }
 
@@ -854,7 +918,7 @@ impl Timer {
             Instant::now()
         } else {
             let placement = self.calc_bucket(millis);
-            self.with_wheel(|w| w.place(hnd, placement));
+            self.with_wheel(|w| w.relocate(hnd, placement));
             self.update_next_expiry(placement.bucket);
             self.expiry_time(placement.expiry)
         }
@@ -887,12 +951,21 @@ impl Timer {
             units
         };
 
-        let since = Instant::now().saturating_duration_since(self.elapsed_time());
-        let delta = to_units(as_millis(since) + millis, units);
+        let now = Instant::now();
+        // `round` is 1 when `since` is truncated
+        let (since, round) = if let Some(elapsed_time) = self.elapsed_time.get() {
+            let since = as_millis(now.saturating_duration_since(elapsed_time));
+            (since - self.forward_clock(elapsed_time, since, units), 1)
+        } else {
+            // the clock of an idle wheel starts now, `since` is exact
+            self.elapsed_time.set(Some(now));
+            (0, 0)
+        };
+        let delta = to_units(since + millis, units);
         let elapsed = self.elapsed.get();
         if self.is_precise() {
-            // `since` is truncated, round up so the timer does not fire early
-            let expiry = elapsed.wrapping_add(cmp::min(delta + 1, WHEEL_TIMEOUT_MAX));
+            // round a truncated `since` up so the timer does not fire early
+            let expiry = elapsed.wrapping_add(cmp::min(delta + round, WHEEL_TIMEOUT_MAX));
             let (idx, bucket) = Self::calc_cascade_index(elapsed, expiry);
             Placement {
                 idx,
@@ -980,6 +1053,26 @@ impl Timer {
         let units = self.units.get().unwrap_or(DEFAULT_UNITS);
         self.elapsed_time()
             + Duration::from_millis(to_millis(expiry.saturating_sub(self.elapsed.get()), units))
+    }
+
+    /// [`expiry_time`](Self::expiry_time) of `expiry`, cached for the next
+    /// expiry, which every turn of a native runtime reads more than once.
+    ///
+    /// A bucket keeps its deadline while the clock runs: an expired bucket and
+    /// [`forward_clock`](Self::forward_clock) move `elapsed` and
+    /// `elapsed_time` together. The cache is cleared when the clock stops, a
+    /// restarted clock maps expiries to new instants.
+    fn due_time(&self, expiry: u64) -> Instant {
+        if let Some((cached, deadline)) = self.deadline.get()
+            && cached == expiry
+        {
+            debug_assert_eq!(deadline, self.expiry_time(expiry));
+            deadline
+        } else {
+            let deadline = self.expiry_time(expiry);
+            self.deadline.set(Some((expiry, deadline)));
+            deadline
+        }
     }
 
     /// Returns the expiry of the earliest occupied bucket.
@@ -1073,6 +1166,7 @@ impl Timer {
             self.next_expiry.set(u64::MAX);
             self.elapsed.set(0);
             self.elapsed_time.set(None);
+            self.deadline.set(None);
             self.units.set(None);
         });
     }
@@ -1121,13 +1215,21 @@ impl Wheel {
         }
     }
 
-    /// Moves the timer to its bucket, a precise wheel records its expiry.
+    /// Stores a new timer, which is in no bucket, in its bucket, a precise
+    /// wheel records its expiry.
+    #[inline]
     fn place(&mut self, hnd: usize, placement: Placement) {
+        debug_assert!(self.timers[hnd].bucket.is_none());
         if let Some(cascade) = &mut self.cascade {
-            if cascade.expiries.len() <= hnd {
-                cascade.expiries.resize(hnd + 1, 0);
-            }
-            cascade.expiries[hnd] = placement.expiry;
+            cascade.set_expiry(hnd, placement.expiry);
+        }
+        self.link(hnd, placement.idx);
+    }
+
+    /// Moves the timer to its bucket, a precise wheel records its expiry.
+    fn relocate(&mut self, hnd: usize, placement: Placement) {
+        if let Some(cascade) = &mut self.cascade {
+            cascade.set_expiry(hnd, placement.expiry);
         }
         self.relink(hnd, placement.idx);
     }
@@ -1359,10 +1461,17 @@ mod tests {
         poll()
     }
 
+    impl Timer {
+        /// Moves the wheel clock to `time` and drops the cached deadline, as
+        /// a stopped clock does.
+        fn set_elapsed_time(&self, time: Instant) {
+            self.elapsed_time.set(Some(time));
+            self.deadline.set(None);
+        }
+    }
+
     fn make_due(timer: &Timer) {
-        timer.elapsed_time.set(Some(
-            Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
-        ));
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     }
 
     #[derive(Debug)]
@@ -1728,9 +1837,7 @@ mod tests {
         assert_eq!(calls.get(), 0);
         assert!(!reset.is_elapsed());
         assert!(!replacement.is_elapsed());
-        timer.elapsed_time.set(Some(
-            Instant::now().checked_sub(Duration::from_secs(20)).unwrap(),
-        ));
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(20)).unwrap());
         for _ in 0..2 {
             assert!(poll_driver(&mut driver).is_pending());
             assert_eq!(calls.get(), 101);
@@ -1773,9 +1880,7 @@ mod tests {
             handles.borrow().iter().filter(|h| !h.is_elapsed()).count(),
             1
         );
-        timer.elapsed_time.set(Some(
-            Instant::now().checked_sub(Duration::from_secs(20)).unwrap(),
-        ));
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(20)).unwrap());
         for _ in 0..2 {
             assert!(poll_driver(&mut driver).is_pending());
             assert_eq!(calls.get(), 2);
@@ -1853,9 +1958,7 @@ mod tests {
             assert!(!replacement.borrow().as_ref().unwrap().is_elapsed());
             assert_eq!((reset_calls.get(), new_calls.get()), (0, 0));
 
-            timer.elapsed_time.set(Some(
-                Instant::now().checked_sub(Duration::from_secs(20)).unwrap(),
-            ));
+            timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(20)).unwrap());
             for _ in 0..2 {
                 assert!(poll_driver(&mut driver).is_pending());
                 assert_eq!((reset_calls.get(), new_calls.get()), (1, 1));
@@ -1934,11 +2037,11 @@ mod tests {
             wheel.relink(slot(handles[0].hnd), 1);
             wheel.relink(slot(handles[1].hnd), 3);
         });
-        timer.elapsed_time.set(Some(
+        timer.set_elapsed_time(
             Instant::now()
                 .checked_sub(Duration::from_millis(32))
                 .unwrap(),
-        ));
+        );
         let mut driver = timer_driver(&timer);
         assert!(poll_driver(&mut driver).is_pending());
         assert_eq!(calls.get(), 2);
@@ -2200,9 +2303,7 @@ mod tests {
         for handle in &handles {
             assert!(handle.poll_elapsed(&mut cx).is_pending());
         }
-        timer.elapsed_time.set(Some(
-            Instant::now().checked_sub(Duration::from_secs(20)).unwrap(),
-        ));
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(20)).unwrap());
         let mut driver = timer_driver(&timer);
         assert!(poll_driver(&mut driver).is_pending());
         assert!(handles.iter().all(TimerHandle::is_elapsed));
@@ -2233,11 +2334,11 @@ mod tests {
                     .is_pending()
             );
         }
-        timer.elapsed_time.set(Some(
+        timer.set_elapsed_time(
             Instant::now()
                 .checked_sub(Duration::from_millis(32))
                 .unwrap(),
-        ));
+        );
         let generation = timer.generation.get();
         assert!(matches!(
             timer.process(Instant::now(), generation),
@@ -2279,11 +2380,11 @@ mod tests {
                     .is_pending()
             );
         }
-        timer.elapsed_time.set(Some(
+        timer.set_elapsed_time(
             Instant::now()
                 .checked_sub(Duration::from_millis(64))
                 .unwrap(),
-        ));
+        );
         let mut driver = timer_driver(&timer);
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
@@ -2803,6 +2904,129 @@ mod tests {
         assert!(handle.is_elapsed());
     }
 
+    /// STATEMENT: A short timer armed while no bucket has expired for a long time gets the
+    /// level of its own delay, and the deadline of the waiting timer does not change.
+    ///
+    /// HOW:
+    /// - Arm a 1 h timer, then move the wheel clock 30 s and 5 ms into the past, so the clock
+    ///   lags behind the current time; the 5 ms are not a whole unit.
+    /// - Reset a second timer to 16 ms and check it is stored on level 0 and its deadline is
+    ///   later than 16 ms after the reset started and at most 16 ms plus one unit after it
+    ///   returned; a delay measured from the lagging clock would land on level 2 and fire
+    ///   about 700 ms late.
+    /// - Check the deadline of the 1 h timer's bucket is unchanged.
+    /// - Process the wheel 1 ns before and at the deadline: the 16 ms timer elapses only at
+    ///   the deadline, the 1 h timer stays pending.
+    #[test]
+    fn test_lagging_clock_keeps_short_timer_fine() {
+        let timer = timer_state();
+        let generation = timer.generation.get();
+        let far = TimerHandle::new(3_600_000);
+        assert_eq!(timer.units.get(), Some(DEFAULT_UNITS));
+        timer.set_elapsed_time(
+            Instant::now()
+                .checked_sub(Duration::from_millis(30_005))
+                .unwrap(),
+        );
+        let far_expiry = timer.next_expiry.get();
+        let far_deadline = timer.expiry_time(far_expiry);
+
+        let handle = TimerHandle::new(0);
+        let start = Instant::now();
+        let deadline = handle.reset_deadline(16).unwrap();
+        let end = Instant::now();
+        let unit = Duration::from_millis(to_millis(1, DEFAULT_UNITS));
+        let bucket = timer.with_wheel(|w| w.timers[slot(handle.0)].bucket.unwrap());
+        assert!(u64::from(bucket) < LVL_SIZE, "bucket {bucket}");
+        assert!(deadline > start + Duration::from_millis(16));
+        assert!(
+            deadline <= end + Duration::from_millis(16) + unit,
+            "{:?}",
+            deadline - end
+        );
+        assert_eq!(timer.expiry_time(far_expiry), far_deadline);
+
+        let _ = timer.process(
+            deadline.checked_sub(Duration::from_nanos(1)).unwrap(),
+            generation,
+        );
+        assert!(!handle.is_elapsed());
+        let _ = timer.process(deadline, generation);
+        assert!(handle.is_elapsed());
+        assert!(!far.is_elapsed());
+    }
+
+    /// STATEMENT: Arming a timer moves the wheel clock forward only up to the earliest occupied
+    /// bucket, so a bucket that is due is still processed and expires its timers on time.
+    ///
+    /// HOW:
+    /// - Arm a 100 ms timer, then move the wheel clock 2 s into the past, so its bucket is due.
+    /// - Reset a second timer to 16 ms and check the clock stopped one unit before the due
+    ///   bucket, the due bucket's deadline is unchanged, and the new deadline is later than
+    ///   16 ms after the reset started.
+    /// - Process the wheel now: the 100 ms timer elapses and the 16 ms timer stays pending;
+    ///   process it at the returned deadline and check the 16 ms timer elapsed.
+    #[test]
+    fn test_clock_stops_before_due_bucket() {
+        let timer = timer_state();
+        let generation = timer.generation.get();
+        let first = TimerHandle::new(100);
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(2)).unwrap());
+        let first_expiry = timer.next_expiry.get();
+        let first_deadline = timer.expiry_time(first_expiry);
+
+        let second = TimerHandle::new(0);
+        let start = Instant::now();
+        let deadline = second.reset_deadline(16).unwrap();
+        assert_eq!(timer.elapsed.get(), first_expiry - 1);
+        assert_eq!(timer.expiry_time(first_expiry), first_deadline);
+        assert!(deadline > start + Duration::from_millis(16));
+
+        let _ = timer.process(Instant::now(), generation);
+        assert!(first.is_elapsed());
+        assert!(!second.is_elapsed());
+        let _ = timer.process(deadline, generation);
+        assert!(second.is_elapsed());
+    }
+
+    /// STATEMENT: The deadline of a bucket cached before the wheel stops is not reused after
+    /// the wheel restarts, where the same bucket is due later.
+    ///
+    /// HOW:
+    /// - Reset a handle to 100 ms and read the next deadline, which caches the deadline of its
+    ///   bucket.
+    /// - Stop the wheel, wait 5 ms and reset a second handle to 100 ms; the clock restarts at
+    ///   zero, so it lands in the same bucket, at least 5 ms after the first deadline.
+    /// - Check the next deadline is the second handle's deadline, and processing the wheel
+    ///   1 ns before it leaves the timer pending; the cached deadline would expire it early.
+    ///   Process it at the deadline and check it elapsed.
+    #[test]
+    fn test_stopped_wheel_drops_cached_deadline() {
+        let timer = timer_state();
+        let first = TimerHandle::new(0);
+        let first_deadline = first.reset_deadline(100).unwrap();
+        let expiry = timer.next_expiry.get();
+        assert_eq!(timer.next_deadline(), Some(first_deadline));
+
+        let timer = timer_state();
+        let generation = timer.generation.get();
+        assert!(first.is_elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+        let second = TimerHandle::new(0);
+        let deadline = second.reset_deadline(100).unwrap();
+        assert_eq!(timer.next_expiry.get(), expiry);
+        assert!(deadline >= first_deadline + Duration::from_millis(5));
+        assert_eq!(timer.next_deadline(), Some(deadline));
+
+        let _ = timer.process(
+            deadline.checked_sub(Duration::from_nanos(1)).unwrap(),
+            generation,
+        );
+        assert!(!second.is_elapsed());
+        let _ = timer.process(deadline, generation);
+        assert!(second.is_elapsed());
+    }
+
     /// STATEMENT: A precise timer elapses within a millisecond after its delay at any delay,
     /// and never early.
     ///
@@ -2819,11 +3043,11 @@ mod tests {
         let generation = timer.generation.get();
         for millis in [1, 5, 62, 63, 64, 100, 1000, 30_000, 3_600_000] {
             let handle = TimerHandle::precise(0);
-            timer.elapsed_time.set(Some(
+            timer.set_elapsed_time(
                 Instant::now()
                     .checked_sub(Duration::from_micros(1500))
                     .unwrap(),
-            ));
+            );
             let start = Instant::now();
             let deadline = handle.reset_deadline(millis).unwrap();
             let end = Instant::now();
@@ -2845,6 +3069,79 @@ mod tests {
             let _ = timer.process(deadline, generation);
             assert!(handle.is_elapsed(), "{millis}");
         }
+    }
+
+    /// STATEMENT: A precise timer armed after the wheel went idle elapses exactly its delay
+    /// after it was armed, not a millisecond later.
+    ///
+    /// HOW:
+    /// - Reset a precise handle to 3 ms and process the wheel at its deadline, so the wheel
+    ///   is empty and its clock stopped, as after a precise sleep.
+    /// - Reset the handle to 5 ms and check the deadline is at least 5 ms after the reset
+    ///   started and at most 5 ms after it returned; the clock starts at the reset, so the
+    ///   delay is not rounded up.
+    /// - Process the wheel 1 ns before the deadline and check the timer is pending, then at
+    ///   the deadline and check it elapsed.
+    #[test]
+    fn test_precise_timer_on_idle_wheel_is_exact() {
+        let timer = precise_state();
+        let generation = timer.generation.get();
+        let handle = TimerHandle::precise(0);
+        let deadline = handle.reset_deadline(3).unwrap();
+        let _ = timer.process(deadline, generation);
+        assert!(handle.is_elapsed());
+        assert_eq!(timer.elapsed_time.get(), None);
+
+        let start = Instant::now();
+        let deadline = handle.reset_deadline(5).unwrap();
+        let end = Instant::now();
+        assert!(deadline >= start + Duration::from_millis(5));
+        assert!(deadline <= end + Duration::from_millis(5));
+
+        let _ = timer.process(
+            deadline.checked_sub(Duration::from_nanos(1)).unwrap(),
+            generation,
+        );
+        assert!(!handle.is_elapsed());
+        let _ = timer.process(deadline, generation);
+        assert!(handle.is_elapsed());
+    }
+
+    /// STATEMENT: A short precise timer armed while no bucket has expired for a long time is
+    /// stored directly in the 1 ms bucket of its expiry, so it never moves.
+    ///
+    /// HOW:
+    /// - Arm a 1 h precise timer, then move the wheel clock 30 s into the past.
+    /// - Reset a second precise timer to 16 ms and check its deadline is 16 to 17 ms after the
+    ///   reset, it is stored on level 0, and its bucket is its exact expiry and the next
+    ///   expiry of the wheel; a delay measured from the lagging clock would store it on
+    ///   level 3, in a bucket that is already due.
+    /// - Check the deadline of the 1 h timer's bucket is unchanged.
+    #[test]
+    fn test_precise_timer_on_lagging_clock_is_not_moved() {
+        let timer = precise_state();
+        let far = TimerHandle::precise(3_600_000);
+        timer.set_elapsed_time(Instant::now().checked_sub(Duration::from_secs(30)).unwrap());
+        let far_expiry = timer.next_expiry.get();
+        let far_deadline = timer.expiry_time(far_expiry);
+
+        let handle = TimerHandle::precise(0);
+        let start = Instant::now();
+        let deadline = handle.reset_deadline(16).unwrap();
+        let end = Instant::now();
+        assert!(deadline >= start + Duration::from_millis(16));
+        assert!(deadline <= end + Duration::from_millis(17));
+        let (bucket, expiry) = timer.with_wheel(|w| {
+            let no = slot(handle.0);
+            (
+                w.timers[no].bucket.unwrap(),
+                w.cascade.as_ref().unwrap().expiries[no],
+            )
+        });
+        assert!(u64::from(bucket) < LVL_SIZE, "bucket {bucket}");
+        assert_eq!(timer.next_expiry.get(), expiry);
+        assert_eq!(timer.expiry_time(far_expiry), far_deadline);
+        assert!(!far.is_elapsed());
     }
 
     /// STATEMENT: Precise delays beyond the capacity of the wheel are clamped to
@@ -3043,21 +3340,28 @@ mod tests {
     /// rounded to the default 16 ms resolution.
     ///
     /// HOW:
-    /// - Await 20 sequential 1 ms precise sleeps in a system.
+    /// - Await 20 sequential 1 ms precise sleeps in a system on a spawned thread.
     /// - Check they take at least 20 ms and, except on Windows, whose waits are coarse, less
     ///   than 200 ms; a 16 ms wheel needs about 320 ms.
+    /// - Wait for the thread at most 10 s, so a driver that never fires the sleeps fails the
+    ///   test instead of hanging it.
     #[test]
     fn test_precise_sleep() {
-        block_on(async {
-            let start = Instant::now();
-            for _ in 0..20 {
-                sleep_precise(1).await;
-            }
-            let elapsed = start.elapsed();
-            assert!(elapsed >= Duration::from_millis(20), "elapsed: {elapsed:?}");
-            #[cfg(not(windows))]
-            assert!(elapsed < Duration::from_millis(200), "elapsed: {elapsed:?}");
+        let res = std::thread::spawn(|| {
+            block_on(async {
+                let start = Instant::now();
+                for _ in 0..20 {
+                    sleep_precise(1).await;
+                }
+                let elapsed = start.elapsed();
+                assert!(elapsed >= Duration::from_millis(20), "elapsed: {elapsed:?}");
+                #[cfg(not(windows))]
+                assert!(elapsed < Duration::from_millis(200), "elapsed: {elapsed:?}");
+            });
         });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(res.join().is_ok()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     /// STATEMENT: A stopped system resets the precise wheel, so the next system on the thread

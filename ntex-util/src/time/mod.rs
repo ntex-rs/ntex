@@ -2,7 +2,8 @@
 //!
 //! Use [`sleep`], [`deadline`] or [`interval`] for asynchronous waits. To run a
 //! short synchronous callback without polling a timer future, retain a
-//! [`CallbackTimer`]. [`sleep_precise`] and [`timeout_precise`] wait with
+//! [`CallbackTimer`]. [`sleep_precise`] and the `precise` constructors, such as
+//! [`Sleep::precise`], arm their timers on the precise wheel and wait with
 //! millisecond precision.
 #![allow(
     clippy::cast_possible_truncation,
@@ -97,6 +98,22 @@ impl CallbackTimer {
         CallbackTimer(CallbackHandle::new(u64::from(duration.0), callback))
     }
 
+    /// Arms a callback on the precise timer wheel after `duration`.
+    ///
+    /// The callback is due within a millisecond after `duration` at any delay,
+    /// independent of
+    /// [`Builder::timer_resolution`](ntex_rt::Builder::timer_resolution).
+    /// [`reset`](Self::reset) keeps the timer on the precise wheel. Durations
+    /// longer than about 36 hours are clamped. Callback delivery may be delayed
+    /// further while the runtime is busy.
+    ///
+    /// A zero duration waits for a subsequent tick, at least a millisecond; the
+    /// callback is never invoked inline. Precise timers wake the runtime more
+    /// often, see [`TimerHandle::precise`].
+    pub fn precise(duration: Millis, callback: impl Fn() + 'static) -> Self {
+        CallbackTimer(CallbackHandle::precise(u64::from(duration.0), callback))
+    }
+
     /// Arms another invocation, invalidating any previous pending delivery.
     ///
     /// This also suppresses an expired invocation that has been queued but has
@@ -175,6 +192,9 @@ pub fn interval<T: Into<Millis>>(period: T) -> Interval {
 /// canceled. A zero duration still represents an active timeout of at least
 /// one timer tick; use [`timeout_checked`] to disable the timeout with zero. If
 /// the future and timer are both ready during the same poll, the future wins.
+///
+/// The timer has the granularity of [`sleep`]; use [`Timeout::precise`] for a
+/// timeout with millisecond precision.
 #[inline]
 pub fn timeout<T, U>(dur: U, future: T) -> Timeout<T>
 where
@@ -182,21 +202,6 @@ where
     U: Into<Millis>,
 {
     Timeout::new_with_delay(future, Sleep::new(dur.into()))
-}
-
-/// Requires a future to complete before `dur` has elapsed, with millisecond
-/// precision.
-///
-/// Same as [`timeout`], but the timeout elapses within a millisecond after
-/// `dur`, see [`Sleep::precise`]. A zero duration is an active timeout of
-/// 1 ms.
-#[inline]
-pub fn timeout_precise<T, U>(dur: U, future: T) -> Timeout<T>
-where
-    T: Future,
-    U: Into<Millis>,
-{
-    Timeout::new_with_delay(future, Sleep::precise(dur.into()))
 }
 
 /// Requires a future to complete before `dur` has elapsed.
@@ -341,6 +346,7 @@ impl Future for Sleep {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Deadline {
     hnd: Option<TimerHandle>,
+    precise: bool,
 }
 
 impl Deadline {
@@ -349,12 +355,32 @@ impl Deadline {
     /// A zero duration creates a deadline that never completes.
     #[inline]
     pub fn new(duration: Millis) -> Deadline {
-        if duration.0 != 0 {
-            Deadline {
-                hnd: Some(TimerHandle::new(u64::from(duration.0))),
-            }
+        Deadline::create(duration, false)
+    }
+
+    /// Creates a new deadline future on the precise timer wheel.
+    ///
+    /// The future completes within a millisecond after `duration`, see
+    /// [`Sleep::precise`]. [`reset`](Self::reset) keeps the deadline on the
+    /// precise wheel, also after a reset to zero. A zero duration creates a
+    /// deadline that never completes.
+    #[inline]
+    pub fn precise(duration: Millis) -> Deadline {
+        Deadline::create(duration, true)
+    }
+
+    fn create(duration: Millis, precise: bool) -> Deadline {
+        Deadline {
+            hnd: (duration.0 != 0).then(|| Deadline::timer(duration.0, precise)),
+            precise,
+        }
+    }
+
+    fn timer(millis: u32, precise: bool) -> TimerHandle {
+        if precise {
+            TimerHandle::precise(u64::from(millis))
         } else {
-            Deadline { hnd: None }
+            TimerHandle::new(u64::from(millis))
         }
     }
 
@@ -380,7 +406,7 @@ impl Deadline {
             if let Some(ref mut hnd) = self.hnd {
                 hnd.reset(u64::from(millis.0));
             } else {
-                self.hnd = Some(TimerHandle::new(u64::from(millis.0)));
+                self.hnd = Some(Deadline::timer(millis.0, self.precise));
             }
         } else {
             let _ = self.hnd.take();
@@ -419,7 +445,7 @@ impl Future for Deadline {
 }
 
 pin_project_lite::pin_project! {
-    /// Future returned by [`timeout`](timeout).
+    /// Future returned by [`timeout`](timeout) and [`Timeout::precise`].
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     #[derive(Debug)]
     pub struct Timeout<T> {
@@ -432,6 +458,33 @@ pin_project_lite::pin_project! {
 impl<T> Timeout<T> {
     pub(crate) fn new_with_delay(value: T, delay: Sleep) -> Timeout<T> {
         Timeout { value, delay }
+    }
+
+    /// Requires `future` to complete before `duration` has elapsed, with
+    /// millisecond precision.
+    ///
+    /// Works like [`timeout`], but the timer is armed on the precise timer
+    /// wheel with [`Sleep::precise`], so the timeout elapses within a
+    /// millisecond after `duration`, plus the latency of the runtime. A zero
+    /// duration is rounded up to 1 ms.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ntex::time::{Millis, Timeout, sleep};
+    ///
+    /// #[ntex::main]
+    /// async fn main() {
+    ///     let res = Timeout::precise(Millis(5), sleep(Millis(100))).await;
+    ///     assert!(res.is_err());
+    /// }
+    /// ```
+    #[inline]
+    pub fn precise(duration: Millis, future: T) -> Timeout<T>
+    where
+        T: Future,
+    {
+        Timeout::new_with_delay(future, Sleep::precise(duration))
     }
 }
 
@@ -524,6 +577,19 @@ impl Interval {
     pub fn new(period: Millis) -> Interval {
         Interval {
             hnd: TimerHandle::new(0),
+            period: cmp::max(period.0, 1),
+        }
+    }
+
+    /// Creates an interval on the precise timer wheel.
+    ///
+    /// The first tick completes immediately, and each later tick completes
+    /// within a millisecond after `period` from the previous observed tick, see
+    /// [`Sleep::precise`]. A zero period is rounded up to 1 ms.
+    #[inline]
+    pub fn precise(period: Millis) -> Interval {
+        Interval {
+            hnd: TimerHandle::precise(0),
             period: cmp::max(period.0, 1),
         }
     }
@@ -1010,35 +1076,122 @@ mod tests {
         assert!(elapsed < time::Duration::from_millis(200), "{elapsed:?}");
     }
 
-    /// STATEMENT: Precise timeouts are not rounded to the default 16 ms resolution, a zero
-    /// duration is an active timeout, and a future that completes in time wins.
-    ///
-    /// HOW:
-    /// - Check a 50 ms sleep completes under a 200 ms precise timeout.
-    /// - Check a pending future times out under a zero precise timeout.
-    /// - Run 20 sequential 1 ms precise timeouts of pending futures; check each times out and
-    ///   all take at least 20 ms and, except on Windows, less than 200 ms.
-    #[ntex::test]
-    async fn test_timeout_precise() {
-        assert_eq!(
-            timeout_precise(Millis(200), sleep(Millis(50))).await,
-            Ok(())
-        );
-        assert_eq!(
-            timeout_precise(Millis(0), std::future::pending::<()>()).await,
-            Err(())
-        );
-
-        let start = Instant::now();
-        for _ in 0..20 {
-            assert_eq!(
-                timeout_precise(Millis(1), std::future::pending::<()>()).await,
-                Err(())
-            );
-        }
+    /// Checks that 20 precise 1 ms waits started at `start` took at least 20 ms and, except on
+    /// Windows, whose waits are coarse, less than 200 ms; the default wheel needs about 320 ms.
+    #[track_caller]
+    fn assert_precise_series(start: Instant) {
         let elapsed = start.elapsed();
         assert!(elapsed >= time::Duration::from_millis(20), "{elapsed:?}");
         #[cfg(not(windows))]
         assert!(elapsed < time::Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    /// STATEMENT: Precise deadlines are not rounded to the default 16 ms resolution, a zero
+    /// duration never completes, and a deadline re-armed after a reset to zero stays precise.
+    ///
+    /// HOW:
+    /// - Check a zero precise deadline does not complete within a 20 ms timeout.
+    /// - Await 20 sequential 1 ms precise deadlines.
+    /// - Reset one precise deadline to zero, which drops its timer, then to 1 ms and await it,
+    ///   20 times.
+    /// - Check each series takes at least 20 ms and, except on Windows, less than 200 ms.
+    #[ntex::test]
+    async fn test_deadline_precise() {
+        assert!(
+            timeout(Millis(20), Deadline::precise(Millis(0)))
+                .await
+                .is_err()
+        );
+
+        let start = Instant::now();
+        for _ in 0..20 {
+            Deadline::precise(Millis(1)).await;
+        }
+        assert_precise_series(start);
+
+        let mut dl = Deadline::precise(Millis(10_000));
+        let start = Instant::now();
+        for _ in 0..20 {
+            dl.reset(Millis::ZERO);
+            dl.reset(Millis(1));
+            dl.wait().await;
+        }
+        assert_precise_series(start);
+    }
+
+    /// STATEMENT: Precise intervals tick immediately once, then every period without rounding
+    /// to the default 16 ms resolution, and a zero period is rounded up to 1 ms.
+    ///
+    /// HOW:
+    /// - Check the first tick of a 1 ms precise interval is ready on the first poll.
+    /// - Await 20 more ticks; check they take at least 20 ms and, except on Windows, less than
+    ///   200 ms.
+    /// - Consume the first tick of a zero-period precise interval, check the next poll is
+    ///   pending, then await that tick.
+    #[ntex::test]
+    async fn test_interval_precise() {
+        let int = Interval::precise(Millis(1));
+        assert!(lazy(|cx| int.poll_tick(cx)).await.is_ready());
+
+        let start = Instant::now();
+        for _ in 0..20 {
+            int.tick().await;
+        }
+        assert_precise_series(start);
+
+        let int = Interval::precise(Millis::ZERO);
+        int.tick().await;
+        assert!(lazy(|cx| int.poll_tick(cx)).await.is_pending());
+        int.tick().await;
+    }
+
+    /// STATEMENT: Precise callback timers are not rounded to the default 16 ms resolution, and
+    /// a reset keeps the precision.
+    ///
+    /// HOW:
+    /// - Arm a 1 ms precise callback that sends on a channel, and reset it to 1 ms after each
+    ///   message, until 20 messages arrived.
+    /// - Check the series takes at least 20 ms and, except on Windows, less than 200 ms.
+    #[ntex::test]
+    async fn test_callback_timer_precise() {
+        let (tx, rx) = crate::channel::mpsc::channel();
+        let start = Instant::now();
+        let timer = CallbackTimer::precise(Millis(1), move || {
+            let _ = tx.send(());
+        });
+        for _ in 0..20 {
+            rx.recv().await.unwrap();
+            timer.reset(Millis(1));
+        }
+        assert_precise_series(start);
+    }
+
+    /// STATEMENT: Precise timeouts are not rounded to the default 16 ms resolution and wait
+    /// for their duration.
+    ///
+    /// HOW:
+    /// - Await 20 sequential 1 ms precise timeouts of a pending future; check each returns
+    ///   `Err` and the series takes at least 20 ms and, except on Windows, less than 200 ms.
+    /// - Await a 30 ms precise timeout of a pending future and check it returns `Err` after at
+    ///   least 30 ms.
+    #[ntex::test]
+    async fn test_timeout_precise() {
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert!(
+                Timeout::precise(Millis(1), std::future::pending::<()>())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_precise_series(start);
+
+        let start = Instant::now();
+        assert!(
+            Timeout::precise(Millis(30), std::future::pending::<()>())
+                .await
+                .is_err()
+        );
+        assert!(start.elapsed() >= time::Duration::from_millis(30));
     }
 }

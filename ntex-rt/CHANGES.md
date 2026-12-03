@@ -5,6 +5,10 @@
 * Add a precise timer wheel with 1 ms precision at any delay,
   `TimerHandle::precise()` and `CallbackHandle::precise()` arm timers on it
 
+* Fix short timers armed after no timer expired for a while landing on a
+  coarse wheel level and firing late, the wheel clock now moves forward when a
+  timer is armed
+
 * `spawn_blocking()` runs the work in place when called from a thread-local
   destructor after the thread's system storage was destroyed, instead of
   panicking, which aborts the process

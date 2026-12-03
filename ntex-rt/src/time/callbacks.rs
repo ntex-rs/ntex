@@ -129,7 +129,7 @@ impl CallbackHandle {
                 ticket.generation = timer.generation.get();
                 self.state.arm.set(ticket.arm);
                 self.state.pending.set(true);
-                wheel.place(slot, placement);
+                wheel.relocate(slot, placement);
             });
             timer.update_next_expiry(placement.bucket);
         });

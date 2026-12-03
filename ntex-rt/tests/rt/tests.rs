@@ -2621,8 +2621,8 @@ fn dropped_runtime_timers_are_stale() {
 /// HOW:
 /// - Arm a 10 s timer on the default 16 ms wheel, then spawn a task that waits on an
 ///   `ARM_DELAY` precise timer and poll once.
-/// - Check `next_deadline` is the precise wheel's and the `Pending` timeout ends no earlier
-///   than the precise timer and at most 1 ms after it.
+/// - Check `next_deadline` is the precise wheel's, the `Pending` timeout runs from an instant
+///   between `start` and the end of the poll to it, and is at most `ARM_DELAY` plus 1 ms.
 /// - Poll and sleep for the reported timeouts until the task completes, checking no timeout
 ///   exceeds `ARM_DELAY` plus 1 ms; check it waited at least `ARM_DELAY` and the default timer
 ///   is still pending.
@@ -2645,10 +2645,12 @@ fn poll_drives_precise_timers() {
         assert_eq!(rt.next_deadline(), precise);
         match res {
             PollResult::Pending(Some(timeout)) => {
-                assert!(
-                    end + timeout >= start + Duration::from_millis(ARM_DELAY),
-                    "{timeout:?}"
-                );
+                // the timeout runs from an instant in the poll to the precise wheel's next
+                // bucket, which is the timer only on the finest level: the Miri delay is
+                // cascaded and its first bucket is up to 511 ms earlier
+                let precise = precise.unwrap();
+                assert!(start + timeout <= precise, "{timeout:?}");
+                assert!(end + timeout >= precise, "{timeout:?}");
                 assert!(
                     timeout <= Duration::from_millis(ARM_DELAY + 1),
                     "{timeout:?}"

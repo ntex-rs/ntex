@@ -2,8 +2,9 @@
 
 ## [4.12.0] - 2026-12-03
 
-* Add `sleep_precise()`, `timeout_precise()` and `Sleep::precise()`, timers
-  with 1 ms precision on the precise wheel of `ntex-rt`
+* Add `sleep_precise()`, `Sleep::precise()`, `Deadline::precise()`,
+  `Interval::precise()`, `Timeout::precise()` and `CallbackTimer::precise()`,
+  timers with 1 ms precision on the precise wheel of `ntex-rt`
 
 ## [4.11.1] - 2026-11-19
 
