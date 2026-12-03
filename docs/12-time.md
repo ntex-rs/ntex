@@ -39,7 +39,8 @@ a bucket index and pushes an entry. To cancel it, the wheel removes that entry.
 The wheel counts time in *units*. By default, **one unit is 16 milliseconds**.
 Every delay is converted to units before storage. One unit is therefore the
 finest resolution an ntex timer can have. You can make the unit smaller; see
-[Choosing the resolution](#choosing-the-resolution).
+[Choosing the resolution](#choosing-the-resolution). Single timers can use a
+separate 1 ms wheel instead; see [Precise timers](#precise-timers).
 
 Each bucket on the first level covers one unit. Its 64 buckets reach only
 about one second ahead. To cover longer delays, ntex uses 8 levels of 64
@@ -66,7 +67,8 @@ the whole wheel, about 24 days, are clamped to that maximum.
 
 ntex leaves each timer in its original bucket, avoiding work to move it
 between levels. Its expiry is **rounded up** to that level's granularity.
-This modified wheel was added to Linux in 2016.
+This modified wheel was added to Linux in 2016. The
+[precise wheel](#precise-timers) is the exception: it cascades.
 
 In a classic hierarchical wheel, timers *cascade*. When a coarse bucket comes
 due, its timers move into finer levels so that each fires at its exact time.
@@ -103,7 +105,8 @@ if it woke up late, so one late wakeup does not shift later timers' deadlines.
 
 The driver starts with the first timer. A thread that never uses timers never
 wakes up for them. When the runtime stops, every pending timer is marked as
-elapsed.
+elapsed. Precise timers live on a second wheel of the thread, with its own
+driver, created with the first precise timer.
 
 ### Low precision by design
 
@@ -112,8 +115,8 @@ periodic housekeeping. They trade precision for constant-time operations.
 Use [`std::time::Instant`] to measure elapsed time.
 
 Timer resolution is one unit, or 16 ms by default. Even a zero-duration
-[`sleep`] waits for the next timer tick. Do not use these timers for
-millisecond rate limits or animations.
+[`sleep`] waits for the next timer tick. For millisecond rate limits or
+pacing, use [precise timers](#precise-timers).
 
 The ntex I/O layer groups per-connection dispatcher timeouts into one-second
 slots. These include keep-alive and frame read rate timeouts. All connections
@@ -169,6 +172,47 @@ For example, a 10 ms sleep is scheduled on 16 ms ticks at the default
 resolution. A smaller unit reduces the rounding added to that short delay.
 Longer delays gain little because they land on a higher level with about the
 same granularity as before.
+
+### Precise timers
+
+When only a few timers need millisecond precision, keep the default
+resolution and arm those timers on the precise wheel. [`sleep_precise`] and
+[`timeout_precise`] work like [`sleep`] and [`timeout`], and
+[`Sleep::precise`] creates such a sleep for a hand-written future:
+
+```rust
+use ntex::time::{Millis, sleep_precise, timeout_precise};
+
+#[ntex::main]
+async fn main() {
+    // completes 5 ms from now, at most about 1 ms later
+    sleep_precise(Millis(5)).await;
+
+    let res = timeout_precise(Millis(3), std::future::pending::<()>()).await;
+    assert_eq!(res, Err(()));
+}
+```
+
+Each thread creates its precise wheel when the first precise timer is armed.
+It always uses 1 ms units, whatever the resolution of the system. Unlike the
+default wheel, the precise wheel cascades. A timer is first stored in a
+bucket rounded *down* to its level's granularity. When that bucket comes due,
+the timer moves to a finer level, until it reaches the 1 ms bucket of its
+expiry. A precise timer therefore never fires early, and fires within a
+millisecond after its delay at any delay. A zero duration waits 1 ms, and
+delays longer than about 36 hours are clamped.
+
+The precision costs more work than the default wheel:
+
+- The thread can wake up for each move. A timer moves at most seven times.
+- Many precise timers with different expiries can wake the thread up to once
+  per millisecond.
+
+Use precise timers for the few delays where 16 ms matters, and keep the
+default wheel for timeouts and keep-alives that are usually cancelled. The
+runtime and the operating system add their own wake-up latency. On Windows,
+waits commonly round to the system timer interrupt, about 15.6 ms by
+default.
 
 ## `Millis` and `Seconds`
 
@@ -490,6 +534,9 @@ fn throttle(delay: Millis) -> Throttle {
 }
 ```
 
+Create the field with [`Sleep::precise`] instead of [`Sleep::new`] to fire it
+within a millisecond; see [Precise timers](#precise-timers).
+
 ## Callback timers
 
 Use [`CallbackTimer`] when expiry needs only a short action, such as setting a
@@ -646,11 +693,15 @@ whether the callback ran. Track execution in your own state if it matters.
 [`poll_tick`]: https://docs.ntex.rs/api/ntex/time/struct.Interval.html#method.poll_tick
 [`Seconds`]: https://docs.ntex.rs/api/ntex/time/struct.Seconds.html
 [`Sleep`]: https://docs.ntex.rs/api/ntex/time/struct.Sleep.html
+[`Sleep::precise`]: https://docs.ntex.rs/api/ntex/time/struct.Sleep.html#method.precise
+[`Sleep::new`]: https://docs.ntex.rs/api/ntex/time/struct.Sleep.html#method.new
 [`sleep`]: https://docs.ntex.rs/api/ntex/time/fn.sleep.html
+[`sleep_precise`]: https://docs.ntex.rs/api/ntex/time/fn.sleep_precise.html
 [`Stream`]: https://docs.ntex.rs/api/ntex/util/trait.Stream.html
 [`system_time`]: https://docs.ntex.rs/api/ntex/time/fn.system_time.html
 [`timeout`]: https://docs.ntex.rs/api/ntex/time/fn.timeout.html
 [`timeout_checked`]: https://docs.ntex.rs/api/ntex/time/fn.timeout_checked.html
+[`timeout_precise`]: https://docs.ntex.rs/api/ntex/time/fn.timeout_precise.html
 [`Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html
 [`Instant::now`]: https://doc.rust-lang.org/std/time/struct.Instant.html#method.now
 [`std::time::Instant`]: https://doc.rust-lang.org/std/time/struct.Instant.html

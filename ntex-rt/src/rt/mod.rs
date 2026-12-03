@@ -25,7 +25,7 @@
 //! # }
 //! ```
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use std::{fmt, future::Future, io, marker::PhantomData, panic::Location};
@@ -231,6 +231,8 @@ pub struct Runtime {
     queue: Arc<RunnableQueue>,
     /// Timer wheel, its timers are expired by [`Runtime::poll`].
     pub(crate) timer: Rc<Timer>,
+    /// Precise timer wheel, created when its first timer is armed.
+    pub(crate) precise: OnceCell<Rc<Timer>>,
     /// Deadline expired at turn starts, used by the latency sampler.
     pub(crate) lazy: LazyTimer,
     // tasks are polled and dropped on the thread that created the runtime
@@ -260,8 +262,23 @@ impl Runtime {
             stop: Cell::new(false),
             queue,
             timer: Timer::new_native(builder.timer_resolution),
+            precise: OnceCell::new(),
             lazy: LazyTimer::default(),
             _not_send: PhantomData,
+        }
+    }
+
+    /// Returns the precise timer wheel, creating it on first use.
+    pub(crate) fn precise_timer(&self) -> &Rc<Timer> {
+        self.precise.get_or_init(Timer::new_native_precise)
+    }
+
+    /// Returns the instant the next bucket of either wheel is due.
+    fn timer_deadline(&self) -> Option<Instant> {
+        let deadline = self.timer.next_deadline();
+        match (deadline, self.precise.get().and_then(|t| t.next_deadline())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -421,6 +438,9 @@ impl Runtime {
             // expired timers wake their tasks before the batch runs; buckets
             // that become due later in the turn are caught below
             self.timer.run_due(start);
+            if let Some(precise) = self.precise.get() {
+                precise.run_due(start);
+            }
             self.lazy.turn(start);
             if self.queue.run() {
                 PollResult::PollAgain
@@ -433,7 +453,7 @@ impl Runtime {
         // from its start
         let now = Instant::now();
         let result = match result {
-            PollResult::Pending(_) => match self.timer.next_deadline() {
+            PollResult::Pending(_) => match self.timer_deadline() {
                 Some(deadline) if deadline <= now => PollResult::PollAgain,
                 // a deadline passed during the turn is expired by the next one
                 _ if self.lazy.is_due(now) => PollResult::PollAgain,
@@ -481,7 +501,7 @@ impl Runtime {
     /// ends at this instant. A driver that waits until this instant, instead of
     /// for the timeout, passes the same deadline to every wait for one timer.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.timer.next_deadline()
+        self.timer_deadline()
     }
 
     /// Returns the start of the current runtime turn.
@@ -648,6 +668,9 @@ impl Drop for Runtime {
         CURRENT_RUNTIME.set(self, || {
             self.queue.shutdown();
             self.timer.shutdown();
+            if let Some(precise) = self.precise.get() {
+                precise.shutdown();
+            }
             self.lazy.clear();
         });
     }
@@ -872,7 +895,9 @@ impl RuntimeBuilder {
     ///
     /// The resolution must be a power of two between 1 and 16. By default,
     /// the wheel uses [`Builder::timer_resolution`](crate::Builder::timer_resolution)
-    /// of the system that is current when the first timer is armed.
+    /// of the system that is current when the first timer is armed. Timers
+    /// armed with [`TimerHandle::precise`](crate::time::TimerHandle::precise)
+    /// use a separate 1 ms wheel and are not affected.
     ///
     /// # Panics
     ///

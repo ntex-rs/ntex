@@ -2,7 +2,7 @@
 use std::time::Instant;
 use std::{future::Future, pin::Pin, rc::Rc, task, task::Poll};
 
-use super::{Flags, LOWRES_RESOLUTION, Processed, TIMER, Timer};
+use super::{Flags, LOWRES_RESOLUTION, PRECISE, Processed, TIMER, Timer};
 
 /// Sleep of the driver tasks, backed by the Tokio timer with the `tokio`
 /// feature.
@@ -112,6 +112,7 @@ impl Drop for TimerReset {
     fn drop(&mut self) {
         // the timer is already destroyed if the thread is exiting
         let _ = TIMER.try_with(|t| t.reset());
+        let _ = PRECISE.try_with(|t| t.get().map(|t| t.reset()));
     }
 }
 

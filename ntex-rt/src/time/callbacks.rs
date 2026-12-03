@@ -3,7 +3,7 @@ use std::{cell::Cell, cmp, fmt, rc::Rc, rc::Weak};
 
 use crate::HashMap;
 
-use super::{TimerEntry, with_slot, with_timer};
+use super::{Timer, TimerEntry, with_precise, with_slot, with_timer};
 
 /// A reusable, local one-shot callback timer.
 ///
@@ -39,7 +39,6 @@ pub struct CallbackHandle {
 }
 
 impl CallbackHandle {
-    #[allow(clippy::missing_panics_doc)] // unwraps only check wheel invariants
     /// Arms a callback after `millis`, using the wheel's rounding and limits.
     ///
     /// The base granularity is approximately 16 ms by default, see
@@ -51,42 +50,60 @@ impl CallbackHandle {
     /// A zero delay waits for a subsequent timer tick; the callback is never
     /// invoked inline.
     pub fn new(millis: u64, callback: impl Fn() + 'static) -> Self {
+        with_timer(|timer| Self::register(timer, millis, Box::new(callback)))
+    }
+
+    /// Arms a callback on the precise wheel after `millis`.
+    ///
+    /// The callback is due within a millisecond after `millis` at any delay,
+    /// independent of
+    /// [`Builder::timer_resolution`](crate::Builder::timer_resolution), see
+    /// [`TimerHandle::precise`](super::TimerHandle::precise). Resets keep the
+    /// callback on the precise wheel. Delays longer than about 36 hours are
+    /// clamped. Delivery may be delayed further while the runtime is busy.
+    ///
+    /// A zero delay waits for a subsequent tick, at least a millisecond; the
+    /// callback is never invoked inline.
+    pub fn precise(millis: u64, callback: impl Fn() + 'static) -> Self {
+        with_precise(|timer| Self::register(timer, millis, Box::new(callback)))
+    }
+
+    /// Registers a callback with `timer`.
+    fn register(timer: &Rc<Timer>, millis: u64, callback: Box<dyn Fn()>) -> Self {
         let state = Rc::new(CallbackState {
-            callback: Box::new(callback),
+            callback,
             arm: Cell::new(0),
             pending: Cell::new(true),
         });
-        with_timer(|timer| {
-            let (idx, expiry) = timer.calc_bucket(cmp::max(millis, 1));
-            let no = timer.with_wheel(|wheel| {
-                let no = wheel.timers.insert(TimerEntry {
-                    bucket: None,
-                    bucket_entry: 0,
-                    callback: true,
-                    task: None,
-                });
-                wheel
-                    .callbacks
-                    .get_or_insert_with(|| Box::new(Callbacks::default()))
-                    .entries
-                    .insert(
-                        no,
-                        CallbackTicket {
-                            state: Rc::downgrade(&state),
-                            arm: 0,
-                            generation: timer.generation.get(),
-                        },
-                    );
-                wheel.link(no, idx);
-                no
+        let placement = timer.calc_bucket(cmp::max(millis, 1));
+        let no = timer.with_wheel(|wheel| {
+            let no = wheel.timers.insert(TimerEntry {
+                bucket: None,
+                bucket_entry: 0,
+                callback: true,
+                task: None,
             });
-            let handle = Self {
-                hnd: timer.handle(no),
-                state,
-            };
-            timer.update_next_expiry(expiry);
-            handle
-        })
+            wheel
+                .callbacks
+                .get_or_insert_with(|| Box::new(Callbacks::default()))
+                .entries
+                .insert(
+                    no,
+                    CallbackTicket {
+                        state: Rc::downgrade(&state),
+                        arm: 0,
+                        generation: timer.generation.get(),
+                    },
+                );
+            wheel.place(no, placement);
+            no
+        });
+        let handle = Self {
+            hnd: timer.handle(no),
+            state,
+        };
+        timer.update_next_expiry(placement.bucket);
+        handle
     }
 
     #[allow(clippy::missing_panics_doc)] // unwraps only check wheel invariants
@@ -99,7 +116,7 @@ impl CallbackHandle {
     /// callback arms a new invocation, which survives completion of the old one.
     pub fn reset(&self, millis: u64) {
         with_slot(self.hnd, |timer, slot| {
-            let (idx, expiry) = timer.calc_bucket(cmp::max(millis, 1));
+            let placement = timer.calc_bucket(cmp::max(millis, 1));
             timer.with_wheel(|wheel| {
                 let ticket = wheel
                     .callbacks
@@ -112,9 +129,9 @@ impl CallbackHandle {
                 ticket.generation = timer.generation.get();
                 self.state.arm.set(ticket.arm);
                 self.state.pending.set(true);
-                wheel.relink(slot, idx);
+                wheel.place(slot, placement);
             });
-            timer.update_next_expiry(expiry);
+            timer.update_next_expiry(placement.bucket);
         });
     }
 
