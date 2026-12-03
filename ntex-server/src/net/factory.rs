@@ -1,14 +1,16 @@
 use std::task::{Context, Poll};
-use std::{io, marker::PhantomData, sync::Arc};
+use std::{io, marker::PhantomData};
 
 use ntex_io::Io;
 use ntex_service::{BindCtx, IntoService, Pipeline, Service, cfg::SharedCfg};
 use ntex_util::future::BoxFuture;
 
-use super::{ServerAppConfig, Token, service::ConnGuard};
+use super::service::ConnGuard;
+use crate::{ServerAppConfig, WorkerCtx};
 
-pub(super) type FactoryServiceType<St> = Box<dyn FactoryService<St>>;
-type CreateResult = Vec<(Box<dyn NetService>, Arc<str>, Vec<(Token, SharedCfg)>)>;
+/// Service of an endpoint on a worker and the I/O configuration of its
+/// connections, `None` if the endpoint has no service.
+pub(crate) type Created = Option<(Box<dyn NetService>, SharedCfg)>;
 
 pub(crate) trait NetService {
     fn bind(&self, ctx: &BindCtx<'_>);
@@ -20,25 +22,24 @@ pub(crate) trait NetService {
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 
-pub(crate) trait FactoryService<Cfg: ServerAppConfig>: Send {
-    fn clo(&self) -> FactoryServiceType<Cfg>;
+/// Creates the service of a network endpoint on each worker.
+pub(crate) trait NetFactory<Cfg: ServerAppConfig>: Send {
+    fn clo(&self) -> Box<dyn NetFactory<Cfg>>;
 
-    fn create(&self, st: Cfg::State) -> BoxFuture<'static, io::Result<CreateResult>>;
+    /// Creates the service on the worker `wrk`, with the worker's
+    /// application state `st`.
+    fn create(&self, st: Cfg::State, wrk: &WorkerCtx) -> BoxFuture<'static, io::Result<Created>>;
 }
 
 // Each instance owns its factory, `F` is cloned, never shared between threads
 struct Factory<Cfg, F, S> {
-    name: Arc<str>,
-    tokens: Vec<(Token, SharedCfg)>,
+    cfg: SharedCfg,
     f: F,
     _t: PhantomData<fn() -> (Cfg, S)>,
 }
 
-pub(crate) fn create_factory_service<Cfg, F, S, I>(
-    name: String,
-    tokens: Vec<(Token, SharedCfg)>,
-    f: F,
-) -> FactoryServiceType<Cfg>
+/// Returns the factory of an endpoint registered with a service factory.
+pub(crate) fn create_factory_service<Cfg, F, S, I>(cfg: SharedCfg, f: F) -> Box<dyn NetFactory<Cfg>>
 where
     Cfg: ServerAppConfig,
     F: AsyncFn(&Cfg::State) -> I + Send + Clone + 'static,
@@ -46,39 +47,36 @@ where
     S: Service<Cfg::State, Io> + 'static,
 {
     Box::new(Factory {
-        tokens,
-        name: Arc::from(name),
+        cfg,
         f,
         _t: PhantomData::<fn() -> (Cfg, S)>,
     })
 }
 
-impl<Cfg, F, S, I> FactoryService<Cfg> for Factory<Cfg, F, S>
+impl<Cfg, F, S, I> NetFactory<Cfg> for Factory<Cfg, F, S>
 where
     Cfg: ServerAppConfig,
     F: AsyncFn(&Cfg::State) -> I + Send + Clone + 'static,
     I: IntoService<S, Cfg::State, Io> + 'static,
     S: Service<Cfg::State, Io> + 'static,
 {
-    fn clo(&self) -> FactoryServiceType<Cfg> {
+    fn clo(&self) -> Box<dyn NetFactory<Cfg>> {
         Box::new(Factory {
-            name: self.name.clone(),
-            tokens: self.tokens.clone(),
+            cfg: self.cfg.clone(),
             f: self.f.clone(),
             _t: PhantomData::<fn() -> (Cfg, S)>,
         })
     }
 
-    fn create(&self, st: Cfg::State) -> BoxFuture<'static, io::Result<CreateResult>> {
-        let name = self.name.clone();
-        let tokens = self.tokens.clone();
+    fn create(&self, st: Cfg::State, _: &WorkerCtx) -> BoxFuture<'static, io::Result<Created>> {
+        let cfg = self.cfg.clone();
         let f = self.f.clone();
 
         Box::pin(async move {
             let svc = f(&st).await.into_service();
             let pipeline = Pipeline::new(st, svc.map(|_| ()).map_err(|_| ()));
             let svc: Box<dyn NetService> = Box::new(ServerService { pipeline });
-            Ok(vec![(svc, name, tokens)])
+            Ok(Some((svc, cfg)))
         })
     }
 }
@@ -143,8 +141,7 @@ mod tests {
     fn factory_not_shared_between_threads() {
         let counter = CloneCounter(Cell::new(0));
         let first = create_factory_service::<crate::NoConfig, _, _, _>(
-            "test".to_owned(),
-            Vec::new(),
+            SharedCfg::default(),
             async move |(): &()| {
                 let _ = counter.touch();
                 ntex_service::fn_service(async |_: Io| Ok::<_, ()>(()))
@@ -156,8 +153,9 @@ mod tests {
             for fac in [first, second] {
                 let barrier = &barrier;
                 scope.spawn(move || {
+                    let wrk = WorkerCtx::new("test".to_owned(), None, None);
                     barrier.wait();
-                    drop(fac.create(()));
+                    drop(fac.create((), &wrk));
                 });
             }
         });

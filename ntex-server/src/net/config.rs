@@ -1,15 +1,20 @@
-use std::{cell::RefCell, fmt, io, marker::PhantomData, mem, net, rc::Rc, sync::Arc};
+use std::{cell::Cell, cell::RefCell, fmt, io, marker::PhantomData, mem, net, rc::Rc, sync::Arc};
 
 use ntex_io::Io;
 use ntex_service::{IntoService, Pipeline, Service, cfg::SharedCfg};
 use ntex_util::{HashMap, future::BoxFuture};
 
-use super::factory::{FactoryService, FactoryServiceType, NetService, ServerService};
-use super::{ServerAppConfig, Token, builder::bind_addr, socket::Listener};
+use super::factory::{Created, NetFactory, ServerService};
+use super::{ServerAppConfig, builder::bind_addr, socket::Listener};
+use crate::WorkerCtx;
+
+/// Name, listeners and service factory of a configured endpoint.
+pub(super) type NamedEndpoint<Cfg> = (String, Vec<Listener>, Box<dyn NetFactory<Cfg>>);
 
 /// Listener and worker configuration used by [`ServerBuilder::configure`].
 ///
-/// Listeners are registered by name. Each worker then runs the
+/// Listeners are registered by name, each name is a separate endpoint of the
+/// server, see [`Endpoint`](crate::Endpoint). Each worker then runs the
 /// [`on_worker_start`](Self::on_worker_start) callbacks, which attach a
 /// service to each name through [`ServiceRuntime::service`].
 ///
@@ -17,27 +22,32 @@ use super::{ServerAppConfig, Token, builder::bind_addr, socket::Listener};
 #[derive(Debug)]
 pub struct ServiceConfig<Cfg: ServerAppConfig>(pub(super) Rc<RefCell<ServiceConfigInner<Cfg>>>);
 
-#[derive(Debug)]
-struct Socket {
-    name: String,
-    sockets: Vec<(Token, Listener, SharedCfg)>,
-}
-
 pub(super) struct ServiceConfigInner<Cfg: ServerAppConfig> {
-    token: Token,
     on_start_set: bool,
     on_start: Vec<Box<dyn OnWorkerStart<Cfg::State>>>,
-    sockets: Vec<Socket>,
+    /// Listeners of each name, in registration order of the names.
+    sockets: Vec<(String, Vec<Listener>)>,
     backlog: i32,
 }
 
 impl<Cfg: ServerAppConfig> fmt::Debug for ServiceConfigInner<Cfg> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceConfigInner")
-            .field("token", &self.token)
             .field("backlog", &self.backlog)
             .field("sockets", &self.sockets)
             .finish()
+    }
+}
+
+impl<Cfg: ServerAppConfig> ServiceConfigInner<Cfg> {
+    fn add(&mut self, name: &str, listeners: impl IntoIterator<Item = Listener>) {
+        // listeners registered under a name again are served by its endpoint
+        if let Some((_, socks)) = self.sockets.iter_mut().find(|(n, _)| n == name) {
+            socks.extend(listeners);
+        } else {
+            self.sockets
+                .push((name.to_string(), listeners.into_iter().collect()));
+        }
     }
 }
 
@@ -48,9 +58,8 @@ impl<Cfg: ServerAppConfig> Clone for ServiceConfig<Cfg> {
 }
 
 impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
-    pub(super) fn new(token: Token, backlog: i32) -> Self {
+    pub(super) fn new(backlog: i32) -> Self {
         ServiceConfig(Rc::new(RefCell::new(ServiceConfigInner {
-            token,
             backlog,
             sockets: Vec::new(),
             on_start_set: false,
@@ -66,55 +75,36 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
     /// A listener is created for every address resolved from `addr`, using
     /// the builder's backlog. Binding succeeds if at least one address binds.
     /// The service for `name` is attached later with
-    /// [`ServiceRuntime::service`].
+    /// [`ServiceRuntime::service`]. Listeners registered under the same name
+    /// share its endpoint.
     pub fn bind(&self, name: impl AsRef<str>, addr: impl net::ToSocketAddrs) -> io::Result<&Self> {
         let mut inner = self.0.borrow_mut();
-
         let sockets = bind_addr(addr, inner.backlog)?;
-        let socket = Socket {
-            name: name.as_ref().to_string(),
-            sockets: sockets
-                .into_iter()
-                .map(|lst| {
-                    (
-                        inner.token.next(),
-                        Listener::from_tcp(lst),
-                        SharedCfg::default(),
-                    )
-                })
-                .collect(),
-        };
-        inner.sockets.push(socket);
-
+        inner.add(name.as_ref(), sockets.into_iter().map(Listener::from_tcp));
         Ok(self)
     }
 
     /// Registers an existing TCP listener under the specified name.
     ///
     /// The listener is switched to non-blocking mode. The service for `name`
-    /// is attached later with [`ServiceRuntime::service`].
+    /// is attached later with [`ServiceRuntime::service`]. Listeners
+    /// registered under the same name share its endpoint.
     pub fn listen(&self, name: impl AsRef<str>, lst: net::TcpListener) -> &Self {
-        let mut inner = self.0.borrow_mut();
-        let socket = Socket {
-            name: name.as_ref().to_string(),
-            sockets: vec![(
-                inner.token.next(),
-                Listener::from_tcp(lst),
-                SharedCfg::default(),
-            )],
-        };
-        inner.sockets.push(socket);
-
+        self.0
+            .borrow_mut()
+            .add(name.as_ref(), [Listener::from_tcp(lst)]);
         self
     }
 
     /// Registers an asynchronous worker configuration callback.
     ///
-    /// The callback runs on each worker thread while the worker creates its
-    /// services, and it should attach a service to every registered name.
-    /// Multiple callbacks run in registration order. An error fails the
-    /// worker's service creation. Names left without a service are logged
-    /// as errors, and their connections are dropped.
+    /// The callbacks run on each worker thread, in registration order, when
+    /// the worker creates the service of the first name, and they should
+    /// attach a service to every registered name. They run again when the
+    /// service of a name is re-created after its readiness check failed;
+    /// then only that name's new service is used. An error fails the
+    /// creation. Names left without a service are logged as errors, and
+    /// their connections are dropped.
     pub fn on_worker_start<F>(&self, f: F) -> &Self
     where
         F: AsyncFnOnce(ServiceRuntime<Cfg::State>) -> io::Result<()> + Send + Clone + 'static,
@@ -128,46 +118,27 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
         self
     }
 
-    pub(super) fn into_factory(
-        self,
-    ) -> (
-        Token,
-        Vec<(Token, String, Listener)>,
-        FactoryServiceType<Cfg>,
-    ) {
+    /// Returns the endpoints of the registered names, in registration order,
+    /// with their listeners and service factories.
+    pub(super) fn into_endpoints(self) -> Vec<NamedEndpoint<Cfg>> {
         let mut inner = self.0.borrow_mut();
-
-        let mut sockets = Vec::new();
-        let mut names = HashMap::default();
-        for (idx, s) in mem::take(&mut inner.sockets).into_iter().enumerate() {
-            names.insert(
-                s.name.clone(),
-                Entry {
+        let sockets = mem::take(&mut inner.sockets);
+        let group = Group {
+            id: Arc::new(()),
+            names: sockets.iter().map(|(name, _)| name.clone()).collect(),
+            on_start: mem::take(&mut inner.on_start),
+        };
+        sockets
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (name, listeners))| {
+                let factory: Box<dyn NetFactory<Cfg>> = Box::new(ConfiguredName {
+                    group: group.clo(),
                     idx,
-                    name: s.name.clone(),
-                    tokens: s
-                        .sockets
-                        .iter()
-                        .map(|(token, _, cfg)| (*token, cfg.clone()))
-                        .collect(),
-                },
-            );
-
-            sockets.extend(
-                s.sockets
-                    .into_iter()
-                    .map(|(token, lst, _)| (token, s.name.clone(), lst)),
-            );
-        }
-
-        (
-            inner.token,
-            sockets,
-            Box::new(ConfiguredService {
-                names,
-                on_start: mem::take(&mut inner.on_start),
-            }),
-        )
+                });
+                (name, listeners, factory)
+            })
+            .collect()
     }
 }
 
@@ -176,16 +147,10 @@ impl<Cfg: ServerAppConfig> ServiceConfig<Cfg> {
 /// Passed to [`ServiceConfig::on_worker_start`] callbacks.
 pub struct ServiceRuntime<Cfg>(Cfg, Rc<RefCell<ServiceRuntimeInner>>);
 
-#[derive(Debug, Clone)]
-struct Entry {
-    idx: usize,
-    name: String,
-    tokens: Vec<(Token, SharedCfg)>,
-}
-
 struct ServiceRuntimeInner {
-    names: HashMap<String, Entry>,
-    services: Vec<Option<Box<dyn NetService>>>,
+    names: Arc<[String]>,
+    /// Services by name index.
+    services: Vec<Created>,
 }
 
 impl<Cfg> fmt::Debug for ServiceRuntime<Cfg> {
@@ -198,21 +163,12 @@ impl<Cfg> fmt::Debug for ServiceRuntime<Cfg> {
 }
 
 impl<Cfg: Clone + 'static> ServiceRuntime<Cfg> {
-    fn new(st: Cfg, names: HashMap<String, Entry>) -> Self {
-        let services = (0..names.len()).map(|_| None).collect();
+    fn new(st: Cfg, names: Arc<[String]>) -> Self {
+        let services = names.iter().map(|_| None).collect();
         ServiceRuntime(
             st,
             Rc::new(RefCell::new(ServiceRuntimeInner { names, services })),
         )
-    }
-
-    fn validate(&self) {
-        let inner = self.1.as_ref().borrow();
-        for (name, item) in &inner.names {
-            if inner.services[item.idx].is_none() {
-                log::error!("Service {name:?} is not configured");
-            }
-        }
     }
 
     /// Returns the application state passed to services.
@@ -241,20 +197,14 @@ impl<Cfg: Clone + 'static> ServiceRuntime<Cfg> {
     {
         let shared = cfg.into();
         let mut inner = self.1.borrow_mut();
-        if let Some(entry) = inner.names.get_mut(name) {
-            let idx = entry.idx;
-            for token in &mut entry.tokens {
-                token.1 = shared.clone();
-            }
-            let pipeline = Pipeline::new(
-                self.0.clone(),
-                svc.into_service().map(|_| ()).map_err(|_| ()),
-            );
-            let svc: Box<dyn NetService> = Box::new(ServerService { pipeline });
-            inner.services[idx] = Some(svc);
-        } else {
+        let Some(idx) = inner.names.iter().position(|n| n == name) else {
             panic!("Unknown service: {name:?}");
-        }
+        };
+        let pipeline = Pipeline::new(
+            self.0.clone(),
+            svc.into_service().map(|_| ()).map_err(|_| ()),
+        );
+        inner.services[idx] = Some((Box::new(ServerService { pipeline }), shared));
         self
     }
 
@@ -270,25 +220,25 @@ impl<Cfg: Clone + 'static> ServiceRuntime<Cfg> {
     }
 }
 
-struct ConfiguredService<Cfg: ServerAppConfig> {
-    names: HashMap<String, Entry>,
-    on_start: Vec<Box<dyn OnWorkerStart<Cfg::State>>>,
+/// The names of a [`ServiceConfig`] and their worker start callbacks.
+struct Group<St> {
+    /// Identifies the group's services on a worker.
+    id: Arc<()>,
+    names: Arc<[String]>,
+    on_start: Vec<Box<dyn OnWorkerStart<St>>>,
 }
 
-impl<Cfg: ServerAppConfig> FactoryService<Cfg> for ConfiguredService<Cfg> {
-    fn clo(&self) -> FactoryServiceType<Cfg> {
-        Box::new(Self {
+impl<St: Clone + 'static> Group<St> {
+    fn clo(&self) -> Self {
+        Group {
+            id: self.id.clone(),
             names: self.names.clone(),
-            on_start: self.on_start.iter().map(|cb| (*cb).clo()).collect(),
-        })
+            on_start: self.on_start.iter().map(|cb| cb.clo()).collect(),
+        }
     }
 
-    fn create(
-        &self,
-        st: Cfg::State,
-    ) -> BoxFuture<'static, io::Result<Vec<(Box<dyn NetService>, Arc<str>, Vec<(Token, SharedCfg)>)>>>
-    {
-        // configure services
+    /// Runs the callbacks, returns the services by name index.
+    fn run(&self, st: St) -> BoxFuture<'static, io::Result<Vec<Created>>> {
         let rt = ServiceRuntime::new(st.clone(), self.names.clone());
         let on_start: Vec<_> = self
             .on_start
@@ -296,32 +246,67 @@ impl<Cfg: ServerAppConfig> FactoryService<Cfg> for ConfiguredService<Cfg> {
             .map(|cb| cb.run(ServiceRuntime(st.clone(), rt.1.clone())))
             .collect();
 
-        // construct services
         Box::pin(async move {
             for fut in on_start {
                 fut.await?;
             }
-            rt.validate();
+            Ok(mem::take(&mut rt.1.borrow_mut().services))
+        })
+    }
+}
 
-            let names = mem::take(&mut rt.1.borrow_mut().names);
-            let mut services = mem::take(&mut rt.1.borrow_mut().services);
+/// Services of a group created on a worker.
+#[derive(Default)]
+struct GroupServices {
+    /// The callbacks have run on the worker.
+    created: Cell<bool>,
+    /// Services not taken by their endpoints yet, by name index.
+    services: RefCell<HashMap<usize, Created>>,
+}
 
-            let mut res = Vec::new();
-            while let Some(svc) = services.pop() {
-                if let Some(svc) = svc {
-                    for entry in names.values() {
-                        if entry.idx == services.len() {
-                            res.push((
-                                svc,
-                                std::sync::Arc::from(entry.name.clone()),
-                                entry.tokens.clone(),
-                            ));
-                            break;
-                        }
-                    }
+/// Factory of the endpoint of a name registered on a [`ServiceConfig`].
+///
+/// The first endpoint of the group created on a worker runs the callbacks
+/// and leaves the services of the other names to their endpoints.
+struct ConfiguredName<Cfg: ServerAppConfig> {
+    group: Group<Cfg::State>,
+    /// Index of the name in the group.
+    idx: usize,
+}
+
+impl<Cfg: ServerAppConfig> NetFactory<Cfg> for ConfiguredName<Cfg> {
+    fn clo(&self) -> Box<dyn NetFactory<Cfg>> {
+        Box::new(ConfiguredName {
+            group: self.group.clo(),
+            idx: self.idx,
+        })
+    }
+
+    fn create(&self, st: Cfg::State, wrk: &WorkerCtx) -> BoxFuture<'static, io::Result<Created>> {
+        let cache = wrk.shared(Arc::as_ptr(&self.group.id) as usize, GroupServices::default);
+        let idx = self.idx;
+        if let Some(svc) = cache.services.borrow_mut().remove(&idx) {
+            return Box::pin(async move { Ok(svc) });
+        }
+
+        // the first service of the group on the worker, or a re-created one
+        let names = self.group.names.clone();
+        let run = self.group.run(st);
+        Box::pin(async move {
+            let services = run.await?;
+            let first = !cache.created.replace(true);
+            let mut svc = None;
+            for (n, item) in services.into_iter().enumerate() {
+                if first && item.is_none() {
+                    log::error!("Service {:?} is not configured", names[n]);
+                }
+                if n == idx {
+                    svc = item;
+                } else if first {
+                    cache.services.borrow_mut().insert(n, item);
                 }
             }
-            Ok(res)
+            Ok(svc)
         })
     }
 }
@@ -370,6 +355,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NoConfig;
+
+    /// STATEMENT: Listeners registered under a name again are added to the
+    /// name's endpoint.
+    ///
+    /// HOW:
+    /// - Register listeners under "a", "b" and "a" again.
+    /// - Check the endpoints are "a" with two listeners and "b" with one, in
+    ///   registration order.
+    #[test]
+    fn repeated_name_is_one_endpoint() {
+        let config = ServiceConfig::<NoConfig>::new(64);
+        for name in ["a", "b", "a"] {
+            config.listen(name, net::TcpListener::bind("127.0.0.1:0").unwrap());
+        }
+        let endpoints: Vec<_> = config
+            .into_endpoints()
+            .into_iter()
+            .map(|(name, listeners, _)| (name, listeners.len()))
+            .collect();
+        assert_eq!(endpoints, [("a".to_owned(), 2), ("b".to_owned(), 1)]);
+    }
 
     /// STATEMENT: Attaching a service to a name without a registered
     /// listener panics with the name.
@@ -380,7 +387,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Unknown service: \"missing\"")]
     fn service_unknown_name_panics() {
-        let rt = ServiceRuntime::new((), HashMap::default());
+        let rt = ServiceRuntime::new((), Arc::from([]));
         rt.service(
             "missing",
             SharedCfg::default(),

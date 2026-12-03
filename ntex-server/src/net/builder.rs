@@ -1,4 +1,4 @@
-use std::{fmt, io, net, sync::Arc};
+use std::{fmt, io, mem, net, sync::Arc};
 
 use ntex_io::Io;
 use ntex_rt::System;
@@ -6,13 +6,14 @@ use ntex_service::{IntoService, Service, cfg::SharedCfg};
 use ntex_util::time::Millis;
 use socket2::{Domain, SockAddr, Socket, Type};
 
-use crate::{Affinity, LoadBalancing, NoConfig, Server, ServerAppConfig, WorkerPool};
+use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig, WorkerPool};
 
 use super::accept::{AcceptLoop, replicate};
 use super::config::ServiceConfig;
-use super::factory::{self, FactoryServiceType};
+use super::factory::{self, NetFactory};
 use super::reuseport::{Reuseport, Sockets};
-use super::{Connection, StreamServer, Token, socket::Listener};
+use super::service::{NetEndpoint, NetShared};
+use super::socket::Listener;
 
 /// Builder for a network server.
 ///
@@ -20,15 +21,40 @@ use super::{Connection, StreamServer, Token, socket::Listener};
 /// and call [`run`](Self::run) to start the server.
 pub struct ServerBuilder<Cfg = NoConfig> {
     name: String,
-    token: Token,
     backlog: i32,
-    state: Arc<Cfg>,
-    services: Vec<FactoryServiceType<Cfg>>,
-    sockets: Vec<(Token, String, Listener)>,
+    state: Cfg,
+    endpoints: Vec<EndpointDef<Cfg>>,
     accept: AcceptLoop,
     acceptors: usize,
     max_conns: usize,
     pool: WorkerPool,
+}
+
+/// An endpoint registered on the builder.
+enum EndpointDef<Cfg> {
+    /// Listeners served by one service.
+    Net {
+        name: String,
+        listeners: Vec<Listener>,
+        factory: Box<dyn NetFactory<Cfg>>,
+    },
+    /// An endpoint registered with [`ServerBuilder::endpoint`], the closure
+    /// registers it with the worker pool and returns its index.
+    External {
+        name: String,
+        register: Box<dyn FnOnce(&mut WorkerPool) -> usize + Send>,
+    },
+}
+
+impl<Cfg> fmt::Debug for EndpointDef<Cfg> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EndpointDef::Net {
+                name, listeners, ..
+            } => f.debug_tuple("Net").field(name).field(listeners).finish(),
+            EndpointDef::External { name, .. } => f.debug_tuple("External").field(name).finish(),
+        }
+    }
 }
 
 impl Default for ServerBuilder {
@@ -56,10 +82,8 @@ where
             acceptors: 1,
             max_conns: super::DEFAULT_MAX_CONNS,
             name: sys.name().to_string(),
-            token: Token(0),
-            state: Arc::new(cfg),
-            services: Vec::new(),
-            sockets: Vec::new(),
+            state: cfg,
+            endpoints: Vec::new(),
             backlog: 2048,
             pool: WorkerPool::default().name(sys.name()),
         }
@@ -137,7 +161,9 @@ where
     ///
     /// The limit belongs to this server: each of its workers counts only
     /// connections for this server, and other servers in the process are not
-    /// affected.
+    /// affected. Endpoints registered with [`endpoint`](Self::endpoint) are
+    /// not limited: their items are not counted, and a worker at the limit
+    /// still takes them.
     ///
     /// The default is 25,600 connections per worker.
     pub fn max_connections(mut self, num: usize) -> Self {
@@ -230,22 +256,25 @@ where
     /// Runs asynchronous configuration as part of the server building
     /// process.
     ///
-    /// Listeners registered on the [`ServiceConfig`] are added to the server.
-    /// Services for them are attached per worker in
+    /// Listeners registered on the [`ServiceConfig`] are added to the server,
+    /// one endpoint per name. Services for them are attached per worker in
     /// [`ServiceConfig::on_worker_start`]. This is useful for moving parts of
     /// the configuration to a different module or library.
     pub async fn configure<F>(mut self, f: F) -> io::Result<Self>
     where
         F: AsyncFnOnce(ServiceConfig<Cfg>) -> io::Result<()>,
     {
-        let cfg = ServiceConfig::new(self.token, self.backlog);
+        let cfg = ServiceConfig::new(self.backlog);
 
         f(cfg.clone()).await?;
 
-        let (token, sockets, factory) = cfg.into_factory();
-        self.token = token;
-        self.sockets.extend(sockets);
-        self.services.push(factory);
+        for (name, listeners, factory) in cfg.into_endpoints() {
+            self.endpoints.push(EndpointDef::Net {
+                name,
+                listeners,
+                factory,
+            });
+        }
 
         Ok(self)
     }
@@ -255,7 +284,8 @@ where
     ///
     /// A listener is created for every address resolved from `addr`. Binding
     /// succeeds if at least one of them binds; addresses that fail to bind
-    /// are skipped.
+    /// are skipped. The listeners are one endpoint of the server, see
+    /// [`Endpoint`](crate::Endpoint).
     ///
     /// `cfg` is the I/O configuration for accepted connections. `factory` is
     /// called once per worker with that worker's application state and
@@ -272,23 +302,12 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        let cfg = cfg.into();
         let sockets = bind_addr(addr, self.backlog)?;
-
-        let mut tokens = Vec::new();
-        for lst in sockets {
-            let token = self.token.next();
-            self.sockets
-                .push((token, name.as_ref().to_string(), Listener::from_tcp(lst)));
-            tokens.push((token, cfg.clone()));
-        }
-
-        self.services.push(factory::create_factory_service(
-            name.as_ref().to_string(),
-            tokens,
-            factory,
-        ));
-
+        self.endpoints.push(EndpointDef::Net {
+            name: name.as_ref().to_string(),
+            listeners: sockets.into_iter().map(Listener::from_tcp).collect(),
+            factory: factory::create_factory_service(cfg.into(), factory),
+        });
         Ok(self)
     }
 
@@ -343,14 +362,11 @@ where
         I: IntoService<S, Cfg::State, Io> + 'static,
         S: Service<Cfg::State, Io> + 'static,
     {
-        let token = self.token.next();
-        self.services.push(factory::create_factory_service(
-            name.as_ref().to_string(),
-            vec![(token, cfg.into())],
-            factory,
-        ));
-        self.sockets
-            .push((token, name.as_ref().to_string(), Listener::from_uds(lst)));
+        self.endpoints.push(EndpointDef::Net {
+            name: name.as_ref().to_string(),
+            listeners: vec![Listener::from_uds(lst)],
+            factory: factory::create_factory_service(cfg.into(), factory),
+        });
         Ok(self)
     }
 
@@ -370,35 +386,103 @@ where
         S: Service<Cfg::State, Io> + 'static,
         I: IntoService<S, Cfg::State, Io> + 'static,
     {
-        let token = self.token.next();
-        self.services.push(factory::create_factory_service(
-            name.as_ref().to_string(),
-            vec![(token, cfg.into())],
-            factory,
-        ));
-        self.sockets
-            .push((token, name.as_ref().to_string(), Listener::from_tcp(lst)));
+        self.endpoints.push(EndpointDef::Net {
+            name: name.as_ref().to_string(),
+            listeners: vec![Listener::from_tcp(lst)],
+            factory: factory::create_factory_service(cfg.into(), factory),
+        });
         Ok(self)
+    }
+
+    #[must_use]
+    /// Registers an endpoint that is served by the server's workers.
+    ///
+    /// Use it for items that do not come from the server's listeners, e.g.
+    /// UDP datagrams or jobs. The endpoint shares the workers, load
+    /// balancing, pause, and shutdown of the server, see [`Endpoint`]. Its
+    /// handle is passed to [`Endpoint::start`] once the server has started.
+    ///
+    /// The endpoint does not get the application state, and its items are
+    /// neither counted nor held back by
+    /// [`max_connections`](Self::max_connections). Endpoints
+    /// are registered in the order of the builder calls that add them,
+    /// including [`bind`](Self::bind), [`listen`](Self::listen), and
+    /// [`configure`](Self::configure).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// use std::{io, thread, time::Duration};
+    ///
+    /// use ntex::server::{Endpoint, EndpointHandle, WorkerCtx};
+    /// use ntex::{Ctx, Service, SharedCfg, fn_service, io::Io};
+    ///
+    /// /// Ticks once a second, the ticks are served by the server's workers.
+    /// #[derive(Clone)]
+    /// struct Ticks;
+    ///
+    /// struct Tick;
+    ///
+    /// impl Service<(), u64> for Tick {
+    ///     type Res = ();
+    ///     type Error = ();
+    ///
+    ///     async fn call(&self, tick: u64, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+    ///         println!("tick {tick}");
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// impl Endpoint for Ticks {
+    ///     type Item = u64;
+    ///     type Service = Tick;
+    ///
+    ///     async fn create(&self, _: &WorkerCtx) -> io::Result<Tick> {
+    ///         Ok(Tick)
+    ///     }
+    ///
+    ///     fn start(&self, handle: EndpointHandle<u64>) {
+    ///         thread::spawn(move || {
+    ///             for tick in 0.. {
+    ///                 // a tick is dropped while no worker is ready for it
+    ///                 let _ = handle.process(tick);
+    ///                 thread::sleep(Duration::from_secs(1));
+    ///             }
+    ///         });
+    ///     }
+    /// }
+    ///
+    /// #[ntex::main]
+    /// async fn main() -> io::Result<()> {
+    ///     ntex::server::build()
+    ///         .bind("hello", "127.0.0.1:8080", SharedCfg::default(), async |_| {
+    ///             fn_service(async |_: Io| Ok::<_, ()>(()))
+    ///         })?
+    ///         .endpoint(Ticks)
+    ///         .run()
+    ///         .await
+    /// }
+    /// ```
+    pub fn endpoint<E: Endpoint>(mut self, endpoint: E) -> Self {
+        self.endpoints.push(EndpointDef::External {
+            name: endpoint.name().to_string(),
+            register: Box::new(move |pool| pool.endpoint(endpoint).id()),
+        });
+        self
     }
 
     /// Starts processing incoming connections and returns a server controller.
     ///
     /// # Panics
     ///
-    /// Panics if no listener has been registered.
-    pub fn run(mut self) -> Server<Connection> {
+    /// Panics if no listener or endpoint has been registered.
+    pub fn run(mut self) -> Server {
         assert!(
-            !self.sockets.is_empty(),
-            "Server should have at least one bound socket"
+            !self.endpoints.is_empty(),
+            "Server should have at least one bound socket or endpoint"
         );
         self.accept.acceptors(self.acceptors);
 
-        let names: Vec<_> = self
-            .sockets
-            .iter()
-            .map(|sock| (sock.1.clone(), sock.2.local_addr().to_string()))
-            .collect();
-        let listeners: Arc<[Token]> = self.sockets.iter().map(|sock| sock.0).collect();
         let use_reuseport = self.pool.balancing == LoadBalancing::Reuseport && {
             let supported = cfg!(any(target_os = "linux", target_os = "android"))
                 && ntex_net::is_tcp_listener_supported();
@@ -408,43 +492,72 @@ where
             supported
         };
 
+        // listeners are numbered across endpoints, endpoints follow the
+        // pool's endpoints registered before
+        let base = self.pool.endpoints.len();
         let workers = self.pool.num;
+        let mut names = Vec::new();
         let mut slots: Vec<Sockets> = (0..workers).map(|_| Vec::new()).collect();
         let mut accept_socks = Vec::new();
-        for (idx, (token, name, lst)) in self.sockets.into_iter().enumerate() {
-            log::info!("Starting \"{name}\" service on {lst}");
-            if use_reuseport && let Listener::Tcp(_) = lst {
-                let copies = replicate(&lst, workers - 1, self.backlog);
-                if copies.len() == workers - 1
-                    && let Listener::Tcp(lst) = lst
-                {
-                    slots[0].push((idx, token, lst));
-                    for (n, copy) in copies.into_iter().enumerate() {
-                        match copy {
-                            Listener::Tcp(copy) => slots[n + 1].push((idx, token, copy)),
-                            // replicate() creates tcp listeners only
-                            #[cfg(unix)]
-                            Listener::Uds(_) => {}
+        for (pos, def) in self.endpoints.iter_mut().enumerate() {
+            let EndpointDef::Net {
+                name, listeners, ..
+            } = def
+            else {
+                continue;
+            };
+            let ep = base + pos;
+            for lst in mem::take(listeners) {
+                let idx = names.len();
+                log::info!("Starting \"{name}\" service on {lst}");
+                names.push((name.clone(), lst.local_addr().to_string(), ep));
+                if use_reuseport && let Listener::Tcp(_) = lst {
+                    let copies = replicate(&lst, workers - 1, self.backlog);
+                    if copies.len() == workers - 1
+                        && let Listener::Tcp(lst) = lst
+                    {
+                        slots[0].push((idx, ep, lst));
+                        for (n, copy) in copies.into_iter().enumerate() {
+                            match copy {
+                                Listener::Tcp(copy) => slots[n + 1].push((idx, ep, copy)),
+                                // replicate() creates tcp listeners only
+                                #[cfg(unix)]
+                                Listener::Uds(_) => {}
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    log::warn!("Cannot replicate {lst}, using an accept thread");
                 }
-                log::warn!("Cannot replicate {lst}, using an accept thread");
+                accept_socks.push((idx, ep, lst));
             }
-            accept_socks.push((idx, token, lst));
         }
         let reuseport = (use_reuseport && slots.iter().any(|s| !s.is_empty()))
             .then(|| Arc::new(Reuseport::new(slots)));
 
-        let srv = StreamServer::new(
-            self.accept.notify(),
+        let shared = Arc::new(NetShared::new(
             self.state,
-            self.services,
-            listeners,
+            self.accept.notify(),
             self.max_conns,
             reuseport.clone(),
-        );
-        let svc = self.pool.run(srv);
+        ));
+        let mut first = true;
+        for (pos, def) in self.endpoints.into_iter().enumerate() {
+            let id = base + pos;
+            match def {
+                EndpointDef::Net { name, factory, .. } => {
+                    let ep = NetEndpoint::new(shared.clone(), id, first, &name, factory);
+                    first = false;
+                    let handle = self.pool.endpoint(ep);
+                    debug_assert_eq!(handle.id(), id);
+                }
+                EndpointDef::External { register, .. } => {
+                    let ep = register(&mut self.pool);
+                    debug_assert_eq!(ep, id);
+                }
+            }
+        }
+        let svc = self.pool.start();
 
         svc.metrics_ref().listeners(names);
         if let Some(rp) = reuseport
@@ -453,7 +566,7 @@ where
             rp.set_metrics(metrics);
         }
         if !accept_socks.is_empty() {
-            self.accept.start_with(accept_socks, &svc);
+            self.accept.start_with(accept_socks, svc.server_ref());
         }
 
         svc
@@ -464,9 +577,8 @@ impl<Cfg> fmt::Debug for ServerBuilder<Cfg> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerBuilder")
             .field("name", &self.name)
-            .field("token", &self.token)
             .field("backlog", &self.backlog)
-            .field("sockets", &self.sockets)
+            .field("endpoints", &self.endpoints)
             .field("accept", &self.accept)
             .field("acceptors", &self.acceptors)
             .field("max_conns", &self.max_conns)
@@ -550,6 +662,114 @@ mod tests {
     async fn test_debug() {
         let builder = ServerBuilder::default();
         assert!(format!("{builder:?}").contains("ServerBuilder"));
+    }
+
+    /// STATEMENT: The listeners of a multi-address bind are one endpoint of the
+    /// server, numbered after the listeners of earlier endpoints.
+    ///
+    /// HOW:
+    /// - Listen on "first", then bind "multi" to two loopback addresses, each
+    ///   with a service that counts its connections.
+    /// - Check the builder has two endpoints, the second with both listeners.
+    /// - Run the server and check the endpoint metrics name "first" and
+    ///   "multi", the listener metrics name "first", "multi", "multi" with
+    ///   endpoints 0, 1, 1, and the worker has one entry per endpoint.
+    /// - Connect to every listener and check "first" serves one connection and
+    ///   "multi" two, and the worker counts the items of each endpoint.
+    #[ntex::test]
+    async fn test_bind_addresses_are_one_endpoint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::ServerStatus;
+        use ntex_service::fn_service;
+
+        let first = Arc::new(AtomicUsize::new(0));
+        let multi = Arc::new(AtomicUsize::new(0));
+        let (first2, multi2) = (first.clone(), multi.clone());
+        let addrs = ["127.0.0.1:0".parse::<net::SocketAddr>().unwrap(); 2];
+        let builder = ServerBuilder::default()
+            .workers(1)
+            .disable_signals()
+            .listen(
+                "first",
+                net::TcpListener::bind("127.0.0.1:0").unwrap(),
+                SharedCfg::default(),
+                async move |&()| {
+                    let count = first2.clone();
+                    fn_service(move |_: Io| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Ok::<_, ()>(()))
+                    })
+                },
+            )
+            .unwrap()
+            .bind(
+                "multi",
+                &addrs[..],
+                SharedCfg::default(),
+                async move |&()| {
+                    let count = multi2.clone();
+                    fn_service(move |_: Io| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Ok::<_, ()>(()))
+                    })
+                },
+            )
+            .unwrap();
+        let listeners: Vec<_> = builder
+            .endpoints
+            .iter()
+            .map(|ep| match ep {
+                EndpointDef::Net { listeners, .. } => listeners.len(),
+                EndpointDef::External { .. } => 0,
+            })
+            .collect();
+        assert_eq!(listeners, [1, 2]);
+
+        let srv = builder.run();
+        ntex_util::time::timeout(Millis(3000), async {
+            while srv.status() != ServerStatus::Ready {
+                srv.status_changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        let metrics = srv.metrics();
+        let names: Vec<_> = metrics
+            .endpoints
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert_eq!(names, ["first", "multi"]);
+        let names: Vec<_> = metrics
+            .listeners
+            .iter()
+            .map(|l| (l.name.as_str(), l.endpoint))
+            .collect();
+        assert_eq!(names, [("first", 0), ("multi", 1), ("multi", 1)]);
+        assert_eq!(metrics.workers[0].endpoints.len(), 2);
+
+        let _conns: Vec<_> = metrics
+            .listeners
+            .iter()
+            .map(|l| net::TcpStream::connect(&l.addr).unwrap())
+            .collect();
+        ntex_util::time::timeout(Millis(3000), async {
+            while first.load(Ordering::SeqCst) < 1 || multi.load(Ordering::SeqCst) < 2 {
+                ntex_util::time::sleep(Millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(multi.load(Ordering::SeqCst), 2);
+        let items: Vec<_> = srv.metrics().workers[0]
+            .endpoints
+            .iter()
+            .map(|ep| ep.items)
+            .collect();
+        assert_eq!(items, [1, 2]);
+        srv.stop(false).await;
     }
 
     /// STATEMENT: A wakeup of a paused accept loop does not re-register its

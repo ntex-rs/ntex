@@ -10,12 +10,12 @@ use ntex_rt::signals::Signal;
 use crate::manager::{Rejected, Routing, ServerCommand};
 use crate::{ServerStatus, metrics::Metrics};
 
-/// An item that [`Server::process_with`] did not accept, by reason.
+/// An item that [`ServerRef::dispatch`] did not accept, by reason.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refused<T> {
     /// The server status is not [`Ready`](ServerStatus::Ready).
     Status(T),
-    /// The item's readiness key is not ready.
+    /// The item's endpoint is not open.
     Key(T),
     /// The server is stopping or its command loop is gone.
     Closed(T),
@@ -67,120 +67,114 @@ fn status(val: u64) -> ServerStatus {
     ServerStatus::from_u8(val.to_le_bytes()[0])
 }
 
-/// Controller and completion future for a running server.
-///
-/// Clones can pause, resume, stop, or submit items to the server. Awaiting a
-/// `Server` resolves when the server has stopped. It always resolves to
-/// `Ok(())`.
-#[derive(Debug)]
-pub struct Server<T> {
-    shared: Arc<ServerShared>,
-    pub(crate) router: Arc<Routing<T>>,
-    cmd: Sender<ServerCommand<T>>,
-    stop: Option<oneshot::AsyncReceiver<()>>,
+/// The parts of a running server shared by its controllers and the handles
+/// of its endpoints.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerRef {
+    pub(crate) shared: Arc<ServerShared>,
+    pub(crate) router: Arc<Routing>,
+    cmd: Sender<ServerCommand>,
 }
 
-impl Server<crate::net::Connection> {
-    /// Creates a network server builder with no application configuration.
-    pub fn builder() -> crate::net::ServerBuilder {
-        crate::net::ServerBuilder::default()
-    }
-}
-
-impl<T> Server<T> {
+impl ServerRef {
     pub(crate) fn new(
-        cmd: Sender<ServerCommand<T>>,
+        cmd: Sender<ServerCommand>,
         shared: Arc<ServerShared>,
-        router: Arc<Routing<T>>,
+        router: Arc<Routing>,
     ) -> Self {
-        Server {
-            cmd,
+        ServerRef {
             shared,
             router,
-            stop: None,
+            cmd,
         }
     }
 
-    pub(crate) fn metrics_ref(&self) -> &Metrics {
-        &self.shared.metrics
-    }
-
-    /// Returns a snapshot of the server metrics.
-    pub fn metrics(&self) -> crate::ServerMetrics {
-        self.shared.metrics.snapshot()
-    }
-
-    pub(crate) fn signal(&self, sig: Signal) {
-        let _ = self.cmd.try_send(ServerCommand::Signal(sig));
-    }
-
-    /// Submits an item to the worker pool.
-    ///
-    /// The worker is chosen on the calling thread, see
-    /// [`LoadBalancing`](crate::LoadBalancing).
-    ///
-    /// Returns the item unchanged if the server status is not
-    /// [`Ready`](ServerStatus::Ready), its readiness key is not ready, see
-    /// [`ServerConfiguration::pause_key`](crate::ServerConfiguration::pause_key),
-    /// or the server cannot accept it. So items submitted right after start
-    /// or while no worker is ready for their key are rejected.
-    pub fn process(&self, item: T) -> Result<(), T> {
-        let key = self.key(&item);
-        self.process_with(item, key, |item| self.router.incoming_cpu(item))
-            .map_err(Refused::into_inner)
-    }
-
-    /// Submits an item of readiness key `key` like
-    /// [`process`](Self::process), `cpu` returns the incoming CPU of the
-    /// item instead of the configuration's callback.
-    ///
-    /// Unlike the callback, `cpu` may run concurrently on several threads.
-    pub(crate) fn process_with(
+    /// Submits an item of endpoint `id`, `cpu` returns its incoming CPU.
+    pub(crate) fn dispatch<T: Send + 'static>(
         &self,
+        id: usize,
         item: T,
-        key: usize,
         cpu: impl FnOnce(&T) -> Option<usize>,
     ) -> Result<(), Refused<T>> {
         if self.shared.status() != ServerStatus::Ready {
             return Err(Refused::Status(item));
         }
-        if !self.router.ready.contains(key) {
+        if !self.router.ready.contains(id) {
             return Err(Refused::Key(item));
         }
         match self
             .router
-            .dispatch_with(item, key, &self.shared.metrics, cpu)
+            .dispatch_with(id, item, &self.shared.metrics, cpu)
         {
             Ok(()) => Ok(()),
             // the server started stopping after the status check
             Err(Rejected::Closed(item)) => Err(Refused::Closed(item)),
-            // no worker is ready for the key anymore
-            Err(Rejected::NoWorker(item)) => self.queue(item, key).map_err(Refused::Closed),
+            // no worker is ready for the endpoint anymore
+            Err(Rejected::NoWorker(item)) => self.queue(id, item).map_err(Refused::Closed),
         }
     }
 
-    /// Returns the readiness key of `item`, see
-    /// [`ServerConfiguration::key`](crate::ServerConfiguration::key).
-    pub(crate) fn key(&self, item: &T) -> usize {
-        self.router.key(item)
-    }
-
-    /// Queues an item of readiness key `key` in the command loop, which
-    /// sends it to a worker once one is ready for the key.
+    /// Queues an item of endpoint `id` in the command loop, which sends it
+    /// to a worker once one is ready for the endpoint.
     ///
     /// Returns the item if the command loop is gone.
-    pub(crate) fn queue(&self, item: T, key: usize) -> Result<(), T> {
+    pub(crate) fn queue<T: Send + 'static>(&self, id: usize, item: T) -> Result<(), T> {
         self.cmd
-            .try_send(ServerCommand::Item(item, key))
+            .try_send(ServerCommand::Item(id, Box::new(item)))
             .map_err(|e| match e.into_inner() {
-                ServerCommand::Item(item, _) => item,
+                ServerCommand::Item(_, item) => *item.downcast().unwrap_or_else(|_| unreachable!()),
                 _ => unreachable!(),
             })
+    }
+}
+
+/// Controller and completion future for a running server.
+///
+/// Clones can pause, resume, or stop the server. Items are submitted with
+/// the handles of the server's endpoints, see
+/// [`EndpointHandle`](crate::EndpointHandle). Awaiting a `Server` resolves
+/// when the server has stopped. It always resolves to `Ok(())`.
+#[derive(Debug)]
+pub struct Server {
+    srv: ServerRef,
+    stop: Option<oneshot::AsyncReceiver<()>>,
+}
+
+impl Server {
+    /// Creates a network server builder with no application configuration.
+    pub fn builder() -> crate::net::ServerBuilder {
+        crate::net::ServerBuilder::default()
+    }
+
+    pub(crate) fn new(srv: ServerRef) -> Self {
+        Server { srv, stop: None }
+    }
+
+    pub(crate) fn metrics_ref(&self) -> &Metrics {
+        &self.srv.shared.metrics
+    }
+
+    pub(crate) fn server_ref(&self) -> &ServerRef {
+        &self.srv
+    }
+
+    #[cfg(test)]
+    pub(crate) fn router(&self) -> &Routing {
+        &self.srv.router
+    }
+
+    /// Returns a snapshot of the server metrics.
+    pub fn metrics(&self) -> crate::ServerMetrics {
+        self.srv.shared.metrics.snapshot()
+    }
+
+    pub(crate) fn signal(&self, sig: Signal) {
+        let _ = self.srv.cmd.try_send(ServerCommand::Signal(sig));
     }
 
     /// Returns the current server status.
     pub fn status(&self) -> ServerStatus {
-        self.shared.status()
+        self.srv.shared.status()
     }
 
     /// Waits for the server status to change and returns the new status.
@@ -191,8 +185,8 @@ impl<T> Server<T> {
     ///
     /// Resolves immediately with [`Stopped`](ServerStatus::Stopped) if the
     /// server has stopped.
-    pub fn status_changed(&self) -> impl Future<Output = ServerStatus> + use<T> {
-        let shared = self.shared.clone();
+    pub fn status_changed(&self) -> impl Future<Output = ServerStatus> + use<> {
+        let shared = self.srv.shared.clone();
         let start = shared.status.load(Ordering::Acquire);
         async move {
             loop {
@@ -212,15 +206,16 @@ impl<T> Server<T> {
 
     /// Pauses processing new items.
     ///
-    /// For network servers, listeners stop accepting connections, so new
-    /// connections wait in the kernel listen backlog. Existing connections
-    /// remain active.
+    /// Every endpoint is paused, see
+    /// [`Endpoint::pause`](crate::Endpoint::pause). For network servers,
+    /// listeners stop accepting connections, so new connections wait in the
+    /// kernel listen backlog. Existing connections remain active.
     ///
     /// The server stays [`Paused`](ServerStatus::Paused) until
     /// [`resume`](Self::resume) is called.
-    pub fn pause(&self) -> impl Future<Output = ()> + use<T> {
+    pub fn pause(&self) -> impl Future<Output = ()> + use<> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.cmd.try_send(ServerCommand::Pause(tx));
+        let _ = self.srv.cmd.try_send(ServerCommand::Pause(tx));
         async move {
             let _ = rx.await;
         }
@@ -229,10 +224,10 @@ impl<T> Server<T> {
     /// Resumes processing new items.
     ///
     /// The server becomes [`Ready`](ServerStatus::Ready) once a worker is
-    /// available.
-    pub fn resume(&self) -> impl Future<Output = ()> + use<T> {
+    /// ready for some endpoint.
+    pub fn resume(&self) -> impl Future<Output = ()> + use<> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.cmd.try_send(ServerCommand::Resume(tx));
+        let _ = self.srv.cmd.try_send(ServerCommand::Resume(tx));
         async move {
             let _ = rx.await;
         }
@@ -246,9 +241,9 @@ impl<T> Server<T> {
     ///
     /// The returned future resolves once the stop has completed. If the
     /// server has already stopped, it resolves immediately.
-    pub fn stop(&self, graceful: bool) -> impl Future<Output = ()> + use<T> {
+    pub fn stop(&self, graceful: bool) -> impl Future<Output = ()> + use<> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.cmd.try_send(ServerCommand::Stop {
+        let _ = self.srv.cmd.try_send(ServerCommand::Stop {
             graceful,
             completion: Some(tx),
         });
@@ -258,18 +253,16 @@ impl<T> Server<T> {
     }
 }
 
-impl<T> Clone for Server<T> {
+impl Clone for Server {
     fn clone(&self) -> Self {
         Self {
-            cmd: self.cmd.clone(),
-            shared: self.shared.clone(),
-            router: self.router.clone(),
+            srv: self.srv.clone(),
             stop: None,
         }
     }
 }
 
-impl<T> Future for Server<T> {
+impl Future for Server {
     type Output = io::Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -277,7 +270,12 @@ impl<T> Future for Server<T> {
 
         if this.stop.is_none() {
             let (tx, rx) = oneshot::async_channel();
-            if this.cmd.try_send(ServerCommand::NotifyStopped(tx)).is_err() {
+            if this
+                .srv
+                .cmd
+                .try_send(ServerCommand::NotifyStopped(tx))
+                .is_err()
+            {
                 return Poll::Ready(Ok(()));
             }
             this.stop = Some(rx);

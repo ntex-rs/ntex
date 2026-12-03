@@ -1,7 +1,7 @@
 use std::future::poll_fn;
 use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 use std::task::{Context, Poll, Waker};
-use std::{cell::Cell, cell::RefCell, collections::VecDeque, fmt, mem, pin::pin, rc::Rc};
+use std::{any::Any, cell::Cell, cell::RefCell, collections::VecDeque, fmt, mem, pin::pin, rc::Rc};
 
 use async_channel::{Receiver, Sender, unbounded};
 use ntex_rt::{System, signals::PanicSource, signals::Signal};
@@ -10,10 +10,11 @@ use ntex_util::time::{Millis, interval, sleep, timeout};
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::affinity::{self, Placement};
-use crate::wrk::{KeyFn, KeySet};
-use crate::{Server, ServerConfiguration, ServerStatus};
-use crate::{Worker, WorkerId, WorkerPool, WorkerStatus};
-use crate::{balance::Balancer, metrics::Metrics, server::ServerShared};
+use crate::endpoint::{EndpointOps, IncomingCpuFn};
+use crate::server::{ServerRef, ServerShared};
+use crate::wrk::KeySet;
+use crate::{Server, ServerStatus, Worker, WorkerId, WorkerPool, WorkerStatus};
+use crate::{balance::Balancer, metrics::Metrics};
 
 const STOP_DELAY: Millis = Millis(250);
 const RESTART_DELAY: Millis = Millis(250);
@@ -22,12 +23,12 @@ const RESTART_DELAY: Millis = Millis(250);
 const RESCHEDULE_INTERVAL: Millis = Millis(50);
 
 #[derive(Clone)]
-pub(crate) struct ServerManager<F: ServerConfiguration>(Rc<Inner<F>>);
+pub(crate) struct ServerManager(Rc<Inner>);
 
 #[derive(Debug)]
-pub(crate) enum ServerCommand<T> {
-    /// An item and its readiness key.
-    Item(T, usize),
+pub(crate) enum ServerCommand {
+    /// An item of the endpoint with the index, see [`Route`].
+    Item(usize, Box<dyn Any + Send>),
     Pause(oneshot::Sender<()>),
     Resume(oneshot::Sender<()>),
     Signal(Signal),
@@ -36,63 +37,66 @@ pub(crate) enum ServerCommand<T> {
         completion: Option<oneshot::Sender<()>>,
     },
     NotifyStopped(oneshot::Sender<()>),
-    Worker(Update<T>),
+    Worker(Update),
 }
 
 #[derive(Debug)]
-/// The status of a worker or the keys it is ready for have changed.
+/// The status of a worker or the endpoints it is ready for have changed.
 ///
 /// The command loop reads the worker's current state, so the update covers
 /// the changes made before it is handled.
-pub(crate) struct Update<T> {
-    worker: Worker<T>,
+pub(crate) struct Update {
+    worker: Worker,
     /// The update is queued, later changes are not sent until it is handled.
     queued: Arc<AtomicBool>,
 }
 
-struct Inner<F: ServerConfiguration> {
+struct Inner {
     id: Cell<WorkerId>,
-    factory: F,
+    endpoints: Vec<Box<dyn EndpointOps>>,
+    /// Whether each endpoint is open, see [`Endpoint::pause`](crate::Endpoint::pause).
+    open: Box<[Cell<bool>]>,
     cfg: WorkerPool,
     shared: Arc<ServerShared>,
-    router: Arc<Routing<F::Item>>,
+    router: Arc<Routing>,
     /// All running workers, including unavailable ones.
-    workers: RefCell<Vec<Worker<F::Item>>>,
+    workers: RefCell<Vec<Worker>>,
     /// Paused with [`Server::pause`].
     paused: Cell<bool>,
-    /// Some readiness key is ready, see [`Routing::ready`].
+    /// Some endpoint is ready, see [`Routing::ready`].
     available: Cell<bool>,
     /// A worker has been available.
     started: Cell<bool>,
     stopping: Cell<bool>,
     stopped: Cell<bool>,
     stop_notify: RefCell<Vec<oneshot::Sender<()>>>,
-    cmd: Sender<ServerCommand<F::Item>>,
+    cmd: Sender<ServerCommand>,
 }
+
+/// An endpoint's [`IncomingCpuFn`], type-erased.
+type IncomingCpuSlot = Mutex<Option<Box<dyn Any + Send>>>;
 
 /// Sends items to the workers.
 ///
 /// Shared by the command loop, which adds and removes workers, and the
-/// [`Server`] handles, which send items to the workers on the submitting
+/// endpoint handles, which send items to the workers on the submitting
 /// thread, e.g. the accept thread.
-pub(crate) struct Routing<T> {
-    router: Mutex<Router<T>>,
-    /// Called without holding the router's lock, so it can take time or
-    /// submit items to the server.
-    incoming_cpu: Mutex<IncomingCpu<T>>,
-    /// Ready keys: a worker is ready for the key and no item of the key
-    /// waits in the backlog. Written by the command loop.
+pub(crate) struct Routing {
+    router: Mutex<Router>,
+    /// The [`IncomingCpuFn`] of each endpoint. Called without holding the
+    /// router's lock, so it can take time or submit items to the server.
+    /// Cleared when the command loop exits, an endpoint may hold its handle.
+    incoming_cpu: Box<[IncomingCpuSlot]>,
+    /// Ready endpoints: a worker is ready for the endpoint and no item of
+    /// the endpoint waits in its [`Route`]. Written by the command loop.
     pub(crate) ready: KeySet,
-    /// Number of readiness keys.
-    keys: usize,
-    /// Readiness key of an item, `None` with a single key.
-    key: Option<KeyFn<T>>,
 }
 
 /// Workers that receive new items, and their load balancer.
-pub(crate) struct Router<T> {
-    /// Running workers, including the ones that are not available.
-    workers: Vec<Worker<T>>,
+pub(crate) struct Router {
+    /// Available workers, including the ones that are not ready for any
+    /// endpoint.
+    workers: Vec<Worker>,
     balancer: Balancer,
     /// The server is stopping, items are not sent to workers.
     closed: bool,
@@ -102,13 +106,10 @@ pub(crate) struct Router<T> {
     check: Option<Waker>,
 }
 
-/// See [`ServerConfiguration::incoming_cpu`].
-type IncomingCpu<T> = Box<dyn Fn(&T) -> Option<usize> + Send>;
-
 /// An item that was not sent to a worker.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Rejected<T> {
-    /// No worker is ready for the item's key.
+    /// No worker is ready for the item's endpoint.
     NoWorker(T),
     /// The server is stopping.
     Closed(T),
@@ -122,14 +123,8 @@ impl<T> Rejected<T> {
     }
 }
 
-impl<T> Routing<T> {
-    fn new(
-        balancer: Balancer,
-        capacity: usize,
-        incoming_cpu: IncomingCpu<T>,
-        keys: usize,
-        key: Option<KeyFn<T>>,
-    ) -> Self {
+impl Routing {
+    fn new(balancer: Balancer, capacity: usize, incoming_cpu: Vec<Box<dyn Any + Send>>) -> Self {
         Routing {
             router: Mutex::new(Router {
                 workers: Vec::with_capacity(capacity),
@@ -138,51 +133,49 @@ impl<T> Routing<T> {
                 sent: false,
                 check: None,
             }),
-            incoming_cpu: Mutex::new(incoming_cpu),
-            ready: KeySet::new(keys),
-            keys,
-            key,
+            ready: KeySet::new(incoming_cpu.len()),
+            incoming_cpu: incoming_cpu
+                .into_iter()
+                .map(|f| Mutex::new(Some(f)))
+                .collect(),
         }
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Router<T>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Router> {
         self.router.lock()
     }
 
-    /// Returns the readiness key of `item`, see [`ServerConfiguration::key`].
-    pub(crate) fn key(&self, item: &T) -> usize {
-        self.key.as_ref().map_or(0, |key| key.key(item))
+    /// Returns `true` if a worker is ready for endpoint `id`.
+    fn has_worker(&self, id: usize) -> bool {
+        self.lock().workers.iter().any(|wrk| wrk.is_key_ready(id))
     }
 
-    /// Returns `true` if a worker is ready for `key`.
-    fn has_worker(&self, key: usize) -> bool {
-        self.lock().workers.iter().any(|wrk| wrk.is_key_ready(key))
-    }
-
-    /// Sends `item` of readiness key `key` to a worker, returns it if the
-    /// server is stopping or no worker is ready for the key.
-    pub(crate) fn dispatch(
+    /// Sends `item` of endpoint `id` to a worker, returns it if the server
+    /// is stopping or no worker is ready for the endpoint.
+    pub(crate) fn dispatch<T: Send + 'static>(
         &self,
+        id: usize,
         item: T,
-        key: usize,
         metrics: &Metrics,
     ) -> Result<(), Rejected<T>> {
-        self.dispatch_with(item, key, metrics, |item| self.incoming_cpu(item))
+        self.dispatch_with(id, item, metrics, |item| self.incoming_cpu(id, item))
     }
 
-    /// Returns the incoming CPU of `item` from the configuration's callback.
-    pub(crate) fn incoming_cpu(&self, item: &T) -> Option<usize> {
+    /// Returns the incoming CPU of `item` of endpoint `id`, from the
+    /// endpoint's callback.
+    pub(crate) fn incoming_cpu<T: 'static>(&self, id: usize, item: &T) -> Option<usize> {
         // the callback is busy if it submits the item to this server, or
         // another thread runs it, the item is sent without its cpu
-        self.incoming_cpu.try_lock().and_then(|f| f(item))
+        let f = self.incoming_cpu.get(id)?.try_lock()?;
+        f.as_ref()?.downcast_ref::<IncomingCpuFn<T>>()?(item)
     }
 
-    /// Sends `item` of readiness key `key` to a worker, `cpu` returns its
-    /// incoming CPU and is called without holding the router's lock.
-    pub(crate) fn dispatch_with(
+    /// Sends `item` of endpoint `id` to a worker, `cpu` returns its incoming
+    /// CPU and is called without holding the router's lock.
+    pub(crate) fn dispatch_with<T: Send + 'static>(
         &self,
+        id: usize,
         item: T,
-        key: usize,
         metrics: &Metrics,
         cpu: impl FnOnce(&T) -> Option<usize>,
     ) -> Result<(), Rejected<T>> {
@@ -197,29 +190,46 @@ impl<T> Routing<T> {
             r.balancer.uses_incoming_cpu(&r.workers)
         };
         let cpu = if uses_cpu { cpu(&item) } else { None };
-        self.lock().dispatch(item, key, cpu, metrics)
+        self.lock().dispatch(id, item, cpu, metrics)
     }
 
     /// Sends a rescheduled item to a worker, without its incoming CPU.
-    fn redispatch(&self, item: T, key: usize, metrics: &Metrics) -> Result<(), Rejected<T>> {
-        self.lock().dispatch(item, key, None, metrics)
+    fn redispatch<T: Send + 'static>(
+        &self,
+        id: usize,
+        item: T,
+        metrics: &Metrics,
+    ) -> Result<(), Rejected<T>> {
+        self.lock().dispatch(id, item, None, metrics)
+    }
+
+    /// Drops the endpoints' callbacks.
+    fn clear_callbacks(&self) {
+        for f in &self.incoming_cpu {
+            *f.lock() = None;
+        }
     }
 }
 
-impl<T> Router<T> {
-    /// Sends `item` to a worker ready for `key`.
-    fn dispatch(
+impl Router {
+    /// Sends `item` to a worker ready for endpoint `id`.
+    fn dispatch<T: Send + 'static>(
         &mut self,
+        id: usize,
         mut item: T,
-        key: usize,
         cpu: Option<usize>,
         metrics: &Metrics,
     ) -> Result<(), Rejected<T>> {
         if self.closed {
             return Err(Rejected::Closed(item));
         }
-        while let Some((idx, local)) = self.balancer.select(&self.workers, key, cpu) {
-            match self.workers[idx].send_keyed(item, key) {
+        while let Some((idx, local)) = self.balancer.select(&self.workers, id, cpu) {
+            // a send of another item type fails as if the worker had stopped
+            debug_assert!(
+                self.workers[idx].queue::<T>(id).is_some(),
+                "item type of endpoint {id} does not match"
+            );
+            match self.workers[idx].send(id, item) {
                 Ok(()) => {
                     self.balancer.sent(idx, self.workers.len());
                     if let Some(local) = local {
@@ -257,40 +267,165 @@ impl<T> Router<T> {
     }
 }
 
-impl<T> fmt::Debug for Routing<T> {
+impl fmt::Debug for Routing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = self.lock();
         f.debug_struct("Routing")
+            .field("endpoints", &self.incoming_cpu.len())
             .field("workers", &r.workers.len())
             .field("closed", &r.closed)
             .finish_non_exhaustive()
     }
 }
 
-impl<F: ServerConfiguration> ServerManager<F> {
-    pub(crate) fn start(cfg: WorkerPool, factory: F) -> Server<F::Item> {
+/// The server's queue of an endpoint, with its item type erased.
+pub(crate) trait RouteOps {
+    /// Sends an item submitted through the command loop, or queues it.
+    fn process(&mut self, item: Box<dyn Any + Send>, routing: &Routing, metrics: &Metrics);
+    /// Sends the queued items while a worker is ready for the endpoint.
+    ///
+    /// Returns `true` if a worker is ready for the endpoint and the queue
+    /// is empty.
+    fn flush(&mut self, routing: &Routing, metrics: &Metrics) -> bool;
+    /// Queues the items `wrk` has not received yet, see
+    /// [`TypedQueue::take`](crate::endpoint::TypedQueue::take). Returns
+    /// their number.
+    fn take(&mut self, wrk: &Worker, close: bool) -> usize;
+    /// Moves the items queued at blocked workers to other workers, if one
+    /// that is not blocked is ready for the endpoint. Returns their number.
+    fn reschedule(&mut self, router: &mut Router, metrics: &Metrics) -> usize;
+    fn is_empty(&self) -> bool;
+}
+
+/// The server's queue of an endpoint: items received while no worker was
+/// ready for the endpoint, and whether each item was rescheduled from a
+/// worker.
+pub(crate) struct Route<T> {
+    id: usize,
+    backlog: VecDeque<(T, bool)>,
+}
+
+impl<T> Route<T> {
+    pub(crate) fn new(id: usize) -> Self {
+        Route {
+            id,
+            backlog: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Send + 'static> RouteOps for Route<T> {
+    fn process(&mut self, item: Box<dyn Any + Send>, routing: &Routing, metrics: &Metrics) {
+        let item = *item.downcast::<T>().unwrap_or_else(|_| unreachable!());
+        // new items do not overtake the backlog
+        if self.backlog.is_empty() {
+            // the item is dropped if the server is stopping
+            let Err(Rejected::NoWorker(item)) = routing.dispatch(self.id, item, metrics) else {
+                return;
+            };
+            log::error!("No workers");
+            self.backlog.push_back((item, false));
+        } else {
+            self.backlog.push_back((item, false));
+        }
+    }
+
+    fn flush(&mut self, routing: &Routing, metrics: &Metrics) -> bool {
+        let mut ready = routing.has_worker(self.id);
+        while ready && let Some((item, rescheduled)) = self.backlog.pop_front() {
+            let res = if rescheduled {
+                routing.redispatch(self.id, item, metrics)
+            } else {
+                routing.dispatch(self.id, item, metrics)
+            };
+            if let Err(item) = res {
+                self.backlog.push_front((item.into_inner(), rescheduled));
+                ready = false;
+            }
+        }
+        ready
+    }
+
+    fn take(&mut self, wrk: &Worker, close: bool) -> usize {
+        let items = wrk
+            .queue::<T>(self.id)
+            .map(|queue| queue.take(close))
+            .unwrap_or_default();
+        let n = items.len();
+        self.backlog
+            .extend(items.into_iter().map(|item| (item, true)));
+        n
+    }
+
+    fn reschedule(&mut self, r: &mut Router, metrics: &Metrics) -> usize {
+        let id = self.id;
+        let target = r
+            .workers
+            .iter()
+            .enumerate()
+            .any(|(idx, wrk)| !r.balancer.is_blocked(idx) && wrk.is_key_ready(id));
+        if !target {
+            return 0;
+        }
+        let mut items = Vec::new();
+        for (idx, wrk) in r.workers.iter().enumerate() {
+            if r.balancer.is_blocked(idx)
+                && let Some(queue) = wrk.queue::<T>(id)
+            {
+                let taken = queue.take(false);
+                if !taken.is_empty() {
+                    log::debug!(
+                        "Rescheduling {} items of endpoint {id} of blocked worker {:?}",
+                        taken.len(),
+                        wrk.name()
+                    );
+                    items.extend(taken);
+                }
+            }
+        }
+        let n = items.len();
+        for item in items {
+            if !self.backlog.is_empty() {
+                self.backlog.push_back((item, true));
+            } else if let Err(Rejected::NoWorker(item)) = r.dispatch(id, item, None, metrics) {
+                self.backlog.push_back((item, true));
+            }
+        }
+        n
+    }
+
+    fn is_empty(&self) -> bool {
+        self.backlog.is_empty()
+    }
+}
+
+impl ServerManager {
+    pub(crate) fn start(mut cfg: WorkerPool) -> Server {
         log::info!("Starting {:?} {} workers", cfg.name, cfg.num);
 
         let (tx, rx) = unbounded();
 
+        let endpoints = mem::take(&mut cfg.endpoints);
+        assert!(
+            !endpoints.is_empty(),
+            "WorkerPool should have at least one endpoint"
+        );
         let affinity = cfg.affinity;
         let no_signals = cfg.no_signals;
-        let keys = factory.keys();
-        debug_assert!(keys > 0, "ServerConfiguration::keys() must be at least 1");
-        let keys = keys.max(1);
-        let shared = Arc::new(ServerShared::new(Metrics::new(cfg.num, keys)));
-        let f = factory.clone();
+        let shared = Arc::new(ServerShared::new(Metrics::new(
+            cfg.num,
+            endpoints.iter().map(|ep| ep.name().to_string()),
+        )));
         let router = Arc::new(Routing::new(
             Balancer::new(cfg.balancing),
             cfg.num,
-            Box::new(move |item| f.incoming_cpu(item)),
-            keys,
-            KeyFn::new(&factory, keys),
+            endpoints.iter().map(|ep| ep.incoming_cpu()).collect(),
         ));
         let mgr = ServerManager(Rc::new(Inner {
             workers: RefCell::new(Vec::with_capacity(cfg.num)),
+            open: endpoints.iter().map(|_| Cell::new(false)).collect(),
+            endpoints,
             cfg,
-            factory,
             id: Cell::new(WorkerId::default()),
             shared: shared.clone(),
             router: router.clone(),
@@ -315,7 +450,13 @@ impl<F: ServerConfiguration> ServerManager<F> {
             start_worker(mgr.clone(), placement);
         }
 
-        let srv = Server::new(tx, shared, router);
+        // the handles submit items once started, the endpoints are started
+        // before the command loop runs, so before they are resumed
+        let srv = ServerRef::new(tx, shared, router);
+        for (id, ep) in mgr.0.endpoints.iter().enumerate() {
+            ep.start(id, &srv);
+        }
+        let srv = Server::new(srv);
 
         // handle signals
         if no_signals {
@@ -342,8 +483,9 @@ impl<F: ServerConfiguration> ServerManager<F> {
         srv
     }
 
-    pub(crate) fn factory(&self) -> F {
-        self.0.factory.clone()
+    /// Returns the endpoints for a new worker.
+    fn endpoints(&self) -> Vec<Box<dyn EndpointOps>> {
+        self.0.endpoints.iter().map(|ep| ep.clone_box()).collect()
     }
 
     pub(crate) fn next_id(&self) -> WorkerId {
@@ -366,8 +508,7 @@ impl<F: ServerConfiguration> ServerManager<F> {
         self.update_status();
     }
 
-    /// Updates the server status, the configuration is paused or resumed
-    /// when the server stops or becomes ready.
+    /// Updates the server status, then opens or closes the endpoints.
     fn update_status(&self) {
         let inner = &self.0;
         let status = if inner.stopped.get() {
@@ -384,25 +525,49 @@ impl<F: ServerConfiguration> ServerManager<F> {
             ServerStatus::Starting
         };
 
-        let prev = inner.shared.status();
-        if prev != status {
+        if inner.shared.status() != status {
             log::debug!("{:?} server status: {status:?}", inner.cfg.name);
             // the status is set first, items are accepted once the
-            // configuration resumes
+            // endpoints resume
             inner.shared.set_status(status);
-            // the configuration is stopped instead of paused
-            if !inner.stopping.get() {
-                if status == ServerStatus::Ready {
-                    inner.factory.resume();
-                } else if prev == ServerStatus::Ready {
-                    inner.factory.pause();
+        }
+        self.update_endpoints();
+    }
+
+    /// Opens or closes the endpoints, see
+    /// [`Endpoint::pause`](crate::Endpoint::pause).
+    ///
+    /// An endpoint is open while the server is not paused and the endpoint
+    /// is ready. The endpoints are stopped instead of paused.
+    fn update_endpoints(&self) {
+        let inner = &self.0;
+        let metrics = &inner.shared.metrics;
+        if inner.stopping.get() {
+            // a stopped endpoint is not counted as paused
+            for id in 0..inner.endpoints.len() {
+                metrics.endpoint_paused(id, false);
+            }
+            return;
+        }
+        let paused = inner.paused.get();
+        for (id, ep) in inner.endpoints.iter().enumerate() {
+            // the endpoint is set ready before it is resumed, see
+            // `ServerRef::dispatch`
+            let open = !paused && inner.router.ready.contains(id);
+            if inner.open[id].replace(open) != open {
+                // endpoints start closed, a pause is counted after a resume
+                metrics.endpoint_paused(id, !open);
+                if open {
+                    ep.resume();
+                } else {
+                    ep.pause();
                 }
             }
         }
     }
 
     /// Sends an update of `wrk`, unless one is queued.
-    fn changed(&self, wrk: &Worker<F::Item>, queued: &Arc<AtomicBool>) {
+    fn changed(&self, wrk: &Worker, queued: &Arc<AtomicBool>) {
         // pairs with the command loop's reset, a skipped update's changes
         // are visible to the queued one
         if !queued.swap(true, Ordering::AcqRel) {
@@ -415,7 +580,7 @@ impl<F: ServerConfiguration> ServerManager<F> {
     }
 
     /// Registers a started or restarted worker.
-    fn register(&self, wrk: &Worker<F::Item>) {
+    fn register(&self, wrk: &Worker) {
         let mut workers = self.0.workers.borrow_mut();
         if let Some(w) = workers.iter_mut().find(|w| *w == wrk) {
             *w = wrk.clone();
@@ -424,7 +589,7 @@ impl<F: ServerConfiguration> ServerManager<F> {
         }
     }
 
-    fn unregister(&self, wrk: &Worker<F::Item>) {
+    fn unregister(&self, wrk: &Worker) {
         self.0.workers.borrow_mut().retain(|w| w != wrk);
     }
 
@@ -441,11 +606,16 @@ impl<F: ServerConfiguration> ServerManager<F> {
     }
 }
 
-fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option<Placement>) {
+fn start_worker(mgr: ServerManager, placement: Option<Placement>) {
     let id = mgr.next_id();
     let name = format!("{}:worker:{}", mgr.0.cfg.name, id.0);
     let slot = mgr.0.shared.metrics.worker(id);
-    let mut wrk = Worker::start_with(name.clone(), mgr.factory(), placement.clone(), slot.clone());
+    let mut wrk = Worker::start_with(
+        name.clone(),
+        mgr.endpoints(),
+        placement.clone(),
+        slot.clone(),
+    );
     // registered before any command is handled, the server stops every
     // running worker, not only the available ones
     mgr.register(&wrk);
@@ -476,7 +646,7 @@ fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option
                     }
                     wrk = Worker::start_with(
                         name.clone(),
-                        mgr.factory(),
+                        mgr.endpoints(),
                         placement.clone(),
                         slot.clone(),
                     );
@@ -496,78 +666,42 @@ fn start_worker<F: ServerConfiguration>(mgr: ServerManager<F>, placement: Option
     });
 }
 
-/// Queued items, and whether each item was rescheduled from a worker.
-type Backlog<T> = VecDeque<(T, bool)>;
-
-struct HandleCmdState<F: ServerConfiguration> {
-    /// Items of each readiness key received while no worker was ready for
-    /// the key.
-    backlog: Box<[Backlog<F::Item>]>,
-    mgr: ServerManager<F>,
+struct HandleCmdState {
+    /// The server's queue of each endpoint.
+    routes: Box<[Box<dyn RouteOps>]>,
+    mgr: ServerManager,
 }
 
-impl<F: ServerConfiguration> HandleCmdState<F> {
-    fn new(mgr: ServerManager<F>) -> Self {
+impl HandleCmdState {
+    fn new(mgr: ServerManager) -> Self {
         Self {
-            backlog: (0..mgr.0.router.keys).map(|_| VecDeque::new()).collect(),
+            routes: (mgr.0.endpoints.iter().enumerate())
+                .map(|(id, ep)| ep.route(id))
+                .collect(),
             mgr,
         }
     }
 
-    fn process(&mut self, item: F::Item, key: usize) {
-        let backlog = &mut self.backlog[key];
-        // new items do not overtake the backlog
-        if backlog.is_empty() {
-            // the item is dropped if the server is stopping
-            let Err(Rejected::NoWorker(item)) =
-                self.mgr
-                    .0
-                    .router
-                    .dispatch(item, key, &self.mgr.0.shared.metrics)
-            else {
-                return;
-            };
-            log::error!("No workers");
-            backlog.push_back((item, false));
-        } else {
-            backlog.push_back((item, false));
-        }
-        self.update_key(key);
+    fn process(&mut self, id: usize, item: Box<dyn Any + Send>) {
+        let routing = &self.mgr.0.router;
+        self.routes[id].process(item, routing, &self.mgr.0.shared.metrics);
+        self.update_key(id);
         self.update_available();
     }
 
-    /// Sends the backlog of `key` to the workers while a worker is ready
-    /// for the key, then updates whether the key is ready.
+    /// Sends the queued items of endpoint `id` to the workers while a worker
+    /// is ready for the endpoint, then updates whether it is ready.
     ///
-    /// A key is ready if a worker is ready for it and its backlog is empty,
-    /// so new items do not overtake the backlog.
-    fn update_key(&mut self, key: usize) {
+    /// An endpoint is ready if a worker is ready for it and its queue is
+    /// empty, so new items do not overtake the queue.
+    fn update_key(&mut self, id: usize) {
         let routing = &self.mgr.0.router;
-        let metrics = &self.mgr.0.shared.metrics;
-        let backlog = &mut self.backlog[key];
-        let mut ready = routing.has_worker(key);
-        while ready && let Some((item, rescheduled)) = backlog.pop_front() {
-            let res = if rescheduled {
-                routing.redispatch(item, key, metrics)
-            } else {
-                routing.dispatch(item, key, metrics)
-            };
-            if let Err(item) = res {
-                backlog.push_front((item.into_inner(), rescheduled));
-                ready = false;
-            }
-        }
-        // the key is set ready before it is resumed, see `Server::process`
-        if routing.ready.set(key, ready) && !self.mgr.stopping() {
-            if ready {
-                self.mgr.0.factory.resume_key(key);
-            } else {
-                self.mgr.0.factory.pause_key(key);
-            }
-        }
+        let ready = self.routes[id].flush(routing, &self.mgr.0.shared.metrics);
+        routing.ready.set(id, ready);
     }
 
-    /// The server is available while some key is ready.
+    /// The server is available while some endpoint is ready, the endpoints
+    /// are opened or closed.
     fn update_available(&self) {
         self.mgr.set_available(!self.mgr.0.router.ready.is_empty());
     }
@@ -591,53 +725,24 @@ impl<F: ServerConfiguration> HandleCmdState<F> {
         if idle || r.closed || !r.balancer.sample(&r.workers) {
             return idle;
         }
-        // the items of a key are moved only if a worker that is not blocked
-        // is ready for the key
-        let targets: Vec<_> = (0..routing.keys)
-            .map(|key| {
-                r.workers
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, wrk)| !r.balancer.is_blocked(idx) && wrk.is_key_ready(key))
-            })
-            .collect();
-        let mut items = Vec::new();
-        for (idx, wrk) in r.workers.iter().enumerate() {
-            if r.balancer.is_blocked(idx) {
-                let len = items.len();
-                for key in (0..routing.keys).filter(|&key| targets[key]) {
-                    items.extend(wrk.take_queued(Some(key), false));
-                }
-                if items.len() > len {
-                    log::debug!(
-                        "Rescheduling {} items of blocked worker {:?}",
-                        items.len() - len,
-                        wrk.name()
-                    );
-                }
-            }
-        }
-        metrics.rescheduled(items.len() as u64);
-
-        for (key, item) in items {
-            let backlog = &mut self.backlog[key];
-            if !backlog.is_empty() {
-                backlog.push_back((item, true));
-            } else if let Err(Rejected::NoWorker(item)) = r.dispatch(item, key, None, metrics) {
-                backlog.push_back((item, true));
-            }
-        }
+        let moved: usize = self
+            .routes
+            .iter_mut()
+            .map(|route| route.reschedule(r, metrics))
+            .sum();
+        metrics.rescheduled(moved as u64);
         drop(router);
-        for key in 0..routing.keys {
-            if !self.backlog[key].is_empty() {
-                self.update_key(key);
+
+        for id in 0..self.routes.len() {
+            if !self.routes[id].is_empty() {
+                self.update_key(id);
             }
         }
         self.update_available();
         false
     }
 
-    fn update_workers(&mut self, upd: Update<F::Item>) {
+    fn update_workers(&mut self, upd: Update) {
         let Update { worker, queued } = upd;
         // later changes are sent as a new update, the worker's state is read
         // after the reset
@@ -671,31 +776,24 @@ impl<F: ServerConfiguration> HandleCmdState<F> {
         }
 
         // items the worker has not received are sent to other workers. taken
-        // under the router's lock, so no item is sent to the worker for a key
-        // it is not ready for afterwards
-        let items = if status == WorkerStatus::Failed {
-            worker.take_queued(None, true)
-        } else {
-            (0..routing.keys)
-                .filter(|&key| !worker.is_key_ready(key))
-                .flat_map(|key| worker.take_queued(Some(key), false))
-                .collect()
-        };
+        // under the router's lock, so no item is sent to the worker for an
+        // endpoint it is not ready for afterwards
+        let failed = status == WorkerStatus::Failed;
+        let moved: usize = (self.routes.iter_mut().enumerate())
+            .filter(|(id, _)| failed || !worker.is_key_ready(*id))
+            .map(|(_, route)| route.take(&worker, failed))
+            .sum();
         drop(router);
 
-        if !items.is_empty() {
+        if moved > 0 {
             log::debug!(
-                "Rescheduling {} items of {status:?} worker {:?}",
-                items.len(),
+                "Rescheduling {moved} items of {status:?} worker {:?}",
                 worker.name()
             );
-            self.mgr.0.shared.metrics.rescheduled(items.len() as u64);
-            for (key, item) in items {
-                self.backlog[key].push_back((item, true));
-            }
+            self.mgr.0.shared.metrics.rescheduled(moved as u64);
         }
-        for key in 0..routing.keys {
-            self.update_key(key);
+        for id in 0..self.routes.len() {
+            self.update_key(id);
         }
         self.update_available();
     }
@@ -726,8 +824,10 @@ impl<F: ServerConfiguration> HandleCmdState<F> {
         // unavailable and initializing workers are stopped as well
         let workers = self.mgr.0.workers.borrow().clone();
 
-        // stop server
-        self.mgr.0.factory.stop().await;
+        // stop the endpoints
+        for ep in &self.mgr.0.endpoints {
+            ep.stop().await;
+        }
 
         // stop workers
         if !workers.is_empty() {
@@ -779,21 +879,28 @@ impl<F: ServerConfiguration> HandleCmdState<F> {
     }
 }
 
-struct DropHandle<F: ServerConfiguration>(ServerManager<F>);
+struct DropHandle(ServerManager);
 
-impl<T: ServerConfiguration> Drop for DropHandle<T> {
+impl Drop for DropHandle {
     fn drop(&mut self) {
-        self.0.0.stopping.set(true);
-        self.0.0.stopped.set(true);
+        let inner = &self.0.0;
+        inner.stopping.set(true);
+        inner.stopped.set(true);
         self.0.update_status();
-        self.0.0.factory.terminate();
+        for ep in &inner.endpoints {
+            ep.terminate();
+        }
+        // an endpoint may hold its handle, which refers to the router
+        {
+            let mut router = inner.router.lock();
+            router.closed = true;
+            router.workers.clear();
+        }
+        inner.router.clear_callbacks();
     }
 }
 
-async fn handle_cmd<F: ServerConfiguration>(
-    mgr: ServerManager<F>,
-    rx: Receiver<ServerCommand<F::Item>>,
-) {
+async fn handle_cmd(mgr: ServerManager, rx: Receiver<ServerCommand>) {
     let _drop_hnd = DropHandle(mgr.clone());
     // queued items are moved from blocked workers to other workers, the
     // check is dormant while no item is sent
@@ -847,7 +954,7 @@ async fn handle_cmd<F: ServerConfiguration>(
         }
 
         match item {
-            ServerCommand::Item(item, key) => state.process(item, key),
+            ServerCommand::Item(id, item) => state.process(id, item),
             ServerCommand::Worker(upd) => state.update_workers(upd),
             ServerCommand::Pause(tx) => {
                 state.mgr.set_paused(true);
@@ -898,13 +1005,14 @@ async fn handle_cmd<F: ServerConfiguration>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unused_async_trait_impl)]
-    use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicUsize, atomic::Ordering, mpsc};
+    use std::sync::{Mutex as StdMutex, OnceLock, Weak, atomic::AtomicUsize, mpsc};
     use std::time::{Duration, Instant};
 
-    use ntex_service::{Ctx, Service};
+    use ntex_service::{BindCtx, Ctx, ReadyNotifier, Service};
 
     use super::*;
-    use crate::{LoadBalancing, server::Refused, wrk::tests::Flag};
+    use crate::{Endpoint, EndpointHandle, LoadBalancing, WorkerCtx};
+    use crate::{server::Refused, wrk::tests::Flag};
 
     async fn wait_for(f: impl Fn() -> bool) {
         for _ in 0..1000 {
@@ -916,8 +1024,9 @@ mod tests {
         panic!("condition not met");
     }
 
+    /// Endpoint whose service takes every item.
     #[derive(Clone)]
-    struct Cfg;
+    struct Ep;
 
     struct Srv;
 
@@ -930,13 +1039,27 @@ mod tests {
         }
     }
 
-    impl ServerConfiguration for Cfg {
+    impl Endpoint for Ep {
         type Item = usize;
         type Service = Srv;
 
-        async fn create(&self) -> std::io::Result<Srv> {
+        async fn create(&self, _: &WorkerCtx) -> std::io::Result<Srv> {
             Ok(Srv)
         }
+    }
+
+    /// Starts a worker for one [`Ep`] endpoint and waits until it is available.
+    async fn worker() -> Worker {
+        let mut pool = WorkerPool::new();
+        pool.endpoint(Ep);
+        let mut wrk = Worker::start("test".into(), &pool, None);
+        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        wrk
+    }
+
+    /// Returns a router for one endpoint whose incoming CPU callback is `f`.
+    fn routing(balancer: Balancer, f: IncomingCpuFn<usize>) -> Routing {
+        Routing::new(balancer, 1, vec![Box::new(f)])
     }
 
     /// STATEMENT: The incoming CPU callback runs without the router lock, so it can dispatch
@@ -948,32 +1071,34 @@ mod tests {
     /// - Expect one callback call, as the nested item is sent without a CPU lookup.
     #[ntex::test]
     async fn incoming_cpu_reentrant_dispatch() {
-        let mut wrk = Worker::start("test".into(), Cfg, None);
-        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        let wrk = worker().await;
         wrk.set_cpus(&[0]);
 
-        let routing: Arc<OnceLock<Weak<Routing<usize>>>> = Arc::default();
+        let routing_ref: Arc<OnceLock<Weak<Routing>>> = Arc::default();
         let calls = Arc::new(AtomicUsize::new(0));
-        let (r2, calls2) = (routing.clone(), calls.clone());
-        let callback: IncomingCpu<usize> = Box::new(move |item| {
+        let (r2, calls2) = (routing_ref.clone(), calls.clone());
+        let callback: IncomingCpuFn<usize> = Box::new(move |item| {
             calls2.fetch_add(1, Ordering::SeqCst);
             if *item == 1 {
                 let r = r2.get().unwrap().upgrade().unwrap();
-                assert_eq!(r.dispatch(2, 0, &Metrics::new(1, 1)), Ok(()));
+                assert_eq!(
+                    r.dispatch(0, 2usize, &Metrics::new(1, [String::new()])),
+                    Ok(())
+                );
             }
             Some(0)
         });
         let mut balancer = Balancer::new(LoadBalancing::IncomingCpu);
         balancer.insert(0);
-        let r = Arc::new(Routing::new(balancer, 1, callback, 1, None));
+        let r = Arc::new(routing(balancer, callback));
         r.lock().workers.push(wrk.clone());
-        routing.set(Arc::downgrade(&r)).unwrap();
+        routing_ref.set(Arc::downgrade(&r)).unwrap();
 
         // a deadlocked dispatch blocks its thread
         let (tx, rx) = mpsc::channel();
         let r2 = r.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(r2.dispatch(1, 0, &Metrics::new(1, 1)));
+            let _ = tx.send(r2.dispatch(0, 1usize, &Metrics::new(1, [String::new()])));
         });
         let res = rx.recv_timeout(Duration::from_secs(5));
         assert_eq!(res, Ok(Ok(())), "dispatch deadlocked");
@@ -983,7 +1108,7 @@ mod tests {
     }
 
     /// STATEMENT: `dispatch_with` uses its own incoming CPU lookup, so items
-    /// keep their CPU while another thread runs the configuration's callback.
+    /// keep their CPU while another thread runs the endpoint's callback.
     ///
     /// HOW:
     /// - Hold the callback's lock, as a concurrent dispatch does.
@@ -993,23 +1118,21 @@ mod tests {
     ///   incoming CPU hit.
     #[ntex::test]
     async fn dispatch_with_ignores_busy_callback() {
-        let mut wrk = Worker::start("test".into(), Cfg, None);
-        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        let wrk = worker().await;
         wrk.set_cpus(&[0]);
 
-        let callback: IncomingCpu<usize> = Box::new(|_| Some(0));
         let mut balancer = Balancer::new(LoadBalancing::IncomingCpu);
         balancer.insert(0);
-        let r = Routing::new(balancer, 1, callback, 1, None);
+        let r = routing(balancer, Box::new(|_| Some(0)));
         r.lock().workers.push(wrk.clone());
 
-        let metrics = Metrics::new(1, 1);
-        let busy = r.incoming_cpu.lock();
-        assert_eq!(r.dispatch(1, 0, &metrics), Ok(()));
+        let metrics = Metrics::new(1, [String::new()]);
+        let busy = r.incoming_cpu[0].lock();
+        assert_eq!(r.dispatch(0, 1usize, &metrics), Ok(()));
         assert_eq!(metrics.snapshot().incoming_cpu_hits, 0);
 
         let calls = AtomicUsize::new(0);
-        let res = r.dispatch_with(2, 0, &metrics, |_| {
+        let res = r.dispatch_with(0, 2usize, &metrics, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(0)
         });
@@ -1033,15 +1156,13 @@ mod tests {
     ///   and the check goes dormant again.
     #[ntex::test]
     async fn reschedule_check_is_dormant_while_idle() {
-        let srv = WorkerPool::new()
-            .name("test")
-            .workers(2)
-            .disable_signals()
-            .run(Cfg);
+        let mut pool = WorkerPool::new().name("test").workers(2).disable_signals();
+        let handle = pool.endpoint(Ep);
+        let srv = pool.start();
         while srv.status() != ServerStatus::Ready {
             srv.status_changed().await;
         }
-        let dormant = || srv.router.lock().check.is_some();
+        let dormant = || srv.router().lock().check.is_some();
         let latency = System::current().arbiter().latency();
         if latency.is_some_and(|l| !l.deferred) {
             sleep(Millis(200)).await;
@@ -1051,9 +1172,9 @@ mod tests {
         }
         wait_for(dormant).await;
 
-        srv.process(1).unwrap();
+        handle.process(1).unwrap();
         assert!(!dormant());
-        wait_for(|| !srv.router.lock().sent).await;
+        wait_for(|| !srv.router().lock().sent).await;
         wait_for(dormant).await;
 
         srv.stop(false).await;
@@ -1069,8 +1190,7 @@ mod tests {
     ///   with a balancer and check it is not blocked.
     #[ntex::test]
     async fn idle_worker_is_not_blocked() {
-        let mut wrk = Worker::start("test".into(), Cfg, None);
-        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        let wrk = worker().await;
         for _ in 0..100 {
             if wrk.arbiter().latency().unwrap().last_sample.is_some() {
                 break;
@@ -1089,9 +1209,9 @@ mod tests {
         wrk.stop(Millis::ZERO).await;
     }
 
-    /// Configuration whose services count completed shutdowns after a delay.
+    /// Endpoint whose services count completed shutdowns after a delay.
     #[derive(Clone)]
-    struct DelayCfg(Arc<AtomicUsize>);
+    struct DelayEp(Arc<AtomicUsize>);
 
     struct DelaySrv(Arc<AtomicUsize>);
 
@@ -1109,22 +1229,23 @@ mod tests {
         }
     }
 
-    impl ServerConfiguration for DelayCfg {
+    impl Endpoint for DelayEp {
         type Item = usize;
         type Service = DelaySrv;
 
-        async fn create(&self) -> std::io::Result<DelaySrv> {
+        async fn create(&self, _: &WorkerCtx) -> std::io::Result<DelaySrv> {
             Ok(DelaySrv(self.0.clone()))
         }
     }
 
-    async fn ready_server(graceful_cfg: bool) -> (Server<usize>, Arc<AtomicUsize>) {
+    async fn ready_server(graceful_cfg: bool) -> (Server, Arc<AtomicUsize>) {
         let shutdowns = Arc::new(AtomicUsize::new(0));
         let mut pool = WorkerPool::new().name("test").workers(1).disable_signals();
         if graceful_cfg {
             pool = pool.graceful_shutdown();
         }
-        let srv = pool.run(DelayCfg(shutdowns.clone()));
+        pool.endpoint(DelayEp(shutdowns.clone()));
+        let srv = pool.start();
         while srv.status() != ServerStatus::Ready {
             srv.status_changed().await;
         }
@@ -1212,104 +1333,122 @@ mod tests {
         assert_eq!(srv.status(), ServerStatus::Stopped);
     }
 
-    /// Configuration with two readiness keys, the key of an item is `item / 100`. An item
-    /// with `item % 100 >= 50` is reported when its processing starts, and finishes once
-    /// a permit is released.
-    #[derive(Clone)]
-    struct KeysCfg {
-        /// Readiness of each key.
-        keys: [Flag; 2],
-        /// Released permits not yet taken.
-        permits: Arc<AtomicUsize>,
-        /// `pause_key` and `resume_key` calls.
-        log: Arc<Mutex<Vec<(&'static str, usize)>>>,
+    /// State shared by the two [`KeysEp`] endpoints of a test, indexed by endpoint.
+    struct KeysState {
+        /// Readiness of each endpoint's services.
+        ready: [Flag; 2],
+        /// Released permits of each endpoint not yet taken.
+        permits: [AtomicUsize; 2],
+        /// `pause` and `resume` calls.
+        log: StdMutex<Vec<(&'static str, usize)>>,
         /// Receives the processed items.
         items: mpsc::Sender<usize>,
     }
 
-    impl KeysCfg {
-        fn new(keys: [bool; 2]) -> (Self, mpsc::Receiver<usize>) {
+    impl KeysState {
+        /// Starts a one-worker server with two [`KeysEp`] endpoints, `ready` is the
+        /// readiness of each endpoint's service. Returns once the server is ready, with the
+        /// endpoints' handles and the receiver of the processed items.
+        async fn start(
+            ready: [bool; 2],
+        ) -> (
+            Arc<Self>,
+            Server,
+            [EndpointHandle<usize>; 2],
+            mpsc::Receiver<usize>,
+        ) {
             let (items, rx) = mpsc::channel();
-            let cfg = KeysCfg {
-                keys: keys.map(Flag::new),
-                permits: Arc::default(),
-                log: Arc::default(),
+            let st = Arc::new(KeysState {
+                ready: ready.map(Flag::new),
+                permits: Default::default(),
+                log: StdMutex::default(),
                 items,
-            };
-            (cfg, rx)
+            });
+            let mut pool = WorkerPool::new().name("test").workers(1).disable_signals();
+            let handles = [0, 1].map(|id| pool.endpoint(KeysEp { id, st: st.clone() }));
+            let srv = pool.start();
+            while srv.status() != ServerStatus::Ready {
+                srv.status_changed().await;
+            }
+            (st, srv, handles, rx)
         }
 
         fn log(&self) -> Vec<(&'static str, usize)> {
             self.log.lock().unwrap().clone()
         }
 
-        fn release(&self) {
-            self.permits.fetch_add(1, Ordering::SeqCst);
-        }
-
-        async fn start(&self) -> Server<usize> {
-            let srv = WorkerPool::new()
-                .name("test")
-                .workers(1)
-                .disable_signals()
-                .run(self.clone());
-            while srv.status() != ServerStatus::Ready {
-                srv.status_changed().await;
-            }
-            srv
+        fn release(&self, id: usize) {
+            self.permits[id].fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    struct KeysSrv(KeysCfg);
+    /// Endpoint `id` of a test, its items are `id * 100 + n`. An item with `n >= 50` is
+    /// reported when its processing starts, and finishes once a permit of the endpoint is
+    /// released.
+    #[derive(Clone)]
+    struct KeysEp {
+        id: usize,
+        st: Arc<KeysState>,
+    }
+
+    struct KeysSrv {
+        id: usize,
+        st: Arc<KeysState>,
+        changed: ReadyNotifier,
+    }
 
     impl Service<(), usize> for KeysSrv {
         type Res = ();
         type Error = ();
 
+        fn bind(&self, ctx: BindCtx<'_>) {
+            ctx.subscribe(&self.changed);
+        }
+
+        async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+            // a readiness check panics if woken from another thread, so the flag the
+            // test thread sets is polled with a timer of the worker thread
+            while !self.st.ready[self.id].is_set() {
+                sleep(Millis(5)).await;
+            }
+            Ok(())
+        }
+
         async fn call(&self, item: usize, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
-            let _ = self.0.items.send(item);
+            let _ = self.st.items.send(item);
             if item % 100 >= 50 {
-                // the only worker takes the permits
-                while self.0.permits.load(Ordering::SeqCst) == 0 {
+                let permits = &self.st.permits[self.id];
+                while permits.load(Ordering::SeqCst) == 0 {
                     sleep(Millis(5)).await;
                 }
-                self.0.permits.fetch_sub(1, Ordering::SeqCst);
+                permits.fetch_sub(1, Ordering::SeqCst);
+            }
+            // the readiness is cached until the notifier fires
+            if !self.st.ready[self.id].is_set() {
+                self.changed.notify();
             }
             Ok(())
         }
     }
 
-    impl ServerConfiguration for KeysCfg {
+    impl Endpoint for KeysEp {
         type Item = usize;
         type Service = KeysSrv;
 
-        async fn create(&self) -> std::io::Result<KeysSrv> {
-            Ok(KeysSrv(self.clone()))
+        async fn create(&self, _: &WorkerCtx) -> std::io::Result<KeysSrv> {
+            Ok(KeysSrv {
+                id: self.id,
+                st: self.st.clone(),
+                changed: ReadyNotifier::new(),
+            })
         }
 
-        fn keys(&self) -> usize {
-            2
+        fn pause(&self) {
+            self.st.log.lock().unwrap().push(("pause", self.id));
         }
 
-        fn key(&self, item: &usize) -> usize {
-            item / 100
-        }
-
-        fn poll_key_ready(
-            &self,
-            _: &KeysSrv,
-            key: usize,
-            cx: &mut Context<'_>,
-        ) -> Poll<Result<(), ()>> {
-            self.keys[key].poll(cx).map(Ok)
-        }
-
-        fn pause_key(&self, key: usize) {
-            self.log.lock().unwrap().push(("pause", key));
-        }
-
-        fn resume_key(&self, key: usize) {
-            self.log.lock().unwrap().push(("resume", key));
+        fn resume(&self) {
+            self.st.log.lock().unwrap().push(("resume", self.id));
         }
     }
 
@@ -1323,166 +1462,184 @@ mod tests {
         panic!("no item processed");
     }
 
-    /// STATEMENT: Items of a key without a ready worker wait in the server's queue and are
-    /// sent in order once a worker is ready for the key, before later items of the key. A
-    /// key that is not ready rejects items, and a paused server rejects items of any key.
+    /// STATEMENT: Items of an endpoint without a ready worker wait in the server's queue and
+    /// are sent in order once a worker is ready for the endpoint, before later items of the
+    /// endpoint. An endpoint that is not open refuses items, and a paused server refuses
+    /// items of any endpoint.
     ///
     /// HOW:
-    /// - Start a one-worker server with key 0 not ready and key 1 ready; expect only key 1
-    ///   resumed, a key 0 item rejected with `Key`, and a key 1 item processed.
-    /// - Queue two key 0 items. While the server is paused, expect a key 1 item rejected
-    ///   with `Status`.
-    /// - Make key 0 ready, wait until the worker publishes it while the server's thread is
-    ///   blocked, so the server has not handled the change, and queue a third key 0 item.
-    /// - Expect the three items processed in order, key 0 resumed, and a new key 0 item
-    ///   accepted and processed.
+    /// - Start a one-worker server whose endpoint 0 service is not ready and endpoint 1
+    ///   service is; expect only endpoint 1 resumed, an endpoint 0 item refused with `Key`,
+    ///   and an endpoint 1 item processed.
+    /// - Queue two endpoint 0 items. Pause the server; expect only endpoint 1 paused and
+    ///   an endpoint 1 item refused with `Status`. Resume it; expect endpoint 1 resumed.
+    /// - Make endpoint 0 ready, wait until the worker publishes it while the server's thread
+    ///   is blocked, so the server has not handled the change, and queue a third endpoint 0
+    ///   item.
+    /// - Expect the three items processed in order, endpoint 0 resumed, and a new endpoint 0
+    ///   item accepted and processed.
     #[ntex::test]
     async fn key_queue_is_sent_in_order() {
-        let (cfg, rx) = KeysCfg::new([false, true]);
-        let srv = cfg.start().await;
-        assert_eq!(cfg.log(), [("resume", 1)]);
-        assert_eq!(srv.process_with(1, 0, |_| None), Err(Refused::Key(1)));
-        assert_eq!(srv.process(101), Ok(()));
+        let (st, srv, [h0, h1], rx) = KeysState::start([false, true]).await;
+        let srv_ref = srv.server_ref();
+        assert_eq!(st.log(), [("resume", 1)]);
+        assert_eq!(srv_ref.dispatch(0, 1usize, |_| None), Err(Refused::Key(1)));
+        assert_eq!(h1.process(101), Ok(()));
         assert_eq!(next(&rx).await, 101);
 
-        assert_eq!(srv.queue(1, 0), Ok(()));
-        assert_eq!(srv.queue(2, 0), Ok(()));
+        assert_eq!(srv_ref.queue(0, 1usize), Ok(()));
+        assert_eq!(srv_ref.queue(0, 2usize), Ok(()));
         // the command loop handles commands in order
         srv.pause().await;
+        assert_eq!(st.log(), [("resume", 1), ("pause", 1)]);
         assert_eq!(
-            srv.process_with(102, 1, |_| None),
+            srv_ref.dispatch(1, 102usize, |_| None),
             Err(Refused::Status(102))
         );
         srv.resume().await;
 
-        cfg.keys[0].set(true);
+        st.ready[0].set(true);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !srv.router.lock().workers[0].is_key_ready(0) {
-            assert!(Instant::now() < deadline, "key 0 not published");
+        while !srv.router().lock().workers[0].is_key_ready(0) {
+            assert!(Instant::now() < deadline, "endpoint 0 not published");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(srv.queue(3, 0), Ok(()));
+        assert_eq!(srv_ref.queue(0, 3usize), Ok(()));
 
         let items = [next(&rx).await, next(&rx).await, next(&rx).await];
         assert_eq!(items, [1, 2, 3]);
-        assert_eq!(cfg.log(), [("resume", 1), ("resume", 0)]);
-        assert_eq!(srv.process(4), Ok(()));
+        assert_eq!(
+            st.log(),
+            [("resume", 1), ("pause", 1), ("resume", 1), ("resume", 0)]
+        );
+        assert_eq!(h0.process(4), Ok(()));
         assert_eq!(next(&rx).await, 4);
         srv.stop(false).await;
     }
 
-    /// STATEMENT: When a worker stops being ready for a key, the server moves only that
-    /// key's queued items off the worker, pauses the key, and sends the items again once
-    /// the key is ready.
+    /// STATEMENT: When a worker stops being ready for an endpoint, the server moves only
+    /// that endpoint's queued items off the worker, pauses the endpoint, and sends the items
+    /// again, in order, once the worker is ready for it.
     ///
     /// HOW:
-    /// - Start a one-worker server with both keys ready; expect both resumed.
-    /// - While the worker processes a held item, make key 0 not ready and send one key 0
-    ///   and two key 1 items; all are queued on the worker.
-    /// - Release the held item; the worker takes the first key 1 item, which is held too.
-    ///   Expect key 0 paused, one item rescheduled, key 0 items rejected with `Key`, and
-    ///   key 1 items still accepted.
-    /// - Make key 0 ready and release the held item; expect the remaining items processed
-    ///   and key 0 resumed.
+    /// - Start a one-worker server with both endpoints ready; expect both resumed.
+    /// - Hold an item in the service of each endpoint, make endpoint 0's service not ready,
+    ///   and send two endpoint 0 items and one endpoint 1 item; they wait in the worker's
+    ///   queues.
+    /// - Release endpoint 0's held item, after which its service reports it is not ready.
+    ///   Expect endpoint 0 paused, its two items rescheduled, a new endpoint 0 item refused
+    ///   with `Key`, and an endpoint 1 item accepted.
+    /// - Make endpoint 0's service ready and release endpoint 1's held item; expect the
+    ///   four items processed, endpoint 0's in order, and endpoint 0 resumed.
     #[ntex::test]
     async fn lost_key_moves_only_its_items() {
-        let (cfg, rx) = KeysCfg::new([true, true]);
-        let srv = cfg.start().await;
-        wait_for(|| cfg.log().len() == 2).await;
-        assert_eq!(cfg.log(), [("resume", 0), ("resume", 1)]);
+        let (st, srv, [h0, h1], rx) = KeysState::start([true, true]).await;
+        wait_for(|| st.log().len() == 2).await;
+        assert_eq!(st.log(), [("resume", 0), ("resume", 1)]);
 
-        assert_eq!(srv.process(150), Ok(()));
-        assert_eq!(next(&rx).await, 150);
-        cfg.keys[0].set(false);
-        for item in [1, 151, 102] {
-            assert_eq!(srv.process(item), Ok(()));
-        }
+        assert_eq!(h0.process(50), Ok(()));
+        assert_eq!(h1.process(150), Ok(()));
+        let mut held = [next(&rx).await, next(&rx).await];
+        held.sort_unstable();
+        assert_eq!(held, [50, 150]);
+        st.ready[0].set(false);
+        assert_eq!(h0.process(1), Ok(()));
+        assert_eq!(h0.process(2), Ok(()));
+        assert_eq!(h1.process(101), Ok(()));
 
-        cfg.release();
-        assert_eq!(next(&rx).await, 151);
-        wait_for(|| cfg.log().len() == 3).await;
-        assert_eq!(cfg.log()[2], ("pause", 0));
-        assert_eq!(srv.metrics().rescheduled, 1);
-        assert_eq!(srv.process_with(2, 0, |_| None), Err(Refused::Key(2)));
-        assert_eq!(srv.process(103), Ok(()));
-
-        cfg.keys[0].set(true);
-        cfg.release();
-        let mut items = [next(&rx).await, next(&rx).await, next(&rx).await];
-        items.sort_unstable();
-        assert_eq!(items, [1, 102, 103]);
-        wait_for(|| cfg.log().len() == 4).await;
+        st.release(0);
+        wait_for(|| st.log().len() == 3).await;
+        assert_eq!(st.log()[2], ("pause", 0));
+        assert_eq!(srv.metrics().rescheduled, 2);
         assert_eq!(
-            cfg.log(),
+            srv.server_ref().dispatch(0, 3usize, |_| None),
+            Err(Refused::Key(3))
+        );
+        assert_eq!(h1.process(102), Ok(()));
+        assert!(rx.try_recv().is_err());
+
+        st.ready[0].set(true);
+        st.release(1);
+        let items = [
+            next(&rx).await,
+            next(&rx).await,
+            next(&rx).await,
+            next(&rx).await,
+        ];
+        let ep0: Vec<_> = items.iter().filter(|item| **item < 100).collect();
+        assert_eq!(ep0, [&1, &2]);
+        let mut items = items;
+        items.sort_unstable();
+        assert_eq!(items, [1, 2, 101, 102]);
+        wait_for(|| st.log().len() == 4).await;
+        assert_eq!(
+            st.log(),
             [("resume", 0), ("resume", 1), ("pause", 0), ("resume", 0)]
         );
         srv.stop(false).await;
     }
 
-    /// STATEMENT: `Routing` diagnostics show the worker count and whether
-    /// the router is closed.
+    /// STATEMENT: `Routing` diagnostics show the endpoint count, the worker count, and
+    /// whether the router is closed.
     ///
     /// HOW:
-    /// - Create a router without workers and check its debug output.
+    /// - Create a router for one endpoint without workers and check its debug output.
     /// - Add a worker, close the router, and check the output again.
     #[ntex::test]
     async fn debug_routing() {
-        let callback: IncomingCpu<usize> = Box::new(|_| None);
-        let r = Routing::new(
+        let r = routing(
             Balancer::new(LoadBalancing::IncomingCpu),
-            1,
-            callback,
-            1,
-            None,
+            Box::new(|_| None),
         );
         assert_eq!(
             format!("{r:?}"),
-            "Routing { workers: 0, closed: false, .. }"
+            "Routing { endpoints: 1, workers: 0, closed: false, .. }"
         );
 
-        let mut wrk = Worker::start("test".into(), Cfg, None);
-        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        let wrk = worker().await;
         {
             let mut router = r.lock();
             router.workers.push(wrk);
             router.closed = true;
         }
-        assert_eq!(format!("{r:?}"), "Routing { workers: 1, closed: true, .. }");
+        assert_eq!(
+            format!("{r:?}"),
+            "Routing { endpoints: 1, workers: 1, closed: true, .. }"
+        );
     }
 
-    /// STATEMENT: `Server::process` returns an item when its key is not ready or the router
-    /// is closed, instead of queueing it.
+    /// STATEMENT: `ServerRef::dispatch` refuses an item whose endpoint is not ready or
+    /// whose router is closed, and queues it as a command while no worker is ready.
     ///
     /// HOW:
-    /// - With a ready server whose key is not ready, expect an item returned and nothing
-    ///   queued.
-    /// - Make the key ready with no workers; expect an item queued as a command.
-    /// - Close the router; expect the next item returned and nothing queued.
+    /// - With a ready server whose endpoint is not ready, expect an item refused with `Key`
+    ///   and nothing queued.
+    /// - Make the endpoint ready with no workers; expect an item queued as a command.
+    /// - Close the router; expect the next item refused with `Closed` and nothing queued.
     #[test]
-    fn process_closed_router() {
-        let shared = Arc::new(ServerShared::new(Metrics::new(1, 1)));
+    fn dispatch_closed_router() {
+        let shared = Arc::new(ServerShared::new(Metrics::new(1, [String::new()])));
         shared.set_status(ServerStatus::Ready);
-        let callback: IncomingCpu<usize> = Box::new(|_| None);
-        let r = Arc::new(Routing::new(
+        let r = Arc::new(routing(
             Balancer::new(LoadBalancing::IncomingCpu),
-            1,
-            callback,
-            1,
-            None,
+            Box::new(|_| None),
         ));
         let (tx, rx) = unbounded();
-        let srv = Server::new(tx, shared, r.clone());
+        let srv = ServerRef::new(tx, shared, r.clone());
 
-        assert_eq!(srv.process(3), Err(3));
+        assert_eq!(srv.dispatch(0, 3usize, |_| None), Err(Refused::Key(3)));
         assert!(rx.try_recv().is_err());
 
         // no worker, the command loop queues the item
         r.ready.set(0, true);
-        assert_eq!(srv.process(1), Ok(()));
-        assert!(matches!(rx.try_recv(), Ok(ServerCommand::Item(1, 0))));
+        assert_eq!(srv.dispatch(0, 1usize, |_| None), Ok(()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerCommand::Item(0, item)) if item.downcast_ref() == Some(&1usize)
+        ));
 
         r.lock().closed = true;
-        assert_eq!(srv.process(2), Err(2));
+        assert_eq!(srv.dispatch(0, 2usize, |_| None), Err(Refused::Closed(2)));
         assert!(rx.try_recv().is_err());
     }
 }

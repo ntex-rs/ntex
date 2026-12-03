@@ -68,8 +68,8 @@ pub enum LoadBalancing {
     ///
     /// Requires Linux or Android and the native `polling` or `io-uring`
     /// runtime. Otherwise, and for Unix domain sockets and items submitted
-    /// with [`Server::process`](crate::Server::process), it works like
-    /// [`IncomingCpu`](Self::IncomingCpu).
+    /// with [`EndpointHandle::process`](crate::EndpointHandle::process), it
+    /// works like [`IncomingCpu`](Self::IncomingCpu).
     Reuseport,
 }
 
@@ -231,7 +231,7 @@ impl Balancer {
     /// items, i.e. the mode is [`LoadBalancing::IncomingCpu`] or
     /// [`LoadBalancing::Reuseport`] and some
     /// workers are placed on CPUs.
-    pub(crate) fn uses_incoming_cpu<T>(&mut self, workers: &[Worker<T>]) -> bool {
+    pub(crate) fn uses_incoming_cpu(&mut self, workers: &[Worker]) -> bool {
         if !matches!(
             self.mode,
             LoadBalancing::IncomingCpu | LoadBalancing::Reuseport
@@ -251,9 +251,9 @@ impl Balancer {
     ///
     /// Chooses among the workers ready for `key`, returns `None` if there is
     /// none.
-    pub(crate) fn select<T>(
+    pub(crate) fn select(
         &mut self,
-        workers: &[Worker<T>],
+        workers: &[Worker],
         key: usize,
         cpu: Option<usize>,
     ) -> Option<(usize, Option<bool>)> {
@@ -301,7 +301,7 @@ impl Balancer {
     /// Refreshes the load state of the workers.
     ///
     /// Returns `true` if some workers are blocked and others are not.
-    pub(crate) fn sample<T>(&mut self, workers: &[Worker<T>]) -> bool {
+    pub(crate) fn sample(&mut self, workers: &[Worker]) -> bool {
         let now = Instant::now();
         self.refresh(now, |idx| Sample::of(workers[idx].arbiter(), now));
         !self.ready.is_empty() && self.ready.len() < self.states.len()

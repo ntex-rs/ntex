@@ -1,6 +1,6 @@
 # Changes
 
-## [4.14.0] - unreleased
+## [4.14.0] - 2026-12-03
 
 * Add `Listener::pause()` and `Listener::resume()`; a paused listener leaves
   new connections in the kernel listen backlog, the io-uring reactor cancels

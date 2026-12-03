@@ -1,201 +1,250 @@
-use std::task::{Context, Poll};
-use std::{fmt, io, pin::Pin, sync::Arc};
+use std::cell::{OnceCell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::{fmt, future::poll_fn, io, rc::Rc};
 
 use ntex_io::{IoConfig, IoMetricsGroup};
-use ntex_service::{BindCtx, Ctx, Service, cfg::SharedCfg};
-use ntex_util::future::{Stream, join_all};
-use ntex_util::{HashMap, services::Counter, services::counter::CounterGuard};
+use ntex_service::{BindCtx, Ctx, Service};
+use ntex_util::services::{Counter, counter::CounterGuard};
 
-use crate::{ServerAppConfig, ServerConfiguration, metrics::WorkerSlot, wrk::WorkerKeys};
+use crate::endpoint::{Endpoint, EndpointHandle, Source, WorkerCtx};
+use crate::{ServerAppConfig, ServerStatus, metrics::WorkerSlot, server::ServerShared};
 
 use super::accept::{AcceptNotify, AcceptorCommand};
-use super::factory::{FactoryServiceType, NetService};
-use super::reuseport::Reuseport;
-use super::{Token, socket::Connection};
+use super::factory::{Created, NetFactory};
+use super::reuseport::{LocalSlot, Reuseport};
+use super::socket::Connection;
 
-/// Worker configuration for network servers.
-///
-/// Created by [`ServerBuilder::run`](super::ServerBuilder::run). Each worker
-/// creates its application state and the services for all registered
-/// listeners.
-pub struct StreamServer<Cfg> {
+/// State shared by the endpoints of a [`ServerBuilder`](super::ServerBuilder).
+pub(crate) struct NetShared<Cfg> {
+    state: Cfg,
     accept: AcceptNotify,
-    state: Arc<Cfg>,
-    services: Vec<FactoryServiceType<Cfg>>,
-    /// Token of each listener, indexed by readiness key.
-    listeners: Arc<[Token]>,
+    /// Maximum number of connections per worker.
     max_conns: usize,
     reuseport: Option<Arc<Reuseport>>,
+    /// Number of open endpoints.
+    open: AtomicUsize,
+    server: OnceLock<Arc<ServerShared>>,
+    stopped: AtomicBool,
+    terminated: AtomicBool,
 }
 
-impl<Cfg: ServerAppConfig> StreamServer<Cfg> {
+impl<Cfg> NetShared<Cfg> {
     pub(crate) fn new(
+        state: Cfg,
         accept: AcceptNotify,
-        state: Arc<Cfg>,
-        services: Vec<FactoryServiceType<Cfg>>,
-        listeners: Arc<[Token]>,
         max_conns: usize,
         reuseport: Option<Arc<Reuseport>>,
     ) -> Self {
-        Self {
-            accept,
+        NetShared {
             state,
-            services,
-            listeners,
+            accept,
             max_conns,
             reuseport,
+            open: AtomicUsize::new(0),
+            server: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
         }
     }
 }
 
-impl<Cfg> fmt::Debug for StreamServer<Cfg> {
+impl<Cfg> fmt::Debug for NetShared<Cfg> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StreamServer")
-            .field("services", &self.services.len())
+        f.debug_struct("NetShared")
             .field("max_conns", &self.max_conns)
             .field("reuseport", &self.reuseport)
+            .field("open", &self.open)
+            .field("stopped", &self.stopped)
+            .field("terminated", &self.terminated)
             .finish()
     }
 }
 
-/// Worker service factory.
-impl<Cfg: ServerAppConfig> ServerConfiguration for StreamServer<Cfg> {
-    type Item = Connection;
-    type Service = StreamService;
+/// Endpoint of a network service, registered for each
+/// [`bind`](super::ServerBuilder::bind), `listen` or configured name.
+///
+/// The endpoints of a builder share the application state and the connection
+/// limit of each worker.
+pub(crate) struct NetEndpoint<Cfg: ServerAppConfig> {
+    shared: Arc<NetShared<Cfg>>,
+    /// Index of the endpoint in the worker pool.
+    id: usize,
+    /// The endpoint logs the worker's shutdown.
+    first: bool,
+    name: Arc<str>,
+    factory: Box<dyn NetFactory<Cfg>>,
+}
 
-    /// Create service for handling connections
-    async fn create(&self) -> io::Result<Self::Service> {
-        // construct configuration
-        let cfg = self.state.create().await?;
-
-        // construct services
-        let mut tokens = HashMap::default();
-        let mut services = Vec::new();
-        let group = IoMetricsGroup::current();
-
-        for info in &self.services {
-            for (svc, _, svc_tokens) in info.create(cfg.clone()).await.map_err(io::Error::other)? {
-                services.push(svc);
-                let idx = services.len() - 1;
-                for (token, cfg) in &svc_tokens {
-                    // listener connections have their own metrics
-                    group.register(&cfg.get::<IoConfig>());
-                    tokens.insert(*token, (idx, cfg.clone()));
-                }
-            }
+impl<Cfg: ServerAppConfig> NetEndpoint<Cfg> {
+    pub(crate) fn new(
+        shared: Arc<NetShared<Cfg>>,
+        id: usize,
+        first: bool,
+        name: &str,
+        factory: Box<dyn NetFactory<Cfg>>,
+    ) -> Self {
+        NetEndpoint {
+            shared,
+            id,
+            first,
+            name: Arc::from(name),
+            factory,
         }
+    }
 
-        let keys = self
-            .listeners
-            .iter()
-            .map(|token| tokens.get(token).map(|(idx, _)| *idx))
-            .collect();
-
-        Ok(StreamService {
-            services,
-            tokens,
-            keys,
-            conns: Counter::new(self.max_conns),
-            metrics: WorkerSlot::current(),
+    /// Returns the state of the builder's endpoints on the worker.
+    fn worker(&self, wrk: &WorkerCtx) -> Rc<WorkerState<Cfg::State>> {
+        // the shared state identifies the builder
+        wrk.shared(Arc::as_ptr(&self.shared) as usize, || WorkerState {
+            conns: Counter::new(self.shared.max_conns),
+            state: RefCell::new(None),
+            slot: OnceCell::new(),
         })
     }
 
-    /// Pause the server.
+    fn server_paused(&self) -> bool {
+        self.shared
+            .server
+            .get()
+            .is_some_and(|srv| srv.status() == ServerStatus::Paused)
+    }
+}
+
+impl<Cfg: ServerAppConfig> Clone for NetEndpoint<Cfg> {
+    fn clone(&self) -> Self {
+        NetEndpoint {
+            shared: self.shared.clone(),
+            id: self.id,
+            first: self.first,
+            name: self.name.clone(),
+            factory: self.factory.clo(),
+        }
+    }
+}
+
+impl<Cfg: ServerAppConfig> fmt::Debug for NetEndpoint<Cfg> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetEndpoint")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("shared", &self.shared)
+            .finish()
+    }
+}
+
+impl<Cfg: ServerAppConfig> Endpoint for NetEndpoint<Cfg> {
+    type Item = Connection;
+    type Service = ListenerService;
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Creates the endpoint's service, and the application state on the
+    /// worker's first endpoint.
+    async fn create(&self, wrk: &WorkerCtx) -> io::Result<ListenerService> {
+        let worker = self.worker(wrk);
+        // a re-created service keeps the worker's application state
+        let st = worker.state.borrow().clone();
+        let st = if let Some(st) = st {
+            st
+        } else {
+            let st = self.shared.state.create().await?;
+            *worker.state.borrow_mut() = Some(st.clone());
+            st
+        };
+        let svc = self.factory.create(st, wrk).await?;
+        if let Some((_, ref cfg)) = svc {
+            // listener connections have their own metrics
+            IoMetricsGroup::current().register(&cfg.get::<IoConfig>());
+        }
+        Ok(ListenerService {
+            svc,
+            conns: worker.conns.clone(),
+            metrics: wrk.metrics.clone(),
+            first: self.first,
+        })
+    }
+
+    /// Accepts connections on the worker's own listeners.
+    fn source(&self, wrk: &WorkerCtx) -> Option<Box<dyn Source<Connection>>> {
+        let rp = self.shared.reuseport.as_ref()?;
+        let worker = self.worker(wrk);
+        let slot = worker.slot.get_or_init(|| rp.local().map(Rc::new));
+        Some(Box::new(LocalSlot::source(slot.as_ref()?, self.id)?))
+    }
+
+    fn start(&self, handle: EndpointHandle<Connection>) {
+        if let Some(srv) = handle.server() {
+            let _ = self.shared.server.set(srv.shared.clone());
+        }
+    }
+
+    /// Pauses the endpoint's listeners on the accept threads, and every
+    /// listener once no endpoint of the builder is open.
     fn pause(&self) {
-        if let Some(ref rp) = self.reuseport {
-            rp.pause();
+        // a paused server is not counted as a listener pause
+        if !self.server_paused() {
+            self.shared.accept.pause_key(self.id);
         }
-        self.accept.send(AcceptorCommand::Pause);
+        if self.shared.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(ref rp) = self.shared.reuseport {
+                rp.pause();
+            }
+            self.shared.accept.send(AcceptorCommand::Pause);
+        }
     }
 
-    /// Resume the server.
+    /// Resumes the endpoint's listeners on the accept threads, and every
+    /// listener that is not paused once the first endpoint is open.
     fn resume(&self) {
-        if let Some(ref rp) = self.reuseport {
-            rp.resume();
+        self.shared.accept.resume_key(self.id);
+        if self.shared.open.fetch_add(1, Ordering::AcqRel) == 0 {
+            if let Some(ref rp) = self.shared.reuseport {
+                rp.resume();
+            }
+            self.shared.accept.send(AcceptorCommand::Resume);
         }
-        self.accept.send(AcceptorCommand::Resume);
     }
 
-    /// Terminate the server.
-    fn terminate(&self) {
-        if let Some(ref rp) = self.reuseport {
-            rp.stop();
-        }
-        self.accept.send(AcceptorCommand::Terminate);
-    }
-
-    /// Stop the server.
+    /// Stops accepting on every listener, once for the builder.
     async fn stop(&self) {
-        if let Some(ref rp) = self.reuseport {
+        if self.shared.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(ref rp) = self.shared.reuseport {
             rp.stop();
         }
         let (tx, rx) = oneshot::channel();
-        self.accept.send(AcceptorCommand::Stop(tx));
+        self.shared.accept.send(AcceptorCommand::Stop(tx));
         let _ = rx.await;
+    }
+
+    /// Closes every listener, once for the builder.
+    fn terminate(&self) {
+        if self.shared.terminated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(ref rp) = self.shared.reuseport {
+            rp.stop();
+        }
+        self.shared.accept.send(AcceptorCommand::Terminate);
     }
 
     fn incoming_cpu(&self, con: &Connection) -> Option<usize> {
         con.incoming_cpu()
     }
-
-    /// One readiness key per listener.
-    fn keys(&self) -> usize {
-        self.listeners.len().max(1)
-    }
-
-    fn key(&self, con: &Connection) -> usize {
-        con.key
-    }
-
-    fn poll_key_ready(
-        &self,
-        svc: &StreamService,
-        key: usize,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), ()>> {
-        svc.poll_listener_ready(key, cx)
-    }
-
-    /// Pause the listener on the accept threads.
-    fn pause_key(&self, key: usize) {
-        self.accept.pause_key(key);
-    }
-
-    /// Resume the listener on the accept threads.
-    fn resume_key(&self, key: usize) {
-        self.accept.resume_key(key);
-    }
-
-    /// Accept connections on the worker's own listeners, while their keys
-    /// are ready.
-    fn local_items(&self) -> Option<Pin<Box<dyn Stream<Item = Connection>>>> {
-        let local = self.reuseport.as_ref()?.local(WorkerKeys::take()?)?;
-        Some(Box::pin(local))
-    }
 }
 
-impl<Cfg: ServerAppConfig> Clone for StreamServer<Cfg> {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            accept: self.accept.clone(),
-            services: self.services.iter().map(|s| s.clo()).collect(),
-            listeners: self.listeners.clone(),
-            max_conns: self.max_conns,
-            reuseport: self.reuseport.clone(),
-        }
-    }
-}
-
-/// Per-worker service that dispatches connections to listener services.
-pub struct StreamService {
-    tokens: HashMap<Token, (usize, SharedCfg)>,
-    services: Vec<Box<dyn NetService>>,
-    /// Service of each listener, indexed by readiness key. `None` if the
-    /// worker has no service for the listener.
-    keys: Vec<Option<usize>>,
+/// State of a builder's endpoints on a worker.
+struct WorkerState<St> {
+    /// Open connections of the worker.
     conns: Counter,
-    metrics: Option<Arc<WorkerSlot>>,
+    /// The application state, created by the first endpoint.
+    state: RefCell<Option<St>>,
+    /// The worker's reuseport listeners, taken on first use.
+    slot: OnceCell<Option<Rc<LocalSlot>>>,
 }
 
 /// Open connection, released on drop.
@@ -224,82 +273,83 @@ impl Drop for ConnGuard {
     }
 }
 
-impl fmt::Debug for StreamService {
+/// Service of a network endpoint on a worker.
+///
+/// Ready while the worker has fewer than the maximum number of connections
+/// and the endpoint's service is ready. An endpoint without a service is
+/// always ready, its connections are dropped.
+pub(crate) struct ListenerService {
+    svc: Created,
+    /// The worker's connections, a clone with its own waker.
+    conns: Counter,
+    metrics: Option<Arc<WorkerSlot>>,
+    /// The service logs the worker's shutdown.
+    first: bool,
+}
+
+impl fmt::Debug for ListenerService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StreamService")
-            .field("tokens", &self.tokens)
-            .field("keys", &self.keys)
+        f.debug_struct("ListenerService")
+            .field("cfg", &self.svc.as_ref().map(|(_, cfg)| cfg))
             .field("conns", &self.conns)
+            .field("first", &self.first)
             .finish()
     }
 }
 
-impl StreamService {
-    /// Polls the readiness of the service of the listener with readiness
-    /// key `key`.
-    ///
-    /// A listener without a service on this worker is always ready, `call`
-    /// rejects its connections.
-    fn poll_listener_ready(&self, key: usize, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
-        let Some(&Some(idx)) = self.keys.get(key) else {
-            return Poll::Ready(Ok(()));
-        };
-        let res = self.services[idx].poll_ready(cx);
-        if let Poll::Ready(Err(())) = res
-            && let Some((_, cfg)) = self.tokens.values().find(|(idx_, _)| *idx_ == idx)
-        {
-            log::error!("{}: Service readiness has failed", cfg.tag());
-        }
-        res
-    }
-}
-
-impl Service<(), Connection> for StreamService {
+impl Service<(), Connection> for ListenerService {
     type Res = ();
     type Error = ();
 
     fn bind(&self, ctx: BindCtx<'_>) {
         self.conns.bind(&ctx);
-        for service in &self.services {
-            service.bind(&ctx);
+        if let Some((ref svc, _)) = self.svc {
+            svc.bind(&ctx);
         }
     }
 
-    // the listener services' readiness is intentionally not awaited here: the
-    // worker polls it per readiness key with `poll_listener_ready`, so a
-    // listener that is not ready does not stop the others
     async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), Self::Error> {
         if !self.conns.is_available() {
             self.conns.available().await;
         }
-        Ok(())
+        if let Some((ref svc, ref cfg)) = self.svc {
+            poll_fn(|cx| svc.poll_ready(cx)).await.inspect_err(|()| {
+                log::error!("{}: Service readiness has failed", cfg.tag());
+            })
+        } else {
+            Ok(())
+        }
     }
 
     async fn shutdown(&self, _: Ctx<'_, Self, ()>) {
-        let _ = join_all(self.services.iter().map(|s| s.shutdown())).await;
-        log::info!(
-            "Worker service shutdown, {} connections",
-            self.conns.total()
-        );
+        if let Some((ref svc, _)) = self.svc {
+            svc.shutdown().await;
+        }
+        if self.first {
+            log::info!(
+                "Worker service shutdown, {} connections",
+                self.conns.total()
+            );
+        }
     }
 
     #[allow(clippy::unused_async_trait_impl)]
     async fn call(&self, con: Connection, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
-        if let Some((idx, cfg)) = self.tokens.get(&con.token) {
-            let stream = con
-                .io
-                .convert(con.nodelay, con.prepared, con.addr, cfg.clone())
-                .map_err(|e| {
-                    log::error!("Cannot convert to an async io stream: {e}");
-                })?;
-
-            let guard = ConnGuard::new(self.conns.get(), self.metrics.clone());
-            self.services[*idx].call(stream, guard);
-            Ok(())
-        } else {
+        let Some((ref svc, ref cfg)) = self.svc else {
             log::error!("Cannot get handler service for connection: {con:?}");
-            Err(())
-        }
+            return Err(());
+        };
+        let stream = con
+            .io
+            .convert(con.nodelay, con.prepared, con.addr, cfg.clone())
+            .map_err(|e| {
+                log::error!("Cannot convert to an async io stream: {e}");
+            })?;
+        svc.call(
+            stream,
+            ConnGuard::new(self.conns.get(), self.metrics.clone()),
+        );
+        Ok(())
     }
 }
 
@@ -307,15 +357,15 @@ impl Service<(), Connection> for StreamService {
 mod tests {
     #![allow(clippy::unused_async_trait_impl)]
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Wake, Waker};
+    use std::task::{Context, Poll, Wake, Waker};
 
     use ntex_io::Io;
-    use ntex_service::fn_service;
+    use ntex_service::{Pipeline, cfg::SharedCfg, fn_service};
     use parking_lot::Mutex;
 
     use super::*;
     use crate::NoConfig;
-    use crate::net::{AcceptLoop, DEFAULT_MAX_CONNS, ServiceConfig, Stream};
+    use crate::net::{AcceptLoop, DEFAULT_MAX_CONNS, ServiceConfig};
 
     /// Readiness result of a [`Gated`] service, `None` while it is closed,
     /// and the waker of the pending readiness check.
@@ -356,24 +406,55 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Each listener is a readiness key whose readiness is that
-    /// of the listener's service on the worker; a listener without a
-    /// service is always ready, and a connection's key is its listener's.
+    /// Application state that counts its creations.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl ServerAppConfig for Counted {
+        type State = ();
+
+        async fn create(&self) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Returns the endpoints of the names of `config`, in registration order.
+    fn endpoints<Cfg: ServerAppConfig>(
+        config: ServiceConfig<Cfg>,
+        state: Cfg,
+    ) -> Vec<NetEndpoint<Cfg>> {
+        let shared = Arc::new(NetShared::new(
+            state,
+            AcceptLoop::new().notify(),
+            DEFAULT_MAX_CONNS,
+            None,
+        ));
+        config
+            .into_endpoints()
+            .into_iter()
+            .enumerate()
+            .map(|(id, (name, _, factory))| {
+                NetEndpoint::new(shared.clone(), id, id == 0, &name, factory)
+            })
+            .collect()
+    }
+
+    /// STATEMENT: The readiness of a configured name's endpoint on a worker is that of
+    /// the name's service, a name without a service is always ready, and a failed
+    /// readiness fails only that endpoint.
     ///
     /// HOW:
-    /// - Configure listeners "a" with a closed gated service, "b" with a
-    ///   ready service, "c" without a service and "d" whose readiness fails.
-    /// - Create the worker service and check there are four keys, also on a
-    ///   clone, and one key for a server without listeners.
-    /// - Check key 0 is pending, keys 1 and 2 are ready and key 3 fails.
-    /// - Open the gate of "a" and check the waker passed for key 0 is woken
-    ///   and key 0 becomes ready.
-    /// - Check `key` returns the key a connection carries.
+    /// - Configure names "a" with a closed gated service, "b" with a ready service,
+    ///   "c" without a service and "d" whose readiness fails.
+    /// - Create the four endpoints on a worker and check only "c" has no service.
+    /// - Check "a" is pending, "b" and "c" are ready, and "d" fails.
+    /// - Open the gate of "a" and check the waker passed for "a" is woken and "a"
+    ///   becomes ready.
     #[ntex::test]
-    async fn listener_keys_follow_their_services() {
+    async fn endpoint_readiness_follows_its_service() {
         let gate: Gate = Arc::default();
         let failed: Gate = Arc::new(Mutex::new((Some(Err(())), None)));
-        let config = ServiceConfig::<NoConfig>::new(Token(0), 64);
+        let config = ServiceConfig::<NoConfig>::new(64);
         for name in ["a", "b", "c", "d"] {
             config.listen(name, std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         }
@@ -389,45 +470,22 @@ mod tests {
             Ok(())
         });
 
-        let (_, sockets, factory) = config.into_factory();
-        let server = StreamServer::new(
-            AcceptLoop::new().notify(),
-            Arc::new(NoConfig),
-            vec![factory],
-            sockets.iter().map(|sock| sock.0).collect(),
-            DEFAULT_MAX_CONNS,
-            None,
-        );
-        let svc = server.create().await.unwrap();
-        assert_eq!(server.keys(), 4);
-        assert_eq!(server.clone().keys(), 4);
-        let empty = StreamServer::new(
-            AcceptLoop::new().notify(),
-            Arc::new(NoConfig),
-            Vec::new(),
-            Arc::from([]),
-            DEFAULT_MAX_CONNS,
-            None,
-        );
-        assert_eq!(empty.keys(), 1);
+        let wrk = WorkerCtx::new("test".to_owned(), None, None);
+        let mut svcs = Vec::new();
+        for ep in endpoints(config, NoConfig) {
+            let svc = ep.create(&wrk).await.unwrap();
+            assert_eq!(svc.svc.is_none(), ep.name() == "c", "{}", ep.name());
+            svcs.push(Pipeline::new((), svc));
+        }
 
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        assert!(server.poll_key_ready(&svc, 0, &mut cx).is_pending());
+        assert!(svcs[0].poll_ready(&mut cx).is_pending());
         let mut other = Context::from_waker(Waker::noop());
-        assert_eq!(
-            server.poll_key_ready(&svc, 1, &mut other),
-            Poll::Ready(Ok(()))
-        );
-        assert_eq!(
-            server.poll_key_ready(&svc, 2, &mut other),
-            Poll::Ready(Ok(()))
-        );
-        assert_eq!(
-            server.poll_key_ready(&svc, 3, &mut other),
-            Poll::Ready(Err(()))
-        );
+        assert_eq!(svcs[1].poll_ready(&mut other), Poll::Ready(Ok(())));
+        assert_eq!(svcs[2].poll_ready(&mut other), Poll::Ready(Ok(())));
+        assert_eq!(svcs[3].poll_ready(&mut other), Poll::Ready(Err(())));
         assert!(!flag.0.load(Ordering::SeqCst));
 
         let pending = {
@@ -437,17 +495,59 @@ mod tests {
         };
         pending.wake();
         assert!(flag.0.load(Ordering::SeqCst));
-        assert_eq!(server.poll_key_ready(&svc, 0, &mut cx), Poll::Ready(Ok(())));
+        assert_eq!(svcs[0].poll_ready(&mut cx), Poll::Ready(Ok(())));
+    }
 
-        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let con = Connection {
-            io: Stream::Tcp(std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap()),
-            token: Token(0),
-            key: 2,
-            nodelay: false,
-            prepared: false,
-            addr: None,
-        };
-        assert_eq!(server.key(&con), 2);
+    /// STATEMENT: The endpoints of a builder create one application state per worker,
+    /// the configure callbacks run once per worker for all names, and a re-created
+    /// name runs them again and keeps only its own service.
+    ///
+    /// HOW:
+    /// - Configure names "a" and "b" with a callback that counts its runs and attaches
+    ///   both names, and a state that counts its creations.
+    /// - Create both endpoints on a worker and check one state and one run.
+    /// - Re-create "b", then "a", and check the state is kept and each re-create runs
+    ///   the callbacks again, so the run for "b" left no service of "a" behind.
+    /// - Create both endpoints on a second worker and check a second state and one
+    ///   more run.
+    #[ntex::test]
+    async fn configured_names_share_state_and_run() {
+        let states = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let config = ServiceConfig::<Counted>::new(64);
+        for name in ["a", "b"] {
+            config.listen(name, std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        }
+        let runs2 = runs.clone();
+        config.on_worker_start(async move |rt| {
+            runs2.fetch_add(1, Ordering::SeqCst);
+            for name in ["a", "b"] {
+                rt.service(
+                    name,
+                    SharedCfg::default(),
+                    fn_service(async |_: Io| Ok::<_, ()>(())),
+                );
+            }
+            Ok(())
+        });
+        let eps = endpoints(config, Counted(states.clone()));
+        let count = || (states.load(Ordering::SeqCst), runs.load(Ordering::SeqCst));
+
+        let wrk = WorkerCtx::new("w1".to_owned(), None, None);
+        for ep in &eps {
+            assert!(ep.create(&wrk).await.unwrap().svc.is_some());
+        }
+        assert_eq!(count(), (1, 1));
+
+        assert!(eps[1].create(&wrk).await.unwrap().svc.is_some());
+        assert_eq!(count(), (1, 2));
+        assert!(eps[0].create(&wrk).await.unwrap().svc.is_some());
+        assert_eq!(count(), (1, 3));
+
+        let wrk = WorkerCtx::new("w2".to_owned(), None, None);
+        for ep in &eps {
+            assert!(ep.create(&wrk).await.unwrap().svc.is_some());
+        }
+        assert_eq!(count(), (2, 4));
     }
 }

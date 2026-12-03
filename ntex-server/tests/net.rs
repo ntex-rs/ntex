@@ -1,7 +1,7 @@
 //! Network server integration tests.
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::{net, time::Duration};
 
 use ntex::codec::BytesCodec;
@@ -9,9 +9,9 @@ use ntex::time::{Millis, sleep};
 use ntex::util::Bytes;
 use ntex_io::{Io, IoConfig};
 use ntex_server::net::{
-    AcceptLoop, AcceptorCommand, Affinity, KeyMetrics, LoadBalancing, ServerBuilder, ServerStatus,
-    TestServer, TestServerBuilder, bind_addr, build, build_test_server, build_with_config,
-    create_tcp_listener, test_server,
+    AcceptLoop, AcceptorCommand, Affinity, Endpoint, EndpointHandle, LoadBalancing, ServerBuilder,
+    ServerMetrics, ServerStatus, TestServer, TestServerBuilder, WorkerCtx, bind_addr, build,
+    build_test_server, build_with_config, create_tcp_listener, test_server,
 };
 use ntex_service::{Ctx, Service, cfg::SharedCfg, fn_service};
 use ntex_util::services::inflight::InFlightService;
@@ -837,6 +837,248 @@ async fn test_run_without_sockets() {
     drop(build().run());
 }
 
+/// Endpoint registered with `ServerBuilder::endpoint`, records its items and hooks.
+#[derive(Clone, Default)]
+struct Jobs {
+    handle: Arc<Mutex<Option<EndpointHandle<usize>>>>,
+    items: Arc<Mutex<Vec<usize>>>,
+    pauses: Arc<AtomicUsize>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl Jobs {
+    /// Submits a job through the handle passed to `start`, retrying until the server
+    /// takes it.
+    async fn submit(&self, item: usize) {
+        for _ in 0..500 {
+            let handle = self.handle.lock().unwrap().clone();
+            if handle.is_some_and(|h| h.process(item).is_ok()) {
+                return;
+            }
+            sleep(Millis(10)).await;
+        }
+        panic!("server does not accept jobs");
+    }
+
+    fn items(&self) -> Vec<usize> {
+        self.items.lock().unwrap().clone()
+    }
+}
+
+struct JobSrv(Jobs);
+
+impl Service<(), usize> for JobSrv {
+    type Res = ();
+    type Error = ();
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn call(&self, item: usize, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
+        self.0.items.lock().unwrap().push(item);
+        Ok(())
+    }
+}
+
+impl Endpoint for Jobs {
+    type Item = usize;
+    type Service = JobSrv;
+
+    fn name(&self) -> &str {
+        "jobs"
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn create(&self, _: &WorkerCtx) -> io::Result<JobSrv> {
+        Ok(JobSrv(self.clone()))
+    }
+
+    fn start(&self, handle: EndpointHandle<usize>) {
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+
+    fn pause(&self) {
+        self.pauses.fetch_add(1, Relaxed);
+    }
+
+    async fn stop(&self) {
+        self.stops.fetch_add(1, Relaxed);
+    }
+}
+
+/// STATEMENT: An endpoint registered on the builder between two listeners is served by
+/// the server's workers, gets its handle on start, and shares the server's pause and
+/// stop, while both listeners keep their own services.
+///
+/// HOW:
+/// - Listen on "a", register the `jobs` endpoint, then listen on "b"; each listener
+///   writes its own tag.
+/// - Wait for `Ready`, submit two jobs through the handle passed to `Endpoint::start`,
+///   and expect both processed.
+/// - Read the tags of "a" and "b" and expect each listener's own tag.
+/// - Expect the endpoint metrics "a", "jobs", "b" with no pause, listeners "a" and "b" of
+///   endpoints 0 and 2, and the worker's items 1, 2, 1 per endpoint.
+/// - Pause the server and expect the endpoint paused once, and one growing pause of every
+///   endpoint in the metrics.
+/// - Stop the server; expect the endpoint stopped once and the pause durations no longer
+///   growing.
+#[ntex::test]
+async fn test_external_endpoint() {
+    let (lst_a, addr_a) = local_listener();
+    let (lst_b, addr_b) = local_listener();
+    let jobs = Jobs::default();
+    let jobs2 = jobs.clone();
+    let srv = build_test_server(ntex_server::NoConfig, async move |builder| {
+        builder
+            .listen("a", lst_a, SharedCfg::default(), async |_: &()| {
+                fn_service(async |io| write_tag(io, b"a").await)
+            })
+            .unwrap()
+            .endpoint(jobs2)
+            .listen("b", lst_b, SharedCfg::default(), async |_: &()| {
+                fn_service(async |io| write_tag(io, b"b").await)
+            })
+            .unwrap()
+    });
+    let server = srv.server();
+    ntex::time::timeout(Millis(3000), async {
+        while server.status() != ServerStatus::Ready {
+            server.status_changed().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    jobs.submit(1).await;
+    jobs.submit(2).await;
+    wait_for(|| jobs.items().len() == 2).await;
+    assert_eq!(jobs.items(), [1, 2]);
+
+    assert_eq!(read_tag(addr_a).unwrap(), b"a");
+    assert_eq!(read_tag(addr_b).unwrap(), b"b");
+
+    let metrics = server.metrics();
+    let eps: Vec<_> = metrics
+        .endpoints
+        .iter()
+        .map(|ep| (ep.name.as_str(), ep.pauses))
+        .collect();
+    assert_eq!(eps, [("a", 0), ("jobs", 0), ("b", 0)]);
+    let names: Vec<_> = metrics
+        .listeners
+        .iter()
+        .map(|l| (l.name.as_str(), l.endpoint))
+        .collect();
+    assert_eq!(names, [("a", 0), ("b", 2)]);
+    let items: Vec<_> = metrics.workers[0]
+        .endpoints
+        .iter()
+        .map(|ep| ep.items)
+        .collect();
+    assert_eq!(items, [1, 2, 1]);
+
+    let paused = |m: &ServerMetrics| -> Vec<_> {
+        m.endpoints
+            .iter()
+            .map(|ep| (ep.pauses, ep.paused_duration))
+            .collect()
+    };
+    server.pause().await;
+    wait_for(|| jobs.pauses.load(Relaxed) == 1).await;
+    let p1 = paused(&server.metrics());
+    sleep(Millis(20)).await;
+    let p2 = paused(&server.metrics());
+    for ((n1, d1), (n2, d2)) in p1.iter().zip(&p2) {
+        assert_eq!((*n1, *n2), (1, 1));
+        assert!(d2 > d1, "{p1:?} {p2:?}");
+    }
+
+    server.stop(true).await;
+    assert_eq!(jobs.stops.load(Relaxed), 1);
+    let p1 = paused(&server.metrics());
+    sleep(Millis(20)).await;
+    assert_eq!(paused(&server.metrics()), p1);
+}
+
+/// STATEMENT: A server with an endpoint and no listener runs and serves the endpoint.
+///
+/// HOW:
+/// - Register only the `jobs` endpoint and run the server.
+/// - Submit a job through the handle passed to `Endpoint::start` and expect it processed.
+#[ntex::test]
+async fn test_run_with_endpoint_only() {
+    let jobs = Jobs::default();
+    let jobs2 = jobs.clone();
+    let srv = build_test_server(ntex_server::NoConfig, async move |builder| {
+        builder.endpoint(jobs2)
+    });
+    jobs.submit(7).await;
+    wait_for(|| jobs.items() == [7]).await;
+    srv.server().stop(true).await;
+}
+
+/// STATEMENT: A worker at `max_connections` stops taking connections but keeps taking
+/// the items of an endpoint registered with `ServerBuilder::endpoint`: the limit is part
+/// of the readiness of network endpoints only.
+///
+/// HOW:
+/// - Start one worker with `max_connections(1)`, echo listener "a" and the `jobs`
+///   endpoint.
+/// - Open a connection to "a", check that it echoes, and wait until the worker counts
+///   "a" as not ready.
+/// - Submit a job through the handle passed to `Endpoint::start` and expect it processed.
+/// - Send a message on a second connection to "a" and expect no reply within 200 ms.
+/// - Expect the worker not ready once for "a", never for `jobs` and never for every
+///   endpoint; expect the server `Ready` and only "a" paused.
+/// - Close the first connection and expect the second one to echo.
+#[ntex::test]
+async fn test_max_connections_limits_only_network_endpoints() {
+    let (lst, addr) = local_listener();
+    let jobs = Jobs::default();
+    let srv = build()
+        .workers(1)
+        .max_connections(1)
+        .disable_signals()
+        .listen("a", lst, SharedCfg::default(), async |_: &()| {
+            fn_service(echo)
+        })
+        .unwrap()
+        .endpoint(jobs.clone())
+        .run();
+    wait_ready(&srv).await;
+
+    let a1 = send_hello(addr).await;
+    recv_hello(&a1).await;
+    wait_for(|| srv.metrics().workers[0].endpoints[0].not_ready == 1).await;
+    jobs.submit(1).await;
+    wait_for(|| jobs.items() == [1]).await;
+
+    let a2 = send_hello(addr).await;
+    let res = ntex::time::timeout(Millis(200), a2.recv(&BytesCodec)).await;
+    assert!(res.is_err(), "{res:?}");
+    let m = srv.metrics();
+    let w = &m.workers[0];
+    assert_eq!(
+        (
+            w.endpoints[0].not_ready,
+            w.endpoints[1].not_ready,
+            w.not_ready
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(srv.status(), ServerStatus::Ready);
+    let eps: Vec<_> = m
+        .endpoints
+        .iter()
+        .map(|ep| (ep.name.as_str(), ep.pauses))
+        .collect();
+    assert_eq!(eps, [("a", 1), ("jobs", 0)]);
+    assert_eq!(jobs.pauses.load(Relaxed), 0);
+
+    a1.close();
+    drop(a1);
+    recv_hello(&a2).await;
+    srv.stop(false).await;
+}
+
 /// STATEMENT: `ServerBuilder` and `AcceptLoop` `Debug` output shows their names, and an
 /// accept loop takes commands before it runs.
 ///
@@ -944,7 +1186,7 @@ async fn test_reuseport_fallback() {
 }
 
 /// Waits until the server has started its workers.
-async fn wait_ready(srv: &ntex_server::Server<ntex_server::net::Connection>) {
+async fn wait_ready(srv: &ntex_server::Server) {
     ntex::time::timeout(Millis(3000), async {
         while srv.status() != ServerStatus::Ready {
             srv.status_changed().await;
@@ -1209,11 +1451,7 @@ impl Service<(), Io> for GatedSrv {
 async fn start_gated(
     lb: LoadBalancing,
     a: &GatedSrv,
-) -> (
-    ntex_server::Server<ntex_server::net::Connection>,
-    net::SocketAddr,
-    net::SocketAddr,
-) {
+) -> (ntex_server::Server, net::SocketAddr, net::SocketAddr) {
     let (lst_a, addr_a) = local_listener();
     let (lst_b, addr_b) = local_listener();
     let a = a.clone();
@@ -1257,14 +1495,18 @@ async fn check_listener_not_ready(lb: LoadBalancing, in_kernel: bool) {
         assert_eq!((m.listeners[0].pauses, m.listeners[0].backlog), (1, 1));
     }
     assert_eq!((m.listeners[1].accepted, m.listeners[1].pauses), (1, 0));
-    assert_eq!(m.workers[0].keys[0].not_ready, 1);
-    assert_eq!(m.workers[0].keys[1], KeyMetrics::default());
+    let ep = &m.workers[0].endpoints;
+    assert_eq!(ep[0].not_ready, 1);
+    assert_eq!(
+        (ep[1].items, ep[1].not_ready, ep[1].not_ready_duration),
+        (1, 0, Duration::ZERO)
+    );
 
     gate.store(true, Relaxed);
     recv_hello(&a).await;
     let m = srv.metrics();
     assert_eq!((m.listeners[0].accepted, m.listeners[0].backlog), (1, 0));
-    assert!(m.workers[0].keys[0].not_ready_duration > Duration::ZERO);
+    assert!(m.workers[0].endpoints[0].not_ready_duration > Duration::ZERO);
     srv.stop(false).await;
 }
 
@@ -1377,8 +1619,8 @@ async fn check_listener_limit(lb: LoadBalancing, in_kernel: bool) {
     let m = srv.metrics();
     assert_eq!(
         (
-            m.workers[0].keys[0].not_ready,
-            m.workers[0].keys[1].not_ready
+            m.workers[0].endpoints[0].not_ready,
+            m.workers[0].endpoints[1].not_ready
         ),
         (1, 0)
     );

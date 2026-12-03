@@ -1,18 +1,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
-use std::{cell::Cell, cmp, fmt, future::Future, future::poll_fn, hash, pin::Pin, rc::Rc};
+use std::{cmp, future::Future, future::poll_fn, hash, io, pin::Pin, rc::Rc};
 
-use async_channel::{Receiver, Sender, TryRecvError, TrySendError, unbounded};
+use async_channel::{Receiver, Sender, TryRecvError, unbounded};
 use event_listener::Event;
-use parking_lot::ReentrantMutex;
 
 use ntex_rt::{Arbiter, spawn};
-use ntex_service::Pipeline;
-use ntex_util::future::{Either, Stream, select, stream_recv};
-use ntex_util::time::{Millis, sleep, timeout_checked};
+use ntex_service::{Pipeline, pipeline::PipelineCall};
+use ntex_util::future::{Either, Stream, join_all, select, stream_recv};
+use ntex_util::time::{Millis, Sleep, sleep, timeout_checked};
 
-use crate::{ServerConfiguration, affinity::Placement, metrics::WorkerSlot};
+use crate::endpoint::{Endpoint, EndpointOps, QueueOps, Source, TypedQueue, WorkerCtx};
+use crate::{WorkerPool, affinity::Placement, metrics::WorkerSlot};
 
 const STOP_TIMEOUT: Millis = Millis(3000);
 
@@ -26,30 +26,30 @@ struct Shutdown {
 #[derive(Copy, Clone, Default, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 /// Worker status.
 pub enum WorkerStatus {
-    /// The worker's service is ready to accept an item.
+    /// The worker has created the services of its endpoints.
     ///
-    /// Items of a readiness key are processed only while the service is
-    /// also ready for the key, see [`ServerConfiguration::poll_key_ready`].
+    /// Items of an endpoint are processed only while the endpoint's service
+    /// is ready, see [`Endpoint`].
     Available,
-    /// The worker is temporarily unable to accept an item.
+    /// The worker is starting, its services are not created yet.
     #[default]
     Unavailable,
     /// The worker has stopped.
     ///
-    /// Reported when the worker panics, its service cannot be created, or
-    /// it finishes a regular stop.
+    /// Reported when the worker panics, a service cannot be created, or the
+    /// worker finishes a regular stop.
     Failed,
 }
 
 #[derive(Debug)]
 /// Server worker.
 ///
-/// A worker runs one service instance on its own arbiter thread. It receives
-/// items through an unbounded queue per readiness key, see
-/// [`ServerConfiguration::keys`]. Clones refer to the same worker.
-pub struct Worker<T> {
+/// A worker runs a service for each endpoint of its pool on its own arbiter
+/// thread, and receives the items of each endpoint through an unbounded
+/// queue of that endpoint. Clones refer to the same worker.
+pub struct Worker {
     name: String,
-    queues: Arc<Queues<T>>,
+    queues: Arc<[Box<dyn QueueOps>]>,
     stop: Sender<Shutdown>,
     avail: WorkerAvailability,
     arbiter: Arbiter,
@@ -59,105 +59,48 @@ pub struct Worker<T> {
 }
 
 #[derive(Debug)]
-/// Item queues of a worker, one per readiness key.
-struct Queues<T> {
-    tx: Box<[Sender<T>]>,
-    /// Takes back items the worker has not received yet.
-    rx: Box<[Receiver<T>]>,
-    /// Readiness key of a sent item, `None` with a single key.
-    key: Option<KeyFn<T>>,
-}
-
-impl<T> Queues<T> {
-    fn new(keys: usize, key: Option<KeyFn<T>>) -> Self {
-        let (tx, rx): (Vec<_>, Vec<_>) = (0..keys).map(|_| unbounded()).unzip();
-        Queues {
-            tx: tx.into(),
-            rx: rx.into(),
-            key,
-        }
-    }
-}
-
-/// Returns the readiness key of an item, see [`ServerConfiguration::key`].
-///
-/// Holds a clone of the configuration, which is not `Sync`. The lock is
-/// reentrant, so a `key` that submits items on the same thread does not
-/// deadlock.
-pub(crate) struct KeyFn<T> {
-    key: ReentrantMutex<BoxedKeyFn<T>>,
-    keys: usize,
-}
-
-type BoxedKeyFn<T> = Box<dyn Fn(&T) -> usize + Send>;
-
-impl<T> KeyFn<T> {
-    /// Returns `None` if the configuration has a single key.
-    pub(crate) fn new<F: ServerConfiguration<Item = T>>(cfg: &F, keys: usize) -> Option<Self> {
-        (keys > 1).then(|| {
-            let cfg = cfg.clone();
-            KeyFn {
-                key: ReentrantMutex::new(Box::new(move |item| cfg.key(item))),
-                keys,
-            }
-        })
-    }
-
-    pub(crate) fn key(&self, item: &T) -> usize {
-        let key = (self.key.lock())(item);
-        debug_assert!(key < self.keys, "key {key} is not less than {}", self.keys);
-        key.min(self.keys - 1)
-    }
-}
-
-impl<T> fmt::Debug for KeyFn<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyFn").field("keys", &self.keys).finish()
-    }
-}
-
-#[derive(Debug)]
 /// Future returned when stopping a worker.
 ///
-/// Resolves to `true` if the worker's service shut down within the timeout,
-/// or if the worker was already gone. Resolves to `false` if the timeout
-/// expired, or if the worker was stopped before its service was created.
+/// Resolves to `true` if the worker's services shut down within the
+/// timeout, or if the worker was already gone. Resolves to `false` if the
+/// timeout expired, or if the worker was stopped before its services were
+/// created.
 pub struct WorkerStop(oneshot::AsyncReceiver<bool>);
 
-impl<T> Worker<T> {
-    /// Starts a worker on a new arbiter thread.
+impl Worker {
+    /// Starts a worker for the endpoints of `pool` on a new arbiter thread.
     ///
-    /// Returns immediately. The worker reports
-    /// [`Unavailable`](WorkerStatus::Unavailable) until its service is
-    /// created. If `cpu` is set, the worker thread is pinned to the logical
-    /// CPU with that index. On Windows, CPUs are numbered across processor
-    /// groups, the CPUs of group 1 follow the CPUs of group 0. Pinning is
-    /// supported on Windows, Linux and Android.
-    pub fn start<F>(name: String, cfg: F, cpu: Option<usize>) -> Worker<T>
-    where
-        T: Send + 'static,
-        F: ServerConfiguration<Item = T>,
-    {
-        Self::start_with(name, cfg, cpu.map(Placement::cpu), None)
+    /// The worker is not managed by the pool, and the pool does not need to
+    /// be started; items are sent with
+    /// [`EndpointHandle::send`](crate::EndpointHandle::send). Returns
+    /// immediately. The worker reports
+    /// [`Unavailable`](WorkerStatus::Unavailable) until the services of its
+    /// endpoints are created. If `cpu` is set, the worker thread is pinned to
+    /// the logical CPU with that index. On Windows, CPUs are numbered across
+    /// processor groups, the CPUs of group 1 follow the CPUs of group 0.
+    /// Pinning is supported on Windows, Linux and Android.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no endpoint is registered with `pool`.
+    pub fn start(name: String, pool: &WorkerPool, cpu: Option<usize>) -> Worker {
+        assert!(
+            !pool.endpoints.is_empty(),
+            "WorkerPool should have at least one endpoint"
+        );
+        let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
+        Self::start_with(name, endpoints, cpu.map(Placement::cpu), None)
     }
 
-    pub(crate) fn start_with<F>(
+    pub(crate) fn start_with(
         name: String,
-        cfg: F,
+        endpoints: Vec<Box<dyn EndpointOps>>,
         placement: Option<Placement>,
         metrics: Option<Arc<WorkerSlot>>,
-    ) -> Worker<T>
-    where
-        T: Send + 'static,
-        F: ServerConfiguration<Item = T>,
-    {
-        let keys = cfg.keys();
-        debug_assert!(keys > 0, "ServerConfiguration::keys() must be at least 1");
-        let keys = keys.max(1);
-        let queues = Arc::new(Queues::new(keys, KeyFn::new(&cfg, keys)));
-        let reqs = Queue::new(&queues.rx);
+    ) -> Worker {
+        let queues: Arc<[_]> = endpoints.iter().map(|ep| ep.queue()).collect();
         let (stop, s_rx) = unbounded();
-        let (avail, a_tx) = WorkerAvailability::create(keys);
+        let (avail, a_tx) = WorkerAvailability::create(endpoints.len());
         let n = name.clone();
         let inner = avail.inner.clone();
         let cpus = Arc::new(OnceLock::new());
@@ -186,30 +129,50 @@ impl<T> Worker<T> {
             m.set_arbiter(arbiter.clone());
         }
         let worker = Worker {
-            queues,
+            queues: queues.clone(),
             avail,
             stop,
             name,
             arbiter: arbiter.clone(),
             metrics: metrics.clone(),
-            cpus,
+            cpus: cpus.clone(),
         };
 
         arbiter.handle().spawn_detached(async move {
             log::info!("Starting worker {n:?}");
 
-            // the arbiter is stopped even if the service panics, runtimes
+            // the arbiter is stopped even if a service panics, runtimes
             // that catch task panics keep the arbiter running otherwise
-            WorkerSlot::set_current(metrics.clone());
+            if let Some(ref metrics) = metrics {
+                metrics.set_current();
+            }
             let task = spawn(async move {
-                match ServiceRunner::create(&n, cfg, reqs, s_rx, a_tx, metrics).await {
-                    Ok(wrk) => {
-                        log::debug!("Server instance has been created in {n:?}");
-                        wrk.run().await;
-                    }
-                    Err(()) => {
-                        log::error!("Cannot start worker {n:?}");
-                    }
+                let cpu = cpus.get().and_then(|cpus| cpus.first().copied());
+                let ctx = Rc::new(WorkerCtx::new(n.clone(), cpu, metrics.clone()));
+                let runners = endpoints
+                    .iter()
+                    .enumerate()
+                    .map(|(id, ep)| ep.runner(id, &*queues[id], ctx.clone()))
+                    .collect();
+                // the queues close once every `Worker` handle is dropped
+                drop(queues);
+
+                let wrk = WorkerRunner {
+                    name: n.clone(),
+                    runners: RunnerSet {
+                        runners,
+                        avail: a_tx,
+                        metrics,
+                        next: 0,
+                        available: false,
+                    },
+                    stop: Box::pin(s_rx),
+                };
+                if let Some(wrk) = wrk.create().await {
+                    log::debug!("Server instance has been created in {n:?}");
+                    wrk.run().await;
+                } else {
+                    log::error!("Cannot start worker {n:?}");
                 }
             });
             ntex_rt::spawn_detached(async move {
@@ -233,7 +196,7 @@ impl<T> Worker<T> {
 
     /// Returns the number of open connections plus queued items.
     pub(crate) fn load(&self) -> usize {
-        let queued: usize = self.queues.tx.iter().map(Sender::len).sum();
+        let queued: usize = self.queues.iter().map(|q| q.len()).sum();
         self.metrics.as_ref().map_or(0, |m| m.active()) + queued
     }
 
@@ -242,7 +205,7 @@ impl<T> Worker<T> {
     /// A runtime that takes latency samples on a timer is never idle, it is
     /// detected as blocked only while its samples are checked.
     pub(crate) fn is_idle(&self) -> bool {
-        self.queues.tx.iter().all(Sender::is_empty)
+        self.queues.iter().all(|q| q.is_empty())
             && self.arbiter.handle().current_turn().is_none()
             && self.arbiter.latency().is_none_or(|l| l.deferred)
     }
@@ -258,59 +221,32 @@ impl<T> Worker<T> {
         let _ = self.cpus.set(cpus.into());
     }
 
-    #[inline]
-    /// Sends a message to the worker.
+    /// Queues an item of the endpoint with index `id`.
     ///
-    /// The message is queued for its readiness key, see
-    /// [`ServerConfiguration::key`]. Returns `Ok` if the message was queued.
-    /// The message is queued even if the worker is currently unavailable or
-    /// not ready for the key. Returns the message as `Err` if the worker has
-    /// stopped.
-    pub fn send(&self, msg: T) -> Result<(), T> {
-        let key = self.queues.key.as_ref().map_or(0, |k| k.key(&msg));
-        self.send_keyed(msg, key)
-    }
-
-    /// Sends a message of readiness key `key` to the worker, see
-    /// [`send`](Self::send).
-    pub(crate) fn send_keyed(&self, msg: T, key: usize) -> Result<(), T> {
-        debug_assert!(key < self.queues.tx.len(), "key {key} is out of range");
-        self.queues.tx[key]
-            .try_send(msg)
-            .map_err(TrySendError::into_inner)
-    }
-
-    /// Takes the items queued for the worker that it has not received yet,
-    /// with their readiness keys.
-    ///
-    /// Takes the items of `key`, or of every key in key order if `key` is
-    /// `None`, at most the items queued when called. If `close` is set, the
-    /// queue of each key is closed first, so every queued item is taken and
-    /// later sends fail.
-    pub(crate) fn take_queued(&self, key: Option<usize>, close: bool) -> Vec<(usize, T)> {
-        let keys = key.map_or(0..self.queues.rx.len(), |key| key..key + 1);
-        let mut items = Vec::new();
-        for key in keys {
-            let rx = &self.queues.rx[key];
-            if close {
-                rx.close();
-            }
-            items.extend(
-                (0..rx.len())
-                    .map_while(|_| rx.try_recv().ok())
-                    .map(|item| (key, item)),
-            );
+    /// The item is queued even if the worker is not ready for the endpoint.
+    /// Returns the item if the worker has stopped, or if the endpoint has
+    /// another item type.
+    pub(crate) fn send<T: Send + 'static>(&self, id: usize, item: T) -> Result<(), T> {
+        match self.queue::<T>(id) {
+            Some(queue) => queue.send(item),
+            None => Err(item),
         }
-        items
     }
 
-    /// Returns `true` if the worker is ready for items of `key`.
+    /// Returns the queue of the endpoint with index `id`, if its item type is
+    /// `T`.
+    pub(crate) fn queue<T: Send + 'static>(&self, id: usize) -> Option<&TypedQueue<T>> {
+        self.queues.get(id)?.as_any().downcast_ref()
+    }
+
+    /// Returns `true` if the worker is ready for items of the endpoint with
+    /// index `id`.
     ///
-    /// A worker is ready for a key while it is
-    /// [`Available`](WorkerStatus::Available), not stopping, and its service
-    /// is ready for the key, see [`ServerConfiguration::poll_key_ready`].
-    pub(crate) fn is_key_ready(&self, key: usize) -> bool {
-        self.avail.inner.keys.contains(key)
+    /// A worker is ready for an endpoint while it is
+    /// [`Available`](WorkerStatus::Available), not stopping, and the
+    /// endpoint's service is ready.
+    pub(crate) fn is_key_ready(&self, id: usize) -> bool {
+        self.avail.inner.keys.contains(id)
     }
 
     /// Returns the current worker status.
@@ -329,7 +265,7 @@ impl<T> Worker<T> {
         self.avail.wait_for_update().await
     }
 
-    /// Waits for a status change or a change of the keys the worker is
+    /// Waits for a status change or a change of the endpoints the worker is
     /// ready for, not yet reported by this handle.
     ///
     /// Several changes between calls are reported once. Returns immediately
@@ -340,7 +276,7 @@ impl<T> Worker<T> {
 
     /// Stops the worker.
     ///
-    /// The worker stops accepting items and shuts down its service, waiting
+    /// The worker stops accepting items and shuts down its services, waiting
     /// up to `timeout`. A zero timeout uses the default of 3 seconds.
     pub fn stop(&self, timeout: Millis) -> WorkerStop {
         let (result, rx) = oneshot::async_channel();
@@ -349,33 +285,33 @@ impl<T> Worker<T> {
     }
 }
 
-impl<T> Eq for Worker<T> {}
+impl Eq for Worker {}
 
-impl<T> PartialEq for Worker<T> {
-    fn eq(&self, other: &Worker<T>) -> bool {
+impl PartialEq for Worker {
+    fn eq(&self, other: &Worker) -> bool {
         self.name == other.name
     }
 }
 
-impl<T> cmp::Ord for Worker<T> {
+impl cmp::Ord for Worker {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.name.cmp(&other.name)
     }
 }
 
-impl<T> cmp::PartialOrd for Worker<T> {
+impl cmp::PartialOrd for Worker {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<T> hash::Hash for Worker<T> {
+impl hash::Hash for Worker {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
 }
 
-impl<T> Clone for Worker<T> {
+impl Clone for Worker {
     fn clone(&self) -> Self {
         Worker {
             name: self.name.clone(),
@@ -612,32 +548,10 @@ impl WorkerAvailabilityTx {
         }
     }
 
-    /// Sets the readiness of each key from `poll`, then reports the changes.
-    ///
-    /// Stops at the first key `poll` fails for and returns `Err`.
-    fn update_keys(
-        &self,
-        keys: usize,
-        mut poll: impl FnMut(usize) -> Poll<Result<(), ()>>,
-    ) -> Result<(), ()> {
-        let mut changed = false;
-        let mut res = Ok(());
-        for key in 0..keys {
-            let ready = match poll(key) {
-                Poll::Ready(Ok(())) => true,
-                Poll::Ready(Err(())) => {
-                    res = Err(());
-                    break;
-                }
-                Poll::Pending => false,
-            };
-            changed |= self.inner.keys.set(key, ready);
-        }
-        if changed {
-            self.inner.keys_changed.fetch_add(1, Ordering::Release);
-            self.inner.event.notify(usize::MAX);
-        }
-        res
+    /// Reports a change of the keys.
+    fn keys_changed(&self) {
+        self.inner.keys_changed.fetch_add(1, Ordering::Release);
+        self.inner.event.notify(usize::MAX);
     }
 }
 
@@ -649,327 +563,344 @@ impl Drop for WorkerAvailabilityTx {
     }
 }
 
-thread_local! {
-    static LOCAL_KEYS: Cell<Option<WorkerKeys>> = const { Cell::new(None) };
+/// Result of polling an endpoint's runner, see [`RunnerOps::poll`].
+pub(crate) struct Step {
+    /// Readiness of the endpoint's service, `None` while a call is in
+    /// flight.
+    ready: Option<bool>,
+    /// An item was passed to the service.
+    took: bool,
 }
 
-/// The keys a worker is ready for, for the source of its local items.
-#[derive(Debug)]
-pub(crate) struct WorkerKeys(Arc<Inner>);
+/// The worker's queue of the endpoint is closed: the server is gone, or the
+/// worker has failed.
+pub(crate) struct Gone;
 
-impl WorkerKeys {
-    /// Takes the keys of the worker that calls
-    /// [`local_items`](ServerConfiguration::local_items) on this thread.
-    ///
-    /// A source that takes them returns no item of a key that is not ready,
-    /// so the worker polls it also while no key is ready, e.g. to let it
-    /// pause its listeners.
-    pub(crate) fn take() -> Option<Self> {
-        LOCAL_KEYS.take()
-    }
-
-    pub(crate) fn contains(&self, key: usize) -> bool {
-        self.0.keys.contains(key)
-    }
+/// The service of an endpoint on a worker, with its item type erased.
+pub(crate) trait RunnerOps {
+    /// Drives the first creation of the service, `Err` if it failed.
+    fn poll_create(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>>;
+    /// Takes the endpoint's source, see [`Endpoint::source`].
+    fn start_source(&mut self);
+    /// Polls the service's readiness and passes it one item if it is ready.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Result<Step, Gone>;
+    /// Drops the source and stops re-creating the service.
+    fn stop(&mut self);
+    /// Drives the call in flight to completion.
+    fn poll_call(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Returns the shutdown of the service, if it is created.
+    fn shutdown(&self) -> Option<Pin<Box<dyn Future<Output = ()>>>>;
 }
 
-#[cfg(test)]
-impl WorkerKeys {
-    /// Keys that are not ready, of no worker.
-    pub(crate) fn new(keys: usize) -> Self {
-        WorkerKeys(Inner::new(keys))
-    }
-
-    pub(crate) fn set(&self, key: usize, ready: bool) {
-        self.0.keys.set(key, ready);
-    }
-}
-
-/// Polls the source of local items, drops it once it ends.
-fn poll_local<T>(
-    local: &mut Option<Pin<Box<dyn Stream<Item = T>>>>,
-    cx: &mut Context<'_>,
-) -> Option<T> {
-    match local.as_mut()?.as_mut().poll_next(cx) {
-        Poll::Ready(Some(item)) => return Some(item),
-        Poll::Ready(None) => *local = None,
-        Poll::Pending => {}
-    }
-    None
-}
-
-/// Polls the readiness of `key` and records it in the worker's metrics.
-fn poll_key<F: ServerConfiguration>(
-    factory: &F,
-    service: &F::Service,
-    metrics: Option<&WorkerSlot>,
-    key: usize,
-    cx: &mut Context<'_>,
-) -> Poll<Result<(), ()>> {
-    let res = factory.poll_key_ready(service, key, cx);
-    if let Some(m) = metrics {
-        m.key_ready(key, res.is_ready());
-    }
-    res
-}
-
-/// Returns the key after `key`, wrapping around at `keys`.
-fn next_key(key: usize, keys: usize) -> usize {
-    if key + 1 == keys { 0 } else { key + 1 }
-}
-
-/// The worker's end of its item queues, one per readiness key.
+/// The service of an endpoint on a worker.
 ///
-/// [`Worker`] handles keep the queues open, they are closed when the worker
-/// drops its end, so sends to a stopped worker fail.
-struct Queue<T> {
-    rx: Box<[Pin<Box<Receiver<T>>>]>,
-    /// The key checked first for the next item, rotated for fairness.
-    next: usize,
-    /// Ready keys without a queued item, found by the last `try_recv`.
-    ready: Vec<usize>,
+/// Passes the items of the endpoint to the service one at a time, from the
+/// worker's queue of the endpoint and from the endpoint's source.
+pub(crate) struct Runner<E: Endpoint> {
+    id: usize,
+    endpoint: E,
+    ctx: Rc<WorkerCtx>,
+    rx: Pin<Box<Receiver<E::Item>>>,
+    source: Option<Box<dyn Source<E::Item>>>,
+    /// An item the source returned while the service was not ready.
+    held: Option<E::Item>,
+    call: Option<PipelineCall<E::Item, (), ()>>,
+    state: State<E>,
 }
 
-impl<T> Queue<T> {
-    fn new(rx: &[Receiver<T>]) -> Self {
-        Queue {
-            rx: rx.iter().cloned().map(Box::pin).collect(),
-            next: 0,
-            ready: Vec::with_capacity(rx.len()),
+enum State<E: Endpoint> {
+    Creating(Pin<Box<dyn Future<Output = io::Result<E::Service>>>>),
+    /// Waits before the next attempt to create the service.
+    Delay(Sleep),
+    Running(Rc<Pipeline<E::Item, (), ()>>),
+    Stopped,
+}
+
+impl<E: Endpoint> Runner<E> {
+    pub(crate) fn new(id: usize, endpoint: E, rx: Receiver<E::Item>, ctx: Rc<WorkerCtx>) -> Self {
+        let mut runner = Runner {
+            id,
+            endpoint,
+            ctx,
+            rx: Box::pin(rx),
+            source: None,
+            held: None,
+            call: None,
+            state: State::Stopped,
+        };
+        runner.state = runner.create();
+        runner
+    }
+
+    fn create(&self) -> State<E> {
+        let (ep, ctx) = (self.endpoint.clone(), self.ctx.clone());
+        State::Creating(Box::pin(async move { ep.create(&ctx).await }))
+    }
+
+    fn create_failed(&self, err: &io::Error) {
+        log::error!(
+            "Cannot create service of endpoint {} {:?} in {:?}: {err}",
+            self.id,
+            self.endpoint.name(),
+            self.ctx.name()
+        );
+    }
+
+    /// Polls the service's readiness, re-creates the service if it fails.
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            match self.state {
+                State::Running(ref pl) => match pl.poll_ready(cx) {
+                    Poll::Ready(Ok(())) => return true,
+                    Poll::Pending => return false,
+                    Poll::Ready(Err(())) => {
+                        log::debug!(
+                            "Re-creating service of endpoint {} {:?} in {:?}",
+                            self.id,
+                            self.endpoint.name(),
+                            self.ctx.name()
+                        );
+                        let pl = pl.clone();
+                        ntex_rt::spawn_detached(poll_fn(move |cx| pl.poll_shutdown(cx)));
+                        self.state = self.create();
+                    }
+                },
+                State::Creating(ref mut fut) => match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(svc)) => {
+                        self.state = State::Running(Rc::new(Pipeline::new((), svc)));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        self.create_failed(&err);
+                        self.state = State::Delay(sleep(Millis::ONE_SEC));
+                    }
+                    Poll::Pending => return false,
+                },
+                State::Delay(ref delay) => {
+                    if delay.poll_elapsed(cx).is_pending() {
+                        return false;
+                    }
+                    self.state = self.create();
+                }
+                State::Stopped => return false,
+            }
         }
     }
 
-    /// Takes a queued item of a key for which `ready` returns `true`.
-    ///
-    /// Keys are checked in turn, starting after the key of the last item
-    /// taken here. Returns `Ready(None)` if the queues are closed, and
-    /// `Pending` if no ready key has a queued item, without registering the
-    /// waker for the queues, see [`poll_recv`](Self::poll_recv).
-    fn try_recv(&mut self, ready: impl Fn(usize) -> bool) -> Poll<Option<T>> {
-        let keys = self.rx.len();
-        let mut key = self.next;
-        self.ready.clear();
-        for _ in 0..keys {
-            if ready(key) {
-                match self.rx[key].try_recv() {
-                    Ok(item) => {
-                        self.next = next_key(key, keys);
-                        return Poll::Ready(Some(item));
-                    }
-                    Err(TryRecvError::Closed) => return Poll::Ready(None),
-                    Err(TryRecvError::Empty) => self.ready.push(key),
+    /// Polls the source, `ready` is the service's readiness.
+    fn poll_source(&mut self, ready: bool, cx: &mut Context<'_>) -> Option<E::Item> {
+        match self.source.as_mut()?.poll_item(ready, cx) {
+            Poll::Ready(Some(item)) => return Some(item),
+            Poll::Ready(None) => self.source = None,
+            Poll::Pending => {}
+        }
+        None
+    }
+
+    /// Takes the next item, a held one first, then a queued one, so the
+    /// source cannot starve the queue.
+    fn next_item(&mut self, cx: &mut Context<'_>) -> Result<Option<E::Item>, Gone> {
+        if let Some(item) = self.held.take() {
+            return Ok(Some(item));
+        }
+        match self.rx.try_recv() {
+            Ok(item) => return Ok(Some(item)),
+            Err(TryRecvError::Closed) => return Err(Gone),
+            Err(TryRecvError::Empty) => {}
+        }
+        if let Some(item) = self.poll_source(true, cx) {
+            return Ok(Some(item));
+        }
+        match self.rx.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => Ok(Some(item)),
+            Poll::Ready(None) => Err(Gone),
+            Poll::Pending => Ok(None),
+        }
+    }
+}
+
+impl<E: Endpoint> RunnerOps for Runner<E> {
+    fn poll_create(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        if let State::Creating(ref mut fut) = self.state {
+            match ready!(fut.as_mut().poll(cx)) {
+                Ok(svc) => self.state = State::Running(Rc::new(Pipeline::new((), svc))),
+                Err(err) => {
+                    self.create_failed(&err);
+                    self.state = State::Stopped;
+                    return Poll::Ready(Err(()));
                 }
             }
-            key = next_key(key, keys);
         }
-        Poll::Pending
+        Poll::Ready(Ok(()))
     }
 
-    /// Polls the queues of the ready keys found by the last `try_recv`.
-    ///
-    /// Returns `None` if the queues are closed.
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        for &key in &self.ready {
-            if let Poll::Ready(item) = self.rx[key].as_mut().poll_next(cx) {
-                return Poll::Ready(item);
+    fn start_source(&mut self) {
+        self.source = self.endpoint.source(&self.ctx);
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Result<Step, Gone> {
+        if let Some(ref mut call) = self.call {
+            if Pin::new(call).poll(cx).is_pending() {
+                return Ok(Step {
+                    ready: None,
+                    took: false,
+                });
             }
+            self.call = None;
         }
-        Poll::Pending
-    }
-}
 
-impl<T> Drop for Queue<T> {
-    fn drop(&mut self) {
-        for rx in &self.rx {
-            rx.close();
-        }
-    }
-}
-
-/// Service runner.
-///
-/// The runner receives messages through unbounded channels and processes them.
-struct ServiceRunner<F: ServerConfiguration<Item = Req>, Req> {
-    name: String,
-    factory: F,
-    /// The service of `svc`, for [`ServerConfiguration::poll_key_ready`].
-    service: Rc<F::Service>,
-    svc: Pipeline<Req, (), ()>,
-    reqs: Queue<Req>,
-    stop: Pin<Box<dyn Stream<Item = Shutdown>>>,
-    /// Items accepted by the worker itself, dropped before `availability`
-    local: Option<Pin<Box<dyn Stream<Item = Req>>>>,
-    /// `local` took the worker's keys, see [`WorkerKeys::take`].
-    local_keyed: bool,
-    availability: WorkerAvailabilityTx,
-    metrics: Option<Arc<WorkerSlot>>,
-}
-
-impl<F, Req> ServiceRunner<F, Req>
-where
-    Req: Send + 'static,
-    F: ServerConfiguration<Item = Req> + 'static,
-{
-    async fn create(
-        name: &str,
-        factory: F,
-        reqs: Queue<Req>,
-        stop: Receiver<Shutdown>,
-        availability: WorkerAvailabilityTx,
-        metrics: Option<Arc<WorkerSlot>>,
-    ) -> Result<Self, ()> {
-        availability.set(false);
-        let mut stop = Box::pin(stop);
-
-        let service = match select(factory.create(), stream_recv(&mut stop)).await {
-            Either::Left(Ok(svc)) => Rc::new(svc),
-            Either::Right(Some(Shutdown { result, .. })) => {
-                log::trace!("Shutdown uninitialized worker");
-                let _ = result.send(false);
-                return Err(());
+        if !self.poll_ready(cx) {
+            // the source may e.g. pause its socket
+            if self.held.is_none() {
+                self.held = self.poll_source(false, cx);
             }
-            Either::Left(Err(_)) | Either::Right(None) => return Err(()),
+            return Ok(Step {
+                ready: Some(false),
+                took: false,
+            });
+        }
+
+        let Some(item) = self.next_item(cx)? else {
+            return Ok(Step {
+                ready: Some(true),
+                took: false,
+            });
         };
-        // the worker becomes available in `run`, once its keys are published
-        LOCAL_KEYS.set(Some(WorkerKeys(availability.inner.clone())));
-        let local = factory.local_items();
-        let local_keyed = LOCAL_KEYS.take().is_none();
-
-        Ok(ServiceRunner {
-            factory,
-            svc: Pipeline::new((), service.clone()),
-            service,
-            reqs,
-            stop,
-            local,
-            local_keyed,
-            availability,
-            metrics,
-            name: name.to_string(),
+        if let Some(ref m) = self.ctx.metrics {
+            m.item(self.id);
+        }
+        let State::Running(ref pl) = self.state else {
+            unreachable!()
+        };
+        let mut call = pl.call_static(item);
+        if Pin::new(&mut call).poll(cx).is_pending() {
+            self.call = Some(call);
+        }
+        Ok(Step {
+            ready: Some(true),
+            took: true,
         })
     }
 
-    async fn run(mut self) {
-        loop {
-            let fut = poll_fn(|cx| {
-                match self.svc.poll_ready(cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(err)) => {
-                        self.availability.set(false);
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Pending => {
-                        self.availability.set(false);
-                        if let Some(ref m) = self.metrics {
-                            m.ready(false);
-                        }
-                        // the keys are cleared, so a keyed source returns no
-                        // item, it pauses its listeners
-                        if self.local_keyed
-                            && let Some(item) = poll_local(&mut self.local, cx)
-                        {
-                            return Poll::Ready(Ok(Some(item)));
-                        }
-                        return Poll::Pending;
-                    }
-                }
+    fn stop(&mut self) {
+        self.source = None;
+        self.held = None;
+        if !matches!(self.state, State::Running(_)) {
+            self.state = State::Stopped;
+        }
+    }
 
-                // the keys are published before the worker becomes available
-                let (factory, service) = (&self.factory, &*self.service);
-                let metrics = self.metrics.as_deref();
-                let ready = |key| poll_key(factory, service, metrics, key, cx);
-                if self
-                    .availability
-                    .update_keys(self.reqs.rx.len(), ready)
-                    .is_err()
-                {
-                    self.availability.set(false);
-                    return Poll::Ready(Err(()));
-                }
-                self.availability.set(true);
-                if let Some(ref m) = self.metrics {
-                    m.ready(true);
-                }
+    fn poll_call(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(ref mut call) = self.call {
+            let _ = ready!(Pin::new(call).poll(cx));
+            self.call = None;
+        }
+        Poll::Ready(())
+    }
 
-                // a cheap check of the server queues first, so local items
-                // cannot starve them. items of keys that are not ready stay
-                // queued and do not delay other keys
-                let keys = &self.availability.inner.keys;
-                match self.reqs.try_recv(|key| keys.contains(key)) {
-                    Poll::Ready(Some(item)) => return Poll::Ready(Ok(Some(item))),
-                    Poll::Ready(None) => {
-                        log::error!("Server is gone");
-                        return Poll::Ready(Ok(None));
-                    }
-                    Poll::Pending => {}
-                }
-                if let Some(item) = poll_local(&mut self.local, cx) {
-                    return Poll::Ready(Ok(Some(item)));
-                }
-                match self.reqs.poll_recv(cx) {
-                    Poll::Ready(Some(item)) => Poll::Ready(Ok(Some(item))),
-                    Poll::Ready(None) => {
-                        log::error!("Server is gone");
-                        Poll::Ready(Ok(None))
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            });
+    fn shutdown(&self) -> Option<Pin<Box<dyn Future<Output = ()>>>> {
+        if let State::Running(ref pl) = self.state {
+            let pl = pl.clone();
+            Some(Box::pin(poll_fn(move |cx| pl.poll_shutdown(cx))))
+        } else {
+            None
+        }
+    }
+}
 
-            match select(fut, stream_recv(&mut self.stop)).await {
-                Either::Left(Ok(Some(item))) => {
-                    // got item
-                    if let Some(ref m) = self.metrics {
-                        m.item();
-                    }
-                    let _ = self.svc.call(item).await;
-                    continue;
-                }
-                Either::Left(Err(())) => {
-                    // re-create service
-                    ntex_rt::spawn_detached(async move {
-                        self.svc.shutdown().await;
-                    });
-                }
-                Either::Right(Some(Shutdown { timeout, result })) => {
-                    log::info!("Shutting down {:?} worker gracefully", self.name);
-                    self.availability.set(false);
-                    // close the worker's listeners before waiting for the service
-                    self.local = None;
+impl<E: Endpoint> Drop for Runner<E> {
+    fn drop(&mut self) {
+        // sends to a stopped worker fail
+        self.rx.close();
+    }
+}
 
-                    let timeout = if timeout.is_zero() { STOP_TIMEOUT } else { timeout };
-                    self.stop(timeout, Some(result)).await;
-                    return;
+/// The worker task.
+struct WorkerRunner {
+    name: String,
+    runners: RunnerSet,
+    stop: Pin<Box<Receiver<Shutdown>>>,
+}
+
+/// The services of a worker's endpoints, indexed by endpoint.
+struct RunnerSet {
+    /// Dropped before `avail`, so the sources are closed first.
+    runners: Vec<Box<dyn RunnerOps>>,
+    avail: WorkerAvailabilityTx,
+    metrics: Option<Arc<WorkerSlot>>,
+    /// The runner polled first, rotated for fairness.
+    next: usize,
+    available: bool,
+}
+
+impl WorkerRunner {
+    /// Creates the services one after another, then takes the sources.
+    async fn create(mut self) -> Option<Self> {
+        self.runners.avail.set(false);
+        for runner in &mut self.runners.runners {
+            match select(
+                poll_fn(|cx| runner.poll_create(cx)),
+                stream_recv(&mut self.stop),
+            )
+            .await
+            {
+                Either::Left(Ok(())) => {}
+                Either::Right(Some(Shutdown { result, .. })) => {
+                    log::trace!("Shutdown uninitialized worker");
+                    let _ = result.send(false);
+                    return None;
                 }
-                Either::Left(Ok(None)) | Either::Right(None) => {
-                    log::info!("Shutting down {:?} worker", self.name);
-                    self.availability.set(false);
-                    self.local = None;
-                    self.stop(STOP_TIMEOUT, None).await;
-                    return;
-                }
+                Either::Left(Err(())) | Either::Right(None) => return None,
             }
+        }
+        for runner in &mut self.runners.runners {
+            runner.start_source();
+        }
+        Some(self)
+    }
 
-            // re-create service
-            loop {
-                match select(self.factory.create(), stream_recv(&mut self.stop)).await {
-                    Either::Left(Ok(service)) => {
-                        self.service = Rc::new(service);
-                        self.svc = Pipeline::new((), self.service.clone());
-                        break;
-                    }
-                    Either::Left(Err(_)) => sleep(Millis::ONE_SEC).await,
-                    Either::Right(_) => return,
-                }
+    async fn run(mut self) {
+        match select(
+            poll_fn(|cx| self.runners.poll(cx)),
+            stream_recv(&mut self.stop),
+        )
+        .await
+        {
+            Either::Right(Some(Shutdown { timeout, result })) => {
+                log::info!("Shutting down {:?} worker gracefully", self.name);
+                let timeout = if timeout.is_zero() { STOP_TIMEOUT } else { timeout };
+                self.stop(timeout, Some(result)).await;
+            }
+            Either::Left(()) | Either::Right(None) => {
+                log::error!("Server is gone");
+                log::info!("Shutting down {:?} worker", self.name);
+                self.stop(STOP_TIMEOUT, None).await;
             }
         }
     }
 
-    async fn stop(&self, timeout: Millis, result: Option<oneshot::Sender<bool>>) {
-        if let Some(ref m) = self.metrics {
+    async fn stop(&mut self, timeout: Millis, result: Option<oneshot::Sender<bool>>) {
+        let set = &mut self.runners;
+        set.avail.set(false);
+        if let Some(ref m) = set.metrics {
             m.stopped();
         }
-        let res = timeout_checked(timeout, self.svc.shutdown()).await;
+        // close the sources before waiting for the services
+        for runner in &mut set.runners {
+            runner.stop();
+        }
+        let runners = &mut set.runners;
+        let res = timeout_checked(timeout, async {
+            poll_fn(|cx| {
+                let mut done = true;
+                for runner in runners.iter_mut() {
+                    done &= runner.poll_call(cx).is_ready();
+                }
+                if done { Poll::Ready(()) } else { Poll::Pending }
+            })
+            .await;
+            join_all(runners.iter().filter_map(|runner| runner.shutdown())).await;
+        })
+        .await;
         if let Some(result) = result {
             let _ = result.send(res.is_ok());
         }
@@ -978,17 +909,60 @@ where
     }
 }
 
+impl RunnerSet {
+    /// Passes items to the services that are ready, publishes the
+    /// endpoints the worker is ready for.
+    ///
+    /// Returns once a queue is closed.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let n = self.runners.len();
+        loop {
+            let start = self.next;
+            self.next = if start + 1 == n { 0 } else { start + 1 };
+
+            let (mut changed, mut took) = (false, false);
+            for i in 0..n {
+                let id = (start + i) % n;
+                let Ok(step) = self.runners[id].poll(cx) else {
+                    return Poll::Ready(());
+                };
+                if let Some(ready) = step.ready {
+                    changed |= self.avail.inner.keys.set(id, ready);
+                    if let Some(ref m) = self.metrics {
+                        m.endpoint_ready(id, ready);
+                    }
+                }
+                took |= step.took;
+            }
+            if changed {
+                self.avail.keys_changed();
+            }
+            // the keys are published before the worker becomes available
+            if !self.available {
+                self.available = true;
+                self.avail.set(true);
+            }
+            if let Some(ref m) = self.metrics {
+                m.ready(!self.avail.inner.keys.is_empty());
+            }
+            if !took {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unused_async_trait_impl)]
     use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
     use std::task::{Wake, Waker};
-    use std::{io, thread, time::Duration};
+    use std::{collections::VecDeque, time::Duration};
 
     use ntex_service::{BindCtx, Ctx, ReadyNotifier, Service};
 
     use super::*;
-    use crate::{KeyMetrics, WorkerId, metrics::Metrics};
+    use crate::{EndpointHandle, WorkerEndpointMetrics, WorkerId, metrics::Metrics};
 
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
@@ -1080,29 +1054,19 @@ pub(crate) mod tests {
         assert_eq!(a.inner.status(), WorkerStatus::Failed);
     }
 
-    /// STATEMENT: Key readiness changes are published to the worker's keys and reported to
-    /// a waiting watcher once, also when a readiness error stops the check, and the keys
-    /// are cleared when the worker becomes unavailable or fails.
+    /// STATEMENT: Changes of the endpoints a worker is ready for are reported to a waiting
+    /// watcher once, and the endpoints are cleared when the worker becomes unavailable or
+    /// fails.
     ///
     /// HOW:
-    /// - Wait for a change and publish key 0 ready, key 1 not ready; expect one wake, the
-    ///   change reported and only key 0 set.
-    /// - Publish the same readiness; expect no wake and no change reported.
-    /// - Publish key 0 not ready and fail key 1; expect `Err`, a wake, the change reported
-    ///   and no key set.
-    /// - Publish both keys ready while unavailable, then set the worker unavailable; expect
-    ///   a wake, the change reported and the keys cleared.
-    /// - Publish both keys ready, set the worker available, then drop the sender; expect
-    ///   the change reported, the keys cleared and `Failed`.
+    /// - Wait for a change, mark endpoint 0 ready and report the change; expect one wake,
+    ///   the change reported and only endpoint 0 set.
+    /// - Wait again and set the worker unavailable, which it already is; expect a wake, the
+    ///   change reported and no endpoint set.
+    /// - Mark both endpoints ready, set the worker available, then drop the sender; expect
+    ///   the change reported, no endpoint set and `Failed`.
     #[test]
     fn availability_publishes_keys() {
-        fn ready(keys: [Option<bool>; 2]) -> impl FnMut(usize) -> Poll<Result<(), ()>> {
-            move |key| match keys[key] {
-                Some(true) => Poll::Ready(Ok(())),
-                Some(false) => Poll::Pending,
-                None => Poll::Ready(Err(())),
-            }
-        }
         let (mut a, tx) = WorkerAvailability::create(2);
         let inner = a.inner.clone();
         let keys = || [inner.keys.contains(0), inner.keys.contains(1)];
@@ -1112,33 +1076,22 @@ pub(crate) mod tests {
         {
             let mut fut = std::pin::pin!(a.wait_for_change());
             assert!(poll(fut.as_mut(), &w).is_pending());
-            assert_eq!(tx.update_keys(2, ready([Some(true), Some(false)])), Ok(()));
+            assert!(inner.keys.set(0, true));
+            tx.keys_changed();
             assert_eq!((keys(), wakes()), ([true, false], 1));
             assert!(poll(fut.as_mut(), &w).is_ready());
         }
-        {
-            let mut fut = std::pin::pin!(a.wait_for_change());
-            assert!(poll(fut.as_mut(), &w).is_pending());
-            assert_eq!(tx.update_keys(2, ready([Some(true), Some(false)])), Ok(()));
-            assert_eq!(wakes(), 1);
-            assert!(poll(fut.as_mut(), &w).is_pending());
-
-            assert_eq!(tx.update_keys(2, ready([Some(false), None])), Err(()));
-            assert_eq!((keys(), wakes()), ([false, false], 2));
-            assert!(poll(fut.as_mut(), &w).is_ready());
-        }
-
-        assert_eq!(tx.update_keys(2, ready([Some(true), Some(true)])), Ok(()));
-        assert!(poll(std::pin::pin!(a.wait_for_change()), &w).is_ready());
+        assert!(poll(std::pin::pin!(a.wait_for_change()), &w).is_pending());
         {
             let mut fut = std::pin::pin!(a.wait_for_change());
             assert!(poll(fut.as_mut(), &w).is_pending());
             tx.set(false);
-            assert_eq!((keys(), wakes()), ([false, false], 3));
+            assert_eq!((keys(), wakes()), ([false, false], 2));
             assert!(poll(fut.as_mut(), &w).is_ready());
         }
 
-        assert_eq!(tx.update_keys(2, ready([Some(true), Some(true)])), Ok(()));
+        inner.keys.set(0, true);
+        inner.keys.set(1, true);
         tx.set(true);
         assert!(poll(std::pin::pin!(a.wait_for_change()), &w).is_ready());
         let mut fut = std::pin::pin!(a.wait_for_change());
@@ -1149,8 +1102,9 @@ pub(crate) mod tests {
         assert_eq!(inner.status(), WorkerStatus::Failed);
     }
 
+    /// Endpoint whose service takes every item.
     #[derive(Clone)]
-    struct Cfg;
+    struct Ep;
 
     struct Srv;
 
@@ -1163,13 +1117,26 @@ pub(crate) mod tests {
         }
     }
 
-    impl ServerConfiguration for Cfg {
+    impl Endpoint for Ep {
         type Item = usize;
         type Service = Srv;
 
-        async fn create(&self) -> std::io::Result<Srv> {
+        async fn create(&self, _: &WorkerCtx) -> io::Result<Srv> {
             Ok(Srv)
         }
+    }
+
+    /// Starts a worker for `endpoints`, returns it with the endpoints' handles.
+    fn start<E: Endpoint>(
+        endpoints: Vec<E>,
+        placement: Option<Placement>,
+        metrics: Option<Arc<WorkerSlot>>,
+    ) -> (Worker, Vec<EndpointHandle<E::Item>>) {
+        let mut pool = WorkerPool::new();
+        let handles = endpoints.into_iter().map(|ep| pool.endpoint(ep)).collect();
+        let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
+        let wrk = Worker::start_with("test".into(), endpoints, placement, metrics);
+        (wrk, handles)
     }
 
     /// STATEMENT: A worker reports its CPUs only when its placement is applied.
@@ -1187,7 +1154,7 @@ pub(crate) mod tests {
                 cfg!(any(windows, target_os = "linux", target_os = "android")),
             ),
         ] {
-            let mut wrk = Worker::start_with("test".into(), Cfg, Some(placement), None);
+            let (mut wrk, _) = start(vec![Ep], Some(placement), None);
             assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
             assert_eq!(!wrk.cpus().is_empty(), placed);
             wrk.stop(Millis::ZERO).await;
@@ -1211,7 +1178,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn is_set(&self) -> bool {
+        pub(crate) fn is_set(&self) -> bool {
             self.0.lock().unwrap().0
         }
 
@@ -1226,78 +1193,69 @@ pub(crate) mod tests {
         }
     }
 
-    /// Configuration with readiness keys, the key of an item is `item / 100`. Processing
-    /// item 199 closes the service's gate.
-    #[derive(Clone)]
-    struct KeyCfg {
-        /// Readiness of the service.
-        gate: Flag,
-        /// Readiness of each key.
-        keys: Vec<Flag>,
-        /// Number of upcoming readiness errors of key 1.
-        fail: Arc<AtomicUsize>,
+    /// Item of a [`KeyEp`] that makes its service not ready.
+    const CLOSE: usize = 99;
+    /// Item of a [`KeyEp`] that makes the next readiness check of its service fail.
+    const FAIL: usize = 98;
+
+    /// State shared by the [`KeyEp`] endpoints of a test, indexed by endpoint.
+    struct KeyState {
+        /// Services are created once it is set.
+        start: Flag,
+        /// Readiness of the services.
+        ready: Vec<Flag>,
+        /// Number of upcoming readiness errors.
+        fail: Vec<AtomicUsize>,
         /// Number of created services, also the id of the last one.
-        created: Arc<AtomicUsize>,
-        /// Id of the service of the last key readiness check.
-        polled: Arc<AtomicUsize>,
+        created: Vec<AtomicUsize>,
+        /// Id of the service that processed the last item.
+        served: Vec<AtomicUsize>,
+        /// Number of services shut down, of every endpoint.
+        shutdown: AtomicUsize,
         /// Receives the processed items.
         items: mpsc::Sender<usize>,
-        /// Worker the key function sends item 1 to when it keys item 999.
-        reenter: Arc<OnceLock<Worker<usize>>>,
-        /// A local item source, `true` if it takes the worker's keys.
-        local: Option<bool>,
-        /// Polls of the local source while the gate is closed, and those of them with a
-        /// ready key.
-        local_polls: Arc<[AtomicUsize; 2]>,
     }
 
-    impl KeyCfg {
-        fn new(keys: &[bool]) -> (Self, mpsc::Receiver<usize>) {
+    impl KeyState {
+        /// Returns the state and the endpoints, one per entry of `ready`.
+        fn new(ready: &[bool]) -> (Arc<Self>, Vec<KeyEp>, mpsc::Receiver<usize>) {
+            let counters = || ready.iter().map(|_| AtomicUsize::new(0)).collect();
             let (items, rx) = mpsc::channel();
-            let cfg = KeyCfg {
-                gate: Flag::new(true),
-                keys: keys.iter().map(|ready| Flag::new(*ready)).collect(),
-                fail: Arc::default(),
-                created: Arc::default(),
-                polled: Arc::default(),
+            let st = Arc::new(KeyState {
+                start: Flag::new(true),
+                ready: ready.iter().map(|ready| Flag::new(*ready)).collect(),
+                fail: counters(),
+                created: counters(),
+                served: counters(),
+                shutdown: AtomicUsize::new(0),
                 items,
-                reenter: Arc::default(),
-                local: None,
-                local_polls: Arc::default(),
-            };
-            (cfg, rx)
+            });
+            let eps = (0..ready.len())
+                .map(|ep| KeyEp {
+                    ep,
+                    st: st.clone(),
+                    source: None,
+                })
+                .collect();
+            (st, eps, rx)
         }
     }
 
-    /// Local item source without items, counts its polls while the gate is closed.
-    struct Source {
-        gate: Flag,
-        keys: Option<WorkerKeys>,
-        num: usize,
-        polls: Arc<[AtomicUsize; 2]>,
-    }
-
-    impl Stream for Source {
-        type Item = usize;
-
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<usize>> {
-            if !self.gate.is_set() {
-                self.polls[0].fetch_add(1, Ordering::SeqCst);
-                if let Some(ref keys) = self.keys
-                    && (0..self.num).any(|key| keys.contains(key))
-                {
-                    self.polls[1].fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            Poll::Pending
-        }
+    /// Endpoint `ep` of a test, its items are `ep * 100 + n`. Processing item `CLOSE`
+    /// clears its readiness flag, processing item `FAIL` makes the next readiness check
+    /// of its service fail.
+    #[derive(Clone)]
+    struct KeyEp {
+        ep: usize,
+        st: Arc<KeyState>,
+        source: Option<TestSource>,
     }
 
     struct KeySrv {
+        ep: usize,
         id: usize,
-        gate: Flag,
+        st: Arc<KeyState>,
         changed: ReadyNotifier,
-        items: mpsc::Sender<usize>,
     }
 
     impl Service<(), usize> for KeySrv {
@@ -1309,73 +1267,72 @@ pub(crate) mod tests {
         }
 
         async fn ready(&self, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
-            // a readiness check panics if woken from another thread, so the gate the
-            // test thread opens is polled with a timer of the worker thread
-            while !self.gate.is_set() {
+            let fail = &self.st.fail[self.ep];
+            if fail.load(Ordering::SeqCst) > 0 {
+                fail.fetch_sub(1, Ordering::SeqCst);
+                return Err(());
+            }
+            // a readiness check panics if woken from another thread, so the flag the
+            // test thread sets is polled with a timer of the worker thread
+            while !self.st.ready[self.ep].is_set() {
                 sleep(Millis(5)).await;
             }
             Ok(())
         }
 
         async fn call(&self, item: usize, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
-            if item == 199 {
-                self.gate.set(false);
-                self.changed.notify();
+            match item % 100 {
+                CLOSE => {
+                    self.st.ready[self.ep].set(false);
+                    self.changed.notify();
+                }
+                FAIL => {
+                    self.st.fail[self.ep].fetch_add(1, Ordering::SeqCst);
+                    self.changed.notify();
+                }
+                _ => {}
             }
-            let _ = self.items.send(item);
+            self.st.served[self.ep].store(self.id, Ordering::SeqCst);
+            let _ = self.st.items.send(item);
             Ok(())
+        }
+
+        async fn shutdown(&self, _: Ctx<'_, Self, ()>) {
+            self.st.shutdown.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    impl ServerConfiguration for KeyCfg {
+    impl Endpoint for KeyEp {
         type Item = usize;
         type Service = KeySrv;
 
-        async fn create(&self) -> io::Result<KeySrv> {
+        async fn create(&self, _: &WorkerCtx) -> io::Result<KeySrv> {
+            poll_fn(|cx| self.st.start.poll(cx)).await;
             Ok(KeySrv {
-                id: self.created.fetch_add(1, Ordering::SeqCst) + 1,
-                gate: self.gate.clone(),
+                ep: self.ep,
+                id: self.st.created[self.ep].fetch_add(1, Ordering::SeqCst) + 1,
+                st: self.st.clone(),
                 changed: ReadyNotifier::new(),
-                items: self.items.clone(),
             })
         }
 
-        fn keys(&self) -> usize {
-            self.keys.len()
+        fn source(&self, _: &WorkerCtx) -> Option<Box<dyn Source<usize>>> {
+            Some(Box::new(self.source.clone()?))
         }
+    }
 
-        fn key(&self, item: &usize) -> usize {
-            if *item == 999 {
-                if let Some(wrk) = self.reenter.get() {
-                    let _ = wrk.send(1);
-                }
-                return 0;
-            }
-            item / 100
-        }
+    /// Source that returns its queued items, and counts the polls while the service is not
+    /// ready and while it is ready.
+    #[derive(Clone, Default)]
+    struct TestSource(Arc<Mutex<(VecDeque<usize>, [usize; 2])>>);
 
-        fn poll_key_ready(
-            &self,
-            svc: &KeySrv,
-            key: usize,
-            cx: &mut Context<'_>,
-        ) -> Poll<Result<(), ()>> {
-            self.polled.store(svc.id, Ordering::SeqCst);
-            if key == 1 && self.fail.load(Ordering::SeqCst) > 0 {
-                self.fail.fetch_sub(1, Ordering::SeqCst);
-                return Poll::Ready(Err(()));
-            }
-            self.keys[key].poll(cx).map(Ok)
-        }
-
-        fn local_items(&self) -> Option<Pin<Box<dyn Stream<Item = usize>>>> {
-            let keyed = self.local?;
-            Some(Box::pin(Source {
-                gate: self.gate.clone(),
-                keys: keyed.then(|| WorkerKeys::take().expect("worker keys")),
-                num: self.keys.len(),
-                polls: self.local_polls.clone(),
-            }))
+    impl Source<usize> for TestSource {
+        fn poll_item(&mut self, ready: bool, _: &mut Context<'_>) -> Poll<Option<usize>> {
+            let mut src = self.0.lock().unwrap();
+            src.1[usize::from(ready)] += 1;
+            src.0
+                .pop_front()
+                .map_or(Poll::Pending, |item| Poll::Ready(Some(item)))
         }
     }
 
@@ -1383,318 +1340,306 @@ pub(crate) mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
-    /// STATEMENT: Items of a key that is not ready wait in their queue without delaying the
-    /// items of other keys, and are processed once the key is ready. A stopped worker
-    /// rejects the items of every key.
+    /// Waits until `f` holds for the worker, checked after each reported change.
+    async fn wait_until(wrk: &mut Worker, f: impl Fn(&Worker) -> bool) {
+        let res = ntex::time::timeout(Millis(5000), async {
+            while !f(wrk) {
+                wrk.wait_for_change().await;
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "condition not met");
+    }
+
+    /// STATEMENT: Items of an endpoint that is not ready wait in their queue without
+    /// delaying the items of other endpoints, and are processed once it is ready. A
+    /// stopped worker rejects the items of every endpoint.
     ///
     /// HOW:
-    /// - Start a worker with two keys, key 0 not ready, and wait until it is `Available`.
-    /// - Send items of both keys; expect only the key 1 items processed.
-    /// - Once the worker waits, send another key 1 item; expect it processed.
-    /// - Make key 0 ready; expect its items processed in order.
-    /// - Stop the worker; expect sends to key 1 to fail.
+    /// - Start a worker with two endpoints, endpoint 0 not ready, and wait until it is
+    ///   `Available`.
+    /// - Send items of both endpoints; expect only the endpoint 1 items processed.
+    /// - Once the worker waits, send another endpoint 1 item; expect it processed.
+    /// - Make endpoint 0 ready; expect its items processed in order.
+    /// - Stop the worker; expect sends to each endpoint to fail once its service is
+    ///   dropped.
     #[ntex::test]
     async fn key_not_ready_does_not_block_other_keys() {
-        let (cfg, rx) = KeyCfg::new(&[false, true]);
-        let mut wrk = Worker::start("test".into(), cfg.clone(), None);
+        let (st, eps, rx) = KeyState::new(&[false, true]);
+        let (mut wrk, h) = start(eps, None, None);
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
 
         for item in [1, 101, 2, 102] {
-            assert!(wrk.send(item).is_ok());
+            assert!(h[item / 100].send(&wrk, item).is_ok());
         }
         assert_eq!((recv(&rx), recv(&rx)), (101, 102));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(wrk.send(103).is_ok());
+        assert!(h[1].send(&wrk, 103).is_ok());
         assert_eq!(recv(&rx), 103);
 
-        cfg.keys[0].set(true);
+        st.ready[0].set(true);
         assert_eq!((recv(&rx), recv(&rx)), (1, 2));
 
         assert!(wrk.stop(Millis::ZERO).await);
-        for _ in 0..100 {
-            if wrk.send(101).is_err() {
-                break;
+        // each endpoint's queue is closed when its service is dropped, after the stop
+        // has resolved
+        for (h, item) in [(&h[0], 3), (&h[1], 104)] {
+            let mut n = 0;
+            while h.send(&wrk, item).is_ok() {
+                n += 1;
+                assert!(n < 100, "send to a stopped worker succeeded");
+                sleep(Millis(10)).await;
             }
-            sleep(Millis(10)).await;
         }
-        assert!(wrk.send(101).is_err());
     }
 
-    /// STATEMENT: The worker takes the queued items of its ready keys in turn.
+    /// STATEMENT: The worker takes the queued items of its ready endpoints in turn.
     ///
     /// HOW:
-    /// - Start a worker with two ready keys and a service that is not ready.
-    /// - Queue two items of key 0, then two of key 1, and make the service ready.
-    /// - Expect the items processed alternating between the keys.
+    /// - Start a worker with two ready endpoints whose services are not created yet.
+    /// - Queue two items of endpoint 0, then two of endpoint 1, and let the services be
+    ///   created.
+    /// - Expect one item of each endpoint processed before the second of either.
     #[ntex::test]
     async fn keys_are_drained_in_turn() {
-        let (cfg, rx) = KeyCfg::new(&[true, true]);
-        cfg.gate.set(false);
-        let wrk = Worker::start("test".into(), cfg.clone(), None);
+        let (st, eps, rx) = KeyState::new(&[true, true]);
+        st.start.set(false);
+        let (wrk, h) = start(eps, None, None);
         for item in [1, 2, 101, 102] {
-            assert!(wrk.send(item).is_ok());
+            assert!(h[item / 100].send(&wrk, item).is_ok());
         }
-        cfg.gate.set(true);
+        st.start.set(true);
 
-        let items: Vec<_> = (0..4).map(|_| recv(&rx)).collect();
+        let mut items: Vec<_> = (0..4).map(|_| recv(&rx)).collect();
+        items[..2].sort_unstable();
+        items[2..].sort_unstable();
         assert_eq!(items, [1, 101, 2, 102]);
         wrk.stop(Millis::ZERO).await;
     }
 
-    /// STATEMENT: A key readiness error makes the worker unavailable and re-creates its
-    /// service, whose key readiness is checked from then on. The error is not counted as a
-    /// period in which the key was not ready.
+    /// STATEMENT: A readiness error of an endpoint's service re-creates only that service
+    /// and shuts the failed one down, the worker stays `Available`.
     ///
     /// HOW:
-    /// - Start a worker with metrics, key 0 not ready and key 1 ready, and wait until it is
-    ///   `Available`.
-    /// - Queue a key 0 item, make the next readiness check of key 1 fail, then make key 0
-    ///   ready, so the failed check comes before the item is taken.
-    /// - Expect the item processed, a second service created and used for key readiness
-    ///   checks, a reported status change, and no not-ready period of key 1.
+    /// - Start a worker with two ready endpoints and wait until it is `Available`.
+    /// - Send endpoint 1 the item that makes the next readiness check of its service fail,
+    ///   then another item; expect both processed, the second by a second service.
+    /// - Expect one service shut down, a single service created for endpoint 0, and the
+    ///   worker `Available`.
     #[ntex::test]
     async fn key_ready_error_recreates_service() {
-        let (cfg, rx) = KeyCfg::new(&[false, true]);
-        let m = Metrics::new(1, 2);
-        let mut wrk = Worker::start_with("test".into(), cfg.clone(), None, m.worker(WorkerId(0)));
+        let (st, eps, rx) = KeyState::new(&[true, true]);
+        let (mut wrk, h) = start(eps, None, None);
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
 
-        assert!(wrk.send(1).is_ok());
-        cfg.fail.store(1, Ordering::SeqCst);
-        cfg.keys[0].set(true);
-        assert_eq!(recv(&rx), 1);
-        assert_eq!(cfg.created.load(Ordering::SeqCst), 2);
-        assert_eq!(cfg.polled.load(Ordering::SeqCst), 2);
+        assert!(h[1].send(&wrk, 100 + FAIL).is_ok());
+        assert!(h[1].send(&wrk, 101).is_ok());
+        assert_eq!((recv(&rx), recv(&rx)), (100 + FAIL, 101));
+        assert_eq!(st.served[1].load(Ordering::SeqCst), 2);
+        assert_eq!(st.created[1].load(Ordering::SeqCst), 2);
 
-        let st = ntex::time::timeout(Millis(1000), wrk.wait_for_status()).await;
-        assert_eq!(st, Ok(WorkerStatus::Available));
-        assert_eq!(m.snapshot().workers[0].keys[1], KeyMetrics::default());
-        wrk.stop(Millis::ZERO).await;
-    }
-
-    /// STATEMENT: The items queued for every key count as load and can be taken back for
-    /// one key or for every key, and closing the queues makes sends to every key fail.
-    ///
-    /// HOW:
-    /// - Start a worker with two keys that are not ready and wait until it is idle.
-    /// - Queue an item of key 1; expect a load of 1 and a worker that is not idle.
-    /// - Queue an item of key 0; expect a load of 2.
-    /// - Take the items of key 1 without `close`; expect only that item, a load of 1, and a
-    ///   successful send to key 1.
-    /// - Take the queued items of every key with `close`; expect both in key order with
-    ///   their keys, then failed sends to both keys.
-    #[ntex::test]
-    async fn take_queued_takes_every_key() {
-        let (cfg, _rx) = KeyCfg::new(&[false, false]);
-        let mut wrk = Worker::start("test".into(), cfg, None);
-        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
         for _ in 0..100 {
-            if wrk.is_idle() {
+            if st.shutdown.load(Ordering::SeqCst) > 0 {
                 break;
             }
             sleep(Millis(10)).await;
         }
-        assert!(wrk.is_idle());
-
-        assert!(wrk.send(101).is_ok());
-        assert_eq!(wrk.load(), 1);
-        assert!(!wrk.is_idle());
-        assert!(wrk.send(1).is_ok());
-        assert_eq!(wrk.load(), 2);
-
-        assert_eq!(wrk.take_queued(Some(1), false), [(1, 101)]);
-        assert_eq!(wrk.load(), 1);
-        assert!(wrk.send(102).is_ok());
-
-        assert_eq!(wrk.take_queued(None, true), [(0, 1), (1, 102)]);
-        assert!(wrk.send(2).is_err());
-        assert!(wrk.send(102).is_err());
+        assert_eq!(st.shutdown.load(Ordering::SeqCst), 1);
+        assert_eq!(st.created[0].load(Ordering::SeqCst), 1);
+        assert_eq!(wrk.status(), WorkerStatus::Available);
         wrk.stop(Millis::ZERO).await;
     }
 
-    /// STATEMENT: A running worker publishes the keys it is ready for, clears them while its
-    /// service is not ready, and publishes them again once the service is ready.
+    /// STATEMENT: The items queued for every endpoint count as load and can be taken back
+    /// per endpoint, closing an endpoint's queue makes sends to it fail, and items of
+    /// another type are rejected.
     ///
     /// HOW:
-    /// - Start a worker with key 0 not ready and key 1 ready, and wait until it is
-    ///   `Available`; expect only key 1 published.
-    /// - Make key 0 ready; expect it published.
-    /// - Send the item that makes the service close its gate and invalidate its readiness;
-    ///   expect the worker `Unavailable` with no key published.
-    /// - Open the gate; expect the worker `Available` with both keys published.
+    /// - Start a worker with two endpoints that are not ready and, on a runtime that
+    ///   reports idleness (deferred latency samples), wait until it is idle.
+    /// - Queue an item of endpoint 1; expect a load of 1 and a worker that is not idle.
+    /// - Queue an item of endpoint 0; expect a load of 2.
+    /// - Take the items of endpoint 1 without `close`; expect only that item, a load of 1,
+    ///   and a successful send to endpoint 1.
+    /// - Take the items of endpoint 0 with `close`; expect its item, then failed sends to
+    ///   endpoint 0 only.
+    /// - Expect no `String` queue and a failed `String` send for endpoint 0.
     #[ntex::test]
-    async fn worker_publishes_ready_keys() {
-        async fn wait_until(wrk: &mut Worker<usize>, f: impl Fn(&Worker<usize>) -> bool) {
-            let res = ntex::time::timeout(Millis(5000), async {
-                while !f(wrk) {
-                    wrk.wait_for_change().await;
-                }
-            })
-            .await;
-            assert!(res.is_ok(), "condition not met");
-        }
-
-        let (cfg, rx) = KeyCfg::new(&[false, true]);
-        let mut wrk = Worker::start("test".into(), cfg.clone(), None);
+    async fn take_queued_takes_every_key() {
+        let (_st, eps, _rx) = KeyState::new(&[false, false]);
+        let (mut wrk, h) = start(eps, None, None);
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
-        assert!(!wrk.is_key_ready(0));
-        assert!(wrk.is_key_ready(1));
-
-        cfg.keys[0].set(true);
-        wait_until(&mut wrk, |w| w.is_key_ready(0)).await;
-
-        assert!(wrk.send(199).is_ok());
-        assert_eq!(recv(&rx), 199);
-        wait_until(&mut wrk, |w| w.status() == WorkerStatus::Unavailable).await;
-        assert!(!wrk.is_key_ready(0));
-        assert!(!wrk.is_key_ready(1));
-
-        cfg.gate.set(true);
-        wait_until(&mut wrk, |w| w.status() == WorkerStatus::Available).await;
-        assert!(wrk.is_key_ready(0));
-        assert!(wrk.is_key_ready(1));
-        wrk.stop(Millis::ZERO).await;
-    }
-
-    /// STATEMENT: A key function that sends an item to the same worker does not deadlock.
-    ///
-    /// HOW:
-    /// - Start a worker with two keys whose key function sends item 1 to the worker when
-    ///   it keys item 999.
-    /// - Send item 999 from another thread; expect the send to complete, and items 1 and
-    ///   999 processed in that order.
-    #[ntex::test]
-    async fn key_fn_is_reentrant() {
-        let (cfg, rx) = KeyCfg::new(&[true, true]);
-        let wrk = Worker::start("test".into(), cfg.clone(), None);
-        let _ = cfg.reenter.set(wrk.clone());
-
-        let (done, sent) = mpsc::channel();
-        let wrk2 = wrk.clone();
-        thread::spawn(move || {
-            let _ = done.send(wrk2.send(999).is_ok());
-        });
-        assert_eq!(sent.recv_timeout(Duration::from_secs(5)), Ok(true));
-        assert_eq!((recv(&rx), recv(&rx)), (1, 999));
-        wrk.stop(Millis::ZERO).await;
-    }
-
-    /// STATEMENT: While the service is not ready, the worker polls a local source that took
-    /// its keys, with every key cleared, and does not poll a source that did not take them.
-    ///
-    /// HOW:
-    /// - For a source that takes the worker's keys and one that does not, start a worker
-    ///   with two ready keys and wait until it is `Available`.
-    /// - Send the item that closes the service's gate and wait 100 ms, the worker checks
-    ///   the gate every 5 ms.
-    /// - Expect the keyed source polled while the gate is closed but never with a ready
-    ///   key, and the other source not polled while the gate is closed.
-    #[ntex::test]
-    async fn keyed_local_source_is_polled_while_not_ready() {
-        for keyed in [true, false] {
-            let (mut cfg, rx) = KeyCfg::new(&[true, true]);
-            cfg.local = Some(keyed);
-            let mut wrk = Worker::start("test".into(), cfg.clone(), None);
-            assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
-
-            assert!(wrk.send(199).is_ok());
-            assert_eq!(recv(&rx), 199);
-            sleep(Millis(100)).await;
-            let polls = cfg.local_polls.each_ref().map(|n| n.load(Ordering::SeqCst));
-            assert_eq!(polls[0] > 0, keyed, "keyed: {keyed}");
-            assert_eq!(polls[1], 0);
-            wrk.stop(Millis::ZERO).await;
-        }
-    }
-
-    /// STATEMENT: A worker counts the not-ready periods of each key while its service is
-    /// ready, keeps them unchanged while the service is not ready, and ends them when it
-    /// stops.
-    ///
-    /// HOW:
-    /// - Start a worker with metrics, key 0 not ready and key 1 ready, and wait until it is
-    ///   `Available`; expect one growing period of key 0 and none of key 1.
-    /// - Send the item that closes the service's gate, wait until the worker is
-    ///   `Unavailable`, wait 50 ms and open the gate; once it is `Available` again, expect
-    ///   still one period of key 0 and none of key 1.
-    /// - Make key 0 ready; expect its period ended.
-    /// - Make key 1 not ready and send an item of key 0; expect one growing period of key 1.
-    /// - Stop the worker; expect the period of key 1 ended.
-    #[ntex::test]
-    async fn worker_records_key_metrics() {
-        fn keys(m: &Metrics) -> Vec<KeyMetrics> {
-            m.snapshot().workers[0].keys.clone()
-        }
-        // waits until the keys' metrics stop changing, returns them
-        async fn settled(m: &Metrics) -> Vec<KeyMetrics> {
-            for _ in 0..250 {
-                let prev = keys(m);
-                sleep(Millis(20)).await;
-                if keys(m) == prev {
-                    return prev;
-                }
-            }
-            panic!("key metrics keep changing: {:?}", keys(m));
-        }
-        async fn wait_keys(m: &Metrics, f: impl Fn(&[KeyMetrics]) -> bool) -> Vec<KeyMetrics> {
-            for _ in 0..500 {
-                let k = keys(m);
-                if f(&k) {
-                    return k;
+        // a runtime that samples latency on a timer is never idle
+        if wrk.arbiter.latency().is_none_or(|l| l.deferred) {
+            for _ in 0..100 {
+                if wrk.is_idle() {
+                    break;
                 }
                 sleep(Millis(10)).await;
             }
-            panic!("key metrics not reached: {:?}", keys(m));
-        }
-        async fn status(wrk: &mut Worker<usize>, st: WorkerStatus) {
-            let res = ntex::time::timeout(Millis(5000), async {
-                while wrk.status() != st {
-                    wrk.wait_for_change().await;
-                }
-            })
-            .await;
-            assert!(res.is_ok(), "no status {st:?}");
+            assert!(wrk.is_idle());
         }
 
-        let m = Metrics::new(1, 2);
-        let (cfg, rx) = KeyCfg::new(&[false, true]);
-        let slot = m.worker(WorkerId(0));
-        let mut wrk = Worker::start_with("test".into(), cfg.clone(), None, slot);
+        assert!(h[1].send(&wrk, 101).is_ok());
+        assert_eq!(wrk.load(), 1);
+        assert!(!wrk.is_idle());
+        assert!(h[0].send(&wrk, 1).is_ok());
+        assert_eq!(wrk.load(), 2);
+
+        let queue = |id| wrk.queue::<usize>(id).unwrap();
+        assert_eq!(queue(1).take(false), [101]);
+        assert_eq!(wrk.load(), 1);
+        assert!(h[1].send(&wrk, 102).is_ok());
+
+        assert_eq!(queue(0).take(true), [1]);
+        assert!(h[0].send(&wrk, 2).is_err());
+        assert!(h[1].send(&wrk, 103).is_ok());
+
+        assert!(wrk.queue::<String>(0).is_none());
+        assert!(wrk.send(0, String::new()).is_err());
+        wrk.stop(Millis::ZERO).await;
+    }
+
+    /// STATEMENT: A running worker publishes the endpoints it is ready for, and stays
+    /// `Available` while no endpoint is ready.
+    ///
+    /// HOW:
+    /// - Start a worker with endpoint 0 not ready and endpoint 1 ready, and wait until it
+    ///   is `Available`; expect only endpoint 1 published.
+    /// - Make endpoint 0 ready; expect it published.
+    /// - Send each endpoint the item that makes its service not ready; expect no endpoint
+    ///   published and the worker `Available`.
+    /// - Make both endpoints ready; expect both published.
+    #[ntex::test]
+    async fn worker_publishes_ready_keys() {
+        let (st, eps, rx) = KeyState::new(&[false, true]);
+        let (mut wrk, h) = start(eps, None, None);
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
-        let k1 = keys(&m);
+        assert!(!wrk.is_key_ready(0));
+        assert!(wrk.is_key_ready(1));
+
+        st.ready[0].set(true);
+        wait_until(&mut wrk, |w| w.is_key_ready(0)).await;
+
+        assert!(h[0].send(&wrk, CLOSE).is_ok());
+        assert!(h[1].send(&wrk, 100 + CLOSE).is_ok());
+        assert_eq!((recv(&rx), recv(&rx)), (CLOSE, 100 + CLOSE));
+        wait_until(&mut wrk, |w| !w.is_key_ready(0) && !w.is_key_ready(1)).await;
+        assert_eq!(wrk.status(), WorkerStatus::Available);
+
+        st.ready[0].set(true);
+        st.ready[1].set(true);
+        wait_until(&mut wrk, |w| w.is_key_ready(0) && w.is_key_ready(1)).await;
+        wrk.stop(Millis::ZERO).await;
+    }
+
+    /// STATEMENT: An item a source returns while its endpoint's service is not ready is held
+    /// without polling the source again, and is processed before the queued items once the
+    /// service is ready.
+    ///
+    /// HOW:
+    /// - Start a worker with one endpoint that is not ready and a source with item 1, and
+    ///   wait until it is `Available`.
+    /// - Queue item 2 and wait 100 ms; expect no item processed and the source polled once,
+    ///   while not ready.
+    /// - Make the endpoint ready; expect items 1 and 2 in that order.
+    /// - Stop the worker; expect the source polled while ready, and not again while not
+    ///   ready.
+    #[ntex::test]
+    async fn source_item_is_held_until_ready() {
+        let (st, mut eps, rx) = KeyState::new(&[false]);
+        let src = TestSource::default();
+        src.0.lock().unwrap().0.push_back(1);
+        eps[0].source = Some(src.clone());
+        let (mut wrk, h) = start(eps, None, None);
+        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+
+        assert!(h[0].send(&wrk, 2).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(src.0.lock().unwrap().1, [1, 0]);
+
+        st.ready[0].set(true);
+        assert_eq!((recv(&rx), recv(&rx)), (1, 2));
+        assert!(wrk.stop(Millis::ZERO).await);
+        let polls = src.0.lock().unwrap().1;
+        assert_eq!(polls[0], 1);
+        assert!(polls[1] > 0);
+    }
+
+    /// STATEMENT: A worker counts the items and not-ready periods of each endpoint and the
+    /// periods in which no endpoint is ready, and ends them when it stops.
+    ///
+    /// HOW:
+    /// - Start a worker with metrics, endpoint 0 not ready and endpoint 1 ready, and wait
+    ///   until it is `Available`; expect one growing period of endpoint 0, none of
+    ///   endpoint 1 and no worker period.
+    /// - Make endpoint 0 ready; expect its period ended.
+    /// - Send endpoint 1 the item that makes its service not ready; expect one growing
+    ///   period of endpoint 1 and still no worker period.
+    /// - Send the same item to endpoint 0; expect one worker period.
+    /// - Stop the worker; expect every period ended, and one item of each endpoint.
+    #[ntex::test]
+    async fn worker_records_endpoint_metrics() {
+        fn snapshot(m: &Metrics) -> crate::WorkerMetrics {
+            m.snapshot().workers[0].clone()
+        }
+        fn periods(w: &crate::WorkerMetrics) -> [u64; 3] {
+            [
+                w.endpoints[0].not_ready,
+                w.endpoints[1].not_ready,
+                w.not_ready,
+            ]
+        }
+        // waits until the periods are `expected` and stop changing, returns the metrics
+        async fn settled(m: &Metrics, expected: [u64; 3]) -> crate::WorkerMetrics {
+            for _ in 0..250 {
+                let prev = snapshot(m);
+                sleep(Millis(20)).await;
+                let cur = snapshot(m);
+                if periods(&cur) == expected && cur == prev {
+                    return cur;
+                }
+            }
+            panic!("worker metrics not settled: {:?}", snapshot(m));
+        }
+        async fn wait(m: &Metrics, expected: [u64; 3]) -> crate::WorkerMetrics {
+            for _ in 0..500 {
+                let w = snapshot(m);
+                if periods(&w) == expected {
+                    return w;
+                }
+                sleep(Millis(10)).await;
+            }
+            panic!("worker metrics not reached: {:?}", snapshot(m));
+        }
+
+        let m = Metrics::new(1, [String::new(), String::new()]);
+        let (st, eps, rx) = KeyState::new(&[false, true]);
+        let (mut wrk, h) = start(eps, None, m.worker(WorkerId(0)));
+        assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+        let w1 = snapshot(&m);
         sleep(Millis(20)).await;
-        let k2 = keys(&m);
-        assert_eq!((k1[0].not_ready, k2[0].not_ready), (1, 1));
-        assert!(k2[0].not_ready_duration > k1[0].not_ready_duration);
-        assert_eq!(k2[1], KeyMetrics::default());
+        let w2 = snapshot(&m);
+        assert_eq!((periods(&w1), periods(&w2)), ([1, 0, 0], [1, 0, 0]));
+        assert!(w2.endpoints[0].not_ready_duration > w1.endpoints[0].not_ready_duration);
+        assert_eq!(w2.endpoints[1], WorkerEndpointMetrics::default());
 
-        assert!(wrk.send(199).is_ok());
-        assert_eq!(recv(&rx), 199);
-        status(&mut wrk, WorkerStatus::Unavailable).await;
-        sleep(Millis(50)).await;
-        cfg.gate.set(true);
-        status(&mut wrk, WorkerStatus::Available).await;
-        let k = keys(&m);
-        assert_eq!(k[0].not_ready, 1);
-        assert_eq!(k[1], KeyMetrics::default());
+        st.ready[0].set(true);
+        settled(&m, [1, 0, 0]).await;
 
-        cfg.keys[0].set(true);
-        let k = settled(&m).await;
-        assert_eq!(k[0].not_ready, 1);
-        assert_eq!(k[1], KeyMetrics::default());
-
-        cfg.keys[1].set(false);
-        assert!(wrk.send(1).is_ok());
-        assert_eq!(recv(&rx), 1);
-        let k1 = wait_keys(&m, |k| k[1].not_ready > 0).await;
-        assert_eq!(k1[1].not_ready, 1);
+        assert!(h[1].send(&wrk, 100 + CLOSE).is_ok());
+        assert_eq!(recv(&rx), 100 + CLOSE);
+        let w1 = wait(&m, [1, 1, 0]).await;
         sleep(Millis(20)).await;
-        assert!(keys(&m)[1].not_ready_duration > k1[1].not_ready_duration);
+        assert!(snapshot(&m).endpoints[1].not_ready_duration > w1.endpoints[1].not_ready_duration);
+
+        assert!(h[0].send(&wrk, CLOSE).is_ok());
+        assert_eq!(recv(&rx), CLOSE);
+        wait(&m, [2, 1, 1]).await;
 
         assert!(wrk.stop(Millis::ZERO).await);
-        let k = keys(&m);
-        sleep(Millis(20)).await;
-        assert_eq!(keys(&m), k);
-        assert_eq!(k[1].not_ready, 1);
+        let w = settled(&m, [2, 1, 1]).await;
+        let items: Vec<_> = w.endpoints.iter().map(|ep| ep.items).collect();
+        assert_eq!((items, w.items), (vec![1, 1], 2));
     }
 }
