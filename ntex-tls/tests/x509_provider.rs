@@ -36,6 +36,7 @@ fn configured_provider() {
         ));
     }
 
+    #[allow(deprecated)]
     let mut provider = tls_rustls::crypto::ring::default_provider();
     provider.signature_verification_algorithms.all = &[];
     provider.install_default().unwrap();

@@ -54,6 +54,8 @@ pub struct PeerCertChain<'a>(
 );
 
 #[cfg(test)]
+// rustls deprecates the ring provider for lacking post-quantum key exchange
+#[allow(deprecated)]
 mod tests {
     use std::{cell::RefCell, io, rc::Rc, sync::Arc};
 

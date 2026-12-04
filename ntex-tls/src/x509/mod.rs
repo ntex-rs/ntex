@@ -65,5 +65,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 #[cfg(test)]
 pub(crate) fn test_provider() {
     #[cfg(all(not(windows), feature = "rustls", not(feature = "rustls-ring")))]
+    #[allow(deprecated)]
     let _ = tls_rustls::crypto::ring::default_provider().install_default();
 }

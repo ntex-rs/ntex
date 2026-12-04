@@ -730,6 +730,7 @@ mod tests {
             certified.keys_match().unwrap();
             let cert_der = CertificateDer::from(identity.cert().der().to_vec());
             let cert = webpki::EndEntityCert::try_from(&cert_der).unwrap();
+            #[allow(deprecated)]
             let provider = tls_rustls::crypto::ring::default_provider();
             let algorithms = provider
                 .signature_verification_algorithms

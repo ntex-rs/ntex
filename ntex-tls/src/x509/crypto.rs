@@ -5,7 +5,9 @@ use super::{Certificate, Error};
 #[cfg(all(not(windows), feature = "rustls"))]
 pub(crate) fn provider() -> Result<std::sync::Arc<tls_rustls::crypto::CryptoProvider>, Error> {
     let provider = tls_rustls::crypto::CryptoProvider::get_default().cloned();
+    // deprecated for lacking post-quantum key exchange, which certificate operations do not use
     #[cfg(feature = "rustls-ring")]
+    #[allow(deprecated)]
     let provider = provider.or_else(|| {
         Some(std::sync::Arc::new(
             tls_rustls::crypto::ring::default_provider(),
