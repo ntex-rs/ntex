@@ -331,14 +331,16 @@ mod tests {
     /// even when its signature verifies.
     ///
     /// HOW:
-    /// - Re-sign a CA-issued leaf's `TBSCertificate` and check the rebuilt certificate verifies.
+    /// - Re-sign a leaf's `TBSCertificate`, issued by a CA with a P-256 key, and check the
+    ///   rebuilt certificate verifies.
     /// - Change the inner algorithm from ECDSA-SHA256 to ECDSA-SHA384, re-sign it with the same
     ///   key and outer ECDSA-SHA256 algorithm, and check the signature is rejected.
     #[test]
     fn signature_algorithm_mismatch() {
         const SHA256: [u8; 10] = [0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
         crate::x509::test_provider();
-        let key = KeyPair::generate().unwrap();
+        // `KeyPair::generate()` defaults to P-384 since rcgen 0.14.11.
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca = CertificateParams::default();
         ca.distinguished_name.push(DnType::CommonName, "CA");
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

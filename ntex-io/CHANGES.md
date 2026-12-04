@@ -12,6 +12,10 @@
   connections keep renewing their keep-alive timers is woken a few times per
   timeout instead of once a second
 
+* The I/O timer task expires a timer that is already due when the task runs,
+  such as one started in a runtime turn that blocked past its deadline, instead
+  of sleeping until the next runtime timer tick
+
 ## [4.10.0] - 2026-11-30
 
 * Add `IoRef::is_timer_expired()`, the expiry of the dispatcher timer is kept
