@@ -78,6 +78,8 @@ impl fmt::Debug for TlsAcceptor {
 }
 
 #[cfg(test)]
+// rustls deprecates the ring provider for lacking post-quantum key exchange
+#[allow(deprecated)]
 mod tests {
     use std::{io::Read, io::Write, sync::Arc};
 

@@ -218,6 +218,7 @@ mod tests {
     fn verify(cert: &Certificate, scheme: S, message: &[u8], signature: &[u8]) -> bool {
         use x509_parser::prelude::{FromDer, X509Certificate};
         let (_, cert) = X509Certificate::from_der(cert.der()).unwrap();
+        #[allow(deprecated)]
         let provider = tls_rustls::crypto::ring::default_provider();
         provider
             .signature_verification_algorithms
