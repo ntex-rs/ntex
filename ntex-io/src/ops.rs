@@ -1,6 +1,7 @@
 #![allow(clippy::cast_possible_truncation)]
 use std::collections::{BTreeMap, VecDeque};
-use std::task::Poll;
+use std::future::poll_fn;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use std::{cell::Cell, cell::RefCell, mem, num::NonZeroUsize, ops, rc::Rc};
 
@@ -102,6 +103,10 @@ impl ops::Add<Seconds> for TimerHandle {
 
 struct TimerStorage {
     running: bool,
+    /// The key the timer task sleeps towards, an earlier key wakes the task.
+    target: u32,
+    /// Waker of the timer task.
+    waker: Option<LocalWaker>,
     base: Instant,
     /// Whole seconds elapsed since `base`, the keys up to it have expired.
     current: u32,
@@ -116,6 +121,8 @@ impl TimerStorage {
     fn new(base: Instant) -> Self {
         TimerStorage {
             running: false,
+            target: 0,
+            waker: None,
             base,
             current: 0,
             now: (base, Duration::ZERO),
@@ -163,7 +170,7 @@ impl TimerStorage {
         let elapsed = self.elapsed(now);
         let secs = elapsed.as_secs() as u32;
         if secs < self.current {
-            // the cached time lags the ticker, keys up to `current` expired
+            // the cached time lags the clock, keys up to `current` expired
             return self.current + 1 + u32::from(timeout.0);
         }
         self.current = secs;
@@ -200,67 +207,87 @@ impl TimerStorage {
             self.notifications.insert(hnd, items);
         }
 
-        self.run_timer();
+        if !self.running {
+            self.run_timer();
+        } else if hnd < self.target {
+            // the task sleeps towards a later key
+            self.target = hnd;
+            if let Some(waker) = &self.waker {
+                waker.wake_by_ref();
+            }
+        }
 
         TimerHandle(hnd)
     }
 
+    /// Spawns the timer task, it wakes when the first pending timer is due
+    /// and stops once no timers are pending.
     fn run_timer(&mut self) {
-        if self.running {
-            return;
-        }
         self.running = true;
 
         spawn_detached(async move {
             let guard = TimerGuard;
-            // one wheel timer is reset for every tick
-            let timer = sleep(Self::next_tick());
-            loop {
-                timer.wait().await;
-
-                let stop = IoManager::with(|mgr| {
-                    let current = mgr.timers.update_current();
-
-                    // notify io dispatchers of all expired timers
-                    while let Some(entry) = mgr.timers.notifications.first_entry() {
-                        if *entry.key() > current {
-                            break;
+            let (delay, mut armed) = IoManager::with(|mgr| mgr.timers.next_wake());
+            // one wheel timer is reset for every wake
+            let timer = sleep(delay);
+            poll_fn(|cx| {
+                loop {
+                    if timer.poll_elapsed(cx).is_ready() {
+                        if IoManager::with(IoManager::expire_timers) {
+                            return Poll::Ready(());
                         }
-                        let mut items = entry.remove();
-                        for id in items.drain() {
-                            if let Some(io) = mgr.get(id) {
-                                io.0.notify_timer_expired();
-                            }
-                        }
-                        mgr.timers.recycle(items);
-                    }
-
-                    if mgr.timers.notifications.is_empty() {
-                        mgr.timers.running = false;
-                        true
                     } else {
-                        false
+                        let (rearm, prev) = IoManager::with(|mgr| mgr.timers.rearm(armed, cx));
+                        drop(prev);
+                        if !rearm {
+                            return Poll::Pending;
+                        }
                     }
-                });
-
-                if stop {
-                    break;
+                    let delay;
+                    (delay, armed) = IoManager::with(|mgr| mgr.timers.next_wake());
+                    timer.reset(delay);
                 }
-                timer.reset(Self::next_tick());
-            }
+            })
+            .await;
             drop(guard);
         });
     }
 
-    /// Returns the delay until the next whole second of the timer clock, a
-    /// late tick does not delay the later ones.
-    fn next_tick() -> Millis {
-        let next = IoManager::with(|mgr| {
-            let t = &mgr.timers;
-            let next = t.base + Duration::from_secs(u64::from(t.current) + 1);
-            next.saturating_duration_since(Instant::now())
-        });
-        Millis(next.as_millis() as u32 + 1)
+    /// Returns the delay until the timer task wakes for the first pending
+    /// key, and the key.
+    ///
+    /// The runtime timer of a delay longer than a second elapses up to about
+    /// an eighth of the delay late, so the task sleeps seven eighths of it
+    /// and then the rest. The last sleep is at most a second, a timer expires
+    /// as late as with a wake every second, and a late wake does not delay
+    /// the later ones.
+    fn next_wake(&mut self) -> (Millis, u32) {
+        self.target = self
+            .notifications
+            .first_key_value()
+            .map_or(self.current + 1, |(key, _)| *key);
+        let at = self.base + Duration::from_secs(u64::from(self.target));
+        let delay = at.saturating_duration_since(Instant::now());
+        let delay = if delay > Duration::from_secs(1) {
+            delay / 8 * 7
+        } else {
+            delay
+        };
+        (Millis(delay.as_millis() as u32 + 1), self.target)
+    }
+
+    /// Registers the timer task's waker, returns `true` if a timer that
+    /// expires before the `armed` key was registered since the task slept.
+    ///
+    /// The replaced waker is returned, so it is dropped outside of the
+    /// manager.
+    fn rearm(&mut self, armed: u32, cx: &Context<'_>) -> (bool, Option<LocalWaker>) {
+        let prev = if self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            None
+        } else {
+            self.waker.replace(LocalWaker::from_waker(cx.waker()))
+        };
+        (self.target < armed, prev)
     }
 }
 
@@ -268,10 +295,12 @@ struct TimerGuard;
 
 impl Drop for TimerGuard {
     fn drop(&mut self) {
-        IoManager::with(|mgr| {
+        let waker = IoManager::with(|mgr| {
             mgr.timers.running = false;
             mgr.timers.notifications.clear();
+            mgr.timers.waker.take()
         });
+        drop(waker);
     }
 }
 
@@ -332,6 +361,32 @@ impl IoManager {
             .ok()
             .flatten();
         drop(mgr);
+    }
+
+    /// Notifies the streams of the expired timers, returns `true` and stops
+    /// the timer task once no timers are pending.
+    fn expire_timers(&mut self) -> bool {
+        let current = self.timers.update_current();
+
+        while let Some(entry) = self.timers.notifications.first_entry() {
+            if *entry.key() > current {
+                break;
+            }
+            let mut items = entry.remove();
+            for id in items.drain() {
+                if let Some(io) = self.get(id) {
+                    io.0.notify_timer_expired();
+                }
+            }
+            self.timers.recycle(items);
+        }
+
+        if self.timers.notifications.is_empty() {
+            self.timers.running = false;
+            true
+        } else {
+            false
+        }
     }
 
     fn get(&self, id: Id) -> Option<&IoRef> {
@@ -540,6 +595,64 @@ mod tests {
 
         let later = base + Duration::from_millis(1750);
         assert_eq!(timers.deadline_at(Seconds(5), later), 7);
+    }
+
+    /// STATEMENT: The timer task sleeps towards the first deadline in stages of seven eighths
+    /// of the delay longer than a second, and the last stage is the whole delay.
+    ///
+    /// HOW:
+    /// - Pend a timer at key 10 and check the task sleeps about 8.75 seconds towards key 10.
+    /// - Pend a timer at key 1 and check the task sleeps the whole second towards key 1.
+    /// - With no timers pending, check the task sleeps towards the next clock second.
+    #[test]
+    fn timer_task_sleeps_towards_first_deadline() {
+        let mut timers = TimerStorage::new(Instant::now());
+        let id = Id(NonZeroUsize::new(1));
+
+        timers.notifications.entry(10).or_default().insert(id);
+        let (delay, key) = timers.next_wake();
+        assert_eq!((key, timers.target), (10, 10));
+        assert!((8700..=8751).contains(&delay.0), "delay: {delay:?}");
+
+        timers.notifications.entry(1).or_default().insert(id);
+        let (delay, key) = timers.next_wake();
+        assert_eq!((key, timers.target), (1, 1));
+        assert!((950..=1001).contains(&delay.0), "delay: {delay:?}");
+
+        timers.notifications.clear();
+        let (delay, key) = timers.next_wake();
+        assert_eq!((key, timers.target), (1, 1));
+        assert!((950..=1001).contains(&delay.0), "delay: {delay:?}");
+    }
+
+    /// STATEMENT: The timer task does not wake before the first pending timer is due.
+    ///
+    /// HOW:
+    /// - Start a two-second timer as the only timer and record the timer clock's `current` second.
+    /// - After 1.5 seconds, check `current` did not move, so the task did not run.
+    /// - Check the timeout arrives between two and 2.3 seconds after the start.
+    #[ntex::test]
+    async fn timer_task_sleeps_until_first_deadline() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (_client, server) = IoTest::create();
+        let io = Io::new(server, SharedCfg::new("T"));
+
+        let start = Instant::now();
+        io.start_timer(Seconds(2));
+        let current = IoManager::with(|mgr| mgr.timers.current);
+
+        sleep(Millis(1500)).await;
+        assert_eq!(IoManager::with(|mgr| mgr.timers.current), current);
+
+        wait_timeout(&io).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2300),
+            "elapsed: {elapsed:?}"
+        );
     }
 
     /// STATEMENT: Starting an idle timer does not add an extra ticker interval to its timeout.

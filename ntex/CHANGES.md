@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.1] - unreleased
+## [4.12.1] - 2026-12-04
 
 * web: `HttpServer` serves its plain HTTP listeners, added with `bind`,
   `listen`, `bind_uds` and `listen_uds`, as one server endpoint: each worker
@@ -12,6 +12,10 @@
 * web: A pooled request's previous head is returned to the head pool without
   being cleared a second time, and returning a request or a message head to
   its pool takes one thread-local lookup
+
+* http: The cached `Date` header is refreshed by the first response after it
+  is 500 ms old instead of by a 500 ms timer task, so a worker that serves
+  requests is no longer woken by that timer twice a second
 
 ## [4.12.0] - 2026-11-30
 
