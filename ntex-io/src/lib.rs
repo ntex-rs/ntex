@@ -58,6 +58,8 @@ pub use self::waiters::Waiter;
 
 #[doc(hidden)]
 pub use self::flags::Flags;
+#[doc(hidden)]
+pub use self::ops::DriverWrites;
 
 /// Filter readiness state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
