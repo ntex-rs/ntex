@@ -1,5 +1,13 @@
 # Changes
 
+## [4.10.1] - 2026-12-04
+
+* The I/O timer task sleeps until the first pending timer is due instead of
+  waking every second, a long delay is slept in stages of seven eighths so the
+  runtime timer's coarser granularity does not delay the expiry. A thread whose
+  connections keep renewing their keep-alive timers is woken a few times per
+  timeout instead of once a second
+
 ## [4.10.0] - 2026-11-30
 
 * Add `IoRef::is_timer_expired()`, the expiry of the dispatcher timer is kept

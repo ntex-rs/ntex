@@ -3,7 +3,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc, time};
 use crate::http::header::HeaderValue;
 use crate::io::{IoRef, cfg::FrameReadRate};
 use crate::service::cfg::{CfgContext, Configuration};
-use crate::time::{Millis, Seconds, sleep};
+use crate::time::{Seconds, now};
 use crate::{channel::oneshot, util::BytePages, util::BytesMut, util::HashSet};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -666,68 +666,63 @@ const DATE_VALUE_DEFAULT: [u8; DATE_VALUE_LENGTH_HDR] =
 #[derive(Debug, Copy, Clone)]
 /// Generates the cached HTTP `Date` header used by the protocol encoders.
 ///
-/// The cached value is refreshed periodically and avoids formatting the
-/// current system time for every response. Applications normally do not need
-/// to use this type directly.
+/// The cached value avoids formatting the current system time for every
+/// response. The first response after the value is 500 ms old refreshes it,
+/// so no timer runs and an idle thread is not woken. Applications normally do
+/// not need to use this type directly.
 pub struct DateService;
 
 thread_local! {
     static DATE: DateServiceInner = DateServiceInner::new();
 }
 
+const UPDATE: time::Duration = time::Duration::from_millis(500);
+
 #[derive(Debug)]
 struct DateServiceInner {
-    current: Cell<bool>,
-    current_time: Cell<time::Instant>,
+    refresh_at: Cell<time::Instant>,
     current_date: Cell<[u8; DATE_VALUE_LENGTH_HDR]>,
     current_value: RefCell<Option<HeaderValue>>,
 }
 
 impl DateServiceInner {
     fn new() -> Self {
-        DateServiceInner {
-            current: Cell::new(false),
-            current_time: Cell::new(time::Instant::now()),
+        let current = now();
+        let svc = DateServiceInner {
+            refresh_at: Cell::new(current),
             current_date: Cell::new(DATE_VALUE_DEFAULT),
             current_value: RefCell::new(None),
+        };
+        svc.refresh(current);
+        svc
+    }
+
+    /// Refreshes the date if it is older than `UPDATE`.
+    fn update(&self) {
+        let current = now();
+        if self.refresh_at.get() < current {
+            self.refresh(current);
         }
     }
 
-    fn update(&self) {
-        self.current.set(true);
-        self.current_time.set(time::Instant::now());
-
+    #[cold]
+    fn refresh(&self, current: time::Instant) {
         let mut bytes = DATE_VALUE_DEFAULT;
         let dt = httpdate::HttpDate::from(time::SystemTime::now()).to_string();
         bytes[6..35].copy_from_slice(dt.as_ref());
         self.current_date.set(bytes);
         *self.current_value.borrow_mut() = None;
+        self.refresh_at.set(current + UPDATE);
     }
 }
 
 impl DateService {
-    fn check_date() {
-        DATE.with(|date| {
-            if !date.current.get() {
-                date.update();
-
-                // periodic date update
-                crate::rt::spawn_detached(async move {
-                    sleep(Millis(500)).await;
-                    DATE.with(|date| {
-                        date.current.set(false);
-                    });
-                });
-            }
-        });
-    }
-
     /// Returns the current date as a `Date` header value.
     ///
     /// The value is shared until the next date update.
     pub(super) fn header_value() -> HeaderValue {
-        DateService::check_date();
         DATE.with(|date| {
+            date.update();
             date.current_value
                 .borrow_mut()
                 .get_or_insert_with(|| {
@@ -741,14 +736,18 @@ impl DateService {
 
     #[doc(hidden)]
     pub fn set_date_header(&self, dst: &mut BytesMut) {
-        DateService::check_date();
-        DATE.with(|date| dst.extend_from_slice(&date.current_date.get()));
+        DATE.with(|date| {
+            date.update();
+            dst.extend_from_slice(&date.current_date.get());
+        });
     }
 
     #[doc(hidden)]
     pub fn set_date_header2(&self, dst: &mut BytePages) {
-        DateService::check_date();
-        DATE.with(|date| dst.extend_from_slice(&date.current_date.get()));
+        DATE.with(|date| {
+            date.update();
+            dst.extend_from_slice(&date.current_date.get());
+        });
     }
 }
 
@@ -756,15 +755,17 @@ impl DateService {
 mod tests {
     use super::*;
 
-    /// STATEMENT: Date header serialization reuses cached values until the date service invalidates them.
+    /// STATEMENT: The date header is cached until it is `UPDATE` old, and the next write after that refreshes it without a timer task.
     ///
     /// HOW:
-    /// - Compare repeated `BytesMut` writes, and a `BytePages` write, with each other and match the cached header value.
-    /// - Update the service, verify cache invalidation, and check the regenerated value length.
+    /// - Check the first write is a formatted date, not `DATE_VALUE_DEFAULT`, and repeated `BytesMut`, `BytePages` and `header_value` results match.
+    /// - Move the refresh deadline an hour ahead and write again: the cached `current_value` is kept.
+    /// - Move the deadline into the past and write again: `current_value` is cleared, the deadline moves past `now()`, and the header is a formatted date.
     #[crate::rt_test]
     async fn test_date() {
         let mut buf1 = BytesMut::with_capacity(DATE_VALUE_LENGTH_HDR);
         DateService.set_date_header(&mut buf1);
+        assert_ne!(&buf1[..], &DATE_VALUE_DEFAULT[..]);
         let mut buf2 = BytesMut::with_capacity(DATE_VALUE_LENGTH_HDR);
         DateService.set_date_header(&mut buf2);
         assert_eq!(buf1, buf2);
@@ -777,8 +778,19 @@ mod tests {
         let value = DateService::header_value();
         assert_eq!(value.as_bytes(), &buf1[6..35]);
         assert_eq!(DateService::header_value(), value);
-        DATE.with(DateServiceInner::update);
+
+        // before the deadline the cached value is kept
+        DATE.with(|date| date.refresh_at.set(now() + time::Duration::from_secs(3600)));
+        DateService.set_date_header(&mut BytesMut::new());
+        assert!(DATE.with(|date| date.current_value.borrow().is_some()));
+
+        // the first write after the deadline refreshes the date
+        DATE.with(|date| date.refresh_at.set(now() - time::Duration::from_millis(1)));
+        let mut buf3 = BytesMut::new();
+        DateService.set_date_header(&mut buf3);
         assert!(DATE.with(|date| date.current_value.borrow().is_none()));
+        assert!(DATE.with(|date| date.refresh_at.get() > now()));
+        assert_ne!(&buf3[..], &DATE_VALUE_DEFAULT[..]);
         assert_eq!(DateService::header_value().len(), 29);
     }
 
