@@ -785,7 +785,8 @@ mod tests {
         assert!(DATE.with(|date| date.current_value.borrow().is_some()));
 
         // the first write after the deadline refreshes the date
-        DATE.with(|date| date.refresh_at.set(now() - time::Duration::from_millis(1)));
+        let past = now().checked_sub(time::Duration::from_millis(1)).unwrap();
+        DATE.with(|date| date.refresh_at.set(past));
         let mut buf3 = BytesMut::new();
         DateService.set_date_header(&mut buf3);
         assert!(DATE.with(|date| date.current_value.borrow().is_none()));

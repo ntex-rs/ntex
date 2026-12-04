@@ -872,6 +872,9 @@ impl ntex_rt::Driver for Reactor {
         // SAFETY: This run loop is the sole completion consumer; callbacks never borrow the CQ.
         let mut cq = unsafe { ring.completion_shared() };
         let submitter = ring.submitter();
+        // the reactor sends scheduled writes after running tasks, so their
+        // submissions are made in the same turn
+        let writes = ntex_io::DriverWrites::enable();
         // A panic of a task or a handler must not skip the shutdown, which
         // releases handlers only after the kernel is done with their memory.
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -902,6 +905,8 @@ impl ntex_rt::Driver for Reactor {
                         // leaves them to the next one, which handles them with
                         // new input.
                         rt.run_ready();
+                        // before the inline check, sends are submitted inline
+                        writes.flush();
                         if !self.inner.inline.take() || events >= Self::CQES_PER_POLL {
                             break false;
                         }
@@ -916,6 +921,7 @@ impl ntex_rt::Driver for Reactor {
                         continue;
                     }
                     rt.run_ready();
+                    writes.flush();
 
                     if sq.len() >= 96 {
                         // flush the full queue without ending the turn; consumed
@@ -934,7 +940,7 @@ impl ntex_rt::Driver for Reactor {
                     }
                 };
 
-                let (more_tasks, timeout) = match rt.poll() {
+                let (more_tasks, timeout) = match crate::helpers::poll(rt, &writes) {
                     PollResult::Pending(timeout) => (false, timeout),
                     PollResult::PollAgain => (true, None),
                     PollResult::Ready => break Ok(()),
@@ -1023,6 +1029,23 @@ mod tests {
 
     use super::notifier::NotifierState;
     use super::*;
+
+    /// STATEMENT: The io-uring reactor sends the writes that tasks schedule, without a write
+    /// task, and enables driver writes only while it runs.
+    ///
+    /// HOW:
+    /// - Run `check_driver_writes`: writes from the first poll of the runtime, from a
+    ///   task woken by input and from a task woken by a send reach the peer, and the
+    ///   flushes complete in under a second.
+    /// - It also checks driver writes are enabled only inside the runtime.
+    #[test]
+    #[cfg(not(any(feature = "tokio", feature = "compio")))]
+    fn reactor_sends_scheduled_writes() {
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        crate::helpers::check_driver_writes(&reactor);
+    }
 
     /// STATEMENT: Queued changes that wrap around the deque storage are submitted in order.
     ///

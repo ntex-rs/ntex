@@ -226,9 +226,11 @@ impl ntex_rt::Driver for Reactor {
     fn run(&self, rt: &Runtime) -> io::Result<()> {
         let mut events = [OVERLAPPED_ENTRY::default(); 512];
         let mut recv_count = 0;
+        // the reactor sends scheduled writes after running tasks
+        let writes = ntex_io::DriverWrites::enable();
 
         let result = loop {
-            let timeout = match rt.poll() {
+            let timeout = match crate::helpers::poll(rt, &writes) {
                 PollResult::Pending(Some(timeout)) => {
                     // round up, a shorter wait would poll before the timers are due
                     let ms = timeout.as_nanos().div_ceil(1_000_000);
@@ -253,13 +255,17 @@ impl ntex_rt::Driver for Reactor {
             // tasks woken until the runtime is polled do not need to notify
             rt.awake();
 
-            match result {
-                Err(err) => {
-                    if err.raw_os_error() != Some(WAIT_TIMEOUT.cast_signed()) {
-                        break Err(err);
-                    }
+            if let Err(err) = result {
+                if err.raw_os_error() != Some(WAIT_TIMEOUT.cast_signed()) {
+                    break Err(err);
                 }
-                Ok(_) => self.poll_completions(&events[..recv_count as usize]),
+            } else {
+                self.poll_completions(&events[..recv_count as usize]);
+                // Run the woken tasks and send their writes in this turn,
+                // the poll that ends the turn has to run the runtime
+                // again for writes scheduled in it.
+                rt.run_ready();
+                writes.flush();
             }
         };
 
@@ -708,6 +714,21 @@ mod tests {
     use std::rc::{Rc, Weak};
 
     use super::*;
+
+    /// STATEMENT: The IOCP reactor sends the writes that tasks schedule, without a write
+    /// task, and enables driver writes only while it runs.
+    ///
+    /// HOW:
+    /// - Run `check_driver_writes`: writes from the first poll of the runtime, from a
+    ///   task woken by input and from a task woken by a send reach the peer, and the
+    ///   flushes complete in under a second.
+    /// - It also checks driver writes are enabled only inside the runtime.
+    #[test]
+    #[cfg(not(any(feature = "tokio", feature = "compio")))]
+    fn reactor_sends_scheduled_writes() {
+        let reactor = Reactor::new().unwrap();
+        crate::helpers::check_driver_writes(&reactor);
+    }
 
     fn assert_registration_rejected(reactor: &Reactor) {
         let called = Cell::new(false);

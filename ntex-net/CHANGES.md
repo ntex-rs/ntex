@@ -1,5 +1,11 @@
 # Changes
 
+## [4.14.1] - 2026-12-04
+
+* The io-uring, polling and IOCP reactors send the writes that connections
+  schedule after they run tasks, instead of waking a write task. The write is
+  submitted in the turn that scheduled it, without a task wake and run per turn
+
 ## [4.14.0] - 2026-12-03
 
 * Add `Listener::pause()` and `Listener::resume()`; a paused listener leaves

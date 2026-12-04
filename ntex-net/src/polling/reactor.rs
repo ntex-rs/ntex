@@ -385,8 +385,11 @@ impl ntex_rt::Driver for Reactor {
             Events::with_capacity(NonZeroUsize::new(self.capacity).unwrap())
         };
 
+        // the reactor sends scheduled writes after running tasks
+        let writes = ntex_io::DriverWrites::enable();
+
         let result = loop {
-            let deadline = match rt.poll() {
+            let deadline = match crate::helpers::poll(rt, &writes) {
                 // Waits for the same runtime timer use the same deadline, so
                 // the poller does not re-arm its timer.
                 PollResult::Pending(timeout) => timeout.map(|timeout| {
@@ -424,6 +427,7 @@ impl ntex_rt::Driver for Reactor {
                     self.tick(&mut handlers);
                     self.handlers.set(Some(handlers));
                     rt.run_ready();
+                    writes.flush();
                     handlers = self.handlers.take().unwrap();
                 }
                 let key = event.key as u64;
@@ -432,6 +436,12 @@ impl ntex_rt::Driver for Reactor {
             }
             self.tick(&mut handlers);
             self.handlers.set(Some(handlers));
+            // Run the woken tasks and send their writes in this turn, the
+            // poll that ends the turn has to run the runtime again for
+            // writes scheduled in it. Their poller changes are applied
+            // before the wait.
+            rt.run_ready();
+            writes.flush();
         };
 
         for mut h in self.handlers.take().unwrap().into_iter() {
@@ -473,6 +483,21 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    /// STATEMENT: The polling reactor sends the writes that tasks schedule, without a write
+    /// task, and enables driver writes only while it runs.
+    ///
+    /// HOW:
+    /// - Run `check_driver_writes`: writes from the first poll of the runtime, from a
+    ///   task woken by input and from a task woken by a send reach the peer, and the
+    ///   flushes complete in under a second.
+    /// - It also checks driver writes are enabled only inside the runtime.
+    #[test]
+    #[cfg(not(any(feature = "tokio", feature = "compio")))]
+    fn reactor_sends_scheduled_writes() {
+        let reactor = Reactor::new().unwrap();
+        crate::helpers::check_driver_writes(&reactor);
+    }
 
     struct Recorder(Rc<RefCell<Vec<(usize, io::ErrorKind)>>>);
 
