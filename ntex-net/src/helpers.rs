@@ -1,6 +1,100 @@
 use std::{cell::UnsafeCell, collections::VecDeque, marker::PhantomData, rc::Rc};
 
+use ntex_io::DriverWrites;
+use ntex_rt::{PollResult, Runtime};
 use socket2::Socket;
+
+/// Polls the runtime, then sends the writes that its tasks scheduled.
+///
+/// Native reactors send scheduled writes themselves, see [`DriverWrites`].
+/// They flush after every batch of tasks they run between events; this sends
+/// the writes of the tasks run by the poll. Sending can wake tasks, the
+/// runtime is polled again then.
+pub(crate) fn poll(rt: &Runtime, writes: &DriverWrites) -> PollResult {
+    let mut result = rt.poll();
+    while writes.is_pending() {
+        match result {
+            PollResult::Ready => break,
+            PollResult::PollAgain => {
+                // the turn goes on, woken tasks run in it
+                writes.flush();
+                break;
+            }
+            PollResult::Pending(_) => {
+                // tasks woken by the writes must not notify the driver
+                rt.awake();
+                writes.flush();
+                result = rt.poll();
+            }
+        }
+    }
+    result
+}
+
+/// Runs a runtime on `reactor` and checks that the reactor sends the writes
+/// that tasks schedule, see [`DriverWrites`].
+///
+/// Writes are scheduled by the first poll of the runtime, by a task woken by
+/// input and by a task woken by a send, which runs in the poll that starts
+/// the next turn. Each send wakes the task waiting for the flush, which must
+/// run without waiting for an unrelated event.
+#[cfg(all(test, not(any(feature = "tokio", feature = "compio"))))]
+pub(crate) fn check_driver_writes<R: crate::Reactor>(reactor: &R) {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    use ntex::codec::BytesCodec;
+    use ntex_service::cfg::SharedCfg;
+    use ntex_util::time::{Millis, timeout};
+
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = lst.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    assert!(!DriverWrites::is_enabled());
+    let rt = Runtime::new(ntex_rt::Driver::handle(reactor));
+    let elapsed = rt.block_on(
+        async {
+            let start = Instant::now();
+            let io = reactor
+                .from_tcp_stream(stream, SharedCfg::default())
+                .unwrap();
+            assert!(DriverWrites::is_enabled());
+            let mut buf = [0; 4];
+
+            io.encode_slice(b"one").unwrap();
+            timeout(Millis(5_000), io.flush(true))
+                .await
+                .unwrap()
+                .unwrap();
+            peer.read_exact(&mut buf[..3]).unwrap();
+            assert_eq!(&buf[..3], b"one");
+
+            peer.write_all(b"ping").unwrap();
+            let item = timeout(Millis(5_000), async {
+                let item = io.recv(&BytesCodec).await.unwrap().unwrap();
+                io.encode_slice(b"pong").unwrap();
+                io.flush(true).await.unwrap();
+                // runs in the poll that starts the next turn
+                io.encode_slice(b"!").unwrap();
+                io.flush(true).await.unwrap();
+                item
+            })
+            .await
+            .unwrap();
+            assert_eq!(&item[..], b"ping");
+            peer.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"pong");
+            peer.read_exact(&mut buf[..1]).unwrap();
+            assert_eq!(&buf[..1], b"!");
+            start.elapsed()
+        },
+        reactor,
+    );
+    assert!(!DriverWrites::is_enabled());
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+}
 
 #[cfg(unix)]
 pub(crate) fn prep_socket(sock: Socket) -> std::io::Result<Socket> {
