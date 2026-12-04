@@ -41,7 +41,7 @@ jobs:
       - name: Run tests (neon-polling)
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 --all --no-default-features --features="ntex/neon-polling,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
+          cargo nextest run --retries=3 --all --no-default-features --no-fail-fast --features="ntex/neon-polling,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
 
       - name: Run doc tests (neon-polling)
         timeout-minutes: 10
@@ -51,7 +51,7 @@ jobs:
       - name: Run tests (neon-uring)
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 --all --no-default-features --features="ntex/neon-uring,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
+          cargo nextest run --retries=3 --all --no-default-features --no-fail-fast --features="ntex/neon-uring,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
 
       - name: Run doc tests (neon-uring)
         timeout-minutes: 10
@@ -62,21 +62,21 @@ jobs:
         if: matrix.version == '1.97.0'
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 --workspace --exclude ntex-tls --no-default-features --features="ntex/neon-polling,ntex/cookie,ntex/compress,ntex/rustls,ntex/ws"
+          cargo nextest run --retries=3 --workspace --exclude ntex-tls --no-default-features --no-fail-fast --features="ntex/neon-polling,ntex/cookie,ntex/compress,ntex/rustls,ntex/ws"
 
       - name: Run tests (ntex-tls openssl only)
         if: matrix.version == 'stable'
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,openssl,testgen"
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --no-fail-fast --features="ntex/neon-polling,openssl,testgen"
           cargo test --doc -p ntex-tls --no-default-features --features="ntex/neon-polling,openssl,testgen"
 
       - name: Run tests (ntex-tls rustls only)
         if: matrix.version == 'stable'
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls,testgen-rcgen"
-          cargo nextest run --retries=3 -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls-ring,testgen-rcgen"
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --no-fail-fast --features="ntex/neon-polling,rustls,testgen-rcgen"
+          cargo nextest run --retries=3 -p ntex-tls --no-default-features --no-fail-fast --features="ntex/neon-polling,rustls-ring,testgen-rcgen"
           cargo test --doc -p ntex-tls --no-default-features --features="ntex/neon-polling,rustls,testgen-rcgen"
 
       - name: Run tests (ntex-bytes tracker)
@@ -87,17 +87,17 @@ jobs:
       - name: Run tests (tracker, neon-polling)
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 -p ntex-io -p ntex-net --no-default-features --features="ntex-net/neon-polling,ntex-net/tracker"
+          cargo nextest run --retries=3 -p ntex-io -p ntex-net --no-default-features --no-fail-fast --features="ntex-net/neon-polling,ntex-net/tracker"
 
       - name: Run tests (tracker, neon-uring)
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 -p ntex-io -p ntex-net --no-default-features --features="ntex-net/neon-uring,ntex-net/tracker"
+          cargo nextest run --retries=3 -p ntex-io -p ntex-net --no-default-features --no-fail-fast --features="ntex-net/neon-uring,ntex-net/tracker"
 
       - name: Run tests (tokio)
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 --all --no-default-features --features="ntex/tokio,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
+          cargo nextest run --retries=3 --all --no-default-features --no-fail-fast --features="ntex/tokio,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
 
       - name: Run doc tests (tokio)
         timeout-minutes: 10
@@ -108,7 +108,7 @@ jobs:
         if: matrix.version == 'stable'
         timeout-minutes: 10
         run: |
-          cargo nextest run --retries=3 --all --no-default-features --features="ntex/compio,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
+          cargo nextest run --retries=3 --all --no-default-features --no-fail-fast --features="ntex/compio,ntex/cookie,ntex/compress,ntex/openssl,ntex/rustls,ntex/ws"
 
       - name: Run doc tests (compio)
         if: matrix.version == 'stable'

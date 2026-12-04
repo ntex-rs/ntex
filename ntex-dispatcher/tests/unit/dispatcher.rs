@@ -2662,11 +2662,12 @@ async fn next_turn() -> Instant {
 /// cached turn time is still in its window.
 ///
 /// HOW:
-/// - Keep a timer of another transport registered so the timer clock does not restart.
-/// - Block past the next clock tick and wait for a new turn, the tick task then runs after the
-///   test task in that turn.
+/// - Start a one-second timer of another transport, it stays registered until the blocked turn so
+///   the timer clock does not restart, and the timer task sleeps until it expires.
+/// - Block past that expiry and wait for a new turn, the timer task then runs after the test task
+///   in that turn.
 /// - Arm a one-second keep-alive timer and check it is current, block for 2.1 s and yield until the
-///   tick task expires it.
+///   timer task expires it.
 /// - Check the turn did not change, the timer is reported expired with its handle still set, and
 ///   it is no longer current.
 #[ntex::test]
@@ -2686,11 +2687,13 @@ async fn keepalive_timer_expired_in_blocked_turn_is_not_current() {
 async fn keepalive_timer_expired_in_blocked_turn() {
     let (_idle_client, idle_server) = IoTest::create();
     let idle = Io::new(idle_server, SharedCfg::new("IDLE"));
-    idle.start_timer(Seconds(60));
+    // the timer task sleeps towards the first deadline, a keep-alive with a
+    // later deadline does not wake it
+    idle.start_timer(Seconds(1));
     let (_client, server) = IoTest::create();
     let io = IoBoxed::from(Io::new(server, SharedCfg::new("TEST")));
 
-    // the clock tick task waits for its first tick
+    // the timer task starts its sleep
     sleep(Millis(10)).await;
     std::thread::sleep(Duration::from_millis(1500));
     let turn = next_turn().await;
@@ -2700,7 +2703,7 @@ async fn keepalive_timer_expired_in_blocked_turn() {
     assert!(ka.is_current(&io));
 
     std::thread::sleep(Duration::from_millis(2100));
-    // the tick task and the timer driver run after this task
+    // the timer task runs after this task
     std::future::poll_fn(|cx| {
         if io.is_timer_expired() || ntex_util::time::now() != turn {
             Poll::Ready(())

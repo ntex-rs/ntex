@@ -200,13 +200,24 @@ impl BytePages {
         {
             st.put_slices(src);
         } else {
-            self.put_slices_pages(src);
+            self.put_slices_pages(src, len);
         }
     }
 
     // kept out of line so the in-page path stays small enough to inline
     #[inline(never)]
-    fn put_slices_pages(&mut self, src: &[&[u8]]) {
+    fn put_slices_pages(&mut self, src: &[&[u8]], len: usize) {
+        // the first write after the output was taken starts a page, all slices
+        // are copied at once if they fit into it
+        if self.current.is_none() && len != 0 {
+            let mut st = self.take_writable();
+            if st.remaining() > len {
+                st.put_slices(src);
+                self.current = Some(st);
+                return;
+            }
+            self.current = Some(st);
+        }
         for s in src {
             self.put_slice(s);
         }
@@ -1839,8 +1850,9 @@ mod tests {
     /// fit into the current page.
     ///
     /// HOW:
-    /// - Put slices into pages with no current page, slices that fill the current page exactly,
-    ///   and slices that overflow it.
+    /// - Put slices into pages with no current page (empty, fitting, filling a new page exactly
+    ///   and larger than a page), slices that fill the current page exactly, and slices that
+    ///   overflow it.
     /// - Do the same with one `put_slice` call per slice and compare the page count, the
     ///   current page and the frozen bytes.
     #[test]
@@ -1869,7 +1881,11 @@ mod tests {
         let spare = pages.spare();
         let fill = vec![b'x'; spare - 2];
         let large = vec![b'z'; spare * 2];
+        let page = vec![b'x'; spare + 3 - 2];
 
+        check(b"", &[b"", b""]);
+        check(b"", &[&page, b"yz"]);
+        check(b"", &[b"y", &large, b"z"]);
         check(b"abc", &[&fill, b"yz"]);
         check(b"abc", &[&fill, b"yz!"]);
         check(b"abc", &[b"y", &large, b"z"]);

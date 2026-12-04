@@ -619,11 +619,12 @@ mod tests {
     /// processed is restarted, although the cached turn time is still in its window.
     ///
     /// HOW:
-    /// - Keep a timer of another transport registered so the timer clock does not restart.
-    /// - Block past the next clock tick and wait for a new turn, the tick task then runs after the
-    ///   test task in that turn.
+    /// - Start a one-second timer of another transport, it stays registered until the blocked
+    ///   turn so the timer clock does not restart, and the timer task sleeps until it expires.
+    /// - Block past that expiry and wait for a new turn, the timer task then runs after the test
+    ///   task in that turn.
     /// - Start a one-second keep-alive, start a request and check the timer is current, block for
-    ///   2.1 s and yield until the tick task expires it.
+    ///   2.1 s and yield until the timer task expires it.
     /// - Check the turn did not change, then start keep-alive again and verify the timer is
     ///   restarted with a new handle and is no longer reported expired.
     #[crate::rt_test]
@@ -658,13 +659,15 @@ mod tests {
     async fn keepalive_timer_expired_in_blocked_turn() {
         let (_idle_client, idle_server) = IoTest::create();
         let idle = Io::from(idle_server);
-        idle.start_timer(Seconds(60));
+        // the timer task sleeps towards the first deadline, a keep-alive with
+        // a later deadline does not wake it
+        idle.start_timer(Seconds(1));
         let (_client, server) = IoTest::create();
         let io = Io::from(server);
         let ioref = io.get_ref();
         let mut timers = Timers::new(&ioref, None);
 
-        // the clock tick task waits for its first tick
+        // the timer task starts its sleep
         crate::time::sleep(crate::time::Millis(10)).await;
         std::thread::sleep(Duration::from_millis(1500));
         let turn = next_turn().await;
@@ -675,7 +678,7 @@ mod tests {
         assert!(timers.keepalive.is_some_and(|ka| ka.is_current(&ioref)));
 
         std::thread::sleep(Duration::from_millis(2100));
-        // the tick task and the timer driver run after this task
+        // the timer task runs after this task
         std::future::poll_fn(|cx| {
             if ioref.is_timer_expired() || now() != turn {
                 std::task::Poll::Ready(())

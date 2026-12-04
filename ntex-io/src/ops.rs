@@ -327,53 +327,55 @@ impl TimerStorage {
 
         spawn_detached(async move {
             let guard = TimerGuard;
-            let (delay, mut armed) = IoManager::with(|mgr| mgr.timers.next_wake());
-            // one wheel timer is reset for every wake
-            let timer = sleep(delay);
-            poll_fn(|cx| {
-                loop {
-                    if timer.poll_elapsed(cx).is_ready() {
-                        if IoManager::with(IoManager::expire_timers) {
+            if let Some((delay, mut armed)) = IoManager::with(IoManager::next_wake) {
+                // one wheel timer is reset for every wake
+                let timer = sleep(delay);
+                poll_fn(|cx| {
+                    loop {
+                        if timer.poll_elapsed(cx).is_pending() {
+                            let (rearm, prev) = IoManager::with(|mgr| mgr.timers.rearm(armed, cx));
+                            drop(prev);
+                            if !rearm {
+                                return Poll::Pending;
+                            }
+                        }
+                        if let Some((delay, key)) = IoManager::with(IoManager::next_wake) {
+                            armed = key;
+                            timer.reset(delay);
+                        } else {
                             return Poll::Ready(());
                         }
-                    } else {
-                        let (rearm, prev) = IoManager::with(|mgr| mgr.timers.rearm(armed, cx));
-                        drop(prev);
-                        if !rearm {
-                            return Poll::Pending;
-                        }
                     }
-                    let delay;
-                    (delay, armed) = IoManager::with(|mgr| mgr.timers.next_wake());
-                    timer.reset(delay);
-                }
-            })
-            .await;
+                })
+                .await;
+            }
             drop(guard);
         });
     }
 
     /// Returns the delay until the timer task wakes for the first pending
-    /// key, and the key.
+    /// key, and the key, or `None` if no timers are pending or the first key
+    /// is due.
     ///
     /// The runtime timer of a delay longer than a second elapses up to about
     /// an eighth of the delay late, so the task sleeps seven eighths of it
     /// and then the rest. The last sleep is at most a second, a timer expires
     /// as late as with a wake every second, and a late wake does not delay
     /// the later ones.
-    fn next_wake(&mut self) -> (Millis, u32) {
-        self.target = self
-            .notifications
-            .first_key_value()
-            .map_or(self.current + 1, |(key, _)| *key);
-        let at = self.base + Duration::from_secs(u64::from(self.target));
+    fn next_wake(&mut self) -> Option<(Millis, u32)> {
+        let key = *self.notifications.first_key_value()?.0;
+        let at = self.base + Duration::from_secs(u64::from(key));
         let delay = at.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            return None;
+        }
+        self.target = key;
         let delay = if delay > Duration::from_secs(1) {
             delay / 8 * 7
         } else {
             delay
         };
-        (Millis(delay.as_millis() as u32 + 1), self.target)
+        Some((Millis(delay.as_millis() as u32 + 1), key))
     }
 
     /// Registers the timer task's waker, returns `true` if a timer that
@@ -461,6 +463,25 @@ impl IoManager {
             .ok()
             .flatten();
         drop(mgr);
+    }
+
+    /// Expires the due timers, returns the delay until the timer task wakes
+    /// for the first pending key, and the key, or `None` once no timers are
+    /// pending.
+    ///
+    /// A key that is due when the task runs, such as one registered in a
+    /// runtime turn that blocked past it, expires now instead of after
+    /// another wheel tick.
+    fn next_wake(&mut self) -> Option<(Millis, u32)> {
+        loop {
+            if let Some(wake) = self.timers.next_wake() {
+                return Some(wake);
+            }
+            // the first key expires, or no timers are pending
+            if self.expire_timers() {
+                return None;
+            }
+        }
     }
 
     /// Notifies the streams of the expired timers, returns `true` and stops
@@ -703,31 +724,71 @@ mod tests {
     }
 
     /// STATEMENT: The timer task sleeps towards the first deadline in stages of seven eighths
-    /// of the delay longer than a second, and the last stage is the whole delay.
+    /// of the delay longer than a second, and the last stage is the whole delay; it does not
+    /// sleep when the first key is due or no timers are pending.
     ///
     /// HOW:
     /// - Pend a timer at key 10 and check the task sleeps about 8.75 seconds towards key 10.
     /// - Pend a timer at key 1 and check the task sleeps the whole second towards key 1.
-    /// - With no timers pending, check the task sleeps towards the next clock second.
+    /// - Pend a timer at the due key 0 and check there is no sleep and the target stays 1.
+    /// - With no timers pending, check there is no sleep.
     #[test]
     fn timer_task_sleeps_towards_first_deadline() {
         let mut timers = TimerStorage::new(Instant::now());
         let id = Id(NonZeroUsize::new(1));
 
         timers.notifications.entry(10).or_default().insert(id);
-        let (delay, key) = timers.next_wake();
+        let (delay, key) = timers.next_wake().unwrap();
         assert_eq!((key, timers.target), (10, 10));
         assert!((8700..=8751).contains(&delay.0), "delay: {delay:?}");
 
         timers.notifications.entry(1).or_default().insert(id);
-        let (delay, key) = timers.next_wake();
+        let (delay, key) = timers.next_wake().unwrap();
         assert_eq!((key, timers.target), (1, 1));
         assert!((950..=1001).contains(&delay.0), "delay: {delay:?}");
 
+        timers.notifications.entry(0).or_default().insert(id);
+        assert_eq!(timers.next_wake(), None);
+        assert_eq!(timers.target, 1);
+
         timers.notifications.clear();
-        let (delay, key) = timers.next_wake();
-        assert_eq!((key, timers.target), (1, 1));
-        assert!((950..=1001).contains(&delay.0), "delay: {delay:?}");
+        assert_eq!(timers.next_wake(), None);
+    }
+
+    /// STATEMENT: A timer that is due when the woken timer task runs expires in that run, not
+    /// after another wheel tick.
+    ///
+    /// HOW:
+    /// - Start a ten-second timer and let the timer task sleep towards it.
+    /// - Start a one-second timer, which wakes the task, and block the thread until its key is
+    ///   due.
+    /// - Spawn a task, it runs after the woken timer task; check from it that the one-second
+    ///   timer expired, and that the ten-second one did not.
+    #[ntex::test]
+    async fn due_timer_expires_when_task_runs() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (_client1, server1) = IoTest::create();
+        let (_client2, server2) = IoTest::create();
+        let io1 = Io::new(server1, SharedCfg::new("T"));
+        let io2 = Io::new(server2, SharedCfg::new("T"));
+
+        io1.start_timer(Seconds(10));
+        sleep(Millis(10)).await;
+        assert!(IoManager::with(|mgr| mgr.timers.waker.is_some()));
+
+        let hnd = io2.start_timer(Seconds(1));
+        let at = IoManager::with(|mgr| mgr.timers.base + Duration::from_secs(u64::from(hnd.0)));
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+
+        let (ref1, ref2) = (io1.get_ref(), io2.get_ref());
+        let expired =
+            ntex::rt::spawn(async move { (ref1.is_timer_expired(), ref2.is_timer_expired()) })
+                .await
+                .unwrap();
+        assert_eq!(expired, (false, true));
     }
 
     /// STATEMENT: The timer task does not wake before the first pending timer is due.
