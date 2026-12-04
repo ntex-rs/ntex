@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{cell::Cell, cell::RefCell, mem, num::NonZeroUsize, ops, rc::Rc};
+use std::{cell::Cell, cell::RefCell, marker::PhantomData, mem, num::NonZeroUsize, ops, rc::Rc};
 
 use ntex_rt::{Arbiter, LocalWaker};
 use ntex_util::time::{Millis, Seconds, now, sleep};
@@ -20,6 +20,106 @@ thread_local! {
     static MANAGER: RefCell<Option<IoManager>> = const { RefCell::new(None) };
     /// Id of the last spawned write task, unique across managers of the thread.
     static IOPS_TASK: Cell<u64> = const { Cell::new(0) };
+    /// Write scheduling mode of the thread, `DRIVER` and `PENDING` bits.
+    static WRITES: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The driver sends scheduled writes, see [`DriverWrites`].
+const DRIVER: u8 = 1;
+/// Writes are scheduled and wait for [`DriverWrites::flush`].
+const PENDING: u8 = 2;
+
+#[doc(hidden)]
+#[must_use]
+#[derive(Debug)]
+/// Lets the driver of the current thread send scheduled writes.
+///
+/// While the guard is alive, writes that connections schedule are not sent
+/// by a spawned write task: the driver sends them with [`flush`](Self::flush),
+/// which it must call after it runs tasks and before it waits for events.
+/// A scheduled write that is not flushed stalls its connection.
+///
+/// Dropping the guard restores the previous mode. Writes still scheduled then
+/// are sent by the write task once another write is scheduled.
+pub struct DriverWrites {
+    prev: bool,
+    _t: PhantomData<*const ()>,
+}
+
+impl DriverWrites {
+    /// Enables driver writes on the current thread.
+    pub fn enable() -> Self {
+        Self::with_mode(true)
+    }
+
+    /// Sets the write mode of the current thread until the guard is dropped.
+    fn with_mode(driver: bool) -> Self {
+        let prev = WRITES.get() & DRIVER != 0;
+        Self::set_mode(driver);
+        DriverWrites {
+            prev,
+            _t: PhantomData,
+        }
+    }
+
+    fn set_mode(driver: bool) {
+        let bits = WRITES.get();
+        if driver {
+            WRITES.set(bits | DRIVER);
+        } else {
+            WRITES.set(0);
+            if bits & PENDING != 0 {
+                // nothing would send the scheduled writes, the next scheduled
+                // write starts the write task, which sends them as well
+                let _ = MANAGER.try_with(|cell| {
+                    if let Ok(mut mgr) = cell.try_borrow_mut()
+                        && let Some(mgr) = mgr.as_mut()
+                    {
+                        mgr.iops.running = false;
+                    }
+                });
+            }
+        }
+    }
+
+    /// Returns `true` if the driver of the current thread sends scheduled writes.
+    pub fn is_enabled() -> bool {
+        WRITES.get() & DRIVER != 0
+    }
+
+    #[inline]
+    /// Returns `true` if writes are scheduled and wait for [`flush`](Self::flush).
+    pub fn is_pending(&self) -> bool {
+        WRITES.get() & PENDING != 0
+    }
+
+    #[inline]
+    /// Sends the scheduled writes.
+    ///
+    /// Sending can wake tasks, a driver that flushes after the runtime became
+    /// idle should mark it awake first, so the wakes do not notify the driver.
+    pub fn flush(&self) {
+        if self.is_pending() {
+            Self::flush_pending();
+        }
+    }
+
+    fn flush_pending() {
+        WRITES.set(WRITES.get() & !PENDING);
+        // the manager is dropped when the arbiter shuts down, a new one has
+        // nothing to send
+        let _ = MANAGER.try_with(|cell| {
+            if let Some(mgr) = cell.borrow_mut().as_mut() {
+                Iops::run_ops(mgr);
+            }
+        });
+    }
+}
+
+impl Drop for DriverWrites {
+    fn drop(&mut self) {
+        Self::set_mode(self.prev);
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -445,7 +545,10 @@ impl Iops {
 
             if !mgr.iops.running {
                 mgr.iops.running = true;
-                if let Some(waker) = &mgr.iops.waker {
+                let mode = WRITES.get();
+                if mode & DRIVER != 0 {
+                    WRITES.set(mode | PENDING);
+                } else if let Some(waker) = &mgr.iops.waker {
                     waker.wake_by_ref();
                 } else {
                     let task = IOPS_TASK
@@ -506,17 +609,19 @@ impl Iops {
     }
 
     pub(crate) fn run() {
-        IoManager::with(|mgr| {
-            mgr.iops.running = false;
+        IoManager::with(Iops::run_ops);
+    }
 
-            let mut ops = mem::take(&mut mgr.iops.ops);
-            for id in ops.drain(..) {
-                if let Some(io) = mgr.get(id) {
-                    io.ops_send_buf();
-                }
+    fn run_ops(mgr: &mut IoManager) {
+        mgr.iops.running = false;
+
+        let mut ops = mem::take(&mut mgr.iops.ops);
+        for id in ops.drain(..) {
+            if let Some(io) = mgr.get(id) {
+                io.ops_send_buf();
             }
-            let _ = mem::replace(&mut mgr.iops.ops, ops);
-        });
+        }
+        let _ = mem::replace(&mut mgr.iops.ops, ops);
     }
 
     #[cfg(test)]
@@ -905,6 +1010,116 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            assert!(!has_manager());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// STATEMENT: With driver writes enabled, a scheduled write waits for
+    /// `DriverWrites::flush`, which sends it without a write task.
+    ///
+    /// HOW:
+    /// - Enable driver writes, encode a payload on an `IoTest` connection and wait 5 ms.
+    /// - Check the write is queued and pending, no write task exists and the peer got nothing.
+    /// - Flush; check the queue is empty, nothing is pending, still no task, and the peer
+    ///   gets the payload.
+    #[ntex::test]
+    async fn driver_writes_wait_for_flush() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let io = Io::new(server, SharedCfg::new("T"));
+        let writes = DriverWrites::enable();
+        assert!(DriverWrites::is_enabled());
+
+        io.encode_slice(b"data").unwrap();
+        sleep(Millis(5)).await;
+        assert!(Iops::is_registered(&io));
+        assert!(writes.is_pending());
+        assert_eq!(iops_state(), (true, 0, false));
+        assert!(client.read_any().is_empty());
+
+        writes.flush();
+        assert!(!writes.is_pending());
+        assert!(!Iops::is_registered(&io));
+        assert_eq!(iops_state(), (false, 0, false));
+        sleep(Millis(5)).await;
+        assert_eq!(&client.read_any()[..], b"data");
+    }
+
+    /// STATEMENT: Dropping a driver writes guard restores the previous write mode, and a
+    /// write it left scheduled is sent by the write task.
+    ///
+    /// HOW:
+    /// - Enable driver writes, schedule a write on connection 1 and drop the guard.
+    /// - Check task mode is back, the write is still queued and no task exists.
+    /// - Schedule a write on connection 2; check a write task starts and both peers get
+    ///   their data.
+    /// - Enable driver writes and drop a nested task mode guard; check a new write is not
+    ///   sent by the task and waits for a flush.
+    #[ntex::test]
+    async fn driver_writes_guard_restores_mode() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (client1, server1) = IoTest::create();
+        client1.remote_buffer_cap(1024);
+        let io1 = Io::new(server1, SharedCfg::new("T"));
+        let (client2, server2) = IoTest::create();
+        client2.remote_buffer_cap(1024);
+        let io2 = Io::new(server2, SharedCfg::new("T"));
+
+        let writes = DriverWrites::enable();
+        io1.encode_slice(b"one").unwrap();
+        assert!(writes.is_pending());
+        drop(writes);
+        assert!(!DriverWrites::is_enabled());
+        assert_eq!(iops_state(), (false, 0, false));
+        assert!(Iops::is_registered(&io1));
+
+        io2.encode_slice(b"two").unwrap();
+        let (running, task, _) = iops_state();
+        assert!(running && task != 0);
+        sleep(Millis(5)).await;
+        assert_eq!(&client1.read_any()[..], b"one");
+        assert_eq!(&client2.read_any()[..], b"two");
+
+        let writes = DriverWrites::enable();
+        drop(DriverWrites::with_mode(false));
+        assert!(DriverWrites::is_enabled());
+        io1.encode_slice(b"three").unwrap();
+        sleep(Millis(5)).await;
+        assert!(writes.is_pending());
+        assert!(client1.read_any().is_empty());
+        writes.flush();
+        sleep(Millis(5)).await;
+        assert_eq!(&client1.read_any()[..], b"three");
+    }
+
+    /// STATEMENT: Flushing driver writes after the runtime shut down does not create an
+    /// I/O manager.
+    ///
+    /// HOW:
+    /// - Enable driver writes on a thread and schedule a write in a runtime there.
+    /// - After the runtime stops, check the write is still pending and no manager exists.
+    /// - Flush; check nothing is pending and still no manager exists.
+    #[test]
+    fn flush_after_shutdown_creates_no_manager() {
+        std::thread::spawn(|| {
+            let writes = DriverWrites::enable();
+            System::new("test", DefaultRuntime).block_on(async {
+                Iops::schedule_write(Id(None));
+            });
+            assert!(writes.is_pending());
+            assert!(!has_manager());
+
+            writes.flush();
+            assert!(!writes.is_pending());
             assert!(!has_manager());
         })
         .join()

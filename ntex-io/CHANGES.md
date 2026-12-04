@@ -2,6 +2,10 @@
 
 ## [4.10.1] - 2026-12-04
 
+* A driver can send the writes that connections schedule itself, instead of
+  waking the write task: while a `DriverWrites` guard is alive (hidden API
+  for runtime drivers), scheduled writes wait for `DriverWrites::flush`
+
 * The I/O timer task sleeps until the first pending timer is due instead of
   waking every second, a long delay is slept in stages of seven eighths so the
   runtime timer's coarser granularity does not delay the expiry. A thread whose
