@@ -7,9 +7,11 @@
 //!
 //! Each compressed response keeps its encoder until the body ends: about
 //! 1.5MiB for a `zstd` body of unknown or large size, less for small bodies
-//! of known size, and about 370KiB for `gzip` and `deflate`. There is no
-//! global limit, many concurrent streaming responses can use a lot of
-//! memory. Responses that gain little from compression can be sent with
+//! of known size, and about 370KiB for `gzip` and `deflate`. After a gzip
+//! response finishes, its worker keeps at most one idle compressor for reuse
+//! (about 370KiB). There is no global limit on active encoders, so many
+//! concurrent streaming responses can use a lot of memory. Responses that
+//! gain little from compression can be sent with
 //! `ContentEncoding::Identity` through the `web::BodyEncoding` trait.
 use zstd::zstd_safe::WriteBuf;
 

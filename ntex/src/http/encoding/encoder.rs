@@ -1,6 +1,7 @@
 //! Stream encoder
 use std::{
-    collections::VecDeque, fmt, future::Future, io, pin::Pin, rc::Rc, task::Context, task::Poll,
+    cell::Cell, collections::VecDeque, fmt, future::Future, io, pin::Pin, rc::Rc, task::Context,
+    task::Poll,
 };
 
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
@@ -16,7 +17,7 @@ use super::{Spare, offload, zstd_error};
 
 /// Bodies of a known size below this are sent without compression.
 ///
-/// Small bodies barely shrink, while every encoder allocates its state.
+/// Small bodies barely shrink, even though they still need a compression stream.
 const MIN_SIZE: u64 = 1024;
 
 /// The largest `zstd` window of the encoder, 512KiB.
@@ -258,6 +259,11 @@ impl<B> Encoder<B> {
 /// time. The extra flags byte marks the fastest compression level.
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255];
 
+thread_local! {
+    // Only `finish` returns a compressor, on the worker rather than the blocking pool.
+    static GZIP_CACHE: Cell<Option<Compress>> = const { Cell::new(None) };
+}
+
 /// Compresses into pages of a buffer, full pages are queued for sending.
 struct ContentEncoder {
     codec: Codec,
@@ -312,7 +318,13 @@ impl ContentEncoder {
             ContentEncoding::Deflate => Codec::Deflate(Compress::new(Compression::fast(), true)),
             ContentEncoding::Gzip => {
                 buf.extend_from_slice(&GZIP_HEADER);
-                Codec::Gzip(Compress::new(Compression::fast(), false), Crc::new())
+                let inner = if let Some(mut inner) = GZIP_CACHE.take() {
+                    inner.reset();
+                    inner
+                } else {
+                    Compress::new(Compression::fast(), false)
+                };
+                Codec::Gzip(inner, Crc::new())
             }
             // with a known size zstd picks a smaller window and stores the size in the frame
             ContentEncoding::Zstd => {
@@ -424,13 +436,12 @@ impl ContentEncoder {
     /// Writes the end of the stream.
     fn finish(&mut self) -> io::Result<()> {
         while !self.compress(&mut &[][..], Op::Finish)? {}
-        if let Codec::Gzip(_, crc) = &self.codec {
-            let (sum, amount) = (crc.sum(), crc.amount());
-            self.put(&sum.to_le_bytes());
-            self.put(&amount.to_le_bytes());
-        }
         // only the output is left, which may take a while to send
-        self.codec = Codec::Done;
+        if let Codec::Gzip(inner, crc) = std::mem::replace(&mut self.codec, Codec::Done) {
+            self.put(&crc.sum().to_le_bytes());
+            self.put(&crc.amount().to_le_bytes());
+            GZIP_CACHE.set(Some(inner));
+        }
         Ok(())
     }
 
@@ -989,6 +1000,43 @@ mod tests {
         enc.write(data).unwrap();
         enc.finish().unwrap();
         std::iter::from_fn(|| enc.take()).collect()
+    }
+
+    /// STATEMENT: Only finished gzip streams lend their compressor to another response;
+    /// overlapping responses keep independent output, checksums and lengths.
+    ///
+    /// HOW:
+    /// - Flush part of one stream, then finish a second stream without draining its output.
+    /// - Start a third stream from the cache and drop it mid-write; check that it is not cached.
+    /// - Finish the first stream, reuse its compressor, and decode each completed gzip member.
+    #[test]
+    fn gzip_reuse_keeps_streams_independent() {
+        let gzip = || ContentEncoder::new(ContentEncoding::Gzip, None).unwrap();
+        let mut first = gzip();
+        first.write(b"first ").unwrap();
+        first.flush().unwrap();
+        let mut second = gzip();
+        second.write(b"another response").unwrap();
+        second.finish().unwrap();
+
+        let mut aborted = gzip();
+        assert!(GZIP_CACHE.take().is_none());
+        aborted.write(b"discard me").unwrap();
+        drop(aborted);
+        assert!(GZIP_CACHE.take().is_none());
+
+        first.write(b"body").unwrap();
+        first.finish().unwrap();
+        let next = encode_all(ContentEncoding::Gzip, b"next").concat();
+        assert!(GZIP_CACHE.take().is_some());
+        assert_eq!(gunzip(&next), b"next");
+        for (mut enc, expected) in [
+            (first, &b"first body"[..]),
+            (second, &b"another response"[..]),
+        ] {
+            let chunks: Vec<_> = std::iter::from_fn(|| enc.take()).collect();
+            assert_eq!(gunzip(&chunks.concat()), expected);
+        }
     }
 
     /// STATEMENT: Compression queues large output in nonempty bounded pages and uses the standard gzip header.
