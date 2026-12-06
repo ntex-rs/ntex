@@ -4932,7 +4932,8 @@ async fn recv_batch_waits_out_write_backpressure() {
 /// HOW:
 /// - Fill the read buffer to the backpressure mark with metrics enabled.
 /// - Decode half of it as a two-item batch.
-/// - Check readiness and backpressure are cleared and the `read_buffered` gauge reports the remaining half.
+/// - Check readiness and backpressure clear while the remaining half retains its page.
+/// - Drain the rest and check that both buffered bytes and retained capacity fall to zero.
 #[ntex::test]
 async fn decode_items_updates_read_state() {
     let cfg = SharedCfg::new("SRV")
@@ -4960,7 +4961,43 @@ async fn decode_items_updates_read_state() {
     assert_eq!(decoded.unwrap().items, 2);
     assert!(!io.flags().is_read_ready());
     assert!(!io.flags().is_rd_backpressure());
-    assert_eq!(metrics.snapshot().read_buffered, size / 2);
+    let m = metrics.snapshot();
+    assert_eq!((m.read_buffered, m.read_buffer_capacity), (size / 2, size));
+
+    let decoded = io
+        .decode_items(&FixedSize(size / 4), &mut items, 2)
+        .unwrap();
+    assert_eq!(decoded.items, 2);
+    let m = metrics.snapshot();
+    assert_eq!((m.read_buffered, m.read_buffer_capacity), (0, 0));
+}
+
+/// STATEMENT: Draining the application buffer with `decode_items` leaves the wire buffer in the read gauges.
+///
+/// HOW:
+/// - Put separate input in the wire and application buffers of a filtered `ManualTransport`.
+/// - Decode the whole application frame and check that only the wire bytes and their page remain charged.
+#[ntex::test]
+async fn decode_items_keeps_wire_buffer_usage() {
+    let cfg = SharedCfg::new("SRV")
+        .add(
+            IoConfig::default()
+                .set_metrics(true)
+                .set_read_size(BytePageSize::Size4, BytePageSize::Size4),
+        )
+        .build();
+    let metrics = cfg.get::<IoConfig>().metrics();
+    let io = Io::new(ManualTransport, cfg).add_filter(Passthrough);
+    io.with_read_src(|buf| buf.extend_from_slice(b"wire"));
+    io.with_read_dst(|buf| buf.extend_from_slice(b"app"));
+
+    let mut items = Vec::new();
+    let decoded = io.decode_items(&FixedSize(3), &mut items, 2).unwrap();
+    assert_eq!(items, ["app"]);
+    assert_eq!(decoded.remains, 0);
+    let m = metrics.snapshot();
+    assert_eq!(m.read_buffered, 4);
+    assert_eq!(m.read_buffer_capacity, BytePageSize::Size4.capacity());
 }
 
 /// STATEMENT: Write timeout fails send, flush, and producer readiness without closing the connection.

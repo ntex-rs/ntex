@@ -159,6 +159,11 @@ mod tests {
         (client, server)
     }
 
+    fn page_activity() -> (u64, u64) {
+        let s = ntex_bytes::PageCacheMetrics::current().snapshot().total();
+        (s.hits, s.misses)
+    }
+
     fn tls_cfg(timeout: Millis) -> TlsConfig {
         TlsConfig {
             handshake_timeout: timeout,
@@ -520,10 +525,13 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Draining buffered input does not report a transport EOF to rustls.
+    /// STATEMENT: Incomplete records need no plaintext page, and draining complete
+    /// records does not report a transport EOF to rustls.
     ///
     /// HOW:
-    /// - Exchange and verify 100-byte and 40,000-byte messages through manually driven transports.
+    /// - Deliver only four header bytes first; check that processing acquires no page
+    ///   and publishes no plaintext.
+    /// - Deliver the rest of each 100-byte and 40,000-byte message and verify the echo.
     /// - Read each drained session directly and check for `WouldBlock`, not `UnexpectedEof`.
     #[ntex::test]
     async fn read_keeps_session_open() {
@@ -546,9 +554,20 @@ mod tests {
         let (client, server) = (client.unwrap(), server.unwrap());
 
         for size in [100, 40_000] {
-            let data = Bytes::from(vec![b'x'; size]);
+            let data = Bytes::from((0..=250).cycle().take(size).collect::<Vec<u8>>());
             client.encode(data.clone(), &BytesCodec).unwrap();
-            assert!(testing::transfer(&client_ctx, &server_ctx) > 0);
+            let wire = client_ctx.with_write_dst(ntex_bytes::BytePages::freeze);
+            client_ctx.update_write_status(Ok(wire.len()));
+            let mut first = server_ctx.take_read_buf();
+            first.extend_from_slice(&wire[..4]);
+            let before = page_activity();
+            server_ctx.release_read_buf(first, std::task::Poll::Ready(Ok(4)));
+            assert_eq!(page_activity(), before);
+            assert_eq!(server.read_dst_size(), 0);
+            server_ctx.with_read_buf(|buf| {
+                buf.extend_from_slice(&wire[4..]);
+                std::task::Poll::Ready(Ok(wire.len() - 4))
+            });
             assert_eq!(server.decode(&BytesCodec).unwrap(), Some(data.clone()));
             server.encode(data.clone(), &BytesCodec).unwrap();
             assert!(testing::transfer(&server_ctx, &client_ctx) > 0);
@@ -897,12 +916,15 @@ mod tests {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
     }
 
-    /// STATEMENT: Queued pages are batched into TLS records without losing partial writes.
+    /// STATEMENT: Queued pages are batched into TLS records without losing partial writes,
+    /// and a fully consumed writable page can hold the ciphertext.
     ///
     /// HOW:
     /// - Queue varied page layouts and tails, then verify a zero session limit preserves input.
     /// - Enable bounded writes, check the queue drains with the expected record count,
     ///   and compare the decrypted bytes with all original pages and their tail.
+    /// - Send a writable tail alone, both in one write and in parts; even a 12 KiB
+    ///   one-write tail needs no further page from the cache for its record.
     #[test]
     #[allow(clippy::assert_is_empty)]
     fn write_gathers_pages_into_records() {
@@ -954,6 +976,9 @@ mod tests {
             (&[128; 31][..], 128, limit, 1),
             (&[3, 400, 29, 1000, 700][..], 777, limit, 1),
             (&[128; 3][..], 91, 100, 5),
+            (&[][..], 240, limit, 1),
+            (&[][..], 240, 100, 3),
+            (&[][..], 12 * 1024, limit, 1),
         ] {
             let parts: Vec<_> = (0u8..)
                 .zip(sizes)
@@ -983,8 +1008,13 @@ mod tests {
             );
 
             client.set_buffer_limit(Some(buffer_limit));
+            let before = page_activity();
             stream::write_buf(&mut client, &mut src, &mut dst).unwrap();
             assert!(src.is_empty() && !client.wants_write());
+            if sizes.is_empty() && tail.len() <= buffer_limit {
+                assert_eq!(dst.num_pages(), 1);
+                assert_eq!(page_activity(), before, "reuse the drained writable page");
+            }
 
             let wire = dst.freeze();
             let mut records = 0;

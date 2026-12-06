@@ -82,47 +82,7 @@ where
         buf: &FilterBuf<'_>,
         peer_closed: &mut bool,
     ) -> io::Result<()> {
-        let result = buf.with_read_buffers(|r_src, r_dst| {
-            let Some(src) = r_src else {
-                return Ok(());
-            };
-            loop {
-                // rustls treats an empty read as transport EOF
-                if !src.is_empty() {
-                    self.session.read_tls(src)?;
-                }
-                let state = self
-                    .session
-                    .process_new_packets()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-                let new_b = state.plaintext_bytes_to_read();
-                if new_b > 0 {
-                    r_dst.reserve(new_b);
-
-                    let mut reader = self.session.reader();
-                    let mut remaining = new_b;
-                    while remaining > 0 {
-                        let chunk = reader.fill_buf()?;
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        let n = chunk.len().min(remaining);
-                        r_dst.extend_from_slice(&chunk[..n]);
-                        reader.consume(n);
-                        remaining -= n;
-                    }
-                }
-                // every complete record is processed, so plaintext is drained
-                if state.peer_has_closed() {
-                    *peer_closed = true;
-                    break;
-                } else if src.is_empty() {
-                    break;
-                }
-            }
-            Ok::<_, io::Error>(())
-        });
+        let result = self.read_plaintext(buf, peer_closed);
 
         // flush tls records generated while processing incoming data
         // (e.g. KeyUpdate responses), original error takes priority;
@@ -140,6 +100,51 @@ where
             }
         }
         result
+    }
+
+    fn read_plaintext(&mut self, buf: &FilterBuf<'_>, peer_closed: &mut bool) -> io::Result<()> {
+        while let Some(drained) = buf.with_read_src(|src| -> io::Result<_> {
+            let Some(src) = src else {
+                return Ok(None);
+            };
+            // rustls treats an empty read as transport EOF
+            if !src.is_empty() {
+                self.session.read_tls(src)?;
+            }
+            Ok(Some(src.is_empty()))
+        })? {
+            let state = self
+                .session
+                .process_new_packets()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+            let new_b = state.plaintext_bytes_to_read();
+            if new_b > 0 {
+                buf.with_read_buffers(|_, dst| -> io::Result<()> {
+                    dst.reserve(new_b);
+                    let mut reader = self.session.reader();
+                    let mut remaining = new_b;
+                    while remaining > 0 {
+                        let chunk = reader.fill_buf()?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let n = chunk.len().min(remaining);
+                        dst.extend_from_slice(&chunk[..n]);
+                        reader.consume(n);
+                        remaining -= n;
+                    }
+                    Ok(())
+                })?;
+            }
+            if state.peer_has_closed() {
+                *peer_closed = true;
+                break;
+            } else if drained {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Encrypts queued plaintext while preserving bytes not yet accepted by the session.
@@ -216,6 +221,10 @@ pub(super) fn write_buf<SD: SideData>(
         if write_pages(session, w_src)? == 0 {
             // no input remains, or the session buffer is full
             return Ok(());
+        }
+        if session.wants_write() && w_src.is_empty() {
+            // Only transfer an empty page: unaccepted plaintext must stay in w_src.
+            w_dst.try_get_current_from(w_src);
         }
     }
 }
