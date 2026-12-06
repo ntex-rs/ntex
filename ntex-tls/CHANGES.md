@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.1] - 2026-12-06
+## [4.10.1] - 2026-12-07
 
 * rustls: reuse a drained plaintext page for outgoing TLS records instead of
   retaining it on the connection between writes

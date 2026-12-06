@@ -1,5 +1,10 @@
 # Changes
 
+## [2.2.2] - 2026-12-07
+
+* Speed up `HeaderMap::clear()` for small tables with 2 to 7 header names while
+  retaining the sparse-table fast path
+
 ## [2.2.1] - 2026-11-22
 
 * `HeaderMap::clear()` returns early for empty maps and erases maps with fewer than 8 names entry by entry instead of resetting the whole table
