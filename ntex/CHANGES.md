@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.2] - unreleased
+## [4.12.2] - 2026-12-07
 
 * http: Keep at most one idle gzip compressor per worker to reduce setup
   costs for subsequent responses
