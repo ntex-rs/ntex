@@ -1,5 +1,10 @@
 # Changes
 
+## [1.16.4] - 2026-12-06
+
+* `BytePages::try_get_current_from` reclaims the consumed prefix of an empty,
+  uniquely owned page so the destination can write to the whole page
+
 ## [1.16.3] - 2026-11-30
 
 * `BytesMut` extends from an iterator without a capacity check per byte, so
