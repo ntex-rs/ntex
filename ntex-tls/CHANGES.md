@@ -1,6 +1,12 @@
 # Changes
 
-## [4.10.1] - unreleased
+## [4.10.1] - 2026-12-06
+
+* rustls: reuse a drained plaintext page for outgoing TLS records instead of
+  retaining it on the connection between writes
+
+* rustls: acquire a destination buffer only when a read produces plaintext,
+  not for incomplete records or control messages alone
 
 * openssl: chain ordering (`Identity::ordered_chain`, `ClientIdentity`) no
   longer uses `X509_check_issued`, which rejected a self-issued rollover CA as

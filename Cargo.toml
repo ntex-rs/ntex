@@ -67,7 +67,7 @@ ntex-router = "2.3.0"
 ntex-rt = "4.11.0"
 ntex-server = "4.7.0"
 ntex-service = "5.10.1"
-ntex-tls = "4.10.0"
+ntex-tls = "4.10.1"
 ntex-util = "4.12.0"
 urly = "1.4.2"
 

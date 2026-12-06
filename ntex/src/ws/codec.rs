@@ -746,7 +746,7 @@ mod tests {
     ///
     /// HOW:
     /// - With `max_message_size(3)`, decode a 3-byte message split by a ping and expect success, then a second message of the same size.
-    /// - Expect `Overflow` for a fragment that takes the total to 4 bytes and for a 4-byte single frame.
+    /// - Accept a 3-byte single text frame; expect `Overflow` for 4-byte text and binary frames and for a fragment that takes the total to 4 bytes.
     #[test]
     fn message_size_limit() {
         let codec = Codec::new().set_client_mode().max_message_size(3);
@@ -770,6 +770,14 @@ mod tests {
         ));
 
         let codec = Codec::new().set_client_mode().max_message_size(3);
+        assert!(matches!(
+            decode(&codec, b"\x81\x03abc"),
+            Ok(Some(Frame::Text(data))) if data.as_ref() == b"abc"
+        ));
+        assert!(matches!(
+            decode(&codec, b"\x81\x04abcd"),
+            Err(ProtocolError::Overflow)
+        ));
         assert!(matches!(
             decode(&codec, b"\x82\x04abcd"),
             Err(ProtocolError::Overflow)
@@ -1388,6 +1396,7 @@ mod tests {
         ///
         /// HOW:
         /// - Send two compressed 1000-byte fragments to a codec with `max_message_size(1500)` and expect `Overflow` on the second.
+        /// - Reject a complete text frame whose wire size fits the limit but whose decompressed payload exceeds it.
         /// - Send a compressed text fragment holding `0xff` and expect `InvalidUtf8`.
         #[test]
         fn message_limits_after_decompression() {
@@ -1408,6 +1417,13 @@ mod tests {
             ));
             assert!(matches!(
                 codec.decode(&mut src),
+                Err(ProtocolError::Overflow)
+            ));
+
+            let mut src = encode(&server(), Message::Text("x".repeat(1501).into()));
+            assert!(src.len() < 1500);
+            assert!(matches!(
+                client().max_message_size(1500).decode(&mut src),
                 Err(ProtocolError::Overflow)
             ));
 
