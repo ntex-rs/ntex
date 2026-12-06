@@ -497,11 +497,15 @@ impl BytePages {
 
     #[inline]
     /// Moves the current writable page from `pages` if this value is empty.
+    /// An empty, uniquely owned page regains its full writable capacity.
     pub fn try_get_current_from(&mut self, pages: &mut BytePages) {
         if self.pages().is_empty()
             && self.current.is_none()
-            && let Some(st) = pages.current.take()
+            && let Some(mut st) = pages.current.take()
         {
+            if st.len() == 0 {
+                st.truncate(0);
+            }
             self.current = Some(st);
         }
     }
@@ -2039,6 +2043,8 @@ mod tests {
     /// HOW:
     /// - Attempt to transfer `data` into a destination containing `x` and check both lengths stay unchanged.
     /// - Transfer into an empty buffer, check source and destination lengths, append `!`, and freeze to `data!`.
+    /// - Keep a shared view of a drained page, transfer it, and verify filling the destination
+    ///   leaves the shared bytes intact.
     #[test]
     fn pages_try_get_current_from() {
         let mut src = BytePages::new(BytePageSize::Size4);
@@ -2057,6 +2063,14 @@ mod tests {
         assert_eq!(dst.len(), 4);
         dst.extend_from_slice(b"!");
         assert_eq!(dst.freeze(), "data!");
+
+        src.extend_from_slice(&[42; 3072]);
+        let mut shared = src.clone();
+        src.advance_to(3072);
+        dst.try_get_current_from(&mut src);
+        dst.extend_from_slice(&[17; 3072]);
+        assert_eq!(&shared.freeze()[..], &[42; 3072]);
+        assert_eq!(&dst.freeze()[..], &[17; 3072]);
     }
 
     /// STATEMENT: The page-list cache enforces its maximum size and skips caching while already in use.
