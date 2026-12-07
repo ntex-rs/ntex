@@ -9,7 +9,6 @@ use ntex_service::cfg::Cfg;
 #[cfg(feature = "tracker")]
 use crate::cfg::BufTracker;
 use crate::cfg::IoConfig;
-use crate::filter::Filter;
 use crate::metrics::IoMetrics;
 use crate::ops::Id;
 use crate::utils::{WriteDeadline, write_timed_out};
@@ -38,11 +37,7 @@ impl IoState {
 
     /// Checks whether the `Io` that owned the filter chain has been dropped.
     pub(crate) fn is_io_dropped(&self) -> bool {
-        !self.filter.is_set()
-    }
-
-    pub(crate) fn filter(&self) -> &dyn Filter {
-        self.filter.get()
+        self.filter_kind.get() == super::FilterKind::Unset
     }
 
     pub(crate) fn notify_timeout(&self) {
@@ -582,7 +577,7 @@ impl fmt::Debug for IoState {
             .debug_struct("IoState")
             .field("id", &self.id)
             .field("flags", &self.flags)
-            .field("filter", &self.filter.is_set())
+            .field("filter", &!self.is_io_dropped())
             .field("timeout", &self.timeout)
             .field("error", &err)
             .field("buffer", &self.buffer)

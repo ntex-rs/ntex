@@ -8,13 +8,20 @@ use ntex::service::cfg::SharedCfg;
 struct Counting;
 
 thread_local! {
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static ALLOCS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+fn count(size: usize) {
+    ALLOCS.with(|c| {
+        let (n, bytes) = c.get();
+        c.set((n + 1, bytes + size));
+    });
 }
 
 // SAFETY: Allocation and deallocation delegate unchanged to `System`; counters are thread-local.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.with(|c| c.set(c.get() + 1));
+        count(layout.size());
         // SAFETY: Delegates to `System` with the caller's layout, as required by `GlobalAlloc`.
         unsafe { System.alloc(layout) }
     }
@@ -25,7 +32,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCS.with(|c| c.set(c.get() + 1));
+        count(size);
         // SAFETY: Delegates to `System` with the caller's live pointer, layout, and valid new size.
         unsafe { System.realloc(ptr, layout, size) }
     }
@@ -34,10 +41,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let before = ALLOCS.with(Cell::get);
+fn allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (n, bytes) = ALLOCS.with(Cell::get);
     let res = f();
-    (res, ALLOCS.with(Cell::get) - before)
+    let (end_n, end_bytes) = ALLOCS.with(Cell::get);
+    (res, end_n - n, end_bytes - bytes)
 }
 
 #[derive(Debug)]
@@ -64,11 +72,12 @@ impl FilterLayer for Pass {
     }
 }
 
-/// STATEMENT: Filter-chain conversions allocate only when a new filter wrapper is needed.
+/// STATEMENT: Plain connections need no filter storage, and the first layer allocates its buffers lazily.
 ///
 /// HOW:
-/// - Warm thread-local state and count allocations around adding, mapping, sealing, and boxing filters.
-/// - Check one allocation per new wrapper and none when sealing or boxing an already sealed connection.
+/// - Warm thread-local state and count allocations around opening a connection and converting its filters.
+/// - Check one allocation for the state, two for the first layer and its buffers, one for mapping, and none for sealing or boxing.
+/// - Check that the untracked plain allocation fits the 256-byte size class on 64-bit Linux.
 #[ntex::test]
 async fn filter_chain_conversions_allocate_only_the_new_filter() {
     let cfg: SharedCfg = SharedCfg::new("SRV").into();
@@ -81,22 +90,35 @@ async fn filter_chain_conversions_allocate_only_the_new_filter() {
             .boxed(),
     );
 
+    let (io, n, bytes) = allocs(|| Io::new(Transport, cfg.clone()));
+    assert_eq!(n, 1, "plain transport");
+    if cfg!(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        not(feature = "tracker")
+    )) {
+        assert!(bytes <= 256, "plain transport allocated {bytes} bytes");
+    }
+    let (io, n, _) = allocs(|| io.boxed());
+    assert_eq!(n, 0, "box plain transport");
+    drop(io);
+
     let io = Io::new(Transport, cfg.clone());
-    let (io, n) = allocs(|| io.add_filter(Pass));
-    assert_eq!(n, 1, "add_filter");
-    let (io, n) = allocs(|| io.map_filter(|f| f));
+    let (io, n, _) = allocs(|| io.add_filter(Pass));
+    assert_eq!(n, 2, "first layer and its buffers");
+    let (io, n, _) = allocs(|| io.map_filter(|f| f));
     assert_eq!(n, 1, "map_filter");
-    let (io, n) = allocs(|| io.seal());
-    assert_eq!(n, 1, "seal");
-    let (io, n) = allocs(|| io.seal());
+    let (io, n, _) = allocs(|| io.seal());
+    assert_eq!(n, 0, "seal");
+    let (io, n, _) = allocs(|| io.seal());
     assert_eq!(n, 0, "seal of a sealed io");
-    let (io, n) = allocs(|| io.boxed());
+    let (io, n, _) = allocs(|| io.boxed());
     assert_eq!(n, 0, "boxed of a sealed io");
     drop(io);
 
     let io = Io::new(Transport, cfg.clone()).add_filter(Pass);
-    let (io, n) = allocs(|| io.boxed());
-    assert_eq!(n, 1, "boxed");
+    let (io, n, _) = allocs(|| io.boxed());
+    assert_eq!(n, 0, "boxed");
     drop(io);
 }
 
@@ -136,7 +158,7 @@ async fn local_waiter_reuse_and_delivery_do_not_allocate() {
             assert!(waiter.poll_ready(&mut native).is_ready());
         };
         cycle();
-        let ((), count) = allocs(cycle);
+        let ((), count, _) = allocs(cycle);
         assert_eq!(count, 0, "warmed-up registration, replacement and wake");
         Poll::Ready(())
     })

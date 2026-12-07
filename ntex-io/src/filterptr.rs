@@ -1,180 +1,109 @@
-use std::{any, cell::UnsafeCell, mem, ptr};
+use std::{any, ptr};
 
-use crate::{Filter, FilterLayer, Layer, Sealed, filter::NullFilter};
+use crate::{Base, Filter, IoRef, Sealed, filter::NullFilter, io::IoState};
 
-enum Repr {
-    Filter(*const u8, *const dyn Filter),
-    Sealed(Box<dyn Filter>),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterKind {
+    Unset,
+    // Both `Io<Base>` and its sealed form can borrow the caller's `IoRef`.
+    Base,
+    Typed,
+    Sealed,
 }
 
-impl Repr {
-    fn typed<F: Filter>(filter: F) -> Self {
-        // derive the `dyn` pointer from the raw pointer, a reference taken
-        // from the `Box` is invalidated by `Box::into_raw`
-        let ptr = Box::into_raw(Box::new(filter));
-        Repr::Filter(
-            ptr.cast_const().cast(),
-            ptr.cast_const() as *const dyn Filter,
-        )
+impl IoRef {
+    #[inline]
+    pub(crate) fn filter(&self) -> &dyn Filter {
+        match self.0.filter_kind.get() {
+            FilterKind::Unset => NullFilter::get(),
+            FilterKind::Base => Base::from_ref(self),
+            FilterKind::Typed | FilterKind::Sealed => self.0.boxed_filter(),
+        }
     }
 }
 
-impl Default for Repr {
-    fn default() -> Self {
-        Repr::Filter(ptr::null(), NullFilter::get())
-    }
-}
-
-pub(crate) struct FilterPtr(UnsafeCell<Repr>);
-
-impl FilterPtr {
-    pub(crate) const fn null() -> Self {
-        Self(UnsafeCell::new(Repr::Filter(
-            ptr::null(),
-            NullFilter::get(),
-        )))
+impl IoState {
+    fn boxed_filter(&self) -> &dyn Filter {
+        // SAFETY: the owner or the stack borrow keeps the filter alive throughout
+        // the call. A reentrant drop overwrites the slot without dropping the box.
+        unsafe { &*self.filter.as_ptr() }
+            .as_deref()
+            .expect("Filter is not set")
     }
 
-    pub(crate) fn get(&self) -> &dyn Filter {
-        match self.as_ref() {
-            Repr::Filter(_, filter) => {
-                // SAFETY: The pointer targets the owned typed filter or the static `NullFilter`.
-                unsafe { filter.as_ref().unwrap() }
+    /// Borrows the typed outer layer of an `Io<Layer<..>>`.
+    pub(crate) fn typed_filter<F: Filter>(&self) -> &F {
+        match self.filter_kind.get() {
+            FilterKind::Typed => {
+                // SAFETY: The owning `Io<F>` supplies the stored concrete type and keeps it live.
+                unsafe { &*ptr::from_ref(self.boxed_filter()).cast::<F>() }
             }
-            Repr::Sealed(b) => b.as_ref(),
+            FilterKind::Unset => panic!("Filter is not set"),
+            _ => panic!("Filter has no typed layer"),
         }
     }
 
-    pub(crate) fn set<F: Filter>(&self, filter: F) {
-        *self.as_mut() = Repr::typed(filter);
-    }
-
-    /// Get filter, panic if it is not filter
-    pub(crate) fn filter<F: Filter>(&self) -> &F {
-        if let Repr::Filter(ptr, _) = self.as_ref() {
-            assert!(!ptr.is_null(), "Filter is not set");
-            // SAFETY: The owning `Io<F>` supplies the stored concrete type and keeps it live.
-            unsafe { (*ptr).cast::<F>().as_ref().unwrap() }
-        } else {
-            panic!("Filter is sealed")
+    pub(crate) fn seal_filter(&self) {
+        match self.filter_kind.get() {
+            FilterKind::Typed => self.filter_kind.set(FilterKind::Sealed),
+            FilterKind::Unset => panic!("Filter is not set"),
+            FilterKind::Base | FilterKind::Sealed => (),
         }
     }
 
-    #[allow(clippy::mut_from_ref)]
-    fn as_mut(&self) -> &mut Repr {
-        // SAFETY: Access is thread-local; callers exclude overlapping representation borrows.
-        unsafe { &mut *self.0.get() }
+    /// The filter is neither read nor moved: a callback may still be using it.
+    pub(crate) fn leak_filter(&self) {
+        self.filter_kind.set(FilterKind::Unset);
+        // SAFETY: overwrite the slot without reading or dropping the borrowed box.
+        unsafe { ptr::write(self.filter.as_ptr(), None) }
     }
 
-    fn as_ref(&self) -> &Repr {
-        // SAFETY: Access is thread-local and the representation is not mutated while borrowed.
-        unsafe { &*self.0.get() }
+    pub(crate) fn drop_filter(&self) {
+        self.filter_kind.set(FilterKind::Unset);
+        drop(self.filter.take());
     }
+}
 
-    #[allow(clippy::unnecessary_box_returns)]
-    /// Get filter, panic if it is not set
-    pub(crate) fn take_filter<F>(&self) -> Box<F> {
-        if let Repr::Filter(ptr, _) = mem::take(self.as_mut()) {
-            assert!(!ptr.is_null(), "Filter is not set");
-            // SAFETY: `Io<F>` supplies the allocation's type; replacing the representation transfers sole ownership.
-            unsafe { Box::from_raw(ptr as *mut F) }
-        } else {
-            panic!("Filter is sealed")
+impl IoRef {
+    pub(crate) fn replace_filter<F: Filter, R: Filter>(&self, f: impl FnOnce(F) -> R) {
+        fn cast<T: Filter, F: Filter>(value: T) -> F {
+            (&mut Some(value) as &mut dyn any::Any)
+                .downcast_mut::<Option<F>>()
+                .and_then(Option::take)
+                .expect("Unexpected filter type")
         }
-    }
 
-    /// Get sealed, panic if it is already sealed
-    fn take_sealed(&self) -> Sealed {
-        if let Repr::Sealed(sealed) = mem::take(self.as_mut()) {
-            Sealed(sealed)
-        } else {
-            panic!("Filter is not sealed")
-        }
-    }
-
-    pub(crate) fn is_set(&self) -> bool {
-        match self.as_ref() {
-            Repr::Filter(ptr, _) => !ptr.is_null(),
-            Repr::Sealed(_) => true,
-        }
-    }
-
-    pub(crate) fn add_filter<F: Filter, T: FilterLayer>(&self, new: T) {
-        assert!(self.is_set(), "Filter is not set");
-
-        let repr = match self.as_ref() {
-            Repr::Filter(..) => Repr::typed(Layer::new(new, *self.take_filter::<F>())),
-            // The new layer is typed, only a bare `Sealed` stays in `Repr::Sealed`
-            Repr::Sealed(..) => Repr::typed(Layer::new(new, self.take_sealed())),
+        // Expose an unset chain while user code owns the old one, including on unwind.
+        let st = &self.0;
+        let old = match st.filter_kind.replace(FilterKind::Unset) {
+            FilterKind::Base if any::TypeId::of::<F>() == any::TypeId::of::<Base>() => {
+                cast(Base::new(self.clone()))
+            }
+            FilterKind::Base => cast(Sealed(Box::new(Base::new(self.clone())))),
+            FilterKind::Sealed => cast(Sealed(st.filter.take().expect("Filter is not set"))),
+            FilterKind::Typed => {
+                let b = st.filter.take().expect("Filter is not set");
+                // SAFETY: `Io<F>` supplies the boxed type; `take` transferred sole ownership.
+                unsafe { *Box::from_raw(Box::into_raw(b).cast::<F>()) }
+            }
+            FilterKind::Unset => panic!("Filter is not set"),
         };
-        *self.as_mut() = repr;
-    }
-
-    pub(crate) fn map_filter<F: Filter, U, R>(&self, f: U)
-    where
-        U: FnOnce(F) -> R,
-        R: Filter,
-    {
-        *self.as_mut() = Repr::typed(f(self.take_owned::<F>()));
-    }
-
-    /// Takes the filter by value, `F` is `Sealed` if the filter is sealed
-    fn take_owned<F: Filter>(&self) -> F {
-        if matches!(self.as_ref(), Repr::Sealed(..)) {
-            assert!(
-                any::TypeId::of::<F>() == any::TypeId::of::<Sealed>(),
-                "Filter is sealed"
-            );
-            let sealed = mem::ManuallyDrop::new(self.take_sealed());
-            // Safety: `F` is `Sealed`
-            unsafe { ptr::read(ptr::from_ref(&*sealed).cast::<F>()) }
-        } else {
-            *self.take_filter::<F>()
-        }
-    }
-
-    pub(crate) fn seal<F: Filter>(&self) {
-        assert!(self.is_set(), "Filter is not set");
-
-        if matches!(self.as_ref(), Repr::Filter(..)) {
-            *self.as_mut() = Repr::Sealed(Box::new(*self.take_filter::<F>()));
-        }
-    }
-
-    /// Replaces the filter with `NullFilter` without dropping it.
-    ///
-    /// The filter is neither read nor moved, so it may be in use.
-    pub(crate) fn leak(&self) {
-        // SAFETY: the old value is overwritten without being read, a `Box`
-        // holding the filter is not touched while the filter is borrowed
-        unsafe { ptr::write(self.0.get(), Repr::default()) }
-    }
-
-    pub(crate) fn drop_filter<F>(&self) {
-        if let Repr::Filter(ptr, _) = self.as_ref() {
-            if !ptr.is_null() {
-                self.take_filter::<F>();
-            }
-        } else {
-            self.take_sealed();
-        }
+        st.filter.set(Some(Box::new(f(old))));
+        st.filter_kind.set(FilterKind::Typed);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::Cell,
-        io,
-        rc::Rc,
-        task::{Context, Poll},
-    };
+    use std::{cell::Cell, io, mem, rc::Rc, task::Context, task::Poll};
 
     use ntex_bytes::Bytes;
     use ntex_codec::BytesCodec;
 
     use super::*;
-    use crate::{Base, FilterBuf, FilterCtx, Handle, Io, IoContext, IoStream, testing::IoTest};
+    use crate::{
+        FilterBuf, FilterCtx, FilterLayer, Handle, Io, IoContext, IoStream, Layer, testing::IoTest,
+    };
 
     const BIN: &[u8] = b"GET /test HTTP/1\r\n\r\n";
     const TEXT: &str = "GET /test HTTP/1\r\n\r\n";
@@ -339,6 +268,67 @@ mod tests {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    struct QueryTransport(u8, Hook);
+
+    impl IoStream for QueryTransport {
+        fn start(self, _: IoContext) -> Box<dyn Handle> {
+            Box::new(self)
+        }
+    }
+
+    impl Handle for QueryTransport {
+        fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+            run(&self.1);
+            (id == any::TypeId::of::<u8>()).then(|| Box::new(self.0) as _)
+        }
+    }
+
+    /// STATEMENT: A plain or sealed base taken by `map_filter` still queries its original transport.
+    ///
+    /// HOW:
+    /// - Move the base between two connections that report different values, replacing it with `NullFilter` on the source.
+    /// - Query through the destination before and after dropping the original transport.
+    #[test]
+    fn miri_mapped_base_keeps_its_transport() {
+        fn check<F: Filter>(src: Io<F>, dst: Io<F>) {
+            assert_eq!(src.query::<u8>().get(), Some(1));
+            assert_eq!(dst.query::<u8>().get(), Some(2));
+            let mut saved = None;
+            let src = src.map_filter(|base| {
+                saved = Some(base);
+                NullFilter
+            });
+            let dst = dst.map_filter(|_| saved.unwrap());
+            assert_eq!(dst.query::<u8>().get(), Some(1));
+            drop(src);
+            assert_eq!(dst.query::<u8>().get(), None);
+        }
+
+        let io = |id| Io::from(QueryTransport(id, Hook::default()));
+        check(io(1), io(2));
+        check(io(1).seal(), io(2).seal());
+    }
+
+    /// STATEMENT: Dropping plain `Io` during a transport query invalidates the filter without leaking the state.
+    ///
+    /// HOW:
+    /// - Drop `Io` inside its handle's query, catch the borrow-check panic, and finish the active query.
+    /// - Verify the next query sees no filter and releasing the last `IoRef` frees the state.
+    #[test]
+    fn miri_drop_during_base_query() {
+        let hook = Hook::default();
+        let io = Io::from(QueryTransport(1, hook.clone()));
+        let ioref = io.get_ref();
+        let state = Rc::downgrade(&ioref.0);
+        let panicked = arm(io, Change::Drop, &hook);
+        assert_eq!(ioref.query::<u8>().get(), Some(1));
+        assert_eq!(panicked.get(), Some(true));
+        assert!(!ioref.is_active());
+        assert_eq!(ioref.query::<u8>().get(), None);
+        drop(ioref);
+        assert!(state.upgrade().is_none());
     }
 
     /// Where `HookFilter` runs its hook.
@@ -636,11 +626,13 @@ mod tests {
     /// STATEMENT: Typed access through a null filter pointer is rejected.
     ///
     /// HOW:
-    /// - Request a `Base` filter from `FilterPtr::null` and expect the unset-filter panic.
+    /// - Drop the owner and request a typed filter from the retained `IoRef`.
     #[test]
     #[should_panic(expected = "Filter is not set")]
     fn miri_filter_access() {
-        let fptr = FilterPtr::null();
-        fptr.filter::<Base>();
+        let io = Io::from(IoTestWrapper);
+        let ioref = io.get_ref();
+        drop(io);
+        ioref.0.typed_filter::<Base>();
     }
 }

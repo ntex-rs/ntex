@@ -9,7 +9,7 @@ use crate::buf::Stack;
 use crate::cfg::IoConfig;
 use crate::ctx::IoContext;
 use crate::filter::{Base, Filter, Layer};
-use crate::filterptr::FilterPtr;
+use crate::filterptr::FilterKind;
 use crate::flags::Flags;
 use crate::metrics::{CloseReason, IoMetrics};
 use crate::ops::{Id, IoManager, TimerHandle};
@@ -70,9 +70,8 @@ pub struct Io<F = Base>(UnsafeCell<IoRef>, marker::PhantomData<F>);
 #[derive(Clone)]
 pub struct IoRef(pub(super) Rc<IoState>);
 
-// `repr(C)` keeps the fields read on every I/O event, `flags`, `wr_inflight`
-// and the head of `buffer`, together at the start. The rest is ordered by
-// alignment, so no padding is added.
+// `repr(C)` keeps `flags`, `wr_inflight`, and the head of `buffer` together
+// at the start; `filter_kind` fits in the alignment gap before `buffer`.
 #[repr(C)]
 pub(crate) struct IoState {
     pub(super) flags: Flags,
@@ -85,11 +84,14 @@ pub(crate) struct IoState {
     /// The count saturates at `u32::MAX`. More than 4 GiB in flight is not
     /// tracked exactly, see [`Io::poll_flush`].
     pub(super) wr_inflight: Cell<u32>,
+    pub(super) filter_kind: Cell<FilterKind>,
     pub(super) buffer: Stack,
     pub(super) read_task: LocalWaker,
     pub(super) write_task: LocalWaker,
     dispatch_task: LocalWaker,
-    filter: FilterPtr,
+    // Present only for `Typed` and `Sealed`. Both fields are updated before
+    // user code can observe a change of ownership.
+    pub(super) filter: Cell<Option<Box<dyn Filter>>>,
     pub(super) id: Cell<Id>,
     /// Replaced only by [`Io::set_config`], read through [`IoState::cfg()`].
     cfg: UnsafeCell<Cfg<IoConfig>>,
@@ -143,7 +145,8 @@ impl Io {
             cfg: UnsafeCell::new(cfg),
             flags,
             id: Cell::new(Id::default()),
-            filter: FilterPtr::null(),
+            filter_kind: Cell::new(FilterKind::Base),
+            filter: Cell::new(None),
             error: Cell::new(None),
             dispatch_task: LocalWaker::new(),
             read_task: LocalWaker::new(),
@@ -166,7 +169,6 @@ impl Io {
             close: Cell::new(Close::Unset),
         });
         inner.reset_read_size();
-        inner.filter.set(Base::new(IoRef(inner.clone())));
 
         let ioref = IoRef(inner);
         ioref.0.id.set(IoManager::register(&ioref));
@@ -194,7 +196,8 @@ impl IoRef {
         IoRef(Rc::new(IoState {
             id: Cell::new(Id::default()),
             cfg: UnsafeCell::new(SharedCfg::default().get::<IoConfig>()),
-            filter: FilterPtr::null(),
+            filter_kind: Cell::new(FilterKind::Unset),
+            filter: Cell::new(None),
             flags: Flags::new_stopped(),
             error: Cell::new(None),
             dispatch_task: LocalWaker::new(),
@@ -338,7 +341,7 @@ impl<F: FilterLayer, T: Filter> Io<Layer<F, T>> {
     #[inline]
     /// Returns a reference to a filter.
     pub fn filter(&self) -> &F {
-        &self.st().filter.filter::<Layer<F, T>>().0
+        &self.st().typed_filter::<Layer<F, T>>().0
     }
 }
 
@@ -353,7 +356,7 @@ impl<F: Filter> Io<F> {
     pub fn seal(self) -> Io<Sealed> {
         self.check_not_borrowed();
         let state = self.into_io_ref();
-        state.0.filter.seal::<F>();
+        state.0.seal_filter();
 
         Io(UnsafeCell::new(state), marker::PhantomData)
     }
@@ -391,7 +394,7 @@ impl<F: Filter> Io<F> {
 
         // Replace current filter
         state.0.flags.unset_plain_filter();
-        state.0.filter.add_filter::<F, U>(nf);
+        state.replace_filter(|inner: F| Layer::new(nf, inner));
 
         let io = Io(UnsafeCell::new(state), marker::PhantomData);
 
@@ -442,7 +445,7 @@ impl<F: Filter> Io<F> {
 
         let guard = Guard(self.io_ref());
         self.st().flags.unset_plain_filter();
-        self.st().filter.map_filter::<F, U, R>(f);
+        self.io_ref().replace_filter(f);
         mem::forget(guard);
 
         let state = self.into_io_ref();
@@ -496,16 +499,14 @@ impl<F> Drop for Io<F> {
         self.stop_timer();
 
         // code run by the filter chain dropped the `Io`, the filter is in use
-        let in_use = st.filter.is_set() && st.buffer.is_borrowed();
+        let in_use = !st.is_io_dropped() && st.buffer.is_borrowed();
 
-        if st.filter.is_set() {
+        if !st.is_io_dropped() {
             if in_use {
                 // the filter cannot be dropped, it is leaked
                 st.force_close_connection();
-                st.filter.leak();
+                st.leak_filter();
             } else {
-                // filter is unsafe and must be dropped explicitly,
-                // and won't be dropped without special attention
                 if !st.flags.is_closed() {
                     log::trace!("{}: Io is dropped, terminate connection", st.tag());
                 }
@@ -522,7 +523,7 @@ impl<F> Drop for Io<F> {
                     // one.
                     st.force_close_connection();
                 }
-                st.filter.drop_filter::<F>();
+                st.drop_filter();
             }
 
             // Nothing can consume buffered input or deliver buffered output

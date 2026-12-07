@@ -1,5 +1,13 @@
 # Changes
 
+## [4.10.2] - 2026-12-08
+
+* Plain connections no longer allocate a separate base filter. Sealing a filter
+  chain or converting it to `IoBoxed` reuses its existing storage.
+
+* Plain connections no longer reserve space for filter-layer buffers. The
+  first added layer allocates the extra buffer storage.
+
 ## [4.10.1] - 2026-12-04
 
 * A driver can send the writes that connections schedule itself, instead of

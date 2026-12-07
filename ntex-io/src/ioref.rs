@@ -9,8 +9,7 @@ use crate::io::Close;
 use crate::ops::{Id, Iops, TimerHandle};
 use crate::waiters::{TAG_DISCONNECT, TAG_WRITE, Waiter};
 use crate::{
-    CloseReason, Decoded, DecodedItems, Filter, FilterBuf, Flags, Handle, IoConfig, IoContext,
-    IoRef, types,
+    CloseReason, Decoded, DecodedItems, FilterBuf, Flags, Handle, IoConfig, IoContext, IoRef, types,
 };
 
 impl IoRef {
@@ -30,12 +29,6 @@ impl IoRef {
     /// Gets the state flags. (for debug purpose only)
     pub fn flags(&self) -> Flags {
         self.0.flags.clone()
-    }
-
-    #[inline]
-    /// Gets the current filter.
-    pub(crate) fn filter(&self) -> &dyn Filter {
-        self.0.filter()
     }
 
     #[inline]
@@ -165,7 +158,7 @@ impl IoRef {
 
     #[inline]
     /// Checks whether the filter chain is not ready, see
-    /// [`Filter::poll_ready`].
+    /// [`Filter::poll_ready`](crate::Filter::poll_ready).
     ///
     /// Transport reads are paused and output the chain holds does not reach
     /// the transport during the pause. It is not caused by the peer, so read
@@ -1211,7 +1204,7 @@ mod tests {
             "a graceful shutdown reported as an abort"
         );
     }
-    use crate::{FilterCtx, Io, testing::IoTest};
+    use crate::{Filter, FilterCtx, Io, testing::IoTest};
 
     const BIN: &[u8] = b"GET /test HTTP/1\r\n\r\n";
     const TEXT: &str = "GET /test HTTP/1\r\n\r\n";
