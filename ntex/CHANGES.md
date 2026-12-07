@@ -2,6 +2,9 @@
 
 ## [4.12.3] - 2026-12-08
 
+* http: Avoid allocating trailer storage for HTTP/1 request bodies received
+  in full with the request head
+
 * http: Track live HTTP/1 and HTTP/2 connections by slot to avoid hashing
   the transport on connection setup and teardown
 
