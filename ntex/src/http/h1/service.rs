@@ -105,8 +105,7 @@ where
         };
 
         let id = self.config.next_id();
-        let ioref = io.get_ref();
-        let (_guard, inflight) = self.config.insert_io(&ioref);
+        let (_guard, inflight) = self.config.insert_io(io.get_ref());
 
         log::trace!(
             "{}: New http1 connection {id}, peer address {:?}, inflight: {}",

@@ -171,8 +171,7 @@ where
         let svc = self.sf.create(st.clone()).await?;
 
         let id = self.config.next_id();
-        let ioref = io.get_ref();
-        let (_guard, inflight) = self.config.insert_io(&ioref);
+        let (_guard, inflight) = self.config.insert_io(io.get_ref());
 
         if io.query::<types::HttpProtocol>().get() == Some(types::HttpProtocol::Http2) {
             log::trace!(
