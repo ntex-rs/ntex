@@ -54,12 +54,12 @@ urly = { path = "urly" }
 
 [workspace.dependencies]
 ntex = "4.12.0"
-ntex-bytes = "1.16.3"
+ntex-bytes = "1.16.4"
 ntex-codec = "2.0.0"
 ntex-dispatcher = "4.6.0"
 ntex-error = "3.1.0"
 ntex-h2 = "4.7.0"
-ntex-http = "2.2.1"
+ntex-http = "2.2.2"
 ntex-io = "4.10.1"
 ntex-macros = "4.8.0"
 ntex-net = "4.14.0"
@@ -111,6 +111,7 @@ httpdate = "1.0"
 itoa = "1.0.18"
 libc = "0.2.189"
 log = "0.4"
+memchr = "2"
 mime = "0.3"
 nix = "0.31.3"
 oneshot = { version = "0.2.1", features = ["std", "async"] }
