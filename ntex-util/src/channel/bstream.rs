@@ -279,11 +279,50 @@ impl Flags {
     }
 }
 
+enum Chunks {
+    Inline(Option<Bytes>),
+    Queued(VecDeque<Bytes>),
+}
+
+impl Chunks {
+    fn push(&mut self, data: Bytes, enqueue: impl FnOnce(&mut VecDeque<Bytes>, Bytes)) {
+        match self {
+            Self::Inline(slot) => {
+                if let Some(first) = slot.take() {
+                    let mut queue = VecDeque::new();
+                    queue.push_back(first);
+                    enqueue(&mut queue, data);
+                    *self = Self::Queued(queue);
+                } else {
+                    *slot = Some(data);
+                }
+            }
+            Self::Queued(queue) => enqueue(queue, data),
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Bytes> {
+        match self {
+            Self::Inline(slot) => slot.take(),
+            Self::Queued(queue) => queue.pop_front(),
+        }
+    }
+}
+
+impl fmt::Debug for Chunks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline(slot) => f.debug_list().entries(slot).finish(),
+            Self::Queued(queue) => queue.fmt(f),
+        }
+    }
+}
+
 struct Inner<E> {
     len: Cell<usize>,
     flags: Cell<Flags>,
     err: Cell<Option<E>>,
-    items: RefCell<VecDeque<Bytes>>,
+    items: RefCell<Chunks>,
     recv_task: LocalWaker,
     send_task: LocalWaker,
     high_watermark: Cell<u32>,
@@ -298,7 +337,7 @@ impl<E> Inner<E> {
             flags: Cell::new(flags),
             len: Cell::new(0),
             err: Cell::new(None),
-            items: RefCell::new(VecDeque::new()),
+            items: RefCell::new(Chunks::Inline(None)),
             recv_task: LocalWaker::new(),
             send_task: LocalWaker::new(),
             high_watermark: Cell::new(HIGH_WATERMARK),
@@ -378,7 +417,7 @@ impl<E> Inner<E> {
         }
         let len = self.len.get() + data.len();
         self.len.set(len);
-        self.items.borrow_mut().push_back(data);
+        self.items.borrow_mut().push(data, VecDeque::push_back);
         if len >= self.high_watermark.get() as usize {
             self.remove_flag(Flags::NEED_READ);
         }
@@ -404,7 +443,7 @@ impl<E> Inner<E> {
         let flags = self.flags.get();
         if !data.is_empty() {
             self.len.set(self.len.get() + data.len());
-            self.items.borrow_mut().push_front(data);
+            self.items.borrow_mut().push(data, VecDeque::push_front);
             if self.len.get() >= self.high_watermark.get() as usize {
                 self.remove_flag(Flags::NEED_READ);
             }
@@ -632,6 +671,33 @@ mod tests {
             Bytes::from("data"),
             poll_fn(|cx| payload.poll_read(cx)).await.unwrap().unwrap()
         );
+    }
+
+    /// STATEMENT: A byte stream stores one chunk inline and preserves order when more are buffered.
+    ///
+    /// HOW:
+    /// - Prepend to a single-chunk EOF receiver and read both chunks in order.
+    /// - Feed an empty chunk, append more data, and put data back at the front. Drain through EOF.
+    #[ntex::test]
+    async fn single_chunk_and_queue_order() {
+        let rx = empty::<()>(Some(Bytes::from_static(b"body")));
+        assert!(matches!(*rx.inner.items.borrow(), Chunks::Inline(Some(_))));
+        rx.put(Bytes::from_static(b"prefix"));
+        assert_eq!(rx.read().await.unwrap().unwrap(), "prefix");
+        assert_eq!(rx.read().await.unwrap().unwrap(), "body");
+        assert!(rx.read().await.is_none());
+
+        let (tx, rx) = channel::<()>();
+        tx.feed_data(Bytes::new());
+        tx.feed_data(Bytes::from_static(b"middle"));
+        rx.put(Bytes::from_static(b"front"));
+        rx.put(Bytes::new());
+        tx.feed_data(Bytes::from_static(b"back"));
+        tx.feed_eof();
+        for expected in ["front", "", "middle", "back"] {
+            assert_eq!(rx.read().await.unwrap().unwrap(), expected);
+        }
+        assert!(rx.read().await.is_none());
     }
 
     /// STATEMENT: Changing the high watermark immediately updates sender backpressure.
