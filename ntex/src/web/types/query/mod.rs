@@ -6,6 +6,8 @@ use serde::de;
 use crate::http::Payload;
 use crate::web::{FromRequest, HttpRequest, State, error::QueryPayloadError};
 
+mod plain;
+
 /// Extract typed information from the request's query.
 ///
 /// **Note**: A query string consists of unordered `key=value` pairs, therefore it cannot
@@ -56,14 +58,19 @@ impl<T> Query<T> {
     }
 
     /// Get query parameters from the path
+    #[inline]
     pub fn from_query(query_str: &str) -> Result<Self, QueryPayloadError>
     where
         T: de::DeserializeOwned,
     {
-        serde_urlencoded::from_str::<T>(query_str).map_or_else(
-            |e| Err(QueryPayloadError::Deserialize(e)),
-            |val| Ok(Query(val)),
-        )
+        let result = if query_str.is_empty() {
+            T::deserialize(plain::PlainQuery(""))
+        } else if memchr::memchr2(b'%', b'+', query_str.as_bytes()).is_none() {
+            T::deserialize(plain::PlainQuery(query_str))
+        } else {
+            serde_urlencoded::from_str(query_str)
+        };
+        result.map(Query).map_err(QueryPayloadError::Deserialize)
     }
 }
 
@@ -139,20 +146,12 @@ where
         req: &HttpRequest,
         _: &mut Payload,
     ) -> impl Future<Output = Result<Self, Self::Error>> {
-        future::ready(
-            serde_urlencoded::from_str::<T>(req.query_string()).map_or_else(
-                move |e| {
-                    let e = QueryPayloadError::Deserialize(e);
-                    log::debug!(
-                        "Failed during Query extractor deserialization. \
-                     Request path: {:?}",
-                        req.path()
-                    );
-                    Err(e)
-                },
-                |val| Ok(Query(val)),
-            ),
-        )
+        future::ready(Self::from_query(req.query_string()).inspect_err(|_| {
+            log::debug!(
+                "Failed during Query extractor deserialization. Request path: {:?}",
+                req.path()
+            );
+        }))
     }
 }
 
@@ -165,6 +164,78 @@ mod tests {
     #[error("Id({id})")]
     struct Id {
         id: String,
+    }
+
+    fn check_query<T: de::DeserializeOwned + fmt::Debug + PartialEq>(query: &str) {
+        let expected = serde_urlencoded::from_str::<T>(query).map_err(|e| e.to_string());
+        let actual = Query::<T>::from_query(query)
+            .map(Query::into_inner)
+            .map_err(|QueryPayloadError::Deserialize(e)| e.to_string());
+        assert_eq!(actual, expected, "{query:?}");
+    }
+
+    /// STATEMENT: Plain fields have the same typed values and errors as form-decoded fields.
+    ///
+    /// HOW:
+    /// - Compare `Query` with `serde_urlencoded` for newtypes, options, enums and unknown fields.
+    /// - Exercise duplicates, missing and invalid values, overflow and variants requiring data.
+    #[test]
+    fn typed_query_matches_form_decoding() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Count(i16);
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum Mode {
+            Simple,
+            Named(String),
+            Pair(u8, u8),
+            Record { id: u8 },
+        }
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Params {
+            n: Option<Count>,
+            mode: Mode,
+            flag: bool,
+        }
+
+        for query in [
+            "mode=Simple&n=-1&flag=false&extra=42",
+            "mode=Simple&flag=true",
+            "m%6Fde=Simple&n=%2B1&flag=true",
+            "mode=Simple&n=+1&flag=true",
+            "n=1&n=2&mode=Simple&flag=true",
+            "mode=Simple&n=32768&flag=true",
+            "mode=Simple&flag=1",
+            "flag=true",
+            "mode=Missing",
+            "mode=Named",
+            "mode=Pair",
+            "mode=Record",
+        ] {
+            check_query::<Params>(query);
+        }
+    }
+
+    /// STATEMENT: Plain and escaped queries preserve ordered pairs and top-level form semantics.
+    ///
+    /// HOW:
+    /// - Compare repeated names, empty pieces, bare flags, embedded `=` and UTF-8 against the form decoder.
+    /// - Check escaped delimiters, `+`, invalid escapes, numeric keys, unit, and unsupported tuples.
+    #[test]
+    fn query_pairs_match_form_decoding() {
+        for query in [
+            "",
+            "&&",
+            "&=x&flag&&id=a=b&id=caf\u{e9}&id=&",
+            "a+b=c+d&%26=%3D&invalid=%FF&literal=%xx",
+        ] {
+            check_query::<Vec<(String, String)>>(query);
+            check_query::<()>(query);
+            check_query::<(String, String)>(query);
+        }
+        check_query::<std::collections::BTreeMap<u8, Option<f64>>>("2=3.5&7=-2");
+        check_query::<std::collections::BTreeMap<u8, Option<f64>>>("bad=3");
     }
 
     /// STATEMENT: Direct query parsing requires fields and exposes mutable, formatted decoded values.
