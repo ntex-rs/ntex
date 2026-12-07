@@ -177,6 +177,7 @@ mod tests {
         assert_eq!(pl.recv().await.unwrap().unwrap(), "data");
         assert!(pl.recv().await.is_none());
         assert!(pl.trailers().is_none());
+        assert!(pl.take_trailers().is_none());
 
         let mut pl = Payload::None;
         assert!(pl.recv().await.is_none());

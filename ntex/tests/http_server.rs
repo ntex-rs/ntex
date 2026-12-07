@@ -3007,7 +3007,7 @@ async fn test_h1_unsupported_transfer_coding() {
 ///
 /// HOW:
 /// - Pipeline two chunked requests, the first with `x-trailer: 1` and the second without trailers.
-/// - Drain each payload and return its body and trailers in the response.
+/// - Drain each payload, take its observed trailers, and check none remain before returning the body and trailers.
 /// - Verify the responses contain `abc|x-trailer=1` and `de|`, respectively.
 #[ntex::test]
 async fn test_h1_request_trailers() {
@@ -3020,7 +3020,10 @@ async fn test_h1_request_trailers() {
             while let Some(chunk) = stream_recv(&mut pl).await {
                 body.extend_from_slice(&chunk.unwrap());
             }
-            let trailers = pl.trailers().map(|t| {
+            let trailers = pl.trailers();
+            assert_eq!(pl.take_trailers(), trailers);
+            assert!(pl.trailers().is_none());
+            let trailers = trailers.map(|t| {
                 t.iter()
                     .map(|(n, v)| format!("{n}={}", v.to_str().unwrap()))
                     .collect::<Vec<_>>()

@@ -20,7 +20,7 @@ use crate::util::{Bytes, Stream};
 #[derive(Debug)]
 pub struct Payload {
     rx: Receiver<PayloadError>,
-    trailers: Rc<RefCell<Option<HeaderMap>>>,
+    trailers: Option<Rc<RefCell<Option<HeaderMap>>>>,
 }
 
 impl Payload {
@@ -33,7 +33,10 @@ impl Payload {
                 tx,
                 trailers: trailers.clone(),
             },
-            Payload { rx, trailers },
+            Payload {
+                rx,
+                trailers: Some(trailers),
+            },
         )
     }
 
@@ -42,23 +45,20 @@ impl Payload {
     /// Trailers are available once the payload is complete, `None` is
     /// returned if the payload is not complete or has no trailers.
     pub fn trailers(&self) -> Option<HeaderMap> {
-        self.trailers.borrow().clone()
+        self.trailers.as_ref()?.borrow().clone()
     }
 
     /// Takes the trailer fields of a chunked payload.
     ///
     /// Like [`Payload::trailers`], without copying. Subsequent calls return `None`.
     pub fn take_trailers(&self) -> Option<HeaderMap> {
-        self.trailers.borrow_mut().take()
+        self.trailers.as_ref()?.borrow_mut().take()
     }
 }
 
 impl From<Receiver<PayloadError>> for Payload {
     fn from(rx: Receiver<PayloadError>) -> Self {
-        Payload {
-            rx,
-            trailers: Rc::default(),
-        }
+        Payload { rx, trailers: None }
     }
 }
 
