@@ -267,15 +267,14 @@ where
 ///
 /// Routes and the default service are created lazily through [`Ctx::create`],
 /// binding their dependencies to the current scope before first use.
-/// Readiness requires the filter and every cached service to be ready. Uncreated
-/// services are excluded. A cached success takes constant time; notifications
+/// Readiness requires any custom filter and every cached service to be ready.
+/// Uncreated services are excluded. A cached success takes constant time; notifications
 /// identify which services need another check without scanning the handler cache.
 #[derive(derive_more::Debug)]
 #[debug("Router")]
 pub struct WebServiceRouter<St: State, In, Out, F> {
-    filter: ReadyBinding<CachedService<F>>,
-    /// Set if `filter` is the identity filter, which is never called.
-    bypass: bool,
+    /// The built-in identity filter is always ready and needs no binding.
+    filter: Option<ReadyBinding<CachedService<F>>>,
     router: Rc<Router<WebRoute<St, Out>, Guards>>,
     default: HttpService<St, Out>,
     /// Created route services indexed by resource id.
@@ -295,14 +294,15 @@ impl<St: State, In, Out, F> WebServiceRouter<St, In, Out, F> {
         default: HttpService<St, Out>,
     ) -> Self {
         let readiness = RouterReadiness::new();
-        let filter = ReadyBinding::with_data(
-            CachedService::new(usize::MAX, filter, &readiness),
-            usize::MAX,
-        );
+        let filter = (!bypass).then(|| {
+            ReadyBinding::with_data(
+                CachedService::new(usize::MAX, filter, &readiness),
+                usize::MAX,
+            )
+        });
 
         Self {
             filter,
-            bypass,
             router,
             default,
             readiness,
@@ -325,7 +325,9 @@ where
 
     fn bind(&self, ctx: BindCtx<'_>) {
         ctx.subscribe(&self.readiness.changed);
-        ctx.bind(&self.filter);
+        if let Some(filter) = &self.filter {
+            ctx.bind(filter);
+        }
         for service in self.cache.borrow().iter().flatten() {
             ctx.bind(service);
         }
@@ -347,7 +349,9 @@ where
             loop {
                 let revision = self.readiness.revision.get();
 
-                ctx.ready(&self.filter).await?;
+                if let Some(filter) = &self.filter {
+                    ctx.ready(filter).await?;
+                }
                 let default = self.cache_default.borrow().clone();
                 if let Some(default) = default {
                     ctx.ready(&default).await?;
@@ -389,10 +393,10 @@ where
             // `req` is borrowed while routing, so it is scoped here to keep it out
             // of the future across the final call.
             let (req, sf, id) = {
-                let mut req = if self.bypass {
-                    passthrough::<In, Out>(req)
+                let mut req = if let Some(filter) = &self.filter {
+                    ctx.call(filter, req).await?
                 } else {
-                    ctx.call(&self.filter, req).await?
+                    passthrough::<In, Out>(req)
                 };
                 let res = self.router.recognize_checked(&mut req, |req, guards| {
                     if let Some(guards) = guards {
@@ -463,7 +467,9 @@ where
     }
 
     async fn shutdown(&self, ctx: Ctx<'_, Self, St>) {
-        ctx.shutdown(&self.filter).await;
+        if let Some(filter) = &self.filter {
+            ctx.shutdown(filter).await;
+        }
         let svc = self.cache_default.borrow_mut().take();
         if let Some(svc) = svc {
             ctx.shutdown(&svc).await;
@@ -672,11 +678,11 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Only the default identity filter is bypassed by the app router.
+    /// STATEMENT: Only custom app filters need a readiness binding and an initial readiness check.
     ///
     /// HOW:
-    /// - Create an app service without a filter and assert the router `bypass` is `true`.
-    /// - Create one with a custom filter and assert the router `bypass` is `false`.
+    /// - Create an app without a filter and verify its router starts ready with no filter binding.
+    /// - Add a custom pass-through filter and verify its binding starts out needing a check.
     #[crate::rt_test]
     async fn default_filter_is_bypassed() {
         use crate::service::IntoServiceFactory;
@@ -688,7 +694,8 @@ mod tests {
             .create(&())
             .await
             .unwrap();
-        assert!(srv.service.bypass);
+        assert!(srv.service.filter.is_none());
+        assert!(srv.service.readiness.ready.get());
 
         let srv = App::new()
             .filter(async |req: WebRequest<()>| Ok::<_, WebError>(req))
@@ -697,7 +704,8 @@ mod tests {
             .create(&())
             .await
             .unwrap();
-        assert!(!srv.service.bypass);
+        assert!(srv.service.filter.is_some());
+        assert!(!srv.service.readiness.ready.get());
     }
 
     /// STATEMENT: Resources without middleware, filter, or fallback are dispatched without creating a resource service.
@@ -988,7 +996,8 @@ mod tests {
     /// STATEMENT: Concurrent cache replacement uses the new service despite a retained old service.
     ///
     /// HOW:
-    /// - Start three lazy creations for a route or default and cancel one before publication.
+    /// - In a router with the identity filter, start three lazy creations for a route or default
+    ///   and cancel one before publication.
     /// - Publish the first service, block it, and start aggregate readiness.
     /// - Publish the second service and verify readiness recovers despite the retained old service.
     /// - Notify the old service again and verify readiness succeeds without rechecking either service.
@@ -1020,8 +1029,8 @@ mod tests {
                 handler(Rc::new(Gate::default()))
             };
             let router = Rc::new(WebServiceRouter::new(
-                Gated(Rc::new(Gate::default())),
-                false,
+                Filter::new(),
+                true,
                 Rc::new(routes.build()),
                 default,
             ));

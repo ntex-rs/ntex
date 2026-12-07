@@ -1,5 +1,16 @@
 # Changes
 
+## [4.12.3] - 2026-12-08
+
+* http: Track live HTTP/1 and HTTP/2 connections by slot to avoid hashing
+  the transport on connection setup and teardown
+
+* http: Avoid a per-connection allocation in the HTTP/1 dispatcher by
+  sharing the transport only when a request upgrades
+
+* web: Skip readiness setup for the built-in identity filter when creating
+  application and scope routers
+
 ## [4.12.2] - 2026-12-07
 
 * http: Keep at most one idle gzip compressor per worker to reduce setup

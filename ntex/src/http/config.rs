@@ -1,10 +1,12 @@
 use std::{cell::Cell, cell::RefCell, rc::Rc, time};
 
+use slab::Slab;
+
 use crate::http::header::HeaderValue;
 use crate::io::{IoRef, cfg::FrameReadRate};
 use crate::service::cfg::{CfgContext, Configuration};
 use crate::time::{Seconds, now};
-use crate::{channel::oneshot, util::BytePages, util::BytesMut, util::HashSet};
+use crate::{channel::oneshot, util::BytePages, util::BytesMut};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 /// Server keep-alive behavior.
@@ -564,7 +566,7 @@ pub(super) struct DispatcherConfig(Rc<DispatcherConfigInner>);
 struct DispatcherConfigInner {
     flags: Cell<Flags>,
     idx: Cell<usize>,
-    pub(super) inflight: RefCell<HashSet<IoRef>>,
+    inflight: RefCell<Slab<IoRef>>,
     rx: Cell<Option<oneshot::Receiver<()>>>,
     tx: Cell<Option<oneshot::Sender<()>>>,
 }
@@ -578,7 +580,7 @@ impl Default for DispatcherConfig {
             flags: Cell::new(Flags::empty()),
             rx: Cell::new(Some(rx)),
             tx: Cell::new(Some(tx)),
-            inflight: RefCell::new(HashSet::default()),
+            inflight: RefCell::new(Slab::new()),
         }))
     }
 }
@@ -595,12 +597,11 @@ impl DispatcherConfig {
     ///
     /// Returns the guard that unregisters the connection when dropped, and
     /// the number of in-flight connections.
-    pub(super) fn insert_io(&self, io: &IoRef) -> (InflightGuard, usize) {
+    pub(super) fn insert_io(&self, io: IoRef) -> (InflightGuard, usize) {
         let mut inflight = self.0.inflight.borrow_mut();
-        inflight.insert(io.clone());
         let guard = InflightGuard {
             config: self.clone(),
-            io: io.clone(),
+            slot: inflight.insert(io),
         };
         (guard, inflight.len())
     }
@@ -618,7 +619,7 @@ impl DispatcherConfig {
         self.0.flags.set(flags);
 
         let inflight = self.0.inflight.borrow();
-        for io in inflight.iter() {
+        for (_, io) in inflight.iter() {
             io.notify_dispatcher();
         }
         inflight.len()
@@ -643,17 +644,14 @@ impl DispatcherConfig {
 /// completes, a pending shutdown is notified once no connections are left.
 pub(super) struct InflightGuard {
     config: DispatcherConfig,
-    io: IoRef,
+    slot: usize,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        let inflight = {
-            let mut inflight = self.config.0.inflight.borrow_mut();
-            inflight.remove(&self.io);
-            inflight.len()
-        };
-        if inflight == 0 && self.config.is_shutdown() {
+        // Release the possibly last `IoRef` outside the registry borrow.
+        let _io = self.config.0.inflight.borrow_mut().remove(self.slot);
+        if self.config.is_shutdown() && self.config.0.inflight.borrow().is_empty() {
             self.config.notify_shutdown();
         }
     }
@@ -754,6 +752,58 @@ impl DateService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STATEMENT: Shutdown wakes only live connections and waits for their guards,
+    /// even when other connections were cancelled out of insertion order.
+    ///
+    /// HOW:
+    /// - Register three transports with separate wakers, drop the middle guard,
+    ///   register a replacement, then drop the third guard.
+    /// - Start shutdown and check that only the first and replacement transports wake.
+    /// - Drop their guards separately and check shutdown completes only after the last.
+    #[crate::rt_test]
+    async fn shutdown_after_out_of_order_removal() {
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        use crate::io::{Io, testing::IoTest};
+
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let cfg = DispatcherConfig::default();
+        let ios = [(); 4].map(|()| {
+            let (peer, stream) = IoTest::create();
+            let io = Io::from(stream);
+            let woken = Arc::<Woken>::default();
+            io.register_dispatch(&mut Context::from_waker(&woken.clone().into()));
+            (peer, io, woken)
+        });
+        let register = |i: usize| cfg.insert_io(ios[i].1.get_ref()).0;
+        let first = register(0);
+        let middle = register(1);
+        let third = register(2);
+        drop(middle);
+        let replacement = register(3);
+        drop(third);
+
+        assert_eq!(cfg.shutdown(), 2);
+        assert_eq!(
+            ios.each_ref().map(|(_, _, w)| w.0.load(Ordering::Relaxed)),
+            [true, false, false, true]
+        );
+        let mut wait = std::pin::pin!(cfg.wait_shutdown());
+        let mut cx = Context::from_waker(Waker::noop());
+        drop(replacement);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+    }
 
     /// STATEMENT: The date header is cached until it is `UPDATE` old, and the next write after that refreshes it without a timer task.
     ///

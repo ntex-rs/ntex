@@ -66,7 +66,7 @@ enum Disconnect {
 }
 
 struct DispatcherInner<F, B, Err> {
-    io: Rc<Io<F>>,
+    io: DispatcherIo<F>,
     codec: Codec,
     timers: Timers,
     config: DispatcherConfig,
@@ -77,6 +77,36 @@ struct DispatcherInner<F, B, Err> {
     pending_payload_error: Option<PayloadFailure>,
     /// The response head is sent and its body is not complete
     response_started: bool,
+}
+
+/// Owns the transport inline until an upgrade needs to share it with the dispatcher.
+enum DispatcherIo<F> {
+    Owned(Io<F>),
+    // `None` only while `share` moves the owned transport into the `Rc`.
+    Shared(Option<Rc<Io<F>>>),
+}
+
+impl<F> DispatcherIo<F> {
+    fn share(&mut self) -> Rc<Io<F>> {
+        let io = match mem::replace(self, Self::Shared(None)) {
+            Self::Owned(io) => Rc::new(io),
+            Self::Shared(io) => io.unwrap(),
+        };
+        *self = Self::Shared(Some(io.clone()));
+        io
+    }
+}
+
+impl<F> std::ops::Deref for DispatcherIo<F> {
+    type Target = Io<F>;
+
+    #[inline]
+    fn deref(&self) -> &Io<F> {
+        match self {
+            Self::Owned(io) => io,
+            Self::Shared(io) => io.as_deref().unwrap(),
+        }
+    }
 }
 
 impl<F, B, Err> Dispatcher<F, B, Err>
@@ -109,7 +139,7 @@ where
                 config,
                 service,
                 control,
-                io: Rc::new(io),
+                io: DispatcherIo::Owned(io),
                 payload: None,
                 pending_payload_error: None,
                 response_started: false,
@@ -1101,7 +1131,8 @@ where
 
     fn ctl_upgrade(&mut self, req: Request) -> State<F, B, Err> {
         self.codec.reset_upgrade();
-        self.control(Control::upgrade(req, self.io.clone(), self.codec.clone()))
+        let io = self.io.share();
+        self.control(Control::upgrade(req, io, self.codec.clone()))
     }
 
     /// `enabled` is false for a connection that is not kept alive, which
@@ -2924,6 +2955,47 @@ mod tests {
                 ("/test2".to_string(), false),
                 ("/test3".to_string(), false)
             ]
+        );
+    }
+
+    /// STATEMENT: An HTTP/1 keep-alive connection is owned inline until an upgrade
+    /// hands the live transport to the application.
+    ///
+    /// HOW:
+    /// - Serve an ordinary request and verify its `200` response and the inline transport.
+    /// - On the same connection, take the upgrade I/O once through `RequestHead::take_io`.
+    /// - Drop the completed dispatcher and write to the peer through the transferred transport.
+    #[crate::rt_test]
+    async fn upgrade_after_keepalive_transfers_io() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let taken = Rc::new(Cell::new(None));
+        let upgraded = taken.clone();
+        let mut h1 = h1(server, move |req: Request| {
+            if req.upgrade() {
+                let (io, _) = req.head().take_io().unwrap();
+                upgraded.set(Some(io));
+            }
+            assert!(req.head().take_io().is_none());
+            future::ready(Ok::<_, io::Error>(Response::Ok().build()))
+        });
+
+        client.write("GET / HTTP/1.1\r\nhost: a\r\n\r\n");
+        let response = timeout(Seconds(1), crate::util::select(client.read(), &mut h1)).await;
+        assert!(
+            matches!(response, Ok(crate::util::Either::Left(Ok(buf))) if buf.starts_with(b"HTTP/1.1 200 OK\r\n"))
+        );
+        assert!(matches!(h1.inner.io, DispatcherIo::Owned(_)));
+
+        client.write(
+            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+        );
+        timeout(Seconds(1), h1).await.unwrap().unwrap();
+        let io = taken.take().unwrap();
+        io.encode_slice(b"upgraded").unwrap();
+        assert_eq!(
+            &timeout(Seconds(1), client.read()).await.unwrap().unwrap()[..],
+            b"upgraded"
         );
     }
 
