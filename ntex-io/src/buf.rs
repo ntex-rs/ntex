@@ -21,12 +21,15 @@ use crate::IoRef;
 /// borrow.
 pub(crate) struct Stack(RefCell<Layers>);
 
-// `repr(C)` keeps the buffers touched on every write, `app` and `wire`, and
-// their write halves at the start, next to the hot fields of `IoState`.
+// Keep the plain transport's buffer next to the hot fields of `IoState`.
 #[repr(C)]
 pub(crate) struct Layers {
     app: Buffer,
-    wire: Option<Buffer>,
+    inner: Option<Box<Inner>>,
+}
+
+struct Inner {
+    wire: Buffer,
     mid: Vec<Buffer>,
 }
 
@@ -55,31 +58,38 @@ impl fmt::Debug for Layers {
 impl Layers {
     /// Returns the number of installed filter layers.
     fn count(&self) -> usize {
-        self.wire.as_ref().map_or(0, |_| self.mid.len() + 1)
+        self.inner.as_ref().map_or(0, |inner| inner.mid.len() + 1)
     }
 
     fn buffers(&self) -> impl Iterator<Item = &Buffer> {
-        iter::once(&self.app)
-            .chain(self.mid.iter())
-            .chain(self.wire.iter())
+        iter::once(&self.app).chain(
+            self.inner
+                .iter()
+                .flat_map(|inner| inner.mid.iter().chain(iter::once(&inner.wire))),
+        )
     }
 
     /// Returns the buffer at position `idx`, counted from the application.
     fn get(&self, idx: usize) -> Option<&Buffer> {
         if idx == 0 {
             Some(&self.app)
-        } else if let Some(buf) = self.mid.get(idx - 1) {
-            Some(buf)
-        } else if idx == self.mid.len() + 1 {
-            self.wire.as_ref()
         } else {
-            None
+            let inner = self.inner.as_ref()?;
+            if idx == inner.mid.len() + 1 {
+                Some(&inner.wire)
+            } else {
+                inner.mid.get(idx - 1)
+            }
         }
+    }
+
+    fn wire(&self) -> Option<&Buffer> {
+        self.inner.as_ref().map(|inner| &inner.wire)
     }
 
     /// Returns the transport-facing buffer.
     fn transport(&self) -> &Buffer {
-        self.wire.as_ref().unwrap_or(&self.app)
+        self.wire().unwrap_or(&self.app)
     }
 
     /// Returns the size of the transport-facing write buffer.
@@ -92,8 +102,7 @@ impl Stack {
     pub(crate) fn new(size: BytePageSize) -> Self {
         Self(RefCell::new(Layers {
             app: Buffer::new(size),
-            mid: Vec::new(),
-            wire: None,
+            inner: None,
         }))
     }
 
@@ -125,10 +134,13 @@ impl Stack {
             panic!("filter buffers are in use");
         };
         let outer = mem::replace(&mut layers.app, Buffer::new(page_size));
-        if layers.wire.is_none() {
-            layers.wire = Some(outer);
+        if let Some(inner) = &mut layers.inner {
+            inner.mid.insert(0, outer);
         } else {
-            layers.mid.insert(0, outer);
+            layers.inner = Some(Box::new(Inner {
+                wire: outer,
+                mid: Vec::new(),
+            }));
         }
     }
 
@@ -150,7 +162,7 @@ impl Stack {
     pub(crate) fn write_buf_size(&self) -> usize {
         // check size for first level because delayed filter processing
         let layers = self.borrow();
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             layers.app.write_len() + wire.write_len()
         } else {
             layers.app.write_len()
@@ -168,7 +180,7 @@ impl Stack {
     /// Same as `write_buf_size() != write_dst_size()`, but reads one buffer.
     pub(crate) fn is_write_held(&self) -> bool {
         let layers = self.borrow();
-        layers.wire.is_some() && layers.app.write_len() != 0
+        layers.inner.is_some() && layers.app.write_len() != 0
     }
 
     /// Accesses the application-facing write buffer.
@@ -181,7 +193,7 @@ impl Stack {
     {
         let layers = self.borrow();
         let (result, len) = layers.app.with_write_len_of(io, f);
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             (result, len + wire.write_len())
         } else {
             (result, len)
@@ -204,7 +216,7 @@ impl Stack {
     {
         let layers = self.borrow();
         let len = layers.app.encode_len_of(io, item, codec)?;
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             Ok(len + wire.write_len())
         } else {
             Ok(len)
@@ -226,7 +238,7 @@ impl Stack {
         F: FnOnce(&mut BytePages) -> R,
     {
         let layers = self.borrow();
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             let before = layers.app.write_len() + wire.write_len();
             let (result, len) = wire.with_write_len_of(io, f);
             (result, before, layers.app.write_len() + len)
@@ -242,7 +254,7 @@ impl Stack {
     pub(crate) fn write_sizes(&self) -> (usize, usize) {
         let layers = self.borrow();
         let app = layers.app.write_len();
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             let dst = wire.write_len();
             (app + dst, dst)
         } else {
@@ -263,7 +275,7 @@ impl Stack {
     pub(crate) fn read_buf_usage(&self) -> (usize, usize) {
         let layers = self.borrow();
         let (len, cap) = layers.app.read_usage();
-        if let Some(wire) = &layers.wire {
+        if let Some(wire) = layers.wire() {
             let (wire_len, wire_cap) = wire.read_usage();
             (len + wire_len, cap + wire_cap)
         } else {
@@ -429,7 +441,7 @@ impl Stack {
     /// nothing is freed. A write buffer that is in use is left alone.
     pub(crate) fn discard_app_output(&self) {
         let layers = self.borrow();
-        if layers.wire.is_some() {
+        if layers.inner.is_some() {
             layers.app.with_write_if_free(BytePages::clear);
         }
     }
@@ -438,8 +450,8 @@ impl Stack {
     /// is kept. A write buffer that is in use is left alone.
     pub(crate) fn discard_filter_output(&self) {
         let layers = self.borrow();
-        if layers.wire.is_some() {
-            for b in iter::once(&layers.app).chain(layers.mid.iter()) {
+        if let Some(inner) = &layers.inner {
+            for b in iter::once(&layers.app).chain(&inner.mid) {
                 b.with_write_if_free(BytePages::clear);
             }
         }
@@ -941,7 +953,7 @@ mod tests {
         let layers = stack.borrow();
         assert_eq!(layers.count(), 0);
         assert!(format!("{stack:?}").contains("layers: 0"));
-        assert!(layers.mid.is_empty() && layers.wire.is_none());
+        assert!(layers.inner.is_none());
         assert!(ptr::eq(layers.transport(), &raw const layers.app));
         assert!(layers.get(1).is_none());
         assert_eq!(stack.read_dst_size(), 0);
@@ -974,7 +986,7 @@ mod tests {
                 });
             });
         });
-        assert!(layers.wire.is_none());
+        assert!(layers.inner.is_none());
 
         assert_eq!(
             stack.with_write_dst(&ioref, |buf| buf.split_to(3).freeze()),
@@ -1011,8 +1023,9 @@ mod tests {
         let layers = stack.borrow();
         assert_eq!(layers.count(), 1);
         assert!(format!("{stack:?}").contains("layers: 1"));
-        assert!(layers.mid.is_empty());
-        let wire = layers.wire.as_ref().unwrap();
+        let inner = layers.inner.as_ref().unwrap();
+        assert!(inner.mid.is_empty());
+        let wire = &inner.wire;
         assert!(ptr::eq(layers.transport(), wire));
         assert!(ptr::eq(layers.get(1).unwrap(), wire));
         assert!(layers.get(2).is_none());
@@ -1098,8 +1111,8 @@ mod tests {
         let layers = stack.borrow();
         assert_eq!(layers.count(), 3);
         assert!(format!("{stack:?}").contains("layers: 3"));
-        assert_eq!(layers.mid.len(), 2);
-        assert!(ptr::eq(layers.transport(), layers.wire.as_ref().unwrap()));
+        assert_eq!(layers.inner.as_ref().unwrap().mid.len(), 2);
+        assert!(ptr::eq(layers.transport(), layers.wire().unwrap()));
         assert!(layers.get(4).is_none());
 
         // only the outermost and the transport-facing buffers are pending

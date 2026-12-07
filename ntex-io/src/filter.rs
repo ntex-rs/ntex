@@ -4,11 +4,17 @@ use crate::{FilterCtx, FilterLayer, IoRef, Readiness, io::IoState};
 
 #[derive(Debug)]
 /// Base filter that connects a filter chain to the underlying transport.
+#[repr(transparent)]
 pub struct Base(IoRef);
 
 impl Base {
     pub(crate) fn new(inner: IoRef) -> Self {
         Base(inner)
+    }
+
+    pub(crate) fn from_ref(io: &IoRef) -> &Self {
+        // SAFETY: `Base` is `repr(transparent)` over `IoRef`.
+        unsafe { &*std::ptr::from_ref(io).cast::<Self>() }
     }
 }
 
