@@ -1,5 +1,9 @@
 # Changes
 
+## [4.12.1] - 2026-12-08
+
+* Avoid a queue allocation when a `bstream` receiver buffers just one byte chunk
+
 ## [4.12.0] - 2026-12-03
 
 * Add `sleep_precise()`, `Sleep::precise()`, `Deadline::precise()`,
