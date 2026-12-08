@@ -368,9 +368,18 @@ impl Identity {
     /// Chain to present after the leaf: the archive certificates ordered from the leaf's
     /// issuer upwards.
     ///
-    /// The self-signed root is appended only if `include_root` is set. Issuers must match the
-    /// certificate's issuer metadata and verify its signature; unrelated certificates are
-    /// dropped with a warning and a self-signed leaf gets no chain.
+    /// Self-signed certificates are set aside first: clients must already trust a root, and a
+    /// CA's cross-signed certificate has the same subject as its self-signed root, so the
+    /// root could otherwise end the walk early. Each step takes the first remaining
+    /// certificate, in archive order, that issued the previous one (issuer metadata matches
+    /// and the signature verifies) and the walk stops when none did. A self-issued
+    /// certificate whose signature doesn't verify with its own key (a key rollover link) is
+    /// not self-signed and stays in the walk.
+    ///
+    /// If `include_root` is set, the first self-signed certificate that issued the last
+    /// presented certificate (or the leaf) is appended. Certificates the walk doesn't reach
+    /// are dropped and logged at info level. A self-signed leaf gets no chain, and any
+    /// provided chain is logged as a warning.
     ///
     /// # Errors
     /// Certificate decoding errors or [`Error::Backend`] when the selected crypto provider
@@ -564,48 +573,77 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
-/// Orders the archive certificates into the presented chain: intermediates from the leaf's
-/// issuer upwards, followed by the self-signed root if `include_root` is set.
-///
-/// Issuers must match the certificate's issuer metadata and verify its signature.
-/// Unrelated certificates are dropped with a warning; a self-signed leaf gets no chain.
+/// Orders the archive certificates into the presented chain, see [`Identity::ordered_chain`].
 fn order_chain(
     leaf: &Certificate,
     extras: Vec<Certificate>,
     include_root: bool,
 ) -> Result<Vec<Certificate>, Error> {
-    let mut current = leaf.clone();
-    if crypto::is_self_signed(&current)? {
+    if crypto::is_self_signed(leaf)? {
         if !extras.is_empty() {
-            log::warn!("TLS certificate is self-signed, but certificate chain was provided");
+            log::warn!(
+                "TLS certificate is self-signed, but certificate chain was provided. Excluded: [{}]",
+                describe_certs(&extras)
+            );
         }
         return Ok(Vec::new());
     }
-    let mut extras = extras;
-    let mut chain = Vec::new();
-    loop {
-        let mut issuer = None;
-        for (pos, candidate) in extras.iter().enumerate() {
-            if crypto::is_issuer(&current, candidate)? {
-                issuer = Some(pos);
-                break;
-            }
-        }
-        let Some(pos) = issuer else { break };
-        let cert = extras.swap_remove(pos);
+
+    // A CA's cross-signed certificate has the same subject as its self-signed root,
+    // so a root left among the candidates could end the walk early.
+    let mut roots = Vec::new();
+    let mut candidates = Vec::new();
+    for cert in extras {
         if crypto::is_self_signed(&cert)? {
-            if include_root {
-                chain.push(cert);
-            }
-            break;
+            roots.push(cert);
+        } else {
+            candidates.push(cert);
         }
-        chain.push(cert.clone());
-        current = cert;
     }
-    if !extras.is_empty() {
-        log::warn!("TLS certificate chain contains extra certificates");
+
+    let mut chain = Vec::new();
+    while let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &candidates)? {
+        chain.push(candidates.remove(pos));
+    }
+    if include_root && let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &roots)? {
+        chain.push(roots.remove(pos));
+    }
+
+    if !roots.is_empty() || !candidates.is_empty() {
+        log::info!(
+            "Excluded certificates from the provided TLS certificate bundle. Served: [{}]. \
+             Excluded self-signed: [{}]. Excluded not linked to the leaf certificate: [{}]",
+            describe_certs(&chain),
+            describe_certs(&roots),
+            describe_certs(&candidates),
+        );
     }
     Ok(chain)
+}
+
+/// Position of the first certificate in `candidates` that issued `cert`.
+fn find_issuer(cert: &Certificate, candidates: &[Certificate]) -> Result<Option<usize>, Error> {
+    for (pos, candidate) in candidates.iter().enumerate() {
+        if crypto::is_issuer(cert, candidate)? {
+            return Ok(Some(pos));
+        }
+    }
+    Ok(None)
+}
+
+/// Formats certificates as `(subject: .., issuer: ..)` entries for logs.
+fn describe_certs(certs: &[Certificate]) -> String {
+    certs
+        .iter()
+        .map(|cert| {
+            format!(
+                "(subject: {:?}, issuer: {:?})",
+                cert.subject(),
+                cert.issuer()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Decodes exactly one unencrypted PKCS#8 PEM block without retaining plaintext copies.
@@ -1252,6 +1290,157 @@ mod tests {
                 assert_eq!(id.chain(), [leaf.clone(), inter.clone()]);
             }
         }
+    }
+
+    /// STATEMENT: A CA's cross-signed certificate is presented instead of its self-signed root
+    /// in any archive order; `include_root` appends the root that signed it.
+    ///
+    /// HOW:
+    /// - Generate a self-signed "root" and a "root" with the same key cross-signed by
+    ///   "old root", and an intermediate signed by that key.
+    /// - Order a leaf with every permutation of the intermediate and both "root" certificates.
+    /// - Check the intermediate and the cross-signed certificate are presented, and with
+    ///   "old root" provided and `include_root` set, "old root" follows them.
+    #[test]
+    fn chain_cross_signed_root() {
+        let san = San::default();
+        let ok = testgen::key();
+        let old = testgen::cert("old root", true, None, &ok, &san, (-1, 10));
+        let rk = testgen::key();
+        let root = testgen::cert("root", true, None, &rk, &san, (-1, 10));
+        let cross = testgen::cert("root", true, Some((&old, &ok)), &rk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("inter", true, Some((&root, &rk)), &ik, &san, (-1, 10));
+        let lk = testgen::key();
+        let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+
+        let certs = [&inter, &root, &cross];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let extras: Vec<_> = order.iter().map(|&i| certs[i].clone()).collect();
+            assert_eq!(
+                order_chain(&leaf, extras.clone(), false).unwrap(),
+                [inter.clone(), cross.clone()],
+                "{order:?}"
+            );
+            let extras = std::iter::once(old.clone()).chain(extras).collect();
+            assert_eq!(
+                order_chain(&leaf, extras, true).unwrap(),
+                [inter.clone(), cross.clone(), old.clone()],
+                "{order:?}"
+            );
+        }
+    }
+
+    /// STATEMENT: A key rollover link certificate is presented instead of the new self-signed
+    /// root with the same subject and key.
+    ///
+    /// HOW:
+    /// - Generate old and new self-signed "root" certificates and a "root" link certificate
+    ///   with the new key signed by the old key.
+    /// - Order a leaf whose intermediate is signed by the new key, with the new root listed
+    ///   before and after the link certificate.
+    /// - Check the intermediate and the link certificate are presented, and with the old root
+    ///   provided and `include_root` set, the old root follows them.
+    #[test]
+    fn chain_rollover_link() {
+        let san = San::default();
+        let ok = testgen::key();
+        let old = testgen::cert("root", true, None, &ok, &san, (-1, 10));
+        let nk = testgen::key();
+        let new = testgen::cert("root", true, None, &nk, &san, (-1, 10));
+        let link = testgen::cert("root", true, Some((&old, &ok)), &nk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("inter", true, Some((&new, &nk)), &ik, &san, (-1, 10));
+        let lk = testgen::key();
+        let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+
+        for extras in [
+            vec![inter.clone(), new.clone(), link.clone()],
+            vec![link.clone(), inter.clone(), new.clone()],
+        ] {
+            assert_eq!(
+                order_chain(&leaf, extras.clone(), false).unwrap(),
+                [inter.clone(), link.clone()]
+            );
+            let extras = std::iter::once(old.clone()).chain(extras).collect();
+            assert_eq!(
+                order_chain(&leaf, extras, true).unwrap(),
+                [inter.clone(), link.clone(), old.clone()]
+            );
+        }
+    }
+
+    /// STATEMENT: When several certificates issued the same certificate, the first listed one
+    /// is presented.
+    ///
+    /// HOW:
+    /// - Generate "ca" with one key cross-signed by "root a" and by "root b", and an
+    ///   intermediate signed by that key.
+    /// - Order a leaf with the intermediate, both "ca" certificates and an unrelated
+    ///   certificate between them, in both "ca" orders.
+    /// - Check the "ca" certificate listed first is presented.
+    #[test]
+    fn chain_first_listed_issuer() {
+        let san = San::default();
+        let ak = testgen::key();
+        let root_a = testgen::cert("root a", true, None, &ak, &san, (-1, 10));
+        let bk = testgen::key();
+        let root_b = testgen::cert("root b", true, None, &bk, &san, (-1, 10));
+        let ck = testgen::key();
+        let ca_a = testgen::cert("ca", true, Some((&root_a, &ak)), &ck, &san, (-1, 10));
+        let ca_b = testgen::cert("ca", true, Some((&root_b, &bk)), &ck, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("inter", true, Some((&ca_a, &ck)), &ik, &san, (-1, 10));
+        let lk = testgen::key();
+        let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+        let other = testgen::cert("other", true, Some((&root_a, &ak)), &lk, &san, (-1, 10));
+
+        for (first, second) in [(&ca_a, &ca_b), (&ca_b, &ca_a)] {
+            let extras = vec![inter.clone(), first.clone(), other.clone(), second.clone()];
+            assert_eq!(
+                order_chain(&leaf, extras, false).unwrap(),
+                [inter.clone(), first.clone()]
+            );
+        }
+    }
+
+    /// STATEMENT: `include_root` follows the last presented certificate, or the leaf when no
+    /// intermediate is presented.
+    ///
+    /// HOW:
+    /// - Order a root-issued leaf with an unrelated certificate and the root, with and
+    ///   without `include_root`.
+    /// - Order an intermediate-issued leaf with an unrelated certificate and the intermediate
+    ///   but no root, with `include_root`.
+    #[test]
+    fn chain_include_root_short_and_partial() {
+        let san = San::default();
+        let rk = testgen::key();
+        let root = testgen::cert("root", true, None, &rk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("inter", true, Some((&root, &rk)), &ik, &san, (-1, 10));
+        let other = testgen::cert("other", true, Some((&root, &rk)), &ik, &san, (-1, 10));
+        let lk = testgen::key();
+        let direct = testgen::cert("leaf", false, Some((&root, &rk)), &lk, &san, (-1, 10));
+        let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+
+        let extras = vec![other.clone(), root.clone()];
+        assert_eq!(
+            order_chain(&direct, extras.clone(), false).unwrap(),
+            Vec::<Certificate>::new()
+        );
+        assert_eq!(order_chain(&direct, extras, true).unwrap(), [root]);
+        assert_eq!(
+            order_chain(&leaf, vec![other, inter.clone()], true).unwrap(),
+            [inter]
+        );
     }
 
     /// STATEMENT: CNG raw ECDSA signatures are encoded as canonical DER integers.
