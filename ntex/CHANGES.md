@@ -2,6 +2,8 @@
 
 ## [4.12.4] - 2026-12-xx
 
+* web: Avoid rescanning field names when extracting `Query<T>` from an unescaped query string
+
 * http: Consume HTTP/1 header lines with short values in one step when
   original header names are not requested
 

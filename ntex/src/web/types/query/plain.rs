@@ -6,19 +6,27 @@ use serde::forward_to_deserialize_any;
 pub(super) struct PlainQuery<'a>(pub(super) &'a str);
 
 impl<'a> PlainQuery<'a> {
-    fn pairs(self) -> MapDeserializer<'a, impl Iterator<Item = (Field<'a>, Field<'a>)>, Error> {
-        let mut rest = self.0;
-        MapDeserializer::new(std::iter::from_fn(move || {
-            while !rest.is_empty() {
-                let (pair, next) = rest.split_once('&').unwrap_or((rest, ""));
-                rest = next;
-                if !pair.is_empty() {
-                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    return Some((Field(key), Field(value)));
-                }
+    fn pairs(mut self) -> MapDeserializer<'a, impl Iterator<Item = (Field<'a>, Field<'a>)>, Error> {
+        MapDeserializer::new(std::iter::from_fn(move || self.next_pair()))
+    }
+
+    // Keep the scanner out of each monomorphized Serde visitor.
+    #[inline(never)]
+    fn next_pair(&mut self) -> Option<(Field<'a>, Field<'a>)> {
+        while !self.0.is_empty() {
+            let end = memchr::memchr2(b'=', b'&', self.0.as_bytes()).unwrap_or(self.0.len());
+            let (key, tail) = self.0.split_at(end);
+            if let Some(after_eq) = tail.strip_prefix('=') {
+                let (value, next) = after_eq.split_once('&').unwrap_or((after_eq, ""));
+                self.0 = next;
+                return Some((Field(key), Field(value)));
             }
-            None
-        }))
+            self.0 = tail.strip_prefix('&').unwrap_or("");
+            if !key.is_empty() {
+                return Some((Field(key), Field("")));
+            }
+        }
+        None
     }
 }
 

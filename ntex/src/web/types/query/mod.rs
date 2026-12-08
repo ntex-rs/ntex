@@ -227,6 +227,8 @@ mod tests {
         for query in [
             "",
             "&&",
+            "=",
+            "=&a==b&&cl\u{e9}=val&bare",
             "&=x&flag&&id=a=b&id=caf\u{e9}&id=&",
             "a+b=c+d&%26=%3D&invalid=%FF&literal=%xx",
         ] {
