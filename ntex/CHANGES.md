@@ -1,5 +1,10 @@
 # Changes
 
+## [4.12.4] - 2026-12-xx
+
+* http: Consume HTTP/1 header lines with short values in one step when
+  original header names are not requested
+
 ## [4.12.3] - 2026-12-08
 
 * web: Reduce the size of multi-argument handler futures so more fit inline

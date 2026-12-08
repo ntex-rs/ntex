@@ -115,14 +115,18 @@ impl<T: MessageType> MessageDecoder<T> {
                     }
                     inner.headers += 1;
                     let (n, v) = (inner.hdr.name, inner.hdr.value);
-                    // the parser validates name characters, but not its length
-                    let Ok(name) = HeaderName::from_bytes(&src[n.start..n.end]) else {
-                        return Poll::Ready(Err(DecodeError::Header));
+                    let raw = &src[n.start..n.end];
+                    let name = match (T::REQUEST, raw.first()) {
+                        (true, Some(b'H')) if raw == b"Host" => header::HOST,
+                        (true, Some(b'C')) if raw == b"Content-Length" => header::CONTENT_LENGTH,
+                        (true, Some(b'T')) if raw == b"Transfer-Encoding" => {
+                            header::TRANSFER_ENCODING
+                        }
+                        // The parser validates name characters, but not the length.
+                        _ => HeaderName::from_bytes(raw).map_err(|_| DecodeError::Header)?,
                     };
 
-                    // name and value are split off `src` directly, without
-                    // splitting the whole line first, `pos` is the number of
-                    // bytes of the line already removed from `src`
+                    // `pos` tracks any prefix already removed from the header line.
                     let mut pos = 0;
                     let origin = if inner.cfg.headers_vec {
                         src.advance_to(n.start);
@@ -133,6 +137,10 @@ impl<T: MessageType> MessageDecoder<T> {
                     };
                     let value = if v.start == v.end {
                         Bytes::new()
+                    } else if origin.is_none() && v.end - v.start < size_of::<Bytes>() {
+                        // Inline `Bytes` reserves one byte for metadata. Copy the
+                        // value without advancing the cursor until the end of the line.
+                        Bytes::copy_from_slice(&src[v.start..v.end])
                     } else {
                         src.advance_to(v.start - pos);
                         pos = v.end;
@@ -2101,6 +2109,32 @@ mod tests {
         assert_eq!(req.path(), "/test");
     }
 
+    /// STATEMENT: Near matches for `Host`, `Content-Length`, and `Transfer-Encoding` stay custom headers.
+    ///
+    /// HOW:
+    /// - Send a POST with an equal-length near match for each name and a mixed-case `Content-Length`.
+    /// - Check the three custom values, the fixed-length framing, and the unconsumed body.
+    #[test]
+    fn request_header_name_near_matches() {
+        let mut buf = BytesMut::from(
+            "POST / HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Hosx: a\r\n\
+             Content-Lengtx: b\r\n\
+             Transfer-Encodinx: c\r\n\
+             ConTent-Length: 4\r\n\r\nbody",
+        );
+        let (req, payload) = MessageDecoder::<Request>::default()
+            .decode(&mut buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.headers().get("hosx").unwrap(), "a");
+        assert_eq!(req.headers().get("content-lengtx").unwrap(), "b");
+        assert_eq!(req.headers().get("transfer-encodinx").unwrap(), "c");
+        assert_eq!(payload, PayloadType::Payload(PayloadDecoder::length(4)));
+        assert_eq!(&buf[..], b"body");
+    }
+
     /// STATEMENT: Optional header vectors retain original casing and repeated values for requests and responses.
     ///
     /// HOW:
@@ -2236,6 +2270,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// STATEMENT: Short header values are stored inline; larger values share the input buffer.
+    ///
+    /// HOW:
+    /// - Decode padded values at the inline limit and one byte above it.
+    /// - Check the trimmed bytes and compare the larger value's address to its original position.
+    #[test]
+    fn header_value_inline_boundary() {
+        let short = "s".repeat(size_of::<Bytes>() - 1);
+        let long = "L".repeat(size_of::<Bytes>());
+        let text = format!("HTTP/1.1 200 OK\r\nShort: \t{short} \r\nLong: \t{long} \r\n\r\n");
+        let mut buf = BytesMut::from(text.as_str());
+        let ptr = buf[text.find(&long).unwrap()..].as_ptr();
+        let (res, _) = MessageDecoder::<ResponseHead>::default()
+            .decode(&mut buf)
+            .unwrap()
+            .unwrap();
+        let s = res.headers.get("short").unwrap().as_shared();
+        let l = res.headers.get("long").unwrap().as_shared();
+        assert_eq!(&s[..], short.as_bytes());
+        assert!(s.is_inline());
+        assert_eq!(&l[..], long.as_bytes());
+        assert_eq!(l.as_ptr(), ptr);
     }
 
     /// STATEMENT: HTTP/1.0 GET parsing supports paths, queries, and content lengths but rejects chunked transfer encoding.
