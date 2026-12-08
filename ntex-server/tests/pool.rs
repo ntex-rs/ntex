@@ -482,9 +482,7 @@ async fn pool_reschedules_failed_worker_queue() {
 
 /// Returns the indexes of the logical CPUs the process may use.
 fn allowed_cpus() -> Vec<usize> {
-    sys_allowed_cpus().unwrap_or_else(|| {
-        (0..std::thread::available_parallelism().map_or(2, |n| n.get())).collect()
-    })
+    sys_allowed_cpus().unwrap_or_else(|| (0..ntex_server::cpu_count()).collect())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -707,7 +705,7 @@ async fn pool_runtime_metrics() {
 /// - Process one item per worker; expect all items processed and all services created.
 #[ntex::test]
 async fn pool_affinity() {
-    let num = std::thread::available_parallelism().map_or(2, |n| n.get()) + 1;
+    let num = ntex_server::cpu_count() + 1;
     for mode in [
         Affinity::Disabled,
         Affinity::Cpu,

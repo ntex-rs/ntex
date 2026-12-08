@@ -16,7 +16,7 @@ mod test;
 pub use crate::{
     Affinity, Endpoint, EndpointHandle, EndpointMetrics, ListenerMetrics, LoadBalancing, NoConfig,
     RuntimeMetrics, Server, ServerAppConfig, ServerMetrics, ServerStatus, Source, StreamSource,
-    WorkerCtx, WorkerEndpointMetrics, WorkerMetrics,
+    WorkerCtx, WorkerEndpointMetrics, WorkerMetrics, cpu_count,
 };
 
 pub use self::accept::{AcceptLoop, AcceptNotify, AcceptorCommand};

@@ -1,5 +1,11 @@
 # Changes
 
+## [4.8.0] - 2026-12-08
+
+* Add `cpu_count()`, the number of logical CPUs the process may use and the
+  default worker count. Unlike `std::thread::available_parallelism()`, it
+  counts all processor groups on Windows
+
 ## [4.7.0] - 2026-12-03
 
 * `ServerConfiguration` is replaced by `Endpoint`: a source of items with its

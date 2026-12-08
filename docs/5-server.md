@@ -144,12 +144,23 @@ passed to `ServiceRuntime::service()` applies to the listeners added with
 
 ## Workers and service factories
 
-By default, the server starts one worker for each available logical CPU. Set a
-different number with `workers()`:
+By default, the server starts one worker for each logical CPU the process may
+use, as returned by `ntex::server::cpu_count()`. Set a different number with
+`workers()`:
 
 ```rust,no_run
 let builder = ntex::server::build()
     .workers(4);
+```
+
+To leave one CPU for other threads of the process, derive the count from
+`cpu_count()`. Unlike `std::thread::available_parallelism()`, it counts all
+processor groups on Windows:
+
+```rust,no_run
+let workers = ntex::server::cpu_count().saturating_sub(1).max(1);
+let builder = ntex::server::build()
+    .workers(workers);
 ```
 
 The worker count must be at least one. `workers(0)` panics because a server
@@ -345,10 +356,10 @@ physical cores and their efficiency classes, L3 caches, and NUMA nodes across
 all processor groups. Only Windows 10 APIs are used.
 
 `std::thread::available_parallelism()` counts only the current group. ntex
-counts all groups for the default worker count and spreads workers across
-them. A `Soft` worker's ideal processor must belong to its thread's group.
-If that processor is in another group, ntex also gives the worker affinity to
-that whole group.
+counts all groups for the default worker count and `cpu_count()`, and spreads
+workers across them. A `Soft` worker's ideal processor must belong to its
+thread's group. If that processor is in another group, ntex also gives the
+worker affinity to that whole group.
 
 The allowed CPUs come from:
 

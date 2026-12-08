@@ -167,8 +167,23 @@ pub(crate) fn plan(mode: Affinity) -> Vec<Placement> {
         .collect()
 }
 
-/// Returns the number of logical CPUs the process may use.
-pub(crate) fn cpu_count() -> usize {
+/// Returns the number of logical CPUs the process may use, at least one.
+///
+/// This is the default worker count. Use it to derive another count, for
+/// example to leave one CPU for other threads:
+///
+/// ```rust,no_run
+/// let workers = ntex_server::cpu_count().saturating_sub(1).max(1);
+/// let builder = ntex_server::net::build().workers(workers);
+/// ```
+///
+/// On Windows, the count includes all processor groups and respects the
+/// process affinity mask, the group affinity of the job object, and the
+/// default CPU sets of the process. `std::thread::available_parallelism()`
+/// counts only the current processor group there. On other platforms, the
+/// count is `std::thread::available_parallelism()`, which on Linux also
+/// honors a cgroup CPU quota.
+pub fn cpu_count() -> usize {
     // std counts only one processor group on Windows
     if cfg!(windows) {
         let n = sys::topology().iter().filter(|info| info.allowed).count();
