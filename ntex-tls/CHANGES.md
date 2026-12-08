@@ -1,5 +1,17 @@
 # Changes
 
+## [4.10.2] - 2026-12-08
+
+* chain ordering (`Identity::ordered_chain`, `ClientIdentity`) sets self-signed
+  certificates aside before walking the chain, so a CA's cross-signed
+  certificate or a key rollover link is served instead of a self-signed root
+  with the same subject; each step takes the first matching issuer in archive
+  order, and `include_root` appends the self-signed root that issued the last
+  served certificate (or the leaf)
+
+* chain ordering logs certificates excluded from the chain at info level, with
+  their subjects and issuers
+
 ## [4.10.1] - 2026-12-07
 
 * rustls: reuse a drained plaintext page for outgoing TLS records instead of

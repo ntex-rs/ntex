@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.4] - 2026-12-xx
+## [4.12.4] - 2026-12-08
 
 * web: Avoid rescanning field names when extracting `Query<T>` from an unescaped query string
 
