@@ -29,7 +29,7 @@ mod state;
 mod status;
 mod wrk;
 
-pub use self::affinity::Affinity;
+pub use self::affinity::{Affinity, cpu_count};
 pub use self::balance::LoadBalancing;
 pub use self::endpoint::{Endpoint, EndpointHandle, Source, StreamSource, WorkerCtx};
 pub use self::metrics::{

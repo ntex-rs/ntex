@@ -105,7 +105,8 @@ where
     #[must_use]
     /// Sets the number of worker threads to start.
     ///
-    /// By default, the server uses the number of available logical CPUs.
+    /// By default, the server uses one worker per logical CPU the process may
+    /// use, see [`cpu_count()`](crate::cpu_count).
     ///
     /// # Panics
     ///
