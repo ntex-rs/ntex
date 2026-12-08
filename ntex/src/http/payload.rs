@@ -89,7 +89,7 @@ impl Payload {
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, PayloadError>>> {
         match self {
             Payload::None => Poll::Ready(None),
-            Payload::H1(pl) => pl.poll_read(cx),
+            Payload::H1(pl) => Pin::new(pl).poll_next(cx),
             Payload::H2(pl) => pl.poll_read(cx),
             Payload::Stream(pl) => Pin::new(pl).poll_next(cx),
         }
@@ -132,10 +132,10 @@ impl Stream for Payload {
 mod tests {
     use super::*;
 
-    /// STATEMENT: Payload debug output identifies storage variants without increasing optional-payload layout size.
+    /// STATEMENT: Debug output identifies the payload variant and both `Payload` and `Option<Payload>` fit in five words.
     ///
     /// HOW:
-    /// - Format absent, HTTP/1, and boxed-stream payloads and compare payload and optional-payload sizes.
+    /// - Format absent, HTTP/1, and boxed-stream payloads, then check the payload size budget and optional layout.
     #[test]
     fn payload_debug() {
         assert!(format!("{:?}", Payload::None).contains("Payload::None"));
@@ -154,10 +154,8 @@ mod tests {
             .contains("Payload::Stream")
         );
 
-        assert_eq!(
-            std::mem::size_of::<Payload>(),
-            std::mem::size_of::<Option<Payload>>()
-        );
+        assert!(size_of::<Payload>() <= size_of::<[usize; 5]>());
+        assert_eq!(size_of::<Payload>(), size_of::<Option<Payload>>());
     }
 
     /// STATEMENT: Payload conversions preserve stream delivery, EOF, and ownership-taking semantics.

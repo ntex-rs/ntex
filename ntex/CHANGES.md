@@ -5,8 +5,8 @@
 * web: Reduce the size of multi-argument handler futures so more fit inline
   without a per-request allocation
 
-* http: Avoid allocating trailer storage for HTTP/1 request bodies received
-  in full with the request head
+* http: Stream HTTP/1 request bodies received in full with the request head
+  without allocating a receiver or trailer storage
 
 * http: Track live HTTP/1 and HTTP/2 connections by slot to avoid hashing
   the transport on connection setup and teardown

@@ -365,7 +365,7 @@ where
                     // the complete body is passed without a payload channel, the
                     // dispatcher does not read it and does not start the payload timer
                     if let Some(body) = body {
-                        req.replace_payload(http::Payload::H1(bstream::empty(Some(body)).into()));
+                        req.replace_payload(http::Payload::H1(Payload::complete(body)));
                     }
                     self.control(Control::request(req))
                 }
