@@ -258,11 +258,11 @@ macro_rules! tuple_from_req {
             #[allow(clippy::manual_async_fn)]
             fn from_request(st: &St, req: &HttpRequest, payload: &mut Payload) -> impl Future<Output = Result<($($T,)+), Self::Error>> {
                 async move {
-                    Ok((
-                        $($T::from_request(st, req, payload).await.map_err(
-                            |e|
-                            $crate::web::InternalError::from_response("Error", e.error_response(st)))?,)+
-                    ))
+                    // Keep the `?` temporary out of the next extractor's await state.
+                    $(let $t = $T::from_request(st, req, payload).await.map_err(
+                        |e| $crate::web::InternalError::from_response("Error", e.error_response(st))
+                    )?;)+
+                    Ok(($($t,)+))
                 }
             }
         }
@@ -289,6 +289,30 @@ mod tests {
     #[derive(serde::Deserialize, Debug, PartialEq)]
     struct Info {
         hello: String,
+    }
+
+    /// STATEMENT: Extracting request metadata, a query and a body fits the inline handler slot.
+    ///
+    /// HOW:
+    /// - Build the tuple extractor future for a request with a query and body and check it fits.
+    /// - Await it and verify that the URI, parsed query and body are delivered in argument order.
+    #[crate::rt_test]
+    async fn tuple_extraction_fits_inline() {
+        use crate::web::{FromRequest, HttpRequest, handler::HandlerFuture, types::Query};
+
+        fn fits<F: Future>(_: &F) -> bool {
+            HandlerFuture::fits::<F>()
+        }
+
+        let (req, mut pl, ()) = TestRequest::with_uri("/items?hello=world")
+            .payload(Bytes::from_static(b"body"))
+            .to_http_parts();
+        let fut = <(HttpRequest, Query<Info>, Bytes)>::from_request(&(), &req, &mut pl);
+        assert!(fits(&fut));
+        let (req, query, body) = fut.await.unwrap();
+        assert_eq!(req.path(), "/items");
+        assert_eq!(query.hello, "world");
+        assert_eq!(body, "body");
     }
 
     /// STATEMENT: Optional extractors turn extraction failures into `None` and retain valid values.
