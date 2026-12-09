@@ -877,6 +877,13 @@ mod openssl {
 
 #[cfg(feature = "rustls")]
 mod rustls {
+    use std::{io, sync::Arc};
+
+    use ntex_tls::{TlsVersion, client::TlsClientConfig};
+    use tls_rustls::crypto::{CryptoProvider, ring};
+
+    use super::{Server, build_error, connector, handshake, pki};
+
     common_tests!(ntex_tls::client::Rustls);
 
     #[ntex::test]
@@ -892,6 +899,50 @@ mod rustls {
     #[ntex::test]
     async fn client_identity() {
         super::client_identity::<B>().await;
+    }
+
+    /// Ring provider without TLS 1.3 cipher suites.
+    fn tls12_provider() -> Arc<CryptoProvider> {
+        #[allow(deprecated)] // This test suite deliberately uses the ring provider.
+        let mut provider = ring::default_provider();
+        provider
+            .cipher_suites
+            .retain(|suite| suite.tls13().is_none());
+        Arc::new(provider)
+    }
+
+    /// STATEMENT: The rustls backend uses the configured crypto provider instead of the
+    /// process default.
+    ///
+    /// HOW:
+    /// - The process default is the full ring provider; the server supports TLS 1.2 and
+    ///   1.3, so a connector without a provider negotiates TLS 1.3.
+    /// - A provider without TLS 1.3 cipher suites negotiates TLS 1.2, with verification
+    ///   on and with `danger_accept_invalid_certs(true)`.
+    /// - The same provider with minimum TLS 1.3 fails `new` with `InvalidInput`.
+    #[ntex::test]
+    async fn rustls_provider() {
+        let pki = pki();
+        let server = Server::plain(&pki);
+        let version = async |cfg: &TlsClientConfig| {
+            let (client, _srv) = handshake(&connector::<B>(cfg), "localhost", &server).await;
+            client.unwrap().query::<TlsVersion>().as_ref().cloned()
+        };
+
+        let cfg = TlsClientConfig::new().roots([pki.ca.clone()]);
+        assert_eq!(version(&cfg).await, Some(TlsVersion::Tls13));
+
+        let cfg = cfg.rustls_provider(tls12_provider());
+        assert!(format!("{cfg:?}").contains("rustls_provider: true"));
+        assert_eq!(version(&cfg).await, Some(TlsVersion::Tls12));
+
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .rustls_provider(tls12_provider());
+        assert_eq!(version(&cfg).await, Some(TlsVersion::Tls12));
+
+        let cfg = cfg.min_version(TlsVersion::Tls13);
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
     }
 }
 
