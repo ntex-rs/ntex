@@ -15,6 +15,18 @@
   `TlsClientConnector::new` with `InvalidInput`: Schannel rejects custom roots,
   a TLS 1.3 minimum and client identities without a persisted key
 
+* schannel: Schannel sends the chain it builds from the system stores, not the
+  certificates imported with an identity; like .NET, when the system can't
+  complete the chain, the imported certificates are added to the local machine
+  intermediate CA store (the current user's without access) the first time
+  credentials are acquired, self-signed roots only if the chain is still
+  partial
+
+* x509, Windows: `ClientIdentity::from_pkcs12` and PKCS#12 file sources failed
+  to find the private key; like .NET, the in-memory key is taken from the
+  certificate context, `CryptAcquireCertificatePrivateKey` only finds
+  persisted keys
+
 * client, rustls: system roots are loaded from the OS store
   (`rustls-native-certs`); a root that fails to load is logged, no usable root
   fails with `NotFound`

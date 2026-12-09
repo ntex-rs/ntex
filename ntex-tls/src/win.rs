@@ -4,19 +4,19 @@
 //! tied to the lifetime of their owner (an owned context, a chain or a store enumeration).
 use std::{io, ptr, ptr::NonNull};
 
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{CRYPT_E_EXISTS, FILETIME};
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CONTEXT, CERT_FIND_SHA1_HASH,
-    CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS, CERT_STORE_CREATE_NEW_FLAG,
-    CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W,
-    CERT_STORE_READONLY_FLAG, CRYPT_INTEGER_BLOB, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
-    CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CertAddEncodedCertificateToStore, CertCloseStore,
-    CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
-    CertFindCertificateInStore, CertFreeCertificateChain, CertFreeCertificateContext,
-    CertGetCertificateChain, CertOpenStore, CertVerifyTimeValidity,
-    CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE, MS_KEY_STORAGE_PROVIDER,
-    NCRYPT_HANDLE, NCryptFreeObject, NCryptOpenStorageProvider, PFXImportCertStore, PFXIsPFXBlob,
-    PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS, CERT_STORE_ADD_NEW,
+    CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY,
+    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CRYPT_INTEGER_BLOB,
+    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext,
+    CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFindCertificateInStore,
+    CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore,
+    CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE,
+    MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCryptFreeObject, NCryptOpenStorageProvider,
+    PFXImportCertStore, PFXIsPFXBlob, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
 };
 use windows_sys::core::{HRESULT, PCWSTR};
 
@@ -296,6 +296,17 @@ impl CertStore {
     ///
     /// `location` is a `CERT_SYSTEM_STORE_*` location flag.
     pub(crate) fn open_system(location: u32, name: &str) -> io::Result<Self> {
+        Self::system(location | CERT_STORE_READONLY_FLAG, name)
+    }
+
+    /// Opens an existing system store for writing, a missing store is not created.
+    ///
+    /// Fails if the caller has no write access, see [`Self::open_system`].
+    pub(crate) fn open_system_writable(location: u32, name: &str) -> io::Result<Self> {
+        Self::system(location, name)
+    }
+
+    fn system(flags: u32, name: &str) -> io::Result<Self> {
         let name = wide(name);
         // SAFETY: the system provider takes a NUL terminated wide store name.
         Self::from_handle(unsafe {
@@ -303,7 +314,7 @@ impl CertStore {
                 CERT_STORE_PROV_SYSTEM_W,
                 0,
                 0,
-                location | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                flags | CERT_STORE_OPEN_EXISTING_FLAG,
                 name.as_ptr().cast(),
             )
         })
@@ -325,7 +336,7 @@ impl CertStore {
         self.0.as_ptr()
     }
 
-    fn add(&self, der: &[u8], out: *mut *mut CERT_CONTEXT) -> io::Result<()> {
+    fn add(&self, der: &[u8], disposition: u32, out: *mut *mut CERT_CONTEXT) -> io::Result<()> {
         let len = len32(der, "certificate")?;
         // SAFETY: the store is open, `der` is readable for `len` bytes and `out` is a valid
         // out pointer or null.
@@ -335,7 +346,7 @@ impl CertStore {
                 X509_ASN_ENCODING,
                 der.as_ptr(),
                 len,
-                CERT_STORE_ADD_ALWAYS,
+                disposition,
                 out,
             )
         };
@@ -349,14 +360,23 @@ impl CertStore {
     /// Adds a DER certificate and returns the store's context.
     pub(crate) fn add_encoded(&self, der: &[u8]) -> io::Result<CertContext> {
         let mut out = ptr::null_mut();
-        self.add(der, &raw mut out)?;
+        self.add(der, CERT_STORE_ADD_ALWAYS, &raw mut out)?;
         // SAFETY: a successful call returns an owned reference.
         unsafe { CertContext::from_raw(out) }.ok_or_else(|| io::Error::other("no context"))
     }
 
     /// Adds a DER certificate.
     pub(crate) fn add_encoded_only(&self, der: &[u8]) -> io::Result<()> {
-        self.add(der, ptr::null_mut())
+        self.add(der, CERT_STORE_ADD_ALWAYS, ptr::null_mut())
+    }
+
+    /// Adds a DER certificate unless the store has it, returns whether it was added.
+    pub(crate) fn add_encoded_new(&self, der: &[u8]) -> io::Result<bool> {
+        match self.add(der, CERT_STORE_ADD_NEW, ptr::null_mut()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(CRYPT_E_EXISTS) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Finds a certificate by its SHA-1 thumbprint.

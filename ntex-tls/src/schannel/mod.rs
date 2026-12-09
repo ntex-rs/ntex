@@ -250,6 +250,9 @@ impl Credentials {
     /// Retains the certificate alongside the handle. Failure is reported
     /// directly; a modern-credentials error does not trigger a legacy retry.
     fn acquire(direction: u32, flags: u32, cert: Option<Certificate>) -> io::Result<Self> {
+        if let Some(cert) = &cert {
+            cert.publish_chain();
+        }
         // Schannel keeps its own reference to the certificate
         let mut certs = cert.as_ref().map(|cert| cert.as_ptr().cast_mut());
         let (num_certs, certs_ptr) = match &mut certs {
@@ -814,6 +817,19 @@ mod tests {
         let danger = cfg.clone().danger_accept_invalid_certs(true);
         assert!(!Arc::ptr_eq(&cred, &danger.credentials().unwrap()));
         assert!(Arc::ptr_eq(&cred, &cfg.credentials().unwrap()));
+    }
+
+    /// STATEMENT: Debug output of credentials does not expose the Schannel handle.
+    ///
+    /// HOW:
+    /// - Acquire client credentials and format them and their configuration.
+    /// - Check the credentials are printed as an opaque `Credentials { .. }`.
+    #[test]
+    fn test_credentials_debug() {
+        let cfg = ClientConfig::new();
+        let cred = cfg.credentials().unwrap();
+        assert_eq!(format!("{cred:?}"), "Credentials { .. }");
+        assert!(format!("{cfg:?}").contains("Credentials { .. }"), "{cfg:?}");
     }
 
     /// STATEMENT: ALPN encoding produces the Schannel header and length-prefixed protocol list.

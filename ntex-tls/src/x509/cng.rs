@@ -20,12 +20,12 @@ use std::{fmt, mem, ptr, sync::Arc};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO, BCRYPT_SHA256_ALGORITHM,
     BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALGORITHM, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
-    CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_KEY_SPEC, CERT_NCRYPT_KEY_SPEC,
-    CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
-    CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG, CryptReleaseContext,
-    HCERTCHAINENGINE, NCRYPT_KEY_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_PAD_PSS_FLAG,
-    NCRYPT_SILENT_FLAG, NCryptSignHash, PKCS12_ALWAYS_CNG_KSP, PKCS12_NO_PERSIST_KEY,
-    X509_ASN_ENCODING,
+    CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC,
+    CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_NCRYPT_KEY_SPEC, CERT_SYSTEM_STORE_CURRENT_USER,
+    CERT_SYSTEM_STORE_LOCAL_MACHINE, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG,
+    CertGetCertificateContextProperty, CryptReleaseContext, HCERTCHAINENGINE, NCRYPT_KEY_HANDLE,
+    NCRYPT_PAD_PKCS1_FLAG, NCRYPT_PAD_PSS_FLAG, NCRYPT_SILENT_FLAG, NCryptSignHash,
+    PKCS12_ALWAYS_CNG_KSP, PKCS12_NO_PERSIST_KEY, X509_ASN_ENCODING,
 };
 
 use crate::win::{Cert, CertContext, CertStore, ChainContext, NcryptHandle};
@@ -463,7 +463,13 @@ fn build_chain(
 }
 
 /// Acquires the CNG private key of a certificate context without UI.
+///
+/// Like .NET, a key imported with `PKCS12_NO_PERSIST_KEY` is taken from the context: it has
+/// no provider info, `CryptAcquireCertificatePrivateKey` doesn't find it.
 fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
+    if let Some(key) = ephemeral_key(cert) {
+        return Some(KeyHandle::Borrowed(key));
+    }
     let mut handle = 0;
     let mut spec: CERT_KEY_SPEC = 0;
     let mut free = 0;
@@ -496,6 +502,35 @@ fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
         // SAFETY: `pfCallerFreeProvOrNCryptKey` set, the caller owns the handle.
         KeyHandle::Owned(unsafe { NcryptHandle::from_raw(handle) })
     })
+}
+
+/// CNG key handle of a context without provider info, owned by the context.
+fn ephemeral_key(cert: &Cert) -> Option<NCRYPT_KEY_HANDLE> {
+    let mut len = 0u32;
+    // SAFETY: the context is live; null output queries the size.
+    let persisted = unsafe {
+        CertGetCertificateContextProperty(
+            cert.as_ptr(),
+            CERT_KEY_PROV_INFO_PROP_ID,
+            ptr::null_mut(),
+            &raw mut len,
+        )
+    } != 0;
+    if persisted {
+        return None;
+    }
+    let mut key: NCRYPT_KEY_HANDLE = 0;
+    let mut len = u32::try_from(mem::size_of::<NCRYPT_KEY_HANDLE>()).expect("fits u32");
+    // SAFETY: the context is live, `key` is writable for `len` bytes.
+    let ok = unsafe {
+        CertGetCertificateContextProperty(
+            cert.as_ptr(),
+            CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+            (&raw mut key).cast(),
+            &raw mut len,
+        )
+    } != 0;
+    (ok && key != 0).then_some(key)
 }
 
 /// CNG key handle, owned or cached by its certificate context (`pfCallerFreeProvOrNCryptKey`).

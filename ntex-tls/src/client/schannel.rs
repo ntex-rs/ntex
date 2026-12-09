@@ -18,6 +18,10 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 ///   identity from a certificate store or with the
 ///   [`Identity`](crate::x509::Identity) loaders, which persist the key.
 ///
+/// Schannel sends the identity's chain as it builds it from the system stores;
+/// imported identities add missing certificates to an intermediate CA store,
+/// see [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12).
+///
 /// The OpenSSL hook is ignored.
 #[derive(Debug, Clone, Copy)]
 pub struct Schannel;
