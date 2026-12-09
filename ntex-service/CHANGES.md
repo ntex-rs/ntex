@@ -1,5 +1,11 @@
 # Changes
 
+## [5.10.2] - 2026-12-09
+
+* Readiness notifications scan empty observer slots without borrowing the slot
+  table for each one. Pipeline shutdown and drop skip a redundant root-scope
+  lookup.
+
 ## [5.10.1] - 2026-11-25
 
 * A pipeline's `poll_ready` no longer wakes its caller when the caller's own poll

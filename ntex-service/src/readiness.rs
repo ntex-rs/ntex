@@ -230,17 +230,14 @@ impl Drop for NotifyObservers<'_> {
     fn drop(&mut self) {
         // The local checker only forwards to these same slots.
         let skip = self.0.checker.get().map(|c| Arc::as_ptr(c).cast());
-        let capacity = self.0.slots.borrow().capacity();
-        for idx in 0..capacity {
-            let waker = self
-                .0
-                .slots
-                .borrow_mut()
-                .get_mut(idx)
-                .and_then(Option::take);
-            if let Some(waker) = waker
-                && Some(waker.data()) != skip
-            {
+        let mut remaining = 0..self.0.slots.borrow().capacity();
+        while !remaining.is_empty() {
+            let waker = {
+                let mut slots = self.0.slots.borrow_mut();
+                remaining.find_map(|idx| slots.get_mut(idx).and_then(Option::take))
+            };
+            let Some(waker) = waker else { break };
+            if Some(waker.data()) != skip {
                 waker.wake();
             }
         }
@@ -651,10 +648,8 @@ impl ReadyScope {
     pub(crate) fn reset_root(&self) {
         let scope = self.bound();
         with_notification(|epoch| {
-            scope
-                .store
-                .scopes
-                .with(scope.id, |s| s.direct_epoch.set(epoch));
+            // A reset has only one direct target. The walk marks it visited
+            // before following parents, including any edge back to this scope.
             notify_scope(&scope.store, scope.id, epoch, true, false);
         });
     }

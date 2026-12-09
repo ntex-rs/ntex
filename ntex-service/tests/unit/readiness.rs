@@ -744,6 +744,44 @@ fn notification_delivers_later_registrations_without_snapshots() {
     assert_eq!(counter.wakes(), 2);
 }
 
+/// STATEMENT: A notification wake can rearm observer slots without restarting
+/// the walk or extending it past the original slab capacity.
+///
+/// HOW:
+/// - Wake the first observer. In its wake, rearm it, arm a later slot, and grow
+///   the slab to arm a slot beyond the original bound.
+/// - Check that the later slot wakes on this pass and the other two on the next.
+#[test]
+fn notification_wake_resumes_at_next_slot() {
+    let scope = new_scope();
+    let observers = Rc::new(RefCell::new(vec![scope.observer(), scope.observer()]));
+    let limit = scope.with(|s| s.observers.slots.borrow().capacity());
+    let first = Arc::new(Counter::default());
+    let later = Arc::new(Counter::default());
+    let deferred = Arc::new(Counter::default());
+    observers.borrow()[0].register(&Waker::from(first.clone()));
+    let slots = observers.clone();
+    let owner = scope.clone();
+    let later_waker = Waker::from(later.clone());
+    let deferred_waker = Waker::from(deferred.clone());
+    ON_WAKE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let mut slots = slots.borrow_mut();
+            slots[0].register(&deferred_waker);
+            slots[1].register(&later_waker);
+            while slots.len() <= limit {
+                slots.push(owner.observer());
+            }
+            slots[limit].register(&deferred_waker);
+        }));
+    });
+
+    scope.reset_root();
+    assert_eq!((first.wakes(), later.wakes(), deferred.wakes()), (1, 1, 0));
+    scope.reset_root();
+    assert_eq!((first.wakes(), later.wakes(), deferred.wakes()), (1, 1, 2));
+}
+
 /// STATEMENT: Nested notifications and resets are rejected even for another source and store.
 ///
 /// HOW:
