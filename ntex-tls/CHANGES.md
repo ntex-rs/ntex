@@ -27,6 +27,9 @@
   certificate context, `CryptAcquireCertificatePrivateKey` only finds
   persisted keys
 
+* client, rustls: `TlsClientConfig::rustls_provider` sets the crypto provider
+  for the connector (e.g. a FIPS provider) instead of the process default
+
 * client, rustls: system roots are loaded from the OS store
   (`rustls-native-certs`); a root that fails to load is logged, no usable root
   fails with `NotFound`

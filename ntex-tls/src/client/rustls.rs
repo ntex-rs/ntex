@@ -15,8 +15,9 @@ use crate::{TlsVersion, rustls::TlsClientFilter};
 
 /// rustls client backend.
 ///
-/// Uses the process default `CryptoProvider`, or ring when none is installed and
-/// the `rustls-ring` feature is enabled. Without custom roots, the operating
+/// Uses [`TlsClientConfig::rustls_provider`] when set, else the process default
+/// `CryptoProvider`, or ring when none is installed and the `rustls-ring` feature
+/// is enabled. Without custom roots, the operating
 /// system trust store is loaded when the configuration is built. TLS 1.2 and
 /// TLS 1.3 are supported; a minimum below TLS 1.2 allows both. The OpenSSL
 /// hook is ignored.
@@ -35,7 +36,10 @@ impl Backend for Rustls {
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
 
         cfg.alpn_wire()?;
-        let provider = crate::x509::crypto::provider().map_err(io::Error::other)?;
+        let provider = match &cfg.rustls_provider {
+            Some(provider) => provider.clone(),
+            None => crate::x509::crypto::provider().map_err(io::Error::other)?,
+        };
         let versions: &[&'static SupportedProtocolVersion] = match cfg.min_version {
             Some(TlsVersion::Tls13) => &[&version::TLS13],
             _ => &[&version::TLS12, &version::TLS13],

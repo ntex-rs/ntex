@@ -1,7 +1,9 @@
 //! Backend-neutral client TLS configuration and connector.
 //!
 //! [`TlsClientConfig`] describes client TLS settings (verification, trust roots,
-//! ALPN, minimum protocol version, client identity) without naming a backend.
+//! ALPN, minimum protocol version, client identity) without naming a backend;
+//! backend-specific hooks (OpenSSL builder hook, rustls crypto provider) are
+//! ignored by the other backends.
 //! A [`Backend`] maps the settings to its native configuration, and
 //! [`TlsClientConnector`] opens a transport and runs the client handshake with it.
 //!
@@ -112,7 +114,7 @@ type OpensslHook = std::sync::Arc<
 /// Backend-neutral client TLS settings.
 ///
 /// Defaults: peer verification on, system trust roots, no ALPN, backend default
-/// minimum protocol version, no client identity.
+/// minimum protocol version, no client identity, no backend hooks.
 ///
 /// A backend that can't honor a setting fails [`TlsClientConnector::new`]
 /// instead of ignoring it.
@@ -125,6 +127,8 @@ pub struct TlsClientConfig {
     pub(crate) identity: Option<ClientIdentity>,
     #[cfg(feature = "openssl")]
     pub(crate) openssl_hook: Option<OpensslHook>,
+    #[cfg(feature = "rustls")]
+    pub(crate) rustls_provider: Option<std::sync::Arc<tls_rustls::crypto::CryptoProvider>>,
 }
 
 impl Default for TlsClientConfig {
@@ -144,6 +148,8 @@ impl TlsClientConfig {
             identity: None,
             #[cfg(feature = "openssl")]
             openssl_hook: None,
+            #[cfg(feature = "rustls")]
+            rustls_provider: None,
         }
     }
 
@@ -207,6 +213,21 @@ impl TlsClientConfig {
         self
     }
 
+    /// Sets the crypto provider used by the rustls backend.
+    ///
+    /// Without it the rustls backend uses the process default provider, or ring
+    /// when none is installed and the `rustls-ring` feature is enabled. Other
+    /// backends ignore it.
+    #[cfg(feature = "rustls")]
+    #[must_use]
+    pub fn rustls_provider(
+        mut self,
+        provider: std::sync::Arc<tls_rustls::crypto::CryptoProvider>,
+    ) -> Self {
+        self.rustls_provider = Some(provider);
+        self
+    }
+
     /// ALPN protocols in wire format (length-prefixed).
     pub(crate) fn alpn_wire(&self) -> io::Result<Vec<u8>> {
         let mut wire = Vec::new();
@@ -248,6 +269,8 @@ impl fmt::Debug for TlsClientConfig {
             .field("identity", &self.identity);
         #[cfg(feature = "openssl")]
         d.field("openssl_hook", &self.openssl_hook.is_some());
+        #[cfg(feature = "rustls")]
+        d.field("rustls_provider", &self.rustls_provider.is_some());
         d.finish()
     }
 }
