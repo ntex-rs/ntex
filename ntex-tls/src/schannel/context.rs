@@ -3,7 +3,7 @@
 //! The filter drives this context synchronously. SSPI output tokens and peer
 //! certificate contexts have distinct Windows owners and are released with their
 //! matching APIs; ciphertext and plaintext leave this module in ntex buffers.
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::SystemTime};
 use std::{cmp, io, mem, ptr, slice};
 
 use ntex_bytes::{BufMut, Bytes, BytesMut};
@@ -35,7 +35,8 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::Security::Cryptography::CERT_CONTEXT;
 
 use super::{ClientConfig, Credentials, ServerConfig, sspi_error};
-use crate::{TlsCipher, TlsVersion, win::CertContext};
+use crate::win::{CertContext, ServerVerifier};
+use crate::{TlsCipher, TlsVersion};
 
 /// Outcome of decrypting a record, including transitions requiring handshake processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub(super) enum Decrypted {
 pub(super) struct Context {
     /// Keeps credentials and their certificate/private key alive for this connection.
     cred: Arc<Credentials>,
+    /// Validates the server certificate against custom roots, Schannel does not.
+    verifier: Option<Arc<ServerVerifier>>,
     /// Security-context handle, owned only once `have_ctxt` is set.
     ctxt: SecHandle,
     /// Whether SSPI has initialized a handle that must be deleted.
@@ -118,11 +121,13 @@ impl Context {
     /// No handshake traffic is generated until `handshake_step` is called.
     pub(super) fn client(domain: &str, config: &ClientConfig) -> io::Result<Self> {
         let target = domain.encode_utf16().chain(Some(0)).collect();
-        Ok(Self::new(
+        let mut ctx = Self::new(
             config.credentials()?,
             Role::Client(target),
             config.alpn.clone(),
-        ))
+        );
+        ctx.verifier = config.verifier()?;
+        Ok(ctx)
     }
 
     /// Retains server credentials and configures optional client-certificate requests.
@@ -142,6 +147,7 @@ impl Context {
     fn new(cred: Arc<Credentials>, role: Role, alpn: Option<Arc<[u8]>>) -> Self {
         Self {
             cred,
+            verifier: None,
             ctxt: SecHandle::default(),
             have_ctxt: false,
             coalesce: matches!(role, Role::Server(_)),
@@ -167,8 +173,10 @@ impl Context {
     /// Incomplete messages remain buffered. Fatal failures attempt to generate
     /// an alert even when SSPI did not return one.
     ///
-    /// On first completion, caches ALPN and record sizes. Later post-handshake
-    /// exchanges preserve the original ALPN result.
+    /// On first completion, validates the server certificate against custom
+    /// roots (a failure sends a fatal alert), then caches ALPN and record sizes.
+    /// Later post-handshake exchanges are not validated again and preserve the
+    /// original ALPN result.
     pub(super) fn handshake_step(
         &mut self,
         mut input: Option<&mut BytesMut>,
@@ -254,6 +262,7 @@ impl Context {
 
         if status == SEC_E_OK {
             if self.sizes.is_none() {
+                self.verify_server(output)?;
                 // Schannel does not report the protocol after a post-handshake
                 // message, e.g. a TLS 1.3 session ticket
                 self.negotiated_alpn = self.query_alpn_protocol();
@@ -265,6 +274,30 @@ impl Context {
         } else {
             Ok(HandshakeState::NeedRead)
         }
+    }
+
+    /// Validates the server certificate with the custom-roots verifier, if any.
+    ///
+    /// On failure appends a fatal alert to `output`, best effort.
+    fn verify_server(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+        let (Some(verifier), Role::Client(target)) = (&self.verifier, &self.role) else {
+            return Ok(());
+        };
+        let result = match self.remote_cert() {
+            Some(leaf) => verifier.verify(&leaf, target, SystemTime::now()),
+            None => Err((
+                SEC_E_UNTRUSTED_ROOT,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Server certificate was rejected: no certificate",
+                ),
+            )),
+        };
+        if let Err((status, err)) = result {
+            let _ = self.fatal_alert(status, output);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Calls `InitializeSecurityContextW` or `AcceptSecurityContext` and

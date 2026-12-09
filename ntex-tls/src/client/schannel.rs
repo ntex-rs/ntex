@@ -11,7 +11,6 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 ///
 /// Uses the Windows trust store and system protocol policy. Not supported, so
 /// [`Backend::build`] fails with [`io::ErrorKind::InvalidInput`]:
-/// - custom trust roots;
 /// - minimum version TLS 1.3 (lower minimums follow the system policy);
 /// - client identities with an ephemeral key (PEM, DER or PKCS#12
 ///   [`ClientIdentity`](crate::x509::ClientIdentity) loaders); load the
@@ -21,6 +20,20 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 /// Schannel sends the identity's chain as it builds it from the system stores;
 /// imported identities add missing certificates to an intermediate CA store,
 /// see [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12).
+///
+/// With custom trust roots, Schannel's own validation is disabled and the
+/// server certificate is checked once the handshake completes; a failure sends
+/// a fatal alert and fails the handshake with [`io::ErrorKind::InvalidData`]:
+/// - only the configured roots are trusted, the Windows trust store is not
+///   used; a configured intermediate CA is a trust anchor too (partial chain);
+/// - the chain is built from the certificates sent by the server and the
+///   configured roots, no certificates are downloaded (AIA);
+/// - every certificate must be valid at the time of the check, including the
+///   trust anchor, and the server certificate must allow server
+///   authentication;
+/// - the host name is matched by the Windows SSL policy;
+/// - revocation is not checked;
+/// - renegotiated or post-handshake certificates are not checked again.
 ///
 /// The OpenSSL hook is ignored.
 #[derive(Debug, Clone, Copy)]
@@ -37,11 +50,6 @@ impl Backend for Schannel {
     fn build(cfg: &TlsClientConfig) -> io::Result<ClientConfig> {
         let invalid = |e: &str| io::Error::new(io::ErrorKind::InvalidInput, e);
 
-        if cfg.roots.is_some() {
-            return Err(invalid(
-                "schannel backend doesn't support custom trust roots",
-            ));
-        }
         if cfg.min_version == Some(TlsVersion::Tls13) {
             return Err(invalid(
                 "schannel backend doesn't support minimum version TLS 1.3",
@@ -60,6 +68,13 @@ impl Backend for Schannel {
                 )
             })?;
             config = config.set_client_cert(cert);
+        }
+        if cfg.verify
+            && let Some(roots) = &cfg.roots
+        {
+            config = config.set_roots(roots);
+            // reports invalid roots now, clones share the verifier
+            config.verifier()?;
         }
         Ok(config)
     }

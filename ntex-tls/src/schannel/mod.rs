@@ -8,7 +8,8 @@
 //! filters below TLS.
 //!
 //! [`ClientConfig`] verifies server certificates and names by default using
-//! Windows policy. [`ServerConfig::request_client_cert`] requests an optional
+//! Windows policy. Custom trust roots are available through
+//! [`crate::client::TlsClientConfig::roots`]. [`ServerConfig::request_client_cert`] requests an optional
 //! certificate but leaves its trust validation to the application. Certificate
 //! identities come from a PFX archive or an existing Windows certificate store.
 //!
@@ -41,6 +42,7 @@ mod connect;
 mod context;
 
 use self::context::{Context, Decrypted, HandshakeState};
+use crate::win::ServerVerifier;
 use crate::{PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
 pub use self::accept::TlsAcceptor;
@@ -61,14 +63,18 @@ pub use self::connect::TlsConnector;
 /// starts with an empty cache.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
-    /// Whether Schannel performs automatic certificate and server-name validation.
+    /// Whether server certificates and names are validated.
     verify: bool,
+    /// Exclusive trust roots, validated by [`ServerVerifier`] instead of Schannel.
+    roots: Option<Arc<[crate::x509::Certificate]>>,
     /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer, `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
     cert: Option<Certificate>,
     /// Lazily acquired credentials, Schannel caches sessions per credentials handle.
     cred: Arc<Mutex<Option<Arc<Credentials>>>>,
+    /// Lazily built verifier for `roots`, shared like the credentials.
+    verifier: Arc<Mutex<Option<Arc<ServerVerifier>>>>,
 }
 
 impl Default for ClientConfig {
@@ -86,9 +92,11 @@ impl ClientConfig {
     pub fn new() -> Self {
         Self {
             verify: true,
+            roots: None,
             alpn: alpn_buffer(DEFAULT_ALPN),
             cert: None,
             cred: Arc::default(),
+            verifier: Arc::default(),
         }
     }
 
@@ -103,6 +111,19 @@ impl ClientConfig {
         self.verify = !accept_invalid_certs;
         // credentials depend on the validation mode
         self.cred = Arc::default();
+        self.verifier = Arc::default();
+        self
+    }
+
+    /// Replaces the Windows trust store with `roots` for server validation.
+    ///
+    /// Schannel validation is disabled; [`ServerVerifier`] checks the server
+    /// certificate after the handshake. Ignored while verification is off.
+    pub(crate) fn set_roots(mut self, roots: &[crate::x509::Certificate]) -> Self {
+        self.roots = Some(roots.into());
+        // credentials depend on the validation mode
+        self.cred = Arc::default();
+        self.verifier = Arc::default();
         self
     }
 
@@ -142,9 +163,28 @@ impl ClientConfig {
         if let Some(cred) = &*cred {
             return Ok(cred.clone());
         }
-        let new = Arc::new(Credentials::outbound(self.verify, self.cert.clone())?);
+        let new = Arc::new(Credentials::outbound(
+            self.verify && self.roots.is_none(),
+            self.cert.clone(),
+        )?);
         *cred = Some(new.clone());
         Ok(new)
+    }
+
+    /// Verifier for custom roots, `None` if Schannel validates or verification is off.
+    ///
+    /// Built once per shared cache, like the credentials.
+    pub(crate) fn verifier(&self) -> io::Result<Option<Arc<ServerVerifier>>> {
+        let Some(roots) = self.roots.as_ref().filter(|_| self.verify) else {
+            return Ok(None);
+        };
+        let mut verifier = self.verifier.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(verifier) = &*verifier {
+            return Ok(Some(verifier.clone()));
+        }
+        let new = Arc::new(ServerVerifier::new(roots)?);
+        *verifier = Some(new.clone());
+        Ok(Some(new))
     }
 }
 
@@ -227,10 +267,12 @@ unsafe impl Sync for Credentials {}
 
 impl Credentials {
     /// Acquires client credentials.
-    fn outbound(verify: bool, cert: Option<Certificate>) -> io::Result<Self> {
+    ///
+    /// Without `auto_validation` Schannel checks neither the certificate nor the name.
+    fn outbound(auto_validation: bool, cert: Option<Certificate>) -> io::Result<Self> {
         // never pick a client certificate from the user's store on its own
         let mut flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS;
-        if verify {
+        if auto_validation {
             flags |= SCH_CRED_AUTO_CRED_VALIDATION;
         } else {
             flags |= SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK;

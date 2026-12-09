@@ -2,23 +2,38 @@
 //!
 //! Every handle is released on drop. Borrowed certificate contexts are exposed as `&Cert`,
 //! tied to the lifetime of their owner (an owned context, a chain or a store enumeration).
-use std::{io, ptr, ptr::NonNull};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fmt, io, mem, ptr, ptr::NonNull};
 
-use windows_sys::Win32::Foundation::{CRYPT_E_EXISTS, FILETIME};
+use windows_sys::Win32::Foundation::{
+    CERT_E_CN_NO_MATCH, CERT_E_EXPIRED, CRYPT_E_EXISTS, FILETIME, SEC_E_CERT_EXPIRED,
+    SEC_E_UNTRUSTED_ROOT, SEC_E_WRONG_PRINCIPAL,
+};
 use windows_sys::Win32::Security::Cryptography::{
-    CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CONTEXT, CERT_FIND_SHA1_HASH,
-    CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS, CERT_STORE_ADD_NEW,
-    CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY,
-    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CRYPT_INTEGER_BLOB,
-    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
-    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext,
-    CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFindCertificateInStore,
-    CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore,
-    CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE,
+    AUTHTYPE_SERVER, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
+    CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_ENGINE_CONFIG, CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG,
+    CERT_CHAIN_PARA, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
+    CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS,
+    CERT_STORE_ADD_NEW, CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG,
+    CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
+    CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT, CERT_TRUST_HAS_WEAK_SIGNATURE,
+    CERT_TRUST_INVALID_BASIC_CONSTRAINTS, CERT_TRUST_IS_CYCLIC, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
+    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_IS_PARTIAL_CHAIN,
+    CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB,
+    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateChainEngine,
+    CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
+    CertFindCertificateInStore, CertFreeCertificateChain, CertFreeCertificateChainEngine,
+    CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore,
+    CertVerifyCertificateChainPolicy, CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx,
+    HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCryptFreeObject, NCryptOpenStorageProvider,
-    PFXImportCertStore, PFXIsPFXBlob, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    PFXImportCertStore, PFXIsPFXBlob, PKCS_7_ASN_ENCODING, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
+    szOID_PKIX_KP_SERVER_AUTH,
 };
 use windows_sys::core::{HRESULT, PCWSTR};
+
+use crate::x509::Certificate;
 
 const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 
@@ -491,6 +506,54 @@ impl ChainContext {
                 .collect()
         }
     }
+
+    /// Runs the SSL server policy (`CERT_CHAIN_POLICY_SSL`, `AUTHTYPE_SERVER`), which also
+    /// matches `server_name` against the leaf certificate.
+    ///
+    /// Returns the policy error (`CERT_CHAIN_POLICY_STATUS::dwError`), 0 if the chain passes.
+    ///
+    /// `server_name` must be a NUL terminated wide string.
+    pub(crate) fn verify_ssl_policy(&self, server_name: &[u16]) -> io::Result<u32> {
+        assert_eq!(
+            server_name.last(),
+            Some(&0),
+            "server name is NUL terminated"
+        );
+        let mut https = HTTPSPolicyCallbackData {
+            Anonymous: HTTPSPolicyCallbackData_0 {
+                cbStruct: u32::try_from(mem::size_of::<HTTPSPolicyCallbackData>())
+                    .expect("fits u32"),
+            },
+            dwAuthType: AUTHTYPE_SERVER,
+            fdwChecks: 0,
+            // the policy only reads the name
+            pwszServerName: server_name.as_ptr().cast_mut(),
+        };
+        let para = CERT_CHAIN_POLICY_PARA {
+            cbSize: u32::try_from(mem::size_of::<CERT_CHAIN_POLICY_PARA>()).expect("fits u32"),
+            dwFlags: 0,
+            pvExtraPolicyPara: (&raw mut https).cast(),
+        };
+        let mut status = CERT_CHAIN_POLICY_STATUS {
+            cbSize: u32::try_from(mem::size_of::<CERT_CHAIN_POLICY_STATUS>()).expect("fits u32"),
+            ..Default::default()
+        };
+        // SAFETY: the chain is owned, `para` and its extra data live for the call, `status`
+        // receives the result.
+        let ok = unsafe {
+            CertVerifyCertificateChainPolicy(
+                CERT_CHAIN_POLICY_SSL,
+                self.0.as_ptr(),
+                &raw const para,
+                &raw mut status,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(status.dwError)
+        }
+    }
 }
 
 impl Drop for ChainContext {
@@ -547,5 +610,297 @@ impl Drop for NcryptHandle {
     fn drop(&mut self) {
         // SAFETY: the handle is owned.
         unsafe { NCryptFreeObject(self.0) };
+    }
+}
+
+/// Seconds between 1601-01-01 (`FILETIME` epoch) and 1970-01-01.
+const FILETIME_UNIX_OFFSET: u64 = 11_644_473_600;
+
+/// Names for `CERT_TRUST_STATUS::dwErrorStatus` bits, used in error messages.
+const ERRORS: &[(u32, &str)] = &[
+    (CERT_TRUST_IS_NOT_TIME_VALID, "NotTimeValid"),
+    (CERT_TRUST_IS_NOT_SIGNATURE_VALID, "BadSignature"),
+    (CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "NotValidForUsage"),
+    (CERT_TRUST_IS_UNTRUSTED_ROOT, "UnknownIssuer"),
+    (CERT_TRUST_IS_CYCLIC, "Cyclic"),
+    (
+        CERT_TRUST_INVALID_BASIC_CONSTRAINTS,
+        "InvalidBasicConstraints",
+    ),
+    (CERT_TRUST_IS_PARTIAL_CHAIN, "PartialChain"),
+    (CERT_TRUST_HAS_WEAK_SIGNATURE, "WeakSignature"),
+    (
+        CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT,
+        "UnsupportedCriticalExtension",
+    ),
+];
+
+/// Names of the set `CERT_TRUST_STATUS::dwErrorStatus` bits, for error messages.
+pub(crate) fn error_names(status: u32) -> String {
+    let mut names: Vec<&str> = ERRORS
+        .iter()
+        .filter(|(bit, _)| status & bit != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if names.is_empty() {
+        names.push("Other");
+    }
+    format!("{} (0x{status:08x})", names.join("|"))
+}
+
+/// Converts a system time to a `FILETIME`.
+#[allow(clippy::cast_possible_truncation)] // splits the 64-bit tick count into two halves
+pub(crate) fn filetime(t: SystemTime) -> FILETIME {
+    let epoch = UNIX_EPOCH - Duration::from_secs(FILETIME_UNIX_OFFSET);
+    let d = t
+        .duration_since(epoch)
+        .expect("Windows SystemTime is within FILETIME range");
+    let ticks = d.as_secs() * 10_000_000 + u64::from(d.subsec_nanos() / 100);
+    FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    }
+}
+
+/// Opens an empty memory store.
+pub(crate) fn memory_store() -> Result<CertStore, String> {
+    CertStore::memory().map_err(|e| format!("CertOpenStore failed: {e}"))
+}
+
+/// Private chain engine that trusts only the certificates of its root store.
+///
+/// - `hExclusiveRoot` holds only the configured certificates, the Windows root store is never
+///   consulted; with `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG` configured intermediate CAs are trust
+///   anchors too (partial chain);
+/// - Windows rejects `hRestrictedOther`/`hRestrictedTrust` together with `hExclusiveRoot`
+///   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores; callers
+///   reject a built chain containing a certificate that is neither sent by the peer nor
+///   configured;
+/// - URL retrieval is cache-only, callers also pass `CERT_CHAIN_DISABLE_AIA`;
+/// - the engine does not check the validity period of the trust anchor.
+///
+/// Owns the root store it was configured with; the handle is freed before the store closes.
+pub(crate) struct Engine {
+    handle: HCERTCHAINENGINE,
+    _roots: CertStore,
+}
+
+// SAFETY: chain engines are thread safe, the handle is only freed on drop.
+unsafe impl Send for Engine {}
+// SAFETY: see `Send`.
+unsafe impl Sync for Engine {}
+
+impl Engine {
+    /// Creates an engine trusting the certificates of `roots`.
+    pub(crate) fn new(roots: CertStore) -> Result<Self, String> {
+        let config = CERT_CHAIN_ENGINE_CONFIG {
+            cbSize: u32::try_from(mem::size_of::<CERT_CHAIN_ENGINE_CONFIG>()).expect("fits u32"),
+            hRestrictedRoot: ptr::null_mut(),
+            // must be null with `hExclusiveRoot`
+            hRestrictedTrust: ptr::null_mut(),
+            hRestrictedOther: ptr::null_mut(),
+            cAdditionalStore: 0,
+            rghAdditionalStore: ptr::null_mut(),
+            dwFlags: CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            dwUrlRetrievalTimeout: 0,
+            MaximumCachedCertificates: 0,
+            CycleDetectionModulus: 0,
+            hExclusiveRoot: roots.as_raw(),
+            hExclusiveTrustedPeople: ptr::null_mut(),
+            dwExclusiveFlags: CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG,
+        };
+        let mut h: HCERTCHAINENGINE = ptr::null_mut();
+        // SAFETY: config is fully initialized, the root store outlives the engine.
+        if unsafe { CertCreateCertificateChainEngine(&raw const config, &raw mut h) } == 0 {
+            Err(format!(
+                "CertCreateCertificateChainEngine failed: {}",
+                io::Error::last_os_error()
+            ))
+        } else {
+            Ok(Engine {
+                handle: h,
+                _roots: roots,
+            })
+        }
+    }
+
+    /// The engine handle, valid while `self` lives.
+    pub(crate) fn handle(&self) -> HCERTCHAINENGINE {
+        self.handle
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: handle is owned.
+        unsafe { CertFreeCertificateChainEngine(self.handle) };
+    }
+}
+
+/// Server certificate validation against custom trust roots (Schannel client).
+///
+/// Builds the chain with an exclusive-root [`Engine`] from the certificates sent by the server
+/// and the configured roots only (no AIA, no revocation), requires the server authentication
+/// usage, checks the validity of every certificate including the trust anchor, then runs the
+/// SSL server policy, which matches the server name.
+pub(crate) struct ServerVerifier {
+    engine: Engine,
+    roots: Vec<Certificate>,
+}
+
+impl fmt::Debug for ServerVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerVerifier")
+            .field("roots", &self.roots.len())
+            .finish()
+    }
+}
+
+impl ServerVerifier {
+    /// Creates a verifier trusting only `roots`.
+    pub(crate) fn new(roots: &[Certificate]) -> io::Result<Self> {
+        let store = memory_store().map_err(io::Error::other)?;
+        for root in roots {
+            store.add_encoded_only(root.der())?;
+        }
+        Ok(ServerVerifier {
+            engine: Engine::new(store).map_err(io::Error::other)?,
+            roots: roots.to_vec(),
+        })
+    }
+
+    /// Validates the server certificate `leaf` for `server_name` at `now`.
+    ///
+    /// `server_name` is NUL-terminated UTF-16. The store of `leaf` holds the certificates
+    /// sent by the server. On failure returns the SSPI status that selects the TLS alert,
+    /// and the error.
+    pub(crate) fn verify(
+        &self,
+        leaf: &Cert,
+        server_name: &[u16],
+        now: SystemTime,
+    ) -> Result<(), (HRESULT, io::Error)> {
+        let untrusted = |msg: String| (SEC_E_UNTRUSTED_ROOT, rejected(msg));
+        let internal = |e: io::Error| (SEC_E_UNTRUSTED_ROOT, e);
+
+        let extra = memory_store().map_err(|e| internal(io::Error::other(e)))?;
+        let leaf_ctx = extra.add_encoded(leaf.der()).map_err(internal)?;
+        let mut peer = vec![leaf.der().to_vec()];
+        let mut added = Ok(());
+        leaf.for_each_in_store(|cert| {
+            let der = cert.der();
+            if added.is_ok() && der != peer[0].as_slice() {
+                added = extra.add_encoded_only(der);
+                peer.push(der.to_vec());
+            }
+        });
+        added.map_err(internal)?;
+
+        let mut usage = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
+        // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no optional parameters).
+        let mut para: CERT_CHAIN_PARA = unsafe { mem::zeroed() };
+        para.cbSize = u32::try_from(mem::size_of::<CERT_CHAIN_PARA>()).expect("fits u32");
+        para.RequestedUsage = CERT_USAGE_MATCH {
+            dwType: USAGE_MATCH_TYPE_AND,
+            Usage: CTL_USAGE {
+                cUsageIdentifier: 1,
+                rgpszUsageIdentifier: usage.as_mut_ptr(),
+            },
+        };
+        let time = filetime(now);
+        // SAFETY: the engine is owned by `self`, `usage` outlives the call.
+        let chain = unsafe {
+            ChainContext::build(
+                self.engine.handle(),
+                &leaf_ctx,
+                Some(&time),
+                Some(&extra),
+                &para,
+                CERT_CHAIN_DISABLE_AIA,
+            )
+        }
+        .map_err(internal)?;
+
+        let status = chain.error_status();
+        if status != CERT_TRUST_NO_ERROR {
+            let hr = if status & CERT_TRUST_IS_NOT_TIME_VALID == 0 {
+                SEC_E_UNTRUSTED_ROOT
+            } else {
+                SEC_E_CERT_EXPIRED
+            };
+            return Err((hr, rejected(error_names(status))));
+        }
+
+        for cert in chain.certificates() {
+            let der = cert.der();
+            if let Some(root) = self.roots.iter().find(|r| r.der().as_ref() == der) {
+                // the chain engine does not check the validity of trust anchors
+                if now < root.not_before() || now > root.not_after() {
+                    return Err((
+                        SEC_E_CERT_EXPIRED,
+                        rejected(error_names(CERT_TRUST_IS_NOT_TIME_VALID)),
+                    ));
+                }
+            } else if !peer.iter().any(|p| p.as_slice() == der) {
+                return Err(untrusted(
+                    "chain uses a certificate not sent by the peer".to_string(),
+                ));
+            }
+        }
+
+        match chain.verify_ssl_policy(server_name).map_err(internal)? {
+            0 => Ok(()),
+            e if e == CERT_E_CN_NO_MATCH.cast_unsigned() => {
+                let name = server_name.strip_suffix(&[0]).unwrap_or(server_name);
+                let name = String::from_utf16_lossy(name);
+                Err((
+                    SEC_E_WRONG_PRINCIPAL,
+                    rejected(format!("certificate is not valid for {name:?}")),
+                ))
+            }
+            e if e == CERT_E_EXPIRED.cast_unsigned() => Err((
+                SEC_E_CERT_EXPIRED,
+                rejected(error_names(CERT_TRUST_IS_NOT_TIME_VALID)),
+            )),
+            e => Err(untrusted(format!("SSL policy error 0x{e:08x}"))),
+        }
+    }
+}
+
+fn rejected(msg: impl fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Server certificate was rejected: {msg}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STATEMENT: Windows verification times preserve dates and subsecond values before 1970.
+    ///
+    /// HOW:
+    /// - Convert the Windows epoch and times immediately before and after the Unix epoch.
+    /// - Check the resulting `FILETIME` tick counts, including 100 ns precision.
+    #[test]
+    fn filetime_before_unix_epoch() {
+        let unix_ticks = FILETIME_UNIX_OFFSET * 10_000_000;
+        for (time, ticks) in [
+            (UNIX_EPOCH - Duration::from_secs(FILETIME_UNIX_OFFSET), 0),
+            (
+                UNIX_EPOCH - Duration::from_mins(1),
+                unix_ticks - 600_000_000,
+            ),
+            (UNIX_EPOCH - Duration::from_nanos(100), unix_ticks - 1),
+            (UNIX_EPOCH, unix_ticks),
+            (UNIX_EPOCH + Duration::from_nanos(100), unix_ticks + 1),
+        ] {
+            let ft = filetime(time);
+            assert_eq!(
+                (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime),
+                ticks
+            );
+        }
     }
 }
