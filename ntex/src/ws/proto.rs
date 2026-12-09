@@ -237,6 +237,19 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Returns [`HandshakeError::BadWebsocketKey`] when `key` is longer than
 /// 32 bytes.
 pub fn hash_key(key: &[u8]) -> Result<String, HandshakeError> {
+    Ok(base64.encode(accept_digest(key)?))
+}
+
+pub(super) fn accept_field(key: &[u8]) -> Result<[u8; 28], HandshakeError> {
+    let mut field = [0; 28];
+    let written = base64
+        .encode_slice(accept_digest(key)?, &mut field)
+        .expect("a 20-byte digest encodes to 28 base64 characters");
+    debug_assert_eq!(written, field.len());
+    Ok(field)
+}
+
+fn accept_digest(key: &[u8]) -> Result<[u8; 20], HandshakeError> {
     if key.len() > 32 {
         return Err(HandshakeError::BadWebsocketKey);
     }
@@ -259,7 +272,7 @@ pub fn hash_key(key: &[u8]) -> Result<String, HandshakeError> {
     for (dst, v) in hash.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         *dst = v.to_be_bytes();
     }
-    Ok(base64.encode(hash))
+    Ok(hash)
 }
 
 fn sha1_ch(b: u32, c: u32, d: u32) -> u32 {

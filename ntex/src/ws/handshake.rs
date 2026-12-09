@@ -5,7 +5,7 @@ use crate::http::header::HeaderName;
 use crate::http::{HeaderMap, RequestHead, Response, ResponseBuilder};
 use crate::http::{Method, StatusCode, header};
 
-use super::error::HandshakeError;
+use super::{error::HandshakeError, proto::accept_field};
 
 /// Verifies a WebSocket opening-handshake request and creates its response.
 ///
@@ -56,8 +56,7 @@ pub fn verify_handshake(req: &RequestHead) -> Result<(), HandshakeError> {
     let mut keys = req.headers().get_all(header::SEC_WEBSOCKET_KEY);
     let valid_key = keys
         .next()
-        .and_then(|key| base64.decode(key.as_bytes()).ok())
-        .is_some_and(|key| key.len() == 16)
+        .is_some_and(|key| base64.decode_slice(key.as_bytes(), &mut [0; 16]) == Ok(16))
         && keys.next().is_none();
     if !valid_key {
         return Err(HandshakeError::BadWebsocketKey);
@@ -90,14 +89,12 @@ pub(super) fn header_contains_token(
 /// exceeds the length accepted by [`hash_key`](crate::ws::hash_key). Use
 /// [`handshake`] when the request has not already been validated.
 pub fn handshake_response(req: &RequestHead) -> ResponseBuilder {
-    let key = {
-        let key = req.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
-        crate::ws::hash_key(key.as_ref()).expect("validated Sec-WebSocket-Key")
-    };
+    let key = req.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
+    let accept = accept_field(key.as_ref()).expect("validated Sec-WebSocket-Key");
 
     Response::builder(StatusCode::SWITCHING_PROTOCOLS)
         .upgrade("websocket")
-        .header(header::SEC_WEBSOCKET_ACCEPT, key)
+        .header(header::SEC_WEBSOCKET_ACCEPT, &accept[..])
         .take()
 }
 
@@ -110,7 +107,8 @@ mod tests {
     ///
     /// HOW:
     /// - Build progressively valid requests and compare each missing or malformed component's handshake error.
-    /// - Accept a complete request and verify the switching-protocols response has no transfer encoding.
+    /// - Check the RFC 6455 example's accept header and absence of transfer encoding.
+    /// - Reject valid base64 keys that decode to 15 or 17 bytes instead of 16.
     #[test]
     fn test_handshake() {
         let req = TestRequest::default().method(Method::POST).build();
@@ -246,7 +244,7 @@ mod tests {
             verify_handshake(req.head()).err().unwrap()
         );
 
-        let req = TestRequest::default()
+        let mut req = TestRequest::default()
             .header(
                 header::UPGRADE,
                 header::HeaderValue::from_static("websocket"),
@@ -268,6 +266,22 @@ mod tests {
         let response = handshake_response(req.head()).build();
         assert_eq!(StatusCode::SWITCHING_PROTOCOLS, response.status());
         assert!(!response.headers().contains_key(header::TRANSFER_ENCODING));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::SEC_WEBSOCKET_ACCEPT)
+                .unwrap(),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+
+        for key in [base64.encode([0; 15]), base64.encode([0; 17])] {
+            req.headers_mut()
+                .insert(header::SEC_WEBSOCKET_KEY, key.try_into().unwrap());
+            assert_eq!(
+                verify_handshake(req.head()),
+                Err(HandshakeError::BadWebsocketKey)
+            );
+        }
     }
 
     /// STATEMENT: WebSocket handshakes accept only a single version-13 declaration.
