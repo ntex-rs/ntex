@@ -12,8 +12,15 @@
   OpenSSL
 
 * client, a setting the selected backend can't honor fails
-  `TlsClientConnector::new` with `InvalidInput`: Schannel rejects custom roots,
-  a TLS 1.3 minimum and client identities without a persisted key
+  `TlsClientConnector::new` with `InvalidInput`: Schannel rejects a TLS 1.3
+  minimum and client identities without a persisted key
+
+* client, Schannel: custom roots replace Schannel's validation with a chain
+  check against the custom roots only once the handshake completes (partial
+  chains accepted, server-auth usage, host name via the Windows SSL policy,
+  validity of every certificate incl. the anchor, no revocation, no AIA
+  fetching); a rejected certificate sends a fatal alert and fails with
+  `InvalidData`
 
 * schannel: Schannel sends the chain it builds from the system stores, not the
   certificates imported with an identity; like .NET, when the system can't

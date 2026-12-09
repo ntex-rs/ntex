@@ -34,6 +34,7 @@ fn init() {
 /// Private CA and a `localhost` server certificate issued by it.
 struct Pki {
     ca: Certificate,
+    ca_key: Key,
     server: Certificate,
     server_key: Key,
 }
@@ -64,6 +65,7 @@ fn pki() -> Pki {
     );
     Pki {
         ca,
+        ca_key,
         server,
         server_key,
     }
@@ -330,11 +332,6 @@ fn build_error<B: Backend>(cfg: &TlsClientConfig) -> io::Error {
     }
 }
 
-/// Whether the backend accepts custom trust roots (Schannel doesn't).
-fn supports_roots<B: Backend>() -> bool {
-    B::NAME != "schannel"
-}
-
 fn pair() -> (IoTest, IoTest) {
     let (client, server) = IoTest::create();
     client.remote_buffer_cap(1 << 20);
@@ -564,16 +561,12 @@ fn prepared(
 ///
 /// HOW:
 /// - Replace the transport with one returning a prepared in-memory io.
-/// - Call the connector with `localhost:443`: the server sees SNI `localhost`, and where
-///   the backend takes custom roots, verification against `localhost` succeeds.
+/// - Call the connector with `localhost:443`: the server sees SNI `localhost`, and
+///   verification against `localhost` with custom roots succeeds.
 async fn service_call_normalizes_host<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
-    let cfg = if supports_roots::<B>() {
-        TlsClientConfig::new().roots([pki.ca.clone()])
-    } else {
-        TlsClientConfig::new().danger_accept_invalid_certs(true)
-    };
+    let cfg = TlsClientConfig::new().roots([pki.ca.clone()]);
     let (client, srv) = pair();
     let connector =
         connector::<B>(&cfg).connector(prepared(Io::new(client, SharedCfg::new("CLI"))));
@@ -684,6 +677,38 @@ async fn custom_roots<B: Backend>() {
     assert!(client.is_err());
 }
 
+/// STATEMENT: A server certificate must allow server authentication.
+///
+/// HOW:
+/// - Issue `localhost` certificates from the trusted CA with an extended key usage of
+///   server-auth and of client-auth only.
+/// - Connect with the CA as the custom root: server-auth is accepted, client-auth only is
+///   rejected.
+async fn server_auth_usage<B: Backend>() {
+    let mut pki = pki();
+    let san = San {
+        dns: &["localhost"],
+        ..San::default()
+    };
+    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
+    for (eku, accepted) in [
+        (ExtKeyUsage::ServerAuth, true),
+        (ExtKeyUsage::ClientAuth, false),
+    ] {
+        pki.server = testgen::cert_with_eku(
+            "localhost",
+            false,
+            Some((&pki.ca, &pki.ca_key)),
+            &pki.server_key,
+            &san,
+            (-1, 1),
+            &[eku],
+        );
+        let (client, _) = handshake(&trusting, "localhost", &Server::plain(&pki)).await;
+        assert_eq!(client.is_ok(), accepted, "{eku:?}");
+    }
+}
+
 /// STATEMENT: The minimum protocol version is enforced.
 ///
 /// HOW:
@@ -787,6 +812,16 @@ macro_rules! common_tests {
         }
 
         #[ntex::test]
+        async fn custom_roots() {
+            super::custom_roots::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn server_auth_usage() {
+            super::server_auth_usage::<B>().await;
+        }
+
+        #[ntex::test]
         async fn alpn() {
             super::alpn::<B>().await;
         }
@@ -835,11 +870,6 @@ mod openssl {
     common_tests!(ntex_tls::client::Openssl);
 
     #[ntex::test]
-    async fn custom_roots() {
-        super::custom_roots::<B>().await;
-    }
-
-    #[ntex::test]
     async fn min_version() {
         super::min_version::<B>().await;
     }
@@ -885,11 +915,6 @@ mod rustls {
     use super::{Server, build_error, connector, handshake, pki};
 
     common_tests!(ntex_tls::client::Rustls);
-
-    #[ntex::test]
-    async fn custom_roots() {
-        super::custom_roots::<B>().await;
-    }
 
     #[ntex::test]
     async fn min_version() {
@@ -964,14 +989,12 @@ mod schannel {
     /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput`.
     ///
     /// HOW:
-    /// - Build connectors with custom roots, minimum TLS 1.3, and a client identity with
-    ///   an ephemeral key (`testgen::client` loads it through the DER path).
+    /// - Build connectors with minimum TLS 1.3 and a client identity with an ephemeral key
+    ///   (`testgen::client` loads it through the DER path).
     #[test]
     fn unsupported_settings() {
-        let pki = pki();
         let client = client_pki();
         let cases = [
-            TlsClientConfig::new().roots([pki.ca.clone()]),
             TlsClientConfig::new().min_version(TlsVersion::Tls13),
             TlsClientConfig::new().identity(ntex_tls::x509::testgen::client(
                 &client.leaf,
