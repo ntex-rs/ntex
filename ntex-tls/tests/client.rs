@@ -1,0 +1,920 @@
+//! Backend-neutral TLS client suite, run against every compiled client backend.
+//!
+//! Each backend module runs the common tests from `common_tests!` plus the settings
+//! only that backend supports. The test server is rustls when the `rustls` feature is
+//! enabled (always on Windows CI), OpenSSL otherwise.
+#![cfg(all(feature = "testgen", any(feature = "openssl", feature = "rustls")))]
+
+use std::{cell::RefCell, fmt, io, rc::Rc, sync::Arc, sync::Mutex};
+
+use ntex::codec::BytesCodec;
+use ntex::ws::{self, WsTransport};
+use ntex_bytes::Bytes;
+use ntex_error::{Error, ErrorDiagnostic};
+use ntex_io::{Filter, Io, Layer, Sealed, testing::IoTest, types::HttpProtocol};
+use ntex_net::connect::{Connect, ConnectError, Connector};
+use ntex_service::{Ctx, Pipeline, Service, cfg::SharedCfg, fn_service};
+use ntex_tls::client::{Backend, DefaultBackend, TlsClientConfig, TlsClientConnector};
+use ntex_tls::x509::Certificate;
+use ntex_tls::x509::testgen::{self, ExtKeyUsage, Key, San};
+use ntex_tls::{PeerCertChainDer, PeerCertDer, TlsConfig, TlsVersion};
+use ntex_util::future::join;
+use ntex_util::time::{Millis, Seconds, timeout};
+
+type TlsConnector<B> = TlsClientConnector<B, Connector<&'static str>>;
+type ClientResult<B> = Result<Io<Layer<<B as Backend>::Filter>>, Error<ConnectError>>;
+
+/// Installs the ring provider, which the rustls backend and key loading need.
+fn init() {
+    #[cfg(feature = "rustls")]
+    let _ = tls_rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Private CA and a `localhost` server certificate issued by it.
+struct Pki {
+    ca: Certificate,
+    server: Certificate,
+    server_key: Key,
+}
+
+fn pki() -> Pki {
+    init();
+    let ca_key = testgen::key();
+    let ca = testgen::cert(
+        "ntex client test ca",
+        true,
+        None,
+        &ca_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let server_key = testgen::key();
+    let san = San {
+        dns: &["localhost"],
+        ..San::default()
+    };
+    let server = testgen::cert(
+        "localhost",
+        false,
+        Some((&ca, &ca_key)),
+        &server_key,
+        &san,
+        (-1, 1),
+    );
+    Pki {
+        ca,
+        server,
+        server_key,
+    }
+}
+
+/// Client certificate chain: root -> intermediate -> leaf with the client-auth usage.
+struct ClientPki {
+    root: Certificate,
+    inter: Certificate,
+    leaf: Certificate,
+    leaf_key: Key,
+}
+
+fn client_pki() -> ClientPki {
+    init();
+    let root_key = testgen::key();
+    let root = testgen::cert(
+        "client root",
+        true,
+        None,
+        &root_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let inter_key = testgen::key();
+    let inter = testgen::cert(
+        "client intermediate",
+        true,
+        Some((&root, &root_key)),
+        &inter_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let leaf_key = testgen::key();
+    let leaf = testgen::cert_with_eku(
+        "client leaf",
+        false,
+        Some((&inter, &inter_key)),
+        &leaf_key,
+        &San::default(),
+        (-1, 1),
+        &[ExtKeyUsage::ClientAuth],
+    );
+    ClientPki {
+        root,
+        inter,
+        leaf,
+        leaf_key,
+    }
+}
+
+/// Test server settings.
+#[derive(Default)]
+struct ServerOpts {
+    /// Caps the protocol version at TLS 1.2.
+    tls12_only: bool,
+    /// Requires a client certificate issued by this root.
+    client_root: Option<Certificate>,
+}
+
+/// What the server saw in client hellos.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Offered ALPN protocol lists, one per hello that offered ALPN.
+    alpn: Vec<Vec<Vec<u8>>>,
+    /// Server names, one per hello that sent SNI.
+    sni: Vec<String>,
+}
+
+/// Test server: certificate `localhost` from the private CA, ALPN `h2`, `http/1.1`.
+struct Server {
+    acceptor: imp::Acceptor,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Server {
+    fn new(pki: &Pki, opts: &ServerOpts) -> Self {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        Server {
+            acceptor: imp::Acceptor::new(pki, opts, seen.clone()),
+            seen,
+        }
+    }
+
+    fn plain(pki: &Pki) -> Self {
+        Server::new(pki, &ServerOpts::default())
+    }
+
+    async fn accept(&self, io: Io) -> io::Result<Io<Sealed>> {
+        self.acceptor.accept(io).await
+    }
+
+    fn alpn(&self) -> Vec<Vec<Vec<u8>>> {
+        self.seen.lock().unwrap().alpn.clone()
+    }
+
+    fn sni(&self) -> Vec<String> {
+        self.seen.lock().unwrap().sni.clone()
+    }
+}
+
+#[cfg(feature = "rustls")]
+mod imp {
+    use std::{io, sync::Arc, sync::Mutex};
+
+    use ntex_io::{Io, Sealed};
+    use ntex_tls::rustls::client_certified_key;
+    use ntex_tls::x509::ClientIdentity;
+    use tls_rustls::crypto::ring;
+    use tls_rustls::pki_types::CertificateDer;
+    use tls_rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+    use tls_rustls::sign::CertifiedKey;
+    use tls_rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion, version};
+
+    use super::{Pki, Seen, ServerOpts};
+
+    /// Serves the server certificate and records the client hello.
+    #[derive(Debug)]
+    struct Resolver {
+        key: Arc<CertifiedKey>,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl ResolvesServerCert for Resolver {
+        fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            let mut seen = self.seen.lock().unwrap();
+            if let Some(name) = hello.server_name() {
+                seen.sni.push(name.to_string());
+            }
+            if let Some(protocols) = hello.alpn() {
+                seen.alpn.push(protocols.map(<[u8]>::to_vec).collect());
+            }
+            Some(self.key.clone())
+        }
+    }
+
+    pub(super) struct Acceptor(Arc<ServerConfig>);
+
+    impl Acceptor {
+        pub(super) fn new(pki: &Pki, opts: &ServerOpts, seen: Arc<Mutex<Seen>>) -> Self {
+            let provider = Arc::new(ring::default_provider());
+            let versions: &[&SupportedProtocolVersion] = if opts.tls12_only {
+                &[&version::TLS12]
+            } else {
+                &[&version::TLS12, &version::TLS13]
+            };
+            let builder = ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(versions)
+                .unwrap();
+            let builder = if let Some(root) = &opts.client_root {
+                let mut roots = RootCertStore::empty();
+                roots
+                    .add(CertificateDer::from(root.der().to_vec()))
+                    .unwrap();
+                let verifier =
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                        .build()
+                        .unwrap();
+                builder.with_client_cert_verifier(verifier)
+            } else {
+                builder.with_no_client_auth()
+            };
+            let identity =
+                ClientIdentity::from_der(&[&pki.server.der()[..]], &pki.server_key.pkcs8_der())
+                    .unwrap();
+            let key = Arc::new(client_certified_key(&identity));
+            let mut cfg = builder.with_cert_resolver(Arc::new(Resolver { key, seen }));
+            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Acceptor(Arc::new(cfg))
+        }
+
+        pub(super) async fn accept(&self, io: Io) -> io::Result<Io<Sealed>> {
+            ntex_tls::rustls::accept(io, self.0.clone())
+                .await
+                .map(Io::seal)
+        }
+    }
+}
+
+#[cfg(not(feature = "rustls"))]
+mod imp {
+    use std::{io, sync::Arc, sync::Mutex};
+
+    use ntex_io::{Io, Sealed};
+    use tls_openssl::pkey::PKey;
+    use tls_openssl::ssl::{
+        self, AlpnError, NameType, SslAcceptor, SslMethod, SslVerifyMode, SslVersion,
+    };
+    use tls_openssl::x509::X509;
+
+    use super::{Pki, Seen, ServerOpts};
+
+    /// Splits a wire-format ALPN list into protocols.
+    fn protocols(mut wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut list = Vec::new();
+        while let Some((&len, rest)) = wire.split_first() {
+            let (protocol, rest) = rest.split_at(usize::from(len));
+            list.push(protocol.to_vec());
+            wire = rest;
+        }
+        list
+    }
+
+    pub(super) struct Acceptor(SslAcceptor);
+
+    impl Acceptor {
+        pub(super) fn new(pki: &Pki, opts: &ServerOpts, seen: Arc<Mutex<Seen>>) -> Self {
+            let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            builder
+                .set_certificate(&X509::from_der(pki.server.der()).unwrap())
+                .unwrap();
+            builder
+                .set_private_key(
+                    &PKey::private_key_from_pkcs8(&pki.server_key.pkcs8_der()).unwrap(),
+                )
+                .unwrap();
+            if opts.tls12_only {
+                builder
+                    .set_max_proto_version(Some(SslVersion::TLS1_2))
+                    .unwrap();
+            }
+            if let Some(root) = &opts.client_root {
+                builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+                builder
+                    .cert_store_mut()
+                    .add_cert(X509::from_der(root.der()).unwrap())
+                    .unwrap();
+            }
+            let alpn = seen.clone();
+            builder.set_alpn_select_callback(move |_, wire| {
+                alpn.lock().unwrap().alpn.push(protocols(wire));
+                ssl::select_next_proto(b"\x02h2\x08http/1.1", wire).ok_or(AlpnError::NOACK)
+            });
+            builder.set_servername_callback(move |ssl, _| {
+                if let Some(name) = ssl.servername(NameType::HOST_NAME) {
+                    seen.lock().unwrap().sni.push(name.to_string());
+                }
+                Ok(())
+            });
+            Acceptor(builder.build())
+        }
+
+        pub(super) async fn accept(&self, io: Io) -> io::Result<Io<Sealed>> {
+            let ssl = ssl::Ssl::new(self.0.context()).unwrap();
+            ntex_tls::openssl::accept(io, ssl).await.map(Io::seal)
+        }
+    }
+}
+
+fn build<B: Backend>(cfg: &TlsClientConfig) -> io::Result<TlsConnector<B>> {
+    init();
+    TlsConnector::<B>::new(cfg)
+}
+
+fn connector<B: Backend>(cfg: &TlsClientConfig) -> TlsConnector<B> {
+    build::<B>(cfg).unwrap()
+}
+
+fn build_error<B: Backend>(cfg: &TlsClientConfig) -> io::Error {
+    match build::<B>(cfg) {
+        Ok(_) => panic!("connector built from an unsupported configuration"),
+        Err(err) => err,
+    }
+}
+
+/// Whether the backend accepts custom trust roots (Schannel doesn't).
+fn supports_roots<B: Backend>() -> bool {
+    B::NAME != "schannel"
+}
+
+fn pair() -> (IoTest, IoTest) {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1 << 20);
+    server.remote_buffer_cap(1 << 20);
+    (client, server)
+}
+
+/// Runs the connector's client handshake against `server` over an in-memory pair.
+async fn handshake<B: Backend>(
+    connector: &TlsConnector<B>,
+    host: &str,
+    server: &Server,
+) -> (ClientResult<B>, io::Result<Io<Sealed>>) {
+    let (client, srv) = pair();
+    timeout(
+        Millis(5_000),
+        join(
+            connector.connect(
+                Io::new(client, SharedCfg::new("CLI")),
+                host,
+                &SharedCfg::new("CLI").build(),
+            ),
+            server.accept(Io::new(srv, SharedCfg::new("SRV"))),
+        ),
+    )
+    .await
+    .expect("handshake stalled")
+}
+
+/// Checks application data in both directions.
+async fn round_trip<F: Filter, T: Filter>(client: &Io<F>, server: &Io<T>) {
+    client
+        .send(Bytes::from_static(b"ping"), &BytesCodec)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.recv(&BytesCodec).await.unwrap().unwrap(),
+        Bytes::from_static(b"ping")
+    );
+    server
+        .send(Bytes::from_static(b"pong"), &BytesCodec)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.recv(&BytesCodec).await.unwrap().unwrap(),
+        Bytes::from_static(b"pong")
+    );
+}
+
+/// STATEMENT: Peer verification is on by default and trusts only the system roots.
+///
+/// HOW:
+/// - Connect with a default `TlsClientConfig` to a server whose certificate is issued by
+///   a private CA.
+/// - Check the client handshake fails. rustls may already fail `new` with `NotFound`
+///   when the system has no usable roots.
+async fn default_config_rejects_private_ca<B: Backend>() {
+    let pki = pki();
+    match build::<B>(&TlsClientConfig::new()) {
+        Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}"),
+        Ok(connector) => {
+            let (client, _) = handshake(&connector, "localhost", &Server::plain(&pki)).await;
+            assert!(client.is_err());
+        }
+    }
+}
+
+/// STATEMENT: `danger_accept_invalid_certs(true)` skips certificate and host name checks.
+///
+/// HOW:
+/// - Connect to a server with a private CA certificate using a host name the
+///   certificate doesn't cover.
+/// - Check both sides finish the handshake and exchange data.
+async fn accept_invalid_certs<B: Backend>() {
+    let pki = pki();
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let (client, server) =
+        handshake(&connector::<B>(&cfg), "example.com", &Server::plain(&pki)).await;
+    round_trip(&client.unwrap(), &server.unwrap()).await;
+}
+
+/// Connects with `protocols` and returns the ALPN lists the server saw and the
+/// client's `HttpProtocol`.
+async fn alpn_case<B: Backend>(protocols: &[&str]) -> (Vec<Vec<Vec<u8>>>, HttpProtocol) {
+    let pki = pki();
+    let server = Server::plain(&pki);
+    let cfg = TlsClientConfig::new()
+        .danger_accept_invalid_certs(true)
+        .alpn(protocols.iter().copied());
+    let (client, _server) = handshake(&connector::<B>(&cfg), "localhost", &server).await;
+    let protocol = *client.unwrap().query::<HttpProtocol>().as_ref().unwrap();
+    (server.alpn(), protocol)
+}
+
+/// STATEMENT: ALPN protocols are offered in order and the negotiated one is reported.
+///
+/// HOW:
+/// - Record the protocol lists the server receives; it prefers `h2`, then `http/1.1`.
+/// - `["h2", "http/1.1"]` -> offered as is, `HttpProtocol::Http2`;
+///   `["http/1.1"]` -> `HttpProtocol::Http1`; no ALPN -> nothing offered, `Http1`.
+async fn alpn<B: Backend>() {
+    let (seen, protocol) = alpn_case::<B>(&["h2", "http/1.1"]).await;
+    assert_eq!(seen, [vec![b"h2".to_vec(), b"http/1.1".to_vec()]]);
+    assert_eq!(protocol, HttpProtocol::Http2);
+
+    let (seen, protocol) = alpn_case::<B>(&["http/1.1"]).await;
+    assert_eq!(seen, [vec![b"http/1.1".to_vec()]]);
+    assert_eq!(protocol, HttpProtocol::Http1);
+
+    let (seen, protocol) = alpn_case::<B>(&[]).await;
+    assert_eq!(seen, Vec::<Vec<Vec<u8>>>::new());
+    assert_eq!(protocol, HttpProtocol::Http1);
+}
+
+/// STATEMENT: Invalid ALPN protocol lists fail `TlsClientConnector::new` with `InvalidInput`.
+///
+/// HOW:
+/// - Build connectors with an empty protocol, a 256-byte protocol, and a list longer
+///   than 65535 bytes in wire format.
+fn invalid_alpn<B: Backend>() {
+    let cases = [
+        TlsClientConfig::new().alpn([""]),
+        TlsClientConfig::new().alpn([vec![b'a'; 256]]),
+        TlsClientConfig::new().alpn(vec![vec![b'a'; 255]; 300]),
+    ];
+    for cfg in &cases {
+        let cfg = cfg.clone().danger_accept_invalid_certs(true);
+        assert_eq!(
+            build_error::<B>(&cfg).kind(),
+            io::ErrorKind::InvalidInput,
+            "{cfg:?}"
+        );
+    }
+}
+
+/// STATEMENT: The result keeps the backend filter type, so further layers stack on it.
+///
+/// HOW:
+/// - Access the backend filter of the client result through `Io::filter`.
+/// - Stack a WebSocket transport on both TLS ends and exchange data through it.
+async fn typed_filter_layering<B: Backend>() {
+    let pki = pki();
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let (client, server) =
+        handshake(&connector::<B>(&cfg), "localhost", &Server::plain(&pki)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let _: &B::Filter = client.filter();
+
+    let client: Io<Layer<WsTransport, Layer<B::Filter>>> =
+        WsTransport::create(client, ws::Codec::new().set_client_mode());
+    let server = WsTransport::create(server, ws::Codec::new());
+    round_trip(&client, &server).await;
+}
+
+fn assert_shared<T: Clone + Send + Sync + fmt::Debug>() {}
+
+/// STATEMENT: The connector and its settings can be shared across threads, and the
+/// connector's `Debug` output names the backend.
+///
+/// HOW:
+/// - Check the trait bounds at compile time and inspect the `Debug` output.
+fn connector_traits<B: Backend>() {
+    assert_shared::<TlsConnector<B>>();
+    assert_shared::<TlsClientConfig>();
+    let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
+    assert!(format!("{connector:?}").contains(B::NAME));
+}
+
+/// Wraps a prepared client io in a transport connector that returns it once.
+fn prepared(
+    io: Io,
+) -> impl Service<SharedCfg, Connect<&'static str>, Res = Io, Error = Error<ConnectError>> {
+    let io = Rc::new(RefCell::new(Some(io)));
+    fn_service(async move |_: Connect<&'static str>| {
+        Ok::<_, Error<ConnectError>>(io.borrow_mut().take().unwrap())
+    })
+}
+
+/// STATEMENT: The service strips the port from the request host before the handshake.
+///
+/// HOW:
+/// - Replace the transport with one returning a prepared in-memory io.
+/// - Call the connector with `localhost:443`: the server sees SNI `localhost`, and where
+///   the backend takes custom roots, verification against `localhost` succeeds.
+async fn service_call_normalizes_host<B: Backend>() {
+    let pki = pki();
+    let server = Server::plain(&pki);
+    let cfg = if supports_roots::<B>() {
+        TlsClientConfig::new().roots([pki.ca.clone()])
+    } else {
+        TlsClientConfig::new().danger_accept_invalid_certs(true)
+    };
+    let (client, srv) = pair();
+    let connector =
+        connector::<B>(&cfg).connector(prepared(Io::new(client, SharedCfg::new("CLI"))));
+    let pipeline = Pipeline::new(SharedCfg::new("CLI").build(), connector);
+    let (client, srv) = timeout(
+        Millis(5_000),
+        join(
+            pipeline.call(Connect::new("localhost:443")),
+            server.accept(Io::new(srv, SharedCfg::new("SRV"))),
+        ),
+    )
+    .await
+    .expect("handshake stalled");
+    round_trip(&client.unwrap(), &srv.unwrap()).await;
+    assert_eq!(server.sni(), ["localhost"]);
+}
+
+/// Transport connector that never becomes ready.
+#[derive(Debug)]
+struct NeverReady;
+
+impl Service<SharedCfg, Connect<&'static str>> for NeverReady {
+    type Res = Io;
+    type Error = Error<ConnectError>;
+
+    async fn ready(&self, _: Ctx<'_, Self, SharedCfg>) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+
+    async fn call(
+        &self,
+        _: Connect<&'static str>,
+        _: Ctx<'_, Self, SharedCfg>,
+    ) -> Result<Io, Self::Error> {
+        std::future::pending().await
+    }
+}
+
+/// STATEMENT: Readiness is forwarded to the transport connector.
+///
+/// HOW:
+/// - Use a transport that never becomes ready and check the connector's readiness
+///   doesn't complete within 50 ms.
+async fn readiness_forwarded<B: Backend>() {
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let connector = connector::<B>(&cfg).connector(NeverReady);
+    let pipeline = Pipeline::new(SharedCfg::new("CLI").build(), connector);
+    assert!(timeout(Millis(50), pipeline.ready()).await.is_err());
+}
+
+/// STATEMENT: The handshake timeout comes from the service's `TlsConfig`.
+///
+/// HOW:
+/// - Return an idle transport whose own TLS timeout is disabled.
+/// - Set a 1 s service timeout and check the call fails with `TimedOut`, tagged
+///   with the service's diagnostic identity.
+async fn handshake_timeout<B: Backend>() {
+    let (client, _server) = pair();
+    let io = Io::new(
+        client,
+        SharedCfg::new("IO")
+            .service("transport")
+            .add(TlsConfig::new().set_handshake_timeout(Seconds::ZERO)),
+    );
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let connector = connector::<B>(&cfg).connector(prepared(io));
+    let pipeline = Pipeline::new(
+        SharedCfg::new("CLI")
+            .service("tls-client")
+            .add(TlsConfig::new().set_handshake_timeout(Seconds(1)))
+            .build(),
+        connector,
+    );
+    let err = timeout(Millis(3_000), pipeline.call(Connect::new("localhost")))
+        .await
+        .expect("connector ignored its handshake timeout")
+        .unwrap_err();
+    assert_eq!(err.service(), Some("tls-client"));
+    let ConnectError::Io(err) = &*err else {
+        panic!("unexpected connector error: {err:?}");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}
+
+/// STATEMENT: Custom roots replace the system roots and the host name is verified.
+///
+/// HOW:
+/// - Trust the private CA and connect to `localhost`: the handshake succeeds and
+///   `PeerCertDer` is the server's certificate.
+/// - Connect with a host name the certificate doesn't cover: rejected.
+/// - Trust only another CA: rejected.
+async fn custom_roots<B: Backend>() {
+    let pki = pki();
+    let server = Server::plain(&pki);
+    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
+
+    let (client, srv) = handshake(&trusting, "localhost", &server).await;
+    let (client, srv) = (client.unwrap(), srv.unwrap());
+    let cert = client.query::<PeerCertDer>().into_inner().unwrap();
+    assert_eq!(&cert.0, pki.server.der());
+    round_trip(&client, &srv).await;
+
+    let (client, _) = handshake(&trusting, "example.com", &server).await;
+    assert!(client.is_err());
+
+    let other = connector::<B>(&TlsClientConfig::new().roots([self::pki().ca]));
+    let (client, _) = handshake(&other, "localhost", &server).await;
+    assert!(client.is_err());
+}
+
+/// STATEMENT: The minimum protocol version is enforced.
+///
+/// HOW:
+/// - The server supports at most TLS 1.2.
+/// - Minimum TLS 1.3 fails; minimum TLS 1.2 succeeds and `TlsVersion` reports TLS 1.2.
+async fn min_version<B: Backend>() {
+    let pki = pki();
+    let opts = ServerOpts {
+        tls12_only: true,
+        ..ServerOpts::default()
+    };
+    let server = Server::new(&pki, &opts);
+    let cfg = TlsClientConfig::new().roots([pki.ca.clone()]);
+
+    let tls13 = connector::<B>(&cfg.clone().min_version(TlsVersion::Tls13));
+    let (client, _) = handshake(&tls13, "localhost", &server).await;
+    assert!(client.is_err());
+
+    let tls12 = connector::<B>(&cfg.min_version(TlsVersion::Tls12));
+    let (client, _srv) = handshake(&tls12, "localhost", &server).await;
+    assert_eq!(
+        client.unwrap().query::<TlsVersion>().as_ref(),
+        Some(&TlsVersion::Tls12)
+    );
+}
+
+/// Server that requires a client certificate issued by `client.root`.
+fn client_auth_server(pki: &Pki, client: &ClientPki) -> Server {
+    let opts = ServerOpts {
+        client_root: Some(client.root.clone()),
+        ..ServerOpts::default()
+    };
+    Server::new(pki, &opts)
+}
+
+/// STATEMENT: The client identity's certificate and intermediates are sent to a server
+/// that requires client certificates.
+///
+/// HOW:
+/// - Issue a client leaf through an intermediate; the server trusts only the root.
+/// - With the identity the server accepts, its `PeerCertDer` is the leaf and its
+///   `PeerCertChainDer` is `[leaf, intermediate]`.
+/// - Without an identity the server's handshake fails.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn client_identity<B: Backend>() {
+    let pki = pki();
+    let client_pki = client_pki();
+    let server = client_auth_server(&pki, &client_pki);
+    let ClientPki {
+        inter,
+        leaf,
+        leaf_key,
+        ..
+    } = &client_pki;
+
+    let cfg = TlsClientConfig::new()
+        .danger_accept_invalid_certs(true)
+        .identity(testgen::client(leaf, leaf_key, &[inter]));
+    let (client, srv) = handshake(&connector::<B>(&cfg), "localhost", &server).await;
+    let (client, srv) = (client.unwrap(), srv.unwrap());
+    let cert = srv.query::<PeerCertDer>().into_inner().unwrap();
+    assert_eq!(&cert.0, leaf.der());
+    let chain = srv.query::<PeerCertChainDer>().into_inner().unwrap();
+    assert_eq!(chain.0, [leaf.der().clone(), inter.der().clone()]);
+    round_trip(&client, &srv).await;
+
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let (_client, srv) = handshake(&connector::<B>(&cfg), "localhost", &server).await;
+    assert!(srv.is_err());
+}
+
+/// STATEMENT: `DefaultBackend` follows the precedence Schannel (Windows), rustls, OpenSSL.
+///
+/// HOW:
+/// - Compare `DefaultBackend::NAME` with the backend expected for the enabled features.
+#[test]
+fn default_backend() {
+    let expected = if cfg!(windows) {
+        "schannel"
+    } else if cfg!(feature = "rustls") {
+        "rustls"
+    } else {
+        "openssl"
+    };
+    assert_eq!(<DefaultBackend as Backend>::NAME, expected);
+}
+
+/// Instantiates the tests every backend runs, for backend `$backend`.
+macro_rules! common_tests {
+    ($backend:ty) => {
+        type B = $backend;
+
+        #[ntex::test]
+        async fn default_config_rejects_private_ca() {
+            super::default_config_rejects_private_ca::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn accept_invalid_certs() {
+            super::accept_invalid_certs::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn alpn() {
+            super::alpn::<B>().await;
+        }
+
+        #[test]
+        fn invalid_alpn() {
+            super::invalid_alpn::<B>();
+        }
+
+        #[ntex::test]
+        async fn typed_filter_layering() {
+            super::typed_filter_layering::<B>().await;
+        }
+
+        #[test]
+        fn connector_traits() {
+            super::connector_traits::<B>();
+        }
+
+        #[ntex::test]
+        async fn service_call_normalizes_host() {
+            super::service_call_normalizes_host::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn readiness_forwarded() {
+            super::readiness_forwarded::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn handshake_timeout() {
+            super::handshake_timeout::<B>().await;
+        }
+    };
+}
+
+#[cfg(feature = "openssl")]
+mod openssl {
+    use std::io;
+
+    use ntex_tls::client::TlsClientConfig;
+    use tls_openssl::ssl::SslVerifyMode;
+
+    use super::{Server, build_error, connector, handshake, pki};
+
+    common_tests!(ntex_tls::client::Openssl);
+
+    #[ntex::test]
+    async fn custom_roots() {
+        super::custom_roots::<B>().await;
+    }
+
+    #[ntex::test]
+    async fn min_version() {
+        super::min_version::<B>().await;
+    }
+
+    // OpenSSL can't use the non-exportable CNG keys `testgen` makes on Windows.
+    #[cfg(not(windows))]
+    #[ntex::test]
+    async fn client_identity() {
+        super::client_identity::<B>().await;
+    }
+
+    /// STATEMENT: The OpenSSL hook runs after the neutral settings and its errors fail `new`.
+    ///
+    /// HOW:
+    /// - Combine `danger_accept_invalid_certs(true)` with a hook that turns verification
+    ///   back on: a private CA server is rejected, so the hook ran last.
+    /// - A hook setting an unknown cipher list fails `new` with `ErrorKind::Other`.
+    #[ntex::test]
+    async fn openssl_hook() {
+        let pki = pki();
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .openssl_hook(|builder| {
+                builder.set_verify(SslVerifyMode::PEER);
+                Ok(())
+            });
+        let (client, _) = handshake(&connector::<B>(&cfg), "localhost", &Server::plain(&pki)).await;
+        assert!(client.is_err());
+
+        let cfg = TlsClientConfig::new()
+            .openssl_hook(|builder| builder.set_cipher_list("no-such-cipher"));
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::Other);
+    }
+}
+
+#[cfg(feature = "rustls")]
+mod rustls {
+    common_tests!(ntex_tls::client::Rustls);
+
+    #[ntex::test]
+    async fn custom_roots() {
+        super::custom_roots::<B>().await;
+    }
+
+    #[ntex::test]
+    async fn min_version() {
+        super::min_version::<B>().await;
+    }
+
+    #[ntex::test]
+    async fn client_identity() {
+        super::client_identity::<B>().await;
+    }
+}
+
+#[cfg(windows)]
+mod schannel {
+    use std::io;
+
+    use ntex_tls::client::TlsClientConfig;
+    use ntex_tls::x509::{ClientIdentity, Identity};
+    use ntex_tls::{PeerCertDer, TlsVersion};
+
+    use super::{
+        ClientPki, build_error, client_auth_server, client_pki, connector, handshake, pki,
+        round_trip,
+    };
+
+    common_tests!(ntex_tls::client::Schannel);
+
+    /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput`.
+    ///
+    /// HOW:
+    /// - Build connectors with custom roots, minimum TLS 1.3, and a client identity with
+    ///   an ephemeral key (`testgen::client` loads it through the DER path).
+    #[test]
+    fn unsupported_settings() {
+        let pki = pki();
+        let client = client_pki();
+        let cases = [
+            TlsClientConfig::new().roots([pki.ca.clone()]),
+            TlsClientConfig::new().min_version(TlsVersion::Tls13),
+            TlsClientConfig::new().identity(ntex_tls::x509::testgen::client(
+                &client.leaf,
+                &client.leaf_key,
+                &[&client.inter],
+            )),
+        ];
+        for cfg in &cases {
+            assert_eq!(
+                build_error::<B>(cfg).kind(),
+                io::ErrorKind::InvalidInput,
+                "{cfg:?}"
+            );
+        }
+    }
+
+    /// STATEMENT: A client identity with a persisted key is sent to a server that
+    /// requires client certificates.
+    ///
+    /// HOW:
+    /// - Load the leaf and intermediate with `Identity::from_der`, which persists the key.
+    /// - The server, trusting only the client root, accepts and sees the leaf.
+    #[ntex::test]
+    async fn persisted_identity() {
+        let pki = pki();
+        let client_pki = client_pki();
+        let server = client_auth_server(&pki, &client_pki);
+        let ClientPki {
+            inter,
+            leaf,
+            leaf_key,
+            ..
+        } = &client_pki;
+        let identity =
+            Identity::from_der(&[&leaf.der()[..], &inter.der()[..]], &leaf_key.pkcs8_der())
+                .unwrap();
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .identity(ClientIdentity::from_identity(identity).unwrap());
+        let (client, srv) = handshake(&connector::<B>(&cfg), "localhost", &server).await;
+        let (client, srv) = (client.unwrap(), srv.unwrap());
+        let cert = srv.query::<PeerCertDer>().into_inner().unwrap();
+        assert_eq!(&cert.0, leaf.der());
+        round_trip(&client, &srv).await;
+    }
+}

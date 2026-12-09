@@ -186,6 +186,13 @@ impl Certificate {
         Self(Arc::new(CertContext::new(cert)))
     }
 
+    /// Shares a context whose private key is persisted (has provider info).
+    ///
+    /// The key is not deleted when the returned certificate drops.
+    pub(crate) fn from_persisted(cert: &Cert) -> Option<Self> {
+        key_prov_info(cert).map(|_| Self(Arc::new(CertContext::new(cert.duplicate()))))
+    }
+
     /// Imports a previously matched PKCS#8 key and leaf-first certificates for Schannel.
     ///
     /// The caller checks certificate/key correspondence before this creates a persisted key.

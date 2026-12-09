@@ -10,7 +10,8 @@ use ntex_util::time::{Millis, Seconds};
 /// or the lifetime of an established connection.
 ///
 /// This does not configure certificates, verification, ALPN, or protocol versions.
-/// Use the selected backend's configuration for those settings.
+/// Use the selected backend's configuration for those settings, or the
+/// backend-neutral `client::TlsClientConfig` for client connections.
 pub struct TlsConfig {
     /// Handshake deadline duration; zero disables the deadline.
     pub(crate) handshake_timeout: Millis,

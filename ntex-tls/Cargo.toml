@@ -1,6 +1,6 @@
 [package]
 name = "ntex-tls"
-version = "4.10.2"
+version = "4.11.0"
 authors = ["ntex contributors <team@ntex.rs>"]
 description = "An implementation of SSL streams for ntex backed by OpenSSL"
 keywords = ["network", "framework", "async", "futures"]
@@ -26,7 +26,7 @@ default = []
 openssl = ["x509", "dep:tls_openssl", "dep:openssl-sys", "dep:foreign-types-shared", "dep:libc", "ntex/openssl"]
 
 # rustls support
-rustls = ["x509", "dep:tls_rustls", "tls_rustls/std", "dep:rustls-webpki", "dep:sha1", "dep:sha2", "ntex/rustls"]
+rustls = ["x509", "dep:tls_rustls", "tls_rustls/std", "tls_rustls/tls12", "dep:rustls-webpki", "dep:rustls-native-certs", "dep:sha1", "dep:sha2", "ntex/rustls"]
 rustls-ring = ["rustls", "tls_rustls/ring"]
 
 # Requires OpenSSL, rustls, or the native Windows backend.
@@ -63,6 +63,7 @@ libc = { workspace = true, optional = true }
 # rustls
 tls_rustls = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 
 # x509
 base64 = { workspace = true }
@@ -95,6 +96,10 @@ tls_rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 rcgen = { workspace = true, features = ["ring"] }
+
+# runs the `tests/client.rs` backend suite in Windows `--all` builds
+[target.'cfg(windows)'.dev-dependencies]
+ntex-tls = { path = ".", features = ["testgen"] }
 
 [[example]]
 name = "server"

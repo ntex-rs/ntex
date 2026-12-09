@@ -24,7 +24,7 @@ pub mod auth;
 pub mod cert;
 #[cfg(windows)]
 mod cng;
-mod crypto;
+pub(crate) mod crypto;
 pub mod digest;
 mod error;
 pub mod identity;
