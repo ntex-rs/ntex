@@ -1526,6 +1526,93 @@ mod tests {
         }
     }
 
+    /// STATEMENT: Cipher suite names follow the IANA registry.
+    ///
+    /// HOW:
+    /// - Compare every named identifier with the rustls `CipherSuite` variant, which uses the registry names.
+    /// - Check TLS 1.3 suites are named without the rustls `TLS13_` prefix and an unknown identifier has no name.
+    #[test]
+    fn test_cipher_name() {
+        for id in 0..=u16::MAX {
+            if let Some(name) = cipher_name(id) {
+                let iana = tls_rustls::CipherSuite::from(id)
+                    .as_str()
+                    .unwrap_or_default();
+                assert_eq!(name, iana.replace("TLS13_", "TLS_"), "{id:#06x}");
+            }
+        }
+        assert_eq!(cipher_name(0x1301), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(
+            cipher_name(0xC02F),
+            Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+        );
+        assert_eq!(cipher_name(0x00FF), None);
+    }
+
+    /// STATEMENT: Negotiated protocol flags map to the same TLS version for either role.
+    ///
+    /// HOW:
+    /// - Map the client and server flags of TLS 1.0 to 1.3 and compare the versions.
+    /// - Check that no flags and a combination of flags have no version.
+    #[test]
+    fn test_tls_version() {
+        for (client, server, version) in [
+            (
+                SP_PROT_TLS1_0_CLIENT,
+                SP_PROT_TLS1_0_SERVER,
+                TlsVersion::Tls10,
+            ),
+            (
+                SP_PROT_TLS1_1_CLIENT,
+                SP_PROT_TLS1_1_SERVER,
+                TlsVersion::Tls11,
+            ),
+            (
+                SP_PROT_TLS1_2_CLIENT,
+                SP_PROT_TLS1_2_SERVER,
+                TlsVersion::Tls12,
+            ),
+            (
+                SP_PROT_TLS1_3_CLIENT,
+                SP_PROT_TLS1_3_SERVER,
+                TlsVersion::Tls13,
+            ),
+        ] {
+            assert_eq!(tls_version(client), Some(version));
+            assert_eq!(tls_version(server), Some(version));
+        }
+        assert_eq!(tls_version(0), None);
+        assert_eq!(
+            tls_version(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT),
+            None
+        );
+    }
+
+    /// STATEMENT: Context debug output shows the role and whether SSPI has created the context.
+    ///
+    /// HOW:
+    /// - Format a new client context and check no SSPI context is reported.
+    /// - Format both ends after a handshake and check their roles.
+    #[test]
+    fn test_debug() {
+        let config = ClientConfig::new().danger_accept_invalid_certs(true);
+        let ctx = Context::client("localhost", &config).unwrap();
+        assert_eq!(
+            format!("{ctx:?}"),
+            "Context { have_ctxt: false, server: false }"
+        );
+
+        let (client, server) = established();
+        assert_eq!(
+            format!("{client:?}"),
+            "Context { have_ctxt: true, server: false }"
+        );
+        assert_eq!(
+            format!("{server:?}"),
+            "Context { have_ctxt: true, server: true }"
+        );
+    }
+
     /// STATEMENT: Handshake-prefix length stops before non-handshake records while retaining partial handshake input.
     ///
     /// HOW:

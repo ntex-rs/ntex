@@ -402,18 +402,37 @@ async fn default_config_rejects_private_ca<B: Backend>() {
     }
 }
 
-/// STATEMENT: `danger_accept_invalid_certs(true)` skips certificate and host name checks.
+/// STATEMENT: `danger_accept_invalid_certs(true)` skips certificate and host name checks,
+/// with TLS 1.3 and TLS 1.2.
 ///
 /// HOW:
 /// - Connect to a server with a private CA certificate using a host name the
-///   certificate doesn't cover.
-/// - Check both sides finish the handshake and exchange data.
+///   certificate doesn't cover, then to a TLS 1.2-only server.
+/// - Check both sides finish the handshake and exchange data, and the second
+///   connection negotiates TLS 1.2.
 async fn accept_invalid_certs<B: Backend>() {
     let pki = pki();
     let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
-    let (client, server) =
-        handshake(&connector::<B>(&cfg), "example.com", &Server::plain(&pki)).await;
-    round_trip(&client.unwrap(), &server.unwrap()).await;
+    for tls12_only in [false, true] {
+        let opts = ServerOpts {
+            tls12_only,
+            ..ServerOpts::default()
+        };
+        let (client, server) = handshake(
+            &connector::<B>(&cfg),
+            "example.com",
+            &Server::new(&pki, &opts),
+        )
+        .await;
+        let client = client.unwrap();
+        if tls12_only {
+            assert_eq!(
+                client.query::<TlsVersion>().as_ref(),
+                Some(&TlsVersion::Tls12)
+            );
+        }
+        round_trip(&client, &server.unwrap()).await;
+    }
 }
 
 /// Connects with `protocols` and returns the ALPN lists the server saw and the
@@ -501,6 +520,34 @@ fn connector_traits<B: Backend>() {
     assert_shared::<TlsClientConfig>();
     let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
     assert!(format!("{connector:?}").contains(B::NAME));
+    assert!(format!("{:?}", connector.clone()).contains(B::NAME));
+}
+
+/// STATEMENT: Default settings verify the server, and the settings' `Debug` output shows
+/// ALPN protocols as text and the number of custom roots.
+///
+/// HOW:
+/// - Format `TlsClientConfig::default()` and compare it with the documented defaults.
+/// - Format settings with ALPN protocols and a custom root.
+#[test]
+fn config_debug() {
+    let cfg = format!("{:?}", TlsClientConfig::default());
+    assert!(
+        cfg.starts_with(
+            "TlsClientConfig { verify: true, roots: None, alpn: [], min_version: None, identity: None"
+        ),
+        "{cfg}"
+    );
+
+    let pki = pki();
+    let cfg = TlsClientConfig::new()
+        .roots([pki.ca.clone()])
+        .alpn(["h2", "http/1.1"]);
+    let cfg = format!("{cfg:?}");
+    assert!(
+        cfg.contains(r#"roots: Some(1), alpn: ["h2", "http/1.1"]"#),
+        "{cfg}"
+    );
 }
 
 /// Wraps a prepared client io in a transport connector that returns it once.
@@ -853,7 +900,7 @@ mod schannel {
     use std::io;
 
     use ntex_tls::client::TlsClientConfig;
-    use ntex_tls::x509::{ClientIdentity, Identity};
+    use ntex_tls::x509::{ClientIdentity, Identity, digest::Algorithm};
     use ntex_tls::{PeerCertDer, TlsVersion};
 
     use super::{
@@ -895,11 +942,13 @@ mod schannel {
     ///
     /// HOW:
     /// - Load the leaf and intermediate with `Identity::from_der`, which persists the key.
-    /// - The server, trusting only the client root, accepts and sees the leaf.
+    /// - The server, trusting only the client root, accepts and sees the leaf, so the
+    ///   intermediate published to the CA store for Schannel is sent.
     #[ntex::test]
     async fn persisted_identity() {
         let pki = pki();
         let client_pki = client_pki();
+        let _unpublish = Unpublish(client_pki.inter.thumbprint(Algorithm::Sha1));
         let server = client_auth_server(&pki, &client_pki);
         let ClientPki {
             inter,
@@ -918,5 +967,19 @@ mod schannel {
         let cert = srv.query::<PeerCertDer>().into_inner().unwrap();
         assert_eq!(&cert.0, leaf.der());
         round_trip(&client, &srv).await;
+    }
+
+    /// Removes a test certificate from the intermediate CA stores on drop.
+    struct Unpublish(String);
+
+    impl Drop for Unpublish {
+        fn drop(&mut self) {
+            for args in [&["-delstore"][..], &["-user", "-delstore"]] {
+                let _ = std::process::Command::new("certutil")
+                    .args(args)
+                    .args(["CA", &self.0])
+                    .output();
+            }
+        }
     }
 }

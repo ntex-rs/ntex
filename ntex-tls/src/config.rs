@@ -87,4 +87,20 @@ mod tests {
             Millis::ZERO
         );
     }
+
+    /// STATEMENT: A configuration added to a shared configuration keeps its value and
+    /// reports the shared configuration's context.
+    ///
+    /// HOW:
+    /// - Add a configuration with a one-second timeout to a tagged shared configuration.
+    /// - Look it up and compare its timeout and the tag of its context.
+    #[test]
+    fn shared_tls_config() {
+        let shared = ntex_service::cfg::SharedCfg::new("tls-test")
+            .add(TlsConfig::new().set_handshake_timeout(Seconds(1)))
+            .build();
+        let cfg = shared.get::<TlsConfig>();
+        assert_eq!(cfg.handshake_timeout(), Millis(1_000));
+        assert_eq!(cfg.ctx().tag(), "tls-test");
+    }
 }

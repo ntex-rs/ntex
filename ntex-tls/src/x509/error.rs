@@ -31,3 +31,26 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STATEMENT: Each error kind displays its own prefix followed by the detail message.
+    ///
+    /// HOW:
+    /// - Format every variant with the same detail and compare the full message.
+    #[test]
+    fn display() {
+        for (error, expected) in [
+            (Error::InvalidDer("x".into()), "Invalid DER certificate: x"),
+            (Error::InvalidPem("x".into()), "Invalid PEM certificate: x"),
+            (Error::InvalidIdentity("x".into()), "Invalid identity: x"),
+            (Error::NotFound("x".into()), "Not found: x"),
+            (Error::Backend("x".into()), "Crypto backend error: x"),
+            (Error::Unsupported("x".into()), "Unsupported: x"),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}

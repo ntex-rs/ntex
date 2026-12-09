@@ -169,4 +169,27 @@ mod tests {
         assert_eq!(pipeline.call(3).await, Ok(3));
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
     }
+
+    /// STATEMENT: A default service and its clone follow the thread-local handshake limit.
+    ///
+    /// HOW:
+    /// - Set capacity to one, take the slot, and check readiness of a default service and
+    ///   its clone is pending.
+    /// - Check the `Debug` output names the service.
+    #[ntex::test]
+    async fn default_and_clone_follow_handshake_limit() {
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
+        let slot = MAX_SSL_ACCEPT_COUNTER.with(Counter::get);
+
+        let svc = TlsHandshakeReady::<()>::default();
+        assert_eq!(format!("{svc:?}"), "TlsHandshakeReady");
+        for svc in [svc.clone(), svc] {
+            let pipeline: Pipeline<u32, u32, ()> = Pipeline::new((), svc);
+            let mut ready = pin!(pipeline.ready());
+            assert!(lazy(|cx| ready.as_mut().poll(cx)).await.is_pending());
+        }
+
+        drop(slot);
+        MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
+    }
 }

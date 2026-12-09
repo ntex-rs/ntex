@@ -2,12 +2,14 @@
 //!
 //! PFX imports use isolated persisted CNG keys for Schannel compatibility.
 //! Store lookups borrow existing identities without deleting their private keys.
-use std::{fmt, fmt::Write, io, ptr, sync::Arc};
+use std::{fmt, fmt::Write, io, mem, ptr, sync::Arc, sync::Once};
 
 use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom, CERT_CONTEXT,
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom,
+    CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_CONTEXT,
     CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
-    CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE, CRYPT_EXPORTABLE,
+    CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+    CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_EXPORTABLE,
     CRYPT_KEY_PROV_INFO, CertGetCertificateContextProperty, CertSetCertificateContextProperty,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_ALLOW_EXPORT_FLAG, NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG,
     NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG,
@@ -17,7 +19,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use zeroize::Zeroizing;
 
-use crate::win::{self, Cert, CertStore, NcryptHandle, wide};
+use crate::win::{self, Cert, CertStore, ChainContext, NcryptHandle, wide};
 
 /// Certificate with its private key.
 ///
@@ -30,6 +32,10 @@ use crate::win::{self, Cert, CertStore, NcryptHandle, wide};
 ///
 /// Loading an identity does not validate its certificate chain or guarantee that
 /// the operating system will permit its private key to be used in a handshake.
+///
+/// Schannel sends the chain it builds from the system stores. For imported
+/// identities, certificates it can't find are added to an intermediate CA store
+/// when credentials are first acquired, see [`Self::from_pkcs12`].
 #[derive(Clone)]
 pub struct Certificate(Arc<CertContext>);
 
@@ -54,6 +60,12 @@ impl Certificate {
     ///
     /// If the archive holds multiple certificates, the first one with a
     /// private key is used, the others are available to build its chain.
+    /// Schannel sends the chain it builds from the system stores; if they
+    /// can't complete it, the other certificates are added to the local
+    /// machine's intermediate CA store (the current user's without access)
+    /// when credentials are first acquired, as .NET does. Self-signed roots
+    /// are added only if the chain is still partial, that does not make them
+    /// trusted. Added certificates stay in the store, failures are logged.
     ///
     /// # Errors
     ///
@@ -76,6 +88,15 @@ impl Certificate {
         let mut cert = CertContext::new(cert);
         persist_key(&cert.cert)?;
         cert.temp_key = true;
+        // the store can't be enumerated through the context once it is closed
+        let mut certs = Vec::new();
+        store.find_map(|c| {
+            if c.der() != cert.cert.der() {
+                certs.push(c.duplicate());
+            }
+            None::<()>
+        });
+        cert.chain = Some(Chain::new(certs));
         Ok(Self(Arc::new(cert)))
     }
 
@@ -196,6 +217,7 @@ impl Certificate {
     /// Imports a previously matched PKCS#8 key and leaf-first certificates for Schannel.
     ///
     /// The caller checks certificate/key correspondence before this creates a persisted key.
+    /// The other certificates are published like those of [`Self::from_pkcs12`].
     pub(crate) fn from_pkcs8(
         certificates: &[crate::x509::Certificate],
         key: &[u8],
@@ -205,12 +227,25 @@ impl Certificate {
             .ok_or_else(|| io::Error::other("certificate is missing"))?;
         let store = CertStore::memory()?;
         let mut cert = CertContext::new(store.add_encoded(leaf.der())?);
-        for extra in chain {
-            store.add_encoded_only(extra.der())?;
-        }
+        let chain = chain
+            .iter()
+            .map(|extra| store.add_encoded(extra.der()))
+            .collect::<io::Result<_>>()?;
         persist_pkcs8(&cert.cert, key)?;
         cert.temp_key = true;
+        cert.chain = Some(Chain::new(chain));
         Ok(Self(Arc::new(cert)))
+    }
+
+    /// Makes the imported chain available to Schannel, once per certificate.
+    ///
+    /// See [`publish_chain`]; certificates loaded from system stores are skipped.
+    pub(crate) fn publish_chain(&self) {
+        if let Some(chain) = &self.0.chain {
+            chain
+                .once
+                .call_once(|| publish_chain(&self.0.cert, &chain.certs));
+        }
     }
 }
 
@@ -225,6 +260,23 @@ struct CertContext {
     cert: win::CertContext,
     /// The private key was imported for this context and is deleted with it
     temp_key: bool,
+    /// Set for imports, the other imported certificates for [`publish_chain`]
+    chain: Option<Chain>,
+}
+
+/// Certificates imported with the leaf, published once.
+struct Chain {
+    once: Once,
+    certs: Vec<win::CertContext>,
+}
+
+impl Chain {
+    fn new(certs: Vec<win::CertContext>) -> Self {
+        Self {
+            once: Once::new(),
+            certs,
+        }
+    }
 }
 
 impl CertContext {
@@ -234,6 +286,7 @@ impl CertContext {
         Self {
             cert,
             temp_key: false,
+            chain: None,
         }
     }
 }
@@ -527,6 +580,110 @@ fn open_store(location: CertStoreLocation, name: &str) -> io::Result<CertStore> 
     CertStore::open_system(location, name)
 }
 
+/// Adds the certificates imported with `leaf` to an intermediate CA store when the system
+/// stores can't complete its chain, like .NET's `SslStreamCertificateContext`.
+///
+/// Schannel builds the chain it sends from the system stores, not from the store of the
+/// context, and would send the leaf alone. The local machine store is tried first, then the
+/// current user's. Self-signed roots are added only if the chain is still partial, the
+/// intermediate CA store does not make them trusted. Added certificates stay in the store,
+/// failures are logged.
+fn publish_chain(leaf: &Cert, certs: &[win::CertContext]) {
+    if certs.is_empty() || system_builds_chain(leaf) {
+        return;
+    }
+
+    let mut error = None;
+    let store = [
+        (CERT_SYSTEM_STORE_LOCAL_MACHINE, "local machine"),
+        (CERT_SYSTEM_STORE_CURRENT_USER, "current user"),
+    ]
+    .into_iter()
+    .find_map(
+        |(location, name)| match CertStore::open_system_writable(location, "CA") {
+            Ok(store) => Some((store, name)),
+            Err(e) => {
+                error = Some(e);
+                None
+            }
+        },
+    );
+    let Some((store, location)) = store else {
+        log::warn!(
+            "Cannot open an intermediate CA store, Schannel sends {} without its chain: {}",
+            describe(leaf),
+            error.map_or_else(String::new, |e| e.to_string())
+        );
+        return;
+    };
+
+    let (roots, issuers): (Vec<&Cert>, Vec<&Cert>) =
+        certs.iter().map(|c| &**c).partition(|c| is_self_signed(c));
+    let add = |certs: &[&Cert]| {
+        for cert in certs {
+            match store.add_encoded_new(cert.der()) {
+                Ok(true) => log::info!(
+                    "Added {} to the {location} intermediate CA store for Schannel",
+                    describe(cert)
+                ),
+                Ok(false) => {}
+                Err(e) => log::warn!(
+                    "Cannot add {} to the {location} intermediate CA store: {e}",
+                    describe(cert)
+                ),
+            }
+        }
+    };
+    add(&issuers);
+    if !roots.is_empty() && !system_builds_chain(leaf) {
+        add(&roots);
+    }
+}
+
+/// Whether the system stores complete the chain of `leaf`, without network retrieval.
+fn system_builds_chain(leaf: &Cert) -> bool {
+    // the chain engine also searches the store of the context, a standalone copy
+    // leaves out the imported certificates
+    let Ok(leaf) = win::CertContext::from_der(leaf.der()) else {
+        return false;
+    };
+    // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no usage requested).
+    let mut para: CERT_CHAIN_PARA = unsafe { mem::zeroed() };
+    para.cbSize = u32::try_from(mem::size_of::<CERT_CHAIN_PARA>()).expect("fits u32");
+    // SAFETY: null is the default chain engine, `para` holds no pointers.
+    let chain = unsafe {
+        ChainContext::build(
+            ptr::null_mut(),
+            &leaf,
+            None,
+            None,
+            &para,
+            CERT_CHAIN_DISABLE_AIA | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+        )
+    };
+    chain.is_ok_and(|chain| {
+        chain.error_status() & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_NOT_SIGNATURE_VALID)
+            == 0
+    })
+}
+
+fn is_self_signed(cert: &Cert) -> bool {
+    cert.subject_name() == cert.issuer_name() && cert.is_signed_by(cert)
+}
+
+/// Subject and SHA-1 thumbprint of a certificate, for logs.
+fn describe(cert: &Cert) -> String {
+    let subject =
+        crate::x509::Certificate::from_der(ntex_bytes::Bytes::copy_from_slice(cert.der()))
+            .map_or_else(|_| String::from("?"), |c| c.subject().to_owned());
+    let mut out = format!("certificate '{subject}' (");
+    for b in crate::x509::digest::sha1(cert.der()) {
+        let _ = write!(out, "{b:02X}");
+    }
+    out.push(')');
+    out
+}
+
 /// Checks a certificate context for a key handle or provider association.
 ///
 /// This examines properties only; it does not open the key or prove that the
@@ -767,5 +924,86 @@ mod tests {
         let err = Certificate::from_store_by_subject(CertStoreLocation::CurrentUser, "MY", "")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Removes certificates from both intermediate CA stores on drop.
+    struct Unpublish(Vec<[u8; 20]>);
+
+    impl Drop for Unpublish {
+        fn drop(&mut self) {
+            for sha1 in &self.0 {
+                let mut hex = String::new();
+                for b in sha1 {
+                    let _ = write!(hex, "{b:02X}");
+                }
+                for args in [&["-delstore"][..], &["-user", "-delstore"]] {
+                    let _ = std::process::Command::new("certutil")
+                        .args(args)
+                        .args(["CA", &hex])
+                        .output();
+                }
+            }
+        }
+    }
+
+    /// Whether an intermediate CA store holds the certificate, the current
+    /// user's store includes the local machine's.
+    fn published(sha1: &[u8; 20]) -> bool {
+        CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "CA")
+            .unwrap()
+            .find_sha1(sha1)
+            .is_some()
+    }
+
+    /// STATEMENT: Publishing adds a PKCS#12 chain's intermediates to an intermediate CA store, and its root only while the chain is still partial.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate and publish it; check the intermediate is published but the root is not.
+    /// - Import a second leaf of the same intermediate together with the root and publish it.
+    /// - Check the root is added next to the already published intermediate, and that the system stores now complete the chain.
+    #[test]
+    fn test_publish_chain() {
+        use crate::x509::{digest::sha1, testgen};
+
+        let san = testgen::San::default();
+        let rk = testgen::key();
+        let root = testgen::cert("publish root", true, None, &rk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert(
+            "publish inter",
+            true,
+            Some((&root, &rk)),
+            &ik,
+            &san,
+            (-1, 10),
+        );
+        let (root_sha1, inter_sha1) = (sha1(root.der()), sha1(inter.der()));
+        let _unpublish = Unpublish(vec![root_sha1, inter_sha1]);
+        let leaf = |extras: &[&crate::x509::Certificate]| {
+            let key = testgen::key();
+            let leaf = testgen::cert(
+                "publish leaf",
+                false,
+                Some((&inter, &ik)),
+                &key,
+                &san,
+                (-1, 10),
+            );
+            Certificate::from_pkcs12(&testgen::pkcs12(&leaf, &key, extras, "pw"), "pw").unwrap()
+        };
+
+        let first = leaf(&[&inter]);
+        assert!(!system_builds_chain(first.context()));
+        first.publish_chain();
+        assert!(published(&inter_sha1));
+        assert!(!published(&root_sha1));
+
+        let second = leaf(&[&inter, &root]);
+        assert!(!system_builds_chain(second.context()));
+        second.publish_chain();
+        assert!(published(&inter_sha1));
+        assert!(published(&root_sha1));
+        assert!(system_builds_chain(second.context()));
+        assert!(system_builds_chain(first.context()));
     }
 }

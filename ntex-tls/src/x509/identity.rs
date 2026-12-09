@@ -26,6 +26,11 @@
 //! and delete it on final drop; abnormal exits may leave the temporary key behind.
 //! [`ClientIdentity`] imports use ephemeral keys instead.
 //!
+//! Schannel sends the chain it builds from the system stores. When they can't complete it,
+//! the other certificates of an [`Identity`] import are added to the local machine's
+//! intermediate CA store (the current user's without access) the first time Schannel
+//! credentials are acquired, as .NET does; they stay there.
+//!
 //! Key material is never logged, `Debug` redacts the key.
 //!
 //! # Client identity
@@ -1093,6 +1098,219 @@ mod tests {
             IdentitySource::Pkcs12File("/nonexistent/x.pfx".into()).load(),
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// STATEMENT: Password-less PKCS#12 files load both facades with usable EC and RSA keys, the
+    /// client chain without its root.
+    ///
+    /// HOW:
+    /// - Write root/intermediate/leaf archives with an empty password to a temporary file, for
+    ///   an EC and an RSA leaf key.
+    /// - Load them through `IdentitySource::load` and `ClientIdentity::load`.
+    /// - Check the leaf, the client chain `[leaf, intermediate]` and that the client key signs.
+    #[cfg(any(windows, all(unix, feature = "openssl")))]
+    #[test]
+    fn pkcs12_file_source() {
+        crate::x509::test_provider();
+        let san = San::default();
+        let rk = testgen::key();
+        let root = testgen::cert("pfx root", true, None, &rk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("pfx inter", true, Some((&root, &rk)), &ik, &san, (-1, 10));
+        let path = std::env::temp_dir().join(format!("ntex-tls-{}-source.pfx", std::process::id()));
+        for (lk, scheme) in [
+            (testgen::key(), SignScheme::Ecdsa(HashAlg::Sha256)),
+            (testgen::rsa_key(), SignScheme::RsaPss(HashAlg::Sha256)),
+        ] {
+            let leaf = testgen::cert("pfx leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+            std::fs::write(&path, testgen::pkcs12(&leaf, &lk, &[&root, &inter], "")).unwrap();
+            let source = IdentitySource::Pkcs12File(path.to_str().unwrap().into());
+            let identity = source.load();
+            let client = ClientIdentity::load(&source);
+            std::fs::remove_file(&path).unwrap();
+
+            assert_eq!(identity.unwrap().cert(), &leaf);
+            let client = client.unwrap();
+            assert_eq!(client.chain(), [leaf, inter.clone()]);
+            client.private_key().sign(scheme, b"message").unwrap();
+        }
+    }
+
+    /// Certificates imported into `Cert:\CurrentUser\My`, removed with their keys on drop.
+    #[cfg(windows)]
+    struct UserCerts {
+        thumbprints: Vec<(String, bool)>,
+        dir: std::path::PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl UserCerts {
+        /// Imports identities with their keys and certificates without keys.
+        fn install(identities: &[(&Certificate, &testgen::Key)], certs: &[&Certificate]) -> Self {
+            use std::fmt::Write;
+
+            let dir = std::env::temp_dir().join(format!("ntex-tls-{}-store", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut installed = UserCerts {
+                thumbprints: Vec::new(),
+                dir,
+            };
+            let mut script = String::new();
+            for (i, (cert, key)) in identities.iter().enumerate() {
+                let path = installed.dir.join(format!("{i}.pfx"));
+                std::fs::write(&path, testgen::pkcs12(cert, key, &[], "pw")).unwrap();
+                installed
+                    .thumbprints
+                    .push((hex::encode_upper(cert.sha1()), true));
+                write!(
+                    script,
+                    "Import-PfxCertificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
+                     -Password (ConvertTo-SecureString pw -AsPlainText -Force) | Out-Null;",
+                    path.display()
+                )
+                .unwrap();
+            }
+            for (i, cert) in certs.iter().enumerate() {
+                let path = installed.dir.join(format!("{i}.cer"));
+                std::fs::write(&path, cert.der()).unwrap();
+                installed
+                    .thumbprints
+                    .push((hex::encode_upper(cert.sha1()), false));
+                write!(
+                    script,
+                    "Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
+                     | Out-Null;",
+                    path.display()
+                )
+                .unwrap();
+            }
+            assert!(powershell(&script));
+            installed
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for UserCerts {
+        fn drop(&mut self) {
+            use std::fmt::Write;
+
+            let mut script = String::new();
+            for (thumbprint, key) in &self.thumbprints {
+                let delete_key = if *key { " -DeleteKey" } else { "" };
+                let _ = write!(
+                    script,
+                    "Remove-Item Cert:\\CurrentUser\\My\\{thumbprint}{delete_key};"
+                );
+            }
+            powershell(&script);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(windows)]
+    fn powershell(script: &str) -> bool {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env_remove("PSModulePath")
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// STATEMENT: Store sources select by thumbprint, or by subject the valid certificate with
+    /// a private key that expires last, for both identity facades.
+    ///
+    /// HOW:
+    /// - Import same-subject certificates into `Cert:\CurrentUser\My`: two valid ones with keys,
+    ///   and a not yet valid one and a keyless one that both expire later.
+    /// - Load both facades by subject and by thumbprint, checking the selected certificate, the
+    ///   Schannel certificate and that the native key signs.
+    /// - Check keyless, unknown and missing-store selections fail, then that the imports are gone.
+    #[cfg(windows)]
+    #[test]
+    fn store_sources() {
+        use windows_sys::Win32::Security::Cryptography::CERT_SYSTEM_STORE_CURRENT_USER;
+
+        let san = San::default();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let subject = format!("ntex-tls store {}-{nanos}", std::process::id());
+        let generate = |days| {
+            let key = testgen::key();
+            (testgen::cert(&subject, false, None, &key, &san, days), key)
+        };
+        let (older, older_key) = generate((-1, 10));
+        let (newer, newer_key) = generate((-1, 20));
+        let (future, future_key) = generate((1, 30));
+        let (keyless, _) = generate((-1, 40));
+        let installed = UserCerts::install(
+            &[
+                (&older, &older_key),
+                (&newer, &newer_key),
+                (&future, &future_key),
+            ],
+            &[&keyless],
+        );
+
+        let source = |select: &str| {
+            format!("cert:CurrentUser\\My\\{select}")
+                .parse::<IdentitySource>()
+                .unwrap()
+        };
+        for (select, expected) in [
+            (format!("subject={}", subject.to_uppercase()), &newer),
+            (hex::encode(older.sha1()), &older),
+        ] {
+            let source = source(&select);
+            let identity = source.load().unwrap();
+            assert_eq!(identity.cert(), expected);
+            assert_eq!(identity.schannel().der(), expected.der().as_ref());
+            let client = ClientIdentity::load(&source).unwrap();
+            assert_eq!(client.chain(), std::slice::from_ref(expected));
+            assert_eq!(client.key().key_type(), crate::x509::KeyType::EcP256);
+            assert_eq!(
+                format!("{:?}", client.key()),
+                "CngKey { key_type: EcP256, .. }"
+            );
+            client
+                .private_key()
+                .sign(SignScheme::Ecdsa(HashAlg::Sha256), b"message")
+                .unwrap();
+        }
+
+        let keyless_source = source(&hex::encode(keyless.sha1()));
+        assert!(matches!(
+            keyless_source.load(),
+            Err(Error::InvalidIdentity(_))
+        ));
+        assert!(matches!(
+            ClientIdentity::load(&keyless_source),
+            Err(Error::InvalidIdentity(_))
+        ));
+        for unknown in [
+            source("subject=ntex-tls no such subject 3f0c"),
+            source(&"00".repeat(20)),
+            "cert:CurrentUser\\ntex-no-such-store-3f0c\\subject=x"
+                .parse()
+                .unwrap(),
+        ] {
+            assert!(
+                matches!(unknown.load(), Err(Error::NotFound(_))),
+                "{unknown:?}"
+            );
+            assert!(
+                matches!(ClientIdentity::load(&unknown), Err(Error::NotFound(_))),
+                "{unknown:?}"
+            );
+        }
+
+        drop(installed);
+        let store =
+            crate::win::CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "My").unwrap();
+        for cert in [&older, &newer, &future, &keyless] {
+            assert!(store.find_sha1(cert.sha1()).is_none());
+        }
     }
 
     /// STATEMENT: PKCS#12 archives without a certificate or a private key are rejected.
