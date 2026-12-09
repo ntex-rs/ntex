@@ -49,10 +49,10 @@ struct KeyInner {
     key: KeyHandle,
     key_type: KeyType,
     // keeps the key (PKCS#12 keys are bound to the context) and its store alive
-    _ctx: CertContext,
+    ctx: CertContext,
     // Imported keys retain their provider; Schannel keys retain their deletion owner.
     _provider: Option<NcryptHandle>,
-    _owner: Option<crate::schannel::Certificate>,
+    owner: Option<crate::schannel::Certificate>,
 }
 
 impl CngKey {
@@ -60,6 +60,18 @@ impl CngKey {
     #[must_use]
     pub fn key_type(&self) -> KeyType {
         self.0.key_type
+    }
+
+    /// Leaf certificate for Schannel, if Schannel can use the key.
+    ///
+    /// Schannel needs a persisted key: identities from `Identity` loaders keep
+    /// their Schannel certificate, store-loaded ones share the store context.
+    /// Ephemeral keys (PEM, DER, PKCS#12 client identities) return `None`.
+    pub(crate) fn schannel_cert(&self) -> Option<crate::schannel::Certificate> {
+        self.0
+            .owner
+            .clone()
+            .or_else(|| crate::schannel::Certificate::from_persisted(&self.0.ctx))
     }
 
     /// Hashes `msg` and signs the digest with the CNG key.
@@ -286,9 +298,9 @@ pub(crate) fn from_pkcs8(cert: &Certificate, der: &[u8]) -> Result<CngKey, Error
     Ok(CngKey(Arc::new(KeyInner {
         key,
         key_type,
-        _ctx: cert_context(cert)?,
+        ctx: cert_context(cert)?,
         _provider: Some(provider),
-        _owner: None,
+        owner: None,
     })))
 }
 
@@ -399,9 +411,9 @@ fn identity(
         CngKey(Arc::new(KeyInner {
             key,
             key_type,
-            _ctx: ctx,
+            ctx,
             _provider: None,
-            _owner: owner,
+            owner,
         })),
     ))
 }

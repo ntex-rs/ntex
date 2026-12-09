@@ -1,5 +1,32 @@
 # Changes
 
+## [4.11.0] - 2026-12-10
+
+* new `client` module (openssl, rustls or Windows): backend-neutral client TLS
+  settings (`TlsClientConfig`: peer verification, custom roots, ALPN, minimum
+  version, client identity, OpenSSL hook) and a typed connector
+  (`TlsClientConnector<B, S>`) that returns `Io<Layer<B::Filter, F>>`, so more
+  layers (e.g. a WebSocket transport) can stack on the TLS io; backends are
+  sealed marker types implementing `Backend` (`Openssl`, `Rustls`,
+  `Schannel`); `DefaultBackend` picks Schannel on Windows, then rustls, then
+  OpenSSL
+
+* client, a setting the selected backend can't honor fails
+  `TlsClientConnector::new` with `InvalidInput`: Schannel rejects custom roots,
+  a TLS 1.3 minimum and client identities without a persisted key
+
+* client, rustls: system roots are loaded from the OS store
+  (`rustls-native-certs`); a root that fails to load is logged, no usable root
+  fails with `NotFound`
+
+* rustls: the `rustls` feature enables TLS 1.2 (`tls_rustls/tls12`)
+
+* openssl: `set_identity` shares its certificate and key installation with the
+  client backend
+
+* client tests moved to `tests/client.rs` and run on every enabled backend;
+  Windows builds enable `testgen` through a dev-dependency
+
 ## [4.10.2] - 2026-12-08
 
 * chain ordering (`Identity::ordered_chain`, `ClientIdentity`) sets self-signed

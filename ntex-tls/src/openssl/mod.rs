@@ -42,14 +42,27 @@ pub fn set_identity(
     context: &mut ssl::SslContextBuilder,
     identity: &crate::x509::Identity,
 ) -> Result<(), crate::x509::Error> {
+    install_identity(
+        context,
+        identity.cert(),
+        identity.private_key(),
+        &identity.ordered_chain(false)?,
+    )
+}
+
+/// Installs a leaf certificate, its portable key and extra chain certificates.
+pub(crate) fn install_identity(
+    context: &mut ssl::SslContextBuilder,
+    cert: &crate::x509::Certificate,
+    key: &crate::x509::PrivateKey,
+    extras: &[crate::x509::Certificate],
+) -> Result<(), crate::x509::Error> {
     use crate::x509::Error;
     let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
-    let key =
-        tls_openssl::pkey::PKey::private_key_from_pkcs8(identity.private_key().export_pkcs8_der()?)
-            .map_err(invalid)?;
-    let cert = X509::from_der(identity.cert().der()).map_err(invalid)?;
-    let chain = identity
-        .ordered_chain(false)?
+    let key = tls_openssl::pkey::PKey::private_key_from_pkcs8(key.export_pkcs8_der()?)
+        .map_err(invalid)?;
+    let cert = X509::from_der(cert.der()).map_err(invalid)?;
+    let chain = extras
         .iter()
         .map(|cert| X509::from_der(cert.der()).map_err(invalid))
         .collect::<Result<Vec<_>, _>>()?;

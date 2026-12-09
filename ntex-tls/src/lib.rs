@@ -9,9 +9,9 @@
 //! No backend is enabled by default:
 //!
 //! - `openssl` exposes OpenSSL acceptors, connectors, and a bidirectional filter.
-//! - `rustls` exposes rustls acceptors, connectors, and client/server filters.
-//!   Supply a crypto provider through rustls configuration; `rustls-ring` enables
-//!   its ring provider and also enables `rustls`.
+//! - `rustls` exposes rustls acceptors, connectors, and client/server filters,
+//!   with TLS 1.2 and 1.3. Supply a crypto provider through rustls configuration;
+//!   `rustls-ring` enables its ring provider and also enables `rustls`.
 //! - `schannel` is kept for compatibility; Windows Schannel support is always
 //!   compiled on Windows (required by `x509`). Protocols, cipher suites, and
 //!   trust defaults depend on the operating system.
@@ -22,7 +22,9 @@
 //! Explicitly enabling `x509` without a backend is an error.
 //!
 //! Certificate verification, identities, and ALPN are configured through the
-//! selected backend. [`TlsConfig`] controls service handshake timeouts, while
+//! selected backend. For client connections, the `client` module (any backend)
+//! provides backend-neutral settings and a connector generic over the backend.
+//! [`TlsConfig`] controls service handshake timeouts, while
 //! [`max_concurrent_ssl_accept`] limits concurrent server handshakes: acceptor
 //! services apply readiness backpressure, and every server handshake (acceptor
 //! call or direct `accept()`) waits for a free slot. [`TlsHandshakeReady`]
@@ -68,6 +70,9 @@ pub mod openssl;
 
 #[cfg(feature = "rustls")]
 pub mod rustls;
+
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+pub mod client;
 
 #[cfg(windows)]
 pub mod schannel;

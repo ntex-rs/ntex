@@ -2,7 +2,9 @@
 use super::{Certificate, Error};
 
 /// Uses the application's provider, or ring when explicitly enabled by this crate.
-#[cfg(all(not(windows), feature = "rustls"))]
+///
+/// Key loading on Unix and the rustls client backend use it; Windows keys stay in CNG.
+#[cfg(feature = "rustls")]
 pub(crate) fn provider() -> Result<std::sync::Arc<tls_rustls::crypto::CryptoProvider>, Error> {
     let provider = tls_rustls::crypto::CryptoProvider::get_default().cloned();
     // deprecated for lacking post-quantum key exchange, which certificate operations do not use
