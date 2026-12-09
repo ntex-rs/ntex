@@ -27,7 +27,7 @@ use crate::{Cfg, Service, SharedCfg, channel::mpsc, rt, time::timeout, ws};
 
 use super::cfg::is_token;
 use super::error::{WsClientError, WsConfigError, WsError};
-use super::proto::{CloseCode, CloseReason};
+use super::proto::{CloseCode, CloseReason, accept_field};
 use super::{WsClientConfig, handshake::header_contains_token, transport::WsTransport};
 
 thread_local! {
@@ -171,13 +171,16 @@ where
         // Generate a random key for the `Sec-WebSocket-Key` header.
         // a base64-encoded (see Section 4 of [RFC4648]) value that,
         // when decoded, is 16 bytes in length (RFC 6455)
-        let mut sec_key: [u8; 16] = [0; 16];
+        let mut sec_key = [0; 16];
         fastrand::fill(&mut sec_key);
-        let key = base64.encode(sec_key);
+        let mut key = [0; 24];
+        base64
+            .encode_slice(sec_key, &mut key)
+            .expect("a 16-byte nonce encodes to 24 base64 characters");
 
         head.headers.insert(
             header::SEC_WEBSOCKET_KEY,
-            HeaderValue::try_from(key.as_str()).unwrap(),
+            HeaderValue::from_bytes(&key).unwrap(),
         );
 
         let msg = Connect::new(self.uri.clone()).set_addr(self.cfg.addr);
@@ -190,7 +193,7 @@ where
 
         // the connector attributes its own errors
         let io = self.connector.call(msg).await.into_error()?;
-        self.handshake(io, head, &key)
+        self.handshake(io, head, key)
             .await
             .map_err(|e| e.with_service(self.cfg.service()))
     }
@@ -200,7 +203,7 @@ where
         &self,
         io: Io<F>,
         head: Message<RequestHead>,
-        key: &str,
+        key: [u8; 24],
     ) -> Result<WsConnection<F>, Error<WsClientError>> {
         let tag = io.tag();
 
@@ -264,13 +267,9 @@ where
         }
 
         if let Some(hdr_key) = response.headers.get(&header::SEC_WEBSOCKET_ACCEPT) {
-            let encoded = ws::hash_key(key.as_ref()).map_err(|_| {
-                Error::from(WsClientError::InvalidChallengeResponse(
-                    String::new(),
-                    hdr_key.clone(),
-                ))
-            })?;
-            if hdr_key.as_bytes() != encoded.as_bytes() {
+            let expected = accept_field(&key).expect("a generated 24-byte client key");
+            if hdr_key.as_bytes() != expected {
+                let encoded = String::from_utf8(expected.to_vec()).expect("base64 is ASCII");
                 log::trace!(
                     "{tag}: Invalid challenge response: expected: {encoded} received: {hdr_key:?}"
                 );
@@ -1156,6 +1155,7 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("sec-websocket-key: "))
             .unwrap();
+        assert_eq!(base64.decode(key).unwrap().len(), 16);
         let accept = ws::hash_key(key.as_bytes()).unwrap();
         client.write(response(accept));
         (fut.await.unwrap(), client)
@@ -1179,7 +1179,7 @@ mod tests {
     ///
     /// HOW:
     /// - Answer in-memory handshakes with invalid/missing upgrade, connection, and accept headers.
-    /// - Compare error variants and retained invalid header values.
+    /// - Compare error variants and verify a mismatched accept retains both the expected and received values.
     #[crate::rt_test]
     async fn handshake_response_errors() {
         async fn err(response: impl FnOnce(String) -> String) -> WsClientError {
@@ -1204,9 +1204,15 @@ mod tests {
             err(|_| switching("upgrade: websocket\r\nconnection: upgrade\r\n")).await,
             WsClientError::MissingWebSocketAcceptHeader
         ));
+        let mut expected = String::new();
+        let mismatch = err(|accept| {
+            expected = accept;
+            valid("aW52YWxpZA==")
+        })
+        .await;
         assert!(matches!(
-            err(|_| valid("aW52YWxpZA==")).await,
-            WsClientError::InvalidChallengeResponse(_, val) if val == "aW52YWxpZA=="
+            mismatch,
+            WsClientError::InvalidChallengeResponse(key, val) if key == expected && val == "aW52YWxpZA=="
         ));
     }
 

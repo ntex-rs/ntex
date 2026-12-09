@@ -27,6 +27,7 @@ type ClientResult<B> = Result<Io<Layer<<B as Backend>::Filter>>, Error<ConnectEr
 /// Installs the ring provider, which the rustls backend and key loading need.
 fn init() {
     #[cfg(feature = "rustls")]
+    #[allow(deprecated)] // This test suite deliberately uses the ring provider.
     let _ = tls_rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -203,6 +204,7 @@ mod imp {
 
     impl Acceptor {
         pub(super) fn new(pki: &Pki, opts: &ServerOpts, seen: Arc<Mutex<Seen>>) -> Self {
+            #[allow(deprecated)]
             let provider = Arc::new(ring::default_provider());
             let versions: &[&SupportedProtocolVersion] = if opts.tls12_only {
                 &[&version::TLS12]

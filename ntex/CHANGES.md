@@ -1,5 +1,13 @@
 # Changes
 
+## [4.12.5] - unreleased
+
+* ws: Avoid two temporary allocations when validating `Sec-WebSocket-Key` and
+  building the `Sec-WebSocket-Accept` response header
+
+* ws: Avoid two temporary strings when a client sends its challenge and
+  verifies a successful handshake response
+
 ## [4.12.4] - 2026-12-08
 
 * web: Avoid rescanning field names when extracting `Query<T>` from an unescaped query string
