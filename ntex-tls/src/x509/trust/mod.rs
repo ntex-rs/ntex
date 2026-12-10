@@ -26,7 +26,7 @@
 //! - weak signature algorithms (e.g. SHA-1) follow the Windows weak crypto policy;
 //! - basic constraints, X.509 v1 and critical extension handling follow Crypt32 rules;
 //! - a pinned leaf (leaf DER equal to a registered certificate) is trusted after a validity
-//!   check only, the chain engine does not support end-entity trust anchors;
+//!   check only, without the chain engine, so its extended key usage is not checked;
 //! - error strings in [`TrustError`] differ.
 //!
 //! `WebPKI` also enforces client-authentication EKU and its own encoding/algorithm policy.

@@ -83,7 +83,9 @@ impl Store {
     ) -> Result<SystemTime, TrustError> {
         let leaf = peer.leaf();
 
-        // Pinned leaf: an end-entity certificate is not a chain-engine trust anchor.
+        // Pinned leaf: trusted after a validity check only, as in the WebPKI backend. The
+        // chain engine accepts it as an exclusive root too, but would also require the
+        // `clientAuth` usage.
         if self.anchors.iter().any(|a| a.der() == leaf.der()) {
             if now < leaf.not_before() || now > leaf.not_after() {
                 return Err(rejected(error_names(CERT_TRUST_IS_NOT_TIME_VALID)));

@@ -24,7 +24,28 @@
 * client, openssl: an intermediate CA passed to `TlsClientConfig::roots` is a
   trust anchor (`X509_V_FLAG_PARTIAL_CHAIN`), as on rustls and Schannel, so the
   server's chain no longer has to reach a self-signed root; a server
-  certificate passed there is trusted by itself
+  certificate passed there is trusted by itself, as on Schannel
+
+* schannel: only the imported certificates on the identity's chain are added
+  to the intermediate CA store, as in .NET; unrelated certificates of a PKCS#12
+  archive or PEM bundle (other CAs, roots or leaves) are left out and logged
+
+* schannel: certificates the local machine intermediate CA store denies access
+  to (a process that is not elevated) are added to the current user's store;
+  before, none was added
+
+* schannel: a failed system chain build is logged and adds nothing more to the
+  intermediate CA store; before, it counted as a partial chain, so the imported
+  certificates, the self-signed root too, were added
+
+* schannel: `ClientConfig::set_client_cert`, and so `TlsClientConnector::new`,
+  adds the chain of an imported client identity to the intermediate CA store,
+  instead of the first connection
+
+* schannel: `set_chain_publishing` selects, for the whole process, where
+  imported identities add their chain: `ChainPublishing::MachineThenUser` (the
+  default, as before), `UserOnly`, which never changes the local machine's
+  store, or `Off`
 
 ## [4.11.0] - 2026-12-10
 
