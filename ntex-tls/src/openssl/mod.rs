@@ -520,6 +520,27 @@ pub async fn connect<F: Filter>(
     handshake(io, ssl, false).await
 }
 
+/// Creates a client session for `host` with the connector's SNI and host name
+/// verification.
+///
+/// A host OpenSSL rejects (empty, over 255 bytes, with a NUL byte or otherwise
+/// invalid) is [`io::ErrorKind::InvalidInput`]; a session OpenSSL fails to create
+/// is [`io::ErrorKind::Other`].
+pub(crate) fn client_ssl(connector: &ssl::SslConnector, host: &str) -> io::Result<ssl::Ssl> {
+    // `SslRef::set_hostname` panics on a NUL byte.
+    if host.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host name contains a NUL byte",
+        ));
+    }
+    connector
+        .configure()
+        .map_err(io::Error::other)?
+        .into_ssl(host)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 /// Selects the TLS role, installs the filter, and drives OpenSSL negotiation.
 ///
 /// Read notifications may carry both final handshake bytes and EOF, so EOF

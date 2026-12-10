@@ -72,10 +72,7 @@ impl Backend for Openssl {
         io: Io<F>,
         host: &str,
     ) -> impl Future<Output = io::Result<Io<Layer<SslFilter, F>>>> {
-        let ssl = cfg
-            .configure()
-            .and_then(|config| config.into_ssl(host))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+        let ssl = crate::openssl::client_ssl(cfg, host);
         async move { crate::openssl::connect(io, ssl?).await }
     }
 }
