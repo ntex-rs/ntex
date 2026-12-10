@@ -21,6 +21,11 @@
   `openssl::SslConnector`; a failure to create the OpenSSL session is `Other`,
   only a rejected host is `InvalidInput`
 
+* client, openssl: an intermediate CA passed to `TlsClientConfig::roots` is a
+  trust anchor (`X509_V_FLAG_PARTIAL_CHAIN`), as on rustls and Schannel, so the
+  server's chain no longer has to reach a self-signed root; a server
+  certificate passed there is trusted by itself
+
 ## [4.11.0] - 2026-12-10
 
 * new `client` module (openssl, rustls or Windows): backend-neutral client TLS

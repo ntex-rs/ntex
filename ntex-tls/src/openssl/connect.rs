@@ -18,6 +18,10 @@ use crate::{TlsConfig, openssl::SslFilter};
 /// The service strips ports and IPv6 brackets before configuring the OpenSSL
 /// session's host. Verification, client identity, and ALPN otherwise follow the
 /// supplied OpenSSL connector.
+///
+/// TLS sessions are not resumed, so every connection runs a full handshake.
+/// A client session cache mode on the OpenSSL connector does not change this:
+/// OpenSSL does not look up client sessions by itself.
 pub struct SslConnector<S> {
     /// Service responsible for producing the underlying I/O.
     svc: S,

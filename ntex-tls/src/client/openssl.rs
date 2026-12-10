@@ -3,12 +3,18 @@ use std::{future::Future, io};
 
 use ntex_io::{Filter, Io, Layer};
 use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
-use tls_openssl::x509::{X509, store::X509StoreBuilder};
+use tls_openssl::x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags};
 
 use super::{Backend, TlsClientConfig, private};
 use crate::{TlsVersion, openssl::SslFilter};
 
 /// OpenSSL client backend.
+///
+/// TLS sessions are not resumed, so every connection runs a full handshake.
+/// [`TlsClientConfig::openssl_hook`] cannot change this: OpenSSL does not look
+/// up client sessions by itself, and the session to resume must be set on each
+/// connection. The rustls and Schannel backends resume sessions with servers
+/// they connected to before.
 #[derive(Debug, Clone, Copy)]
 pub struct Openssl;
 
@@ -29,6 +35,10 @@ impl Backend for Openssl {
         }
         if let Some(roots) = &cfg.roots {
             let mut store = X509StoreBuilder::new().map_err(io::Error::other)?;
+            // every configured certificate is a trust anchor, not only self-signed ones
+            store
+                .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+                .map_err(io::Error::other)?;
             for root in roots {
                 let cert = X509::from_der(root.der()).map_err(|e| invalid(e.to_string()))?;
                 store.add_cert(cert).map_err(|e| invalid(e.to_string()))?;

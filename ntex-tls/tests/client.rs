@@ -5,6 +5,7 @@
 //! enabled (always on Windows CI), OpenSSL otherwise.
 #![cfg(all(feature = "testgen", any(feature = "openssl", feature = "rustls")))]
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{cell::RefCell, fmt, io, rc::Rc, sync::Arc, sync::Mutex};
 
 use ntex::codec::BytesCodec;
@@ -40,12 +41,21 @@ struct Pki {
 }
 
 fn pki() -> Pki {
+    pki_under(None)
+}
+
+/// Like [`pki`], with the CA issued by the CA of `parent` (an intermediate) when given.
+fn pki_under(parent: Option<&Pki>) -> Pki {
     init();
     let ca_key = testgen::key();
     let ca = testgen::cert(
-        "ntex client test ca",
+        if parent.is_some() {
+            "ntex client test intermediate"
+        } else {
+            "ntex client test ca"
+        },
         true,
-        None,
+        parent.map(|p| (&p.ca, &p.ca_key)),
         &ca_key,
         &San::default(),
         (-1, 1),
@@ -124,6 +134,8 @@ struct ServerOpts {
     tls12_only: bool,
     /// Requires a client certificate issued by this root.
     client_root: Option<Certificate>,
+    /// Certificates sent after the server certificate.
+    chain: Vec<Certificate>,
 }
 
 /// What the server saw in client hellos.
@@ -229,9 +241,9 @@ mod imp {
             } else {
                 builder.with_no_client_auth()
             };
-            let identity =
-                ClientIdentity::from_der(&[&pki.server.der()[..]], &pki.server_key.pkcs8_der())
-                    .unwrap();
+            let mut certs = vec![&pki.server.der()[..]];
+            certs.extend(opts.chain.iter().map(|cert| &cert.der()[..]));
+            let identity = ClientIdentity::from_der(&certs, &pki.server_key.pkcs8_der()).unwrap();
             let key = Arc::new(client_certified_key(&identity));
             let mut cfg = builder.with_cert_resolver(Arc::new(Resolver { key, seen }));
             cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -283,6 +295,11 @@ mod imp {
                     &PKey::private_key_from_pkcs8(&pki.server_key.pkcs8_der()).unwrap(),
                 )
                 .unwrap();
+            for cert in &opts.chain {
+                builder
+                    .add_extra_chain_cert(X509::from_der(cert.der()).unwrap())
+                    .unwrap();
+            }
             if opts.tls12_only {
                 builder
                     .set_max_proto_version(Some(SslVersion::TLS1_2))
@@ -704,6 +721,78 @@ async fn custom_roots<B: Backend>() {
     assert!(client.is_err());
 }
 
+/// STATEMENT: An IP address host is matched against the IP address entries of the
+/// server certificate.
+///
+/// HOW:
+/// - Issue a server certificate from the trusted CA whose only names are the IP
+///   address entries `127.0.0.1` and `::1`.
+/// - Connecting to `127.0.0.1` and to `::1` succeeds.
+/// - Connecting to `127.0.0.2` and to `::2` is rejected.
+async fn ip_target<B: Backend>() {
+    let mut pki = pki();
+    let san = San {
+        ip: &[
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ],
+        ..San::default()
+    };
+    pki.server = testgen::cert(
+        "ntex client test ip",
+        false,
+        Some((&pki.ca, &pki.ca_key)),
+        &pki.server_key,
+        &san,
+        (-1, 1),
+    );
+    let server = Server::plain(&pki);
+    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
+    for host in ["127.0.0.1", "::1"] {
+        let (client, srv) = handshake(&trusting, host, &server).await;
+        let client = client.unwrap_or_else(|err| panic!("{host}: {err:?}"));
+        round_trip(&client, &srv.unwrap()).await;
+    }
+    for host in ["127.0.0.2", "::2"] {
+        let (client, _) = handshake(&trusting, host, &server).await;
+        assert!(client.is_err(), "{host}");
+    }
+}
+
+/// STATEMENT: An intermediate CA in the custom roots is a trust anchor, and it doesn't
+/// make its issuer trusted.
+///
+/// HOW:
+/// - Issue an intermediate from the private CA and a `localhost` certificate from the
+///   intermediate; trust only the intermediate.
+/// - The handshake succeeds when the server sends its certificate and the intermediate,
+///   and when it sends only its certificate.
+/// - A server whose certificate the private CA issued directly is rejected.
+/// - A client that trusts only the private CA accepts the server only when it sends
+///   the intermediate.
+async fn intermediate_root<B: Backend>() {
+    let root = pki();
+    let pki = pki_under(Some(&root));
+    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
+    let by_root = connector::<B>(&TlsClientConfig::new().roots([root.ca.clone()]));
+    for chain in [vec![pki.ca.clone()], Vec::new()] {
+        let sends_intermediate = !chain.is_empty();
+        let opts = ServerOpts {
+            chain,
+            ..ServerOpts::default()
+        };
+        let server = Server::new(&pki, &opts);
+        let (client, srv) = handshake(&trusting, "localhost", &server).await;
+        round_trip(&client.unwrap(), &srv.unwrap()).await;
+
+        let (client, _) = handshake(&by_root, "localhost", &server).await;
+        assert_eq!(client.is_ok(), sends_intermediate);
+    }
+
+    let (client, _) = handshake(&trusting, "localhost", &Server::plain(&root)).await;
+    assert!(client.is_err());
+}
+
 /// STATEMENT: A server certificate must allow server authentication.
 ///
 /// HOW:
@@ -844,6 +933,16 @@ macro_rules! common_tests {
         }
 
         #[ntex::test]
+        async fn ip_target() {
+            super::ip_target::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn intermediate_root() {
+            super::intermediate_root::<B>().await;
+        }
+
+        #[ntex::test]
         async fn server_auth_usage() {
             super::server_auth_usage::<B>().await;
         }
@@ -892,7 +991,7 @@ mod openssl {
     use ntex_tls::client::TlsClientConfig;
     use tls_openssl::ssl::SslVerifyMode;
 
-    use super::{Server, build_error, connector, handshake, pki};
+    use super::{Server, build_error, connector, handshake, pki, round_trip};
 
     common_tests!(ntex_tls::client::Openssl);
 
@@ -915,6 +1014,25 @@ mod openssl {
     #[ntex::test]
     async fn client_identity() {
         super::client_identity::<B>().await;
+    }
+
+    /// STATEMENT: OpenSSL trusts a CA-issued server certificate given as a custom root
+    /// by itself, and still checks the host name.
+    ///
+    /// HOW:
+    /// - Trust only the server certificate, which the private CA issued; the server sends
+    ///   only that certificate.
+    /// - Connecting to `localhost` succeeds; connecting as `example.com` is rejected.
+    #[ntex::test]
+    async fn pinned_leaf() {
+        let pki = pki();
+        let server = Server::plain(&pki);
+        let pinned = connector::<B>(&TlsClientConfig::new().roots([pki.server.clone()]));
+        let (client, srv) = handshake(&pinned, "localhost", &server).await;
+        round_trip(&client.unwrap(), &srv.unwrap()).await;
+
+        let (client, _) = handshake(&pinned, "example.com", &server).await;
+        assert!(client.is_err());
     }
 
     /// STATEMENT: The OpenSSL hook runs after the neutral settings and its errors fail `new`.
