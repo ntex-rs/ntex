@@ -670,8 +670,8 @@ pub(crate) fn memory_store() -> Result<CertStore, String> {
 /// Private chain engine that trusts only the certificates of its root store.
 ///
 /// - `hExclusiveRoot` holds only the configured certificates, the Windows root store is never
-///   consulted; with `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG` configured intermediate CAs are trust
-///   anchors too (partial chain);
+///   consulted; with `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG` configured intermediate CAs and
+///   end-entity certificates are trust anchors too (partial chain);
 /// - Windows rejects `hRestrictedOther`/`hRestrictedTrust` together with `hExclusiveRoot`
 ///   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores; callers
 ///   reject a built chain containing a certificate that is neither sent by the peer nor

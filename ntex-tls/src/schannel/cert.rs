@@ -2,8 +2,10 @@
 //!
 //! PFX imports use isolated persisted CNG keys for Schannel compatibility.
 //! Store lookups borrow existing identities without deleting their private keys.
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::{fmt, fmt::Write, io, mem, ptr, sync::Arc, sync::Once};
 
+use windows_sys::Win32::Foundation::E_ACCESSDENIED;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom,
     CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_CONTEXT,
@@ -34,8 +36,10 @@ use crate::win::{self, Cert, CertStore, ChainContext, NcryptHandle, wide};
 /// the operating system will permit its private key to be used in a handshake.
 ///
 /// Schannel sends the chain it builds from the system stores. For imported
-/// identities, certificates it can't find are added to an intermediate CA store
-/// when credentials are first acquired, see [`Self::from_pkcs12`].
+/// identities, the certificates of the chain it can't find are added to an
+/// intermediate CA store when the identity is set on a client configuration
+/// or a server configuration is created, see [`Self::from_pkcs12`] and
+/// [`set_chain_publishing`].
 #[derive(Clone)]
 pub struct Certificate(Arc<CertContext>);
 
@@ -46,6 +50,50 @@ pub enum CertStoreLocation {
     CurrentUser,
     /// Stores of the local machine, `Cert:\LocalMachine`
     LocalMachine,
+}
+
+/// Where imported identities add the certificates of their chain for Schannel.
+///
+/// Selected for the whole process with [`set_chain_publishing`], see
+/// [`Certificate::from_pkcs12`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChainPublishing {
+    /// The local machine's intermediate CA store, `Cert:\LocalMachine\CA`, or the
+    /// current user's once access to it is denied, as for a process that is not
+    /// elevated.
+    #[default]
+    MachineThenUser,
+    /// Only the current user's intermediate CA store, `Cert:\CurrentUser\CA`, of
+    /// the account the process runs as; the local machine's store is not changed.
+    UserOnly,
+    /// No store is changed. Schannel sends the chain as far as it builds it from
+    /// the system stores, often the leaf alone.
+    Off,
+}
+
+static CHAIN_PUBLISHING: AtomicU8 = AtomicU8::new(ChainPublishing::MachineThenUser as u8);
+
+/// Selects where imported identities add the certificates of their chain, for the
+/// whole process; [`ChainPublishing::MachineThenUser`] by default.
+///
+/// The setting is read when an imported certificate is set on a
+/// [`ClientConfig`](super::ClientConfig::set_client_cert) or a
+/// [`ServerConfig`](super::ServerConfig::new) is created with it, so set it
+/// before. A certificate adds its chain once, to the stores selected at that
+/// time; while [`ChainPublishing::Off`] is selected it adds nothing and is left
+/// for a later configuration. Added certificates stay in their store.
+pub fn set_chain_publishing(mode: ChainPublishing) {
+    CHAIN_PUBLISHING.store(mode as u8, Ordering::Relaxed);
+}
+
+/// The setting of [`set_chain_publishing`].
+fn chain_publishing() -> ChainPublishing {
+    match CHAIN_PUBLISHING.load(Ordering::Relaxed) {
+        v if v == ChainPublishing::UserOnly as u8 => ChainPublishing::UserOnly,
+        v if v == ChainPublishing::Off as u8 => ChainPublishing::Off,
+        _ => ChainPublishing::MachineThenUser,
+    }
 }
 
 impl Certificate {
@@ -61,10 +109,15 @@ impl Certificate {
     /// If the archive holds multiple certificates, the first one with a
     /// private key is used, the others are available to build its chain.
     /// Schannel sends the chain it builds from the system stores; if they
-    /// can't complete it, the other certificates are added to the local
-    /// machine's intermediate CA store (the current user's without access)
-    /// when credentials are first acquired, as .NET does. Self-signed roots
-    /// are added only if the chain is still partial, that does not make them
+    /// can't complete it, the archive certificates on the chain built with
+    /// them are added to an intermediate CA store, as .NET does; the others
+    /// are left out. This happens once per certificate, in
+    /// [`ClientConfig::set_client_cert`](super::ClientConfig::set_client_cert)
+    /// or [`ServerConfig::new`](super::ServerConfig::new). By default the local
+    /// machine's store is used, or the current user's when access to it is
+    /// denied, as for a process that is not elevated; [`set_chain_publishing`]
+    /// selects the current user's store only, or no store. A self-signed root
+    /// is added only if the chain is still partial, that does not make it
     /// trusted. Added certificates stay in the store, failures are logged.
     ///
     /// # Errors
@@ -237,14 +290,22 @@ impl Certificate {
         Ok(Self(Arc::new(cert)))
     }
 
-    /// Makes the imported chain available to Schannel, once per certificate.
+    /// Makes the imported chain available to Schannel, once per certificate, in the
+    /// stores selected by [`set_chain_publishing`].
     ///
     /// See [`publish_chain`]; certificates loaded from system stores are skipped.
     pub(crate) fn publish_chain(&self) {
-        if let Some(chain) = &self.0.chain {
+        self.publish_chain_as(chain_publishing());
+    }
+
+    /// [`Self::publish_chain`] in the stores of `mode`; with [`ChainPublishing::Off`]
+    /// the chain is left for a later call.
+    fn publish_chain_as(&self, mode: ChainPublishing) {
+        let Some(chain) = &self.0.chain else { return };
+        if mode != ChainPublishing::Off {
             chain
                 .once
-                .call_once(|| publish_chain(&self.0.cert, &chain.certs));
+                .call_once(|| publish_chain(&self.0.cert, &chain.certs, mode));
         }
     }
 }
@@ -580,48 +641,135 @@ fn open_store(location: CertStoreLocation, name: &str) -> io::Result<CertStore> 
     CertStore::open_system(location, name)
 }
 
-/// Adds the certificates imported with `leaf` to an intermediate CA store when the system
-/// stores can't complete its chain, like .NET's `SslStreamCertificateContext`.
+/// Adds the certificates imported with `leaf` that are on its chain to an intermediate CA
+/// store when the system stores can't complete the chain, like .NET's
+/// `SslStreamCertificateContext`.
 ///
 /// Schannel builds the chain it sends from the system stores, not from the store of the
-/// context, and would send the leaf alone. The local machine store is tried first, then the
-/// current user's. Self-signed roots are added only if the chain is still partial, the
-/// intermediate CA store does not make them trusted. Added certificates stay in the store,
-/// failures are logged.
-fn publish_chain(leaf: &Cert, certs: &[win::CertContext]) {
-    if certs.is_empty() || system_builds_chain(leaf) {
+/// context, and would send the leaf alone. The chain is built with the imported certificates
+/// as an additional store, the others are left out and logged. Certificates are added to the
+/// first store of `mode`, see [`ca_stores`]; once access to it is denied, to the next one.
+/// A self-signed root is added only if the chain is still partial, the intermediate CA store
+/// does not make it trusted. Added certificates stay in the store. Failures are logged, a
+/// failed chain build adds nothing more.
+fn publish_chain(leaf: &Cert, certs: &[win::CertContext], mode: ChainPublishing) {
+    publish_chain_with(leaf, certs, || ca_stores(mode), system_builds_chain);
+}
+
+/// [`publish_chain`] with the intermediate CA stores and the system chain check provided.
+fn publish_chain_with(
+    leaf: &Cert,
+    certs: &[win::CertContext],
+    stores: impl FnOnce() -> io::Result<Vec<(CertStore, &'static str)>>,
+    mut system_builds: impl FnMut(&Cert) -> io::Result<bool>,
+) {
+    if certs.is_empty() {
+        return;
+    }
+    match system_builds(leaf) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            log::warn!(
+                "Cannot build the chain of {} with the system stores, none of the imported certificates is added to an intermediate CA store: {e}",
+                describe(leaf)
+            );
+            return;
+        }
+    }
+    let path = match imported_chain(leaf, certs) {
+        Ok(path) => path,
+        Err(e) => {
+            log::warn!(
+                "Cannot build the chain of {} with the imported certificates, none is added to an intermediate CA store: {e}",
+                describe(leaf)
+            );
+            return;
+        }
+    };
+    for cert in certs {
+        if !path.iter().any(|c| c.der() == cert.der()) {
+            log::info!(
+                "{} is not on the chain of {}, it is not added to an intermediate CA store",
+                describe(cert),
+                describe(leaf)
+            );
+        }
+    }
+    if path.is_empty() {
         return;
     }
 
-    let mut error = None;
-    let store = [
-        (CERT_SYSTEM_STORE_LOCAL_MACHINE, "local machine"),
-        (CERT_SYSTEM_STORE_CURRENT_USER, "current user"),
-    ]
-    .into_iter()
-    .find_map(
-        |(location, name)| match CertStore::open_system_writable(location, "CA") {
-            Ok(store) => Some((store, name)),
-            Err(e) => {
-                error = Some(e);
-                None
-            }
-        },
-    );
-    let Some((store, location)) = store else {
-        log::warn!(
-            "Cannot open an intermediate CA store, Schannel sends {} without its chain: {}",
-            describe(leaf),
-            error.map_or_else(String::new, |e| e.to_string())
-        );
-        return;
+    let stores = match stores() {
+        Ok(stores) => stores,
+        Err(e) => {
+            log::warn!(
+                "Cannot open an intermediate CA store, Schannel sends {} without its chain: {e}",
+                describe(leaf)
+            );
+            return;
+        }
     };
 
     let (roots, issuers): (Vec<&Cert>, Vec<&Cert>) =
-        certs.iter().map(|c| &**c).partition(|c| is_self_signed(c));
-    let add = |certs: &[&Cert]| {
-        for cert in certs {
+        path.into_iter().partition(|c| is_self_signed(c));
+    let mut current = 0;
+    add_to_stores(&stores, &mut current, &issuers);
+    if roots.is_empty() {
+        return;
+    }
+    match system_builds(leaf) {
+        Ok(true) => {}
+        Ok(false) => add_to_stores(&stores, &mut current, &roots),
+        Err(e) => log::warn!(
+            "Cannot build the chain of {} with the system stores, its self-signed root is not added to an intermediate CA store: {e}",
+            describe(leaf)
+        ),
+    }
+}
+
+/// The intermediate CA stores of `mode` that open for writing: the local machine's, then the
+/// current user's, or only the current user's.
+///
+/// Fails with the last error if none opens.
+fn ca_stores(mode: ChainPublishing) -> io::Result<Vec<(CertStore, &'static str)>> {
+    let locations: &[(u32, &'static str)] = match mode {
+        ChainPublishing::MachineThenUser => &[
+            (CERT_SYSTEM_STORE_LOCAL_MACHINE, "local machine"),
+            (CERT_SYSTEM_STORE_CURRENT_USER, "current user"),
+        ],
+        ChainPublishing::UserOnly => &[(CERT_SYSTEM_STORE_CURRENT_USER, "current user")],
+        ChainPublishing::Off => &[],
+    };
+    let mut stores = Vec::new();
+    let mut error = None;
+    for &(location, name) in locations {
+        match CertStore::open_system_writable(location, "CA") {
+            Ok(store) => stores.push((store, name)),
+            Err(e) => error = Some(e),
+        }
+    }
+    match error {
+        Some(e) if stores.is_empty() => Err(e),
+        _ => Ok(stores),
+    }
+}
+
+/// Adds `certs` to `stores[*current]`.
+///
+/// When access is denied, this and the later certificates go to the next store.
+fn add_to_stores(stores: &[(CertStore, &str)], current: &mut usize, certs: &[&Cert]) {
+    for cert in certs {
+        while let Some((store, location)) = stores.get(*current) {
             match store.add_encoded_new(cert.der()) {
+                Err(e) if is_access_denied(&e) && *current + 1 < stores.len() => {
+                    log::debug!(
+                        "Cannot add {} to the {location} intermediate CA store, trying the next store: {e}",
+                        describe(cert)
+                    );
+                    *current += 1;
+                    continue;
+                }
                 Ok(true) => log::info!(
                     "Added {} to the {location} intermediate CA store for Schannel",
                     describe(cert)
@@ -632,39 +780,63 @@ fn publish_chain(leaf: &Cert, certs: &[win::CertContext]) {
                     describe(cert)
                 ),
             }
+            break;
         }
-    };
-    add(&issuers);
-    if !roots.is_empty() && !system_builds_chain(leaf) {
-        add(&roots);
     }
 }
 
+/// Whether `e` denies access: a Win32 error from a store opened for writing without write
+/// access, or an HRESULT from a read-only store.
+fn is_access_denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(E_ACCESSDENIED)
+}
+
 /// Whether the system stores complete the chain of `leaf`, without network retrieval.
-fn system_builds_chain(leaf: &Cert) -> bool {
+fn system_builds_chain(leaf: &Cert) -> io::Result<bool> {
+    let chain = build_chain(leaf, None)?;
+    Ok(
+        chain.error_status() & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_NOT_SIGNATURE_VALID)
+            == 0,
+    )
+}
+
+/// The certificates of `certs` on the chain of `leaf` built with them, in chain order without
+/// the leaf.
+fn imported_chain<'a>(leaf: &Cert, certs: &'a [win::CertContext]) -> io::Result<Vec<&'a Cert>> {
+    let store = CertStore::memory()?;
+    for cert in certs {
+        store.add_encoded_only(cert.der())?;
+    }
+    let chain = build_chain(leaf, Some(&store))?;
+    let path = chain
+        .certificates()
+        .iter()
+        .skip(1)
+        .filter_map(|el| certs.iter().find(|c| c.der() == el.der()).map(|c| &**c))
+        .collect();
+    Ok(path)
+}
+
+/// Builds the chain of a standalone copy of `leaf` with the system stores and `extra`, without
+/// network retrieval.
+fn build_chain(leaf: &Cert, extra: Option<&CertStore>) -> io::Result<ChainContext> {
     // the chain engine also searches the store of the context, a standalone copy
-    // leaves out the imported certificates
-    let Ok(leaf) = win::CertContext::from_der(leaf.der()) else {
-        return false;
-    };
+    // leaves out the certificates imported with the leaf
+    let leaf = win::CertContext::from_der(leaf.der())?;
     // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no usage requested).
     let mut para: CERT_CHAIN_PARA = unsafe { mem::zeroed() };
     para.cbSize = u32::try_from(mem::size_of::<CERT_CHAIN_PARA>()).expect("fits u32");
     // SAFETY: null is the default chain engine, `para` holds no pointers.
-    let chain = unsafe {
+    unsafe {
         ChainContext::build(
             ptr::null_mut(),
             &leaf,
             None,
-            None,
+            extra,
             &para,
             CERT_CHAIN_DISABLE_AIA | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
         )
-    };
-    chain.is_ok_and(|chain| {
-        chain.error_status() & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_NOT_SIGNATURE_VALID)
-            == 0
-    })
+    }
 }
 
 fn is_self_signed(cert: &Cert) -> bool {
@@ -955,6 +1127,38 @@ mod tests {
             .is_some()
     }
 
+    /// Whether the local machine intermediate CA store holds the certificate.
+    fn in_local_machine(sha1: &[u8; 20]) -> bool {
+        CertStore::open_system(CERT_SYSTEM_STORE_LOCAL_MACHINE, "CA")
+            .unwrap()
+            .find_sha1(sha1)
+            .is_some()
+    }
+
+    type Issued = (crate::x509::Certificate, crate::x509::testgen::Key);
+
+    /// A certificate valid for 10 days and its new key, signed by `issuer` or self-signed.
+    fn issue(cn: &str, ca: bool, issuer: Option<&Issued>) -> Issued {
+        use crate::x509::testgen;
+
+        let key = testgen::key();
+        let issuer = issuer.map(|(cert, key)| (cert, key));
+        let cert = testgen::cert(cn, ca, issuer, &key, &testgen::San::default(), (-1, 10));
+        (cert, key)
+    }
+
+    /// Imports `leaf` with `extras` from a PKCS#12 archive.
+    fn import(leaf: &Issued, extras: &[&crate::x509::Certificate]) -> Certificate {
+        use crate::x509::testgen;
+
+        Certificate::from_pkcs12(&testgen::pkcs12(&leaf.0, &leaf.1, extras, "pw"), "pw").unwrap()
+    }
+
+    /// The certificates imported with `cert`.
+    fn imported(cert: &Certificate) -> &[win::CertContext] {
+        &cert.0.chain.as_ref().unwrap().certs
+    }
+
     /// STATEMENT: Publishing adds a PKCS#12 chain's intermediates to an intermediate CA store, and its root only while the chain is still partial.
     ///
     /// HOW:
@@ -993,17 +1197,250 @@ mod tests {
         };
 
         let first = leaf(&[&inter]);
-        assert!(!system_builds_chain(first.context()));
+        assert!(!system_builds_chain(first.context()).unwrap());
         first.publish_chain();
         assert!(published(&inter_sha1));
         assert!(!published(&root_sha1));
 
         let second = leaf(&[&inter, &root]);
-        assert!(!system_builds_chain(second.context()));
+        assert!(!system_builds_chain(second.context()).unwrap());
         second.publish_chain();
         assert!(published(&inter_sha1));
         assert!(published(&root_sha1));
-        assert!(system_builds_chain(second.context()));
-        assert!(system_builds_chain(first.context()));
+        assert!(system_builds_chain(second.context()).unwrap());
+        assert!(system_builds_chain(first.context()).unwrap());
+    }
+
+    /// STATEMENT: Publishing adds only the imported certificates on the leaf's chain, not the archive's unrelated certificates.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate, and with another CA's root, intermediate and leaf; leave out the leaf's root so its chain stays partial.
+    /// - Publish and check the leaf's intermediate is published.
+    /// - Check none of the other CA's certificates is published, not even its self-signed root while the chain is partial.
+    #[test]
+    fn test_publish_chain_skips_unrelated() {
+        use crate::x509::digest::sha1;
+
+        let root = issue("chain-only root", true, None);
+        let inter = issue("chain-only inter", true, Some(&root));
+        let leaf = issue("chain-only leaf", false, Some(&inter));
+        let other_root = issue("chain-only other root", true, None);
+        let other_inter = issue("chain-only other inter", true, Some(&other_root));
+        let other_leaf = issue("chain-only other leaf", false, Some(&other_inter));
+
+        let inter_sha1 = sha1(inter.0.der());
+        let others = [&other_root, &other_inter, &other_leaf].map(|(c, _)| sha1(c.der()));
+        let _unpublish = Unpublish([inter_sha1].into_iter().chain(others).collect());
+
+        let extras = [&other_leaf.0, &other_inter.0, &other_root.0, &inter.0];
+        let cert = import(&leaf, &extras);
+        assert!(!system_builds_chain(cert.context()).unwrap());
+        cert.publish_chain();
+        assert!(published(&inter_sha1));
+        for thumbprint in &others {
+            assert!(!published(thumbprint));
+        }
+        assert!(!system_builds_chain(cert.context()).unwrap());
+    }
+
+    /// STATEMENT: Once access to the local machine intermediate CA store is denied, publishing adds the chain to the current user's store.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate and its self-signed root.
+    /// - Publish with the local machine store opened read-only, so every add to it is denied, followed by the writable current user store.
+    /// - Check the intermediate and the root (the chain is still partial after the intermediate) are published, and neither is in the local machine store.
+    #[test]
+    fn test_publish_chain_falls_back_when_denied() {
+        use crate::x509::digest::sha1;
+
+        let root = issue("fallback root", true, None);
+        let inter = issue("fallback inter", true, Some(&root));
+        let leaf = issue("fallback leaf", false, Some(&inter));
+        let thumbprints = [&root, &inter].map(|(c, _)| sha1(c.der()));
+        let _unpublish = Unpublish(thumbprints.to_vec());
+
+        let cert = import(&leaf, &[&inter.0, &root.0]);
+        let stores = || {
+            Ok(vec![
+                (
+                    CertStore::open_system(CERT_SYSTEM_STORE_LOCAL_MACHINE, "CA")?,
+                    "local machine",
+                ),
+                (
+                    CertStore::open_system_writable(CERT_SYSTEM_STORE_CURRENT_USER, "CA")?,
+                    "current user",
+                ),
+            ])
+        };
+        publish_chain_with(cert.context(), imported(&cert), stores, system_builds_chain);
+        for thumbprint in &thumbprints {
+            assert!(published(thumbprint));
+            assert!(!in_local_machine(thumbprint));
+        }
+    }
+
+    /// STATEMENT: A failed system chain build stops publishing: nothing is added when the first build fails, the root is not added when the rebuild fails.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate and its self-signed root.
+    /// - Publish with a system chain check that always fails; check neither certificate is published.
+    /// - Publish again with a check that runs the real build first and fails on the rebuild; check it ran twice, the intermediate is published and the root is not.
+    #[test]
+    fn test_publish_chain_build_errors() {
+        use crate::x509::digest::sha1;
+
+        let root = issue("build error root", true, None);
+        let inter = issue("build error inter", true, Some(&root));
+        let leaf = issue("build error leaf", false, Some(&inter));
+        let (root_sha1, inter_sha1) = (sha1(root.0.der()), sha1(inter.0.der()));
+        let _unpublish = Unpublish(vec![root_sha1, inter_sha1]);
+        let failure = || io::Error::other("injected chain build failure");
+
+        let cert = import(&leaf, &[&inter.0, &root.0]);
+        let stores = || ca_stores(ChainPublishing::MachineThenUser);
+        publish_chain_with(cert.context(), imported(&cert), stores, |_| Err(failure()));
+        assert!(!published(&inter_sha1));
+        assert!(!published(&root_sha1));
+
+        let mut builds = 0;
+        publish_chain_with(cert.context(), imported(&cert), stores, |leaf| {
+            builds += 1;
+            if builds == 1 {
+                system_builds_chain(leaf)
+            } else {
+                Err(failure())
+            }
+        });
+        assert_eq!(builds, 2);
+        assert!(published(&inter_sha1));
+        assert!(!published(&root_sha1));
+    }
+
+    /// STATEMENT: Setting an imported client certificate publishes its chain before any connection.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate, leaving out the root so the chain stays partial.
+    /// - Set it on a new `ClientConfig` without connecting.
+    /// - Check the intermediate is published.
+    #[test]
+    fn test_set_client_cert_publishes_chain() {
+        use crate::x509::digest::sha1;
+
+        let root = issue("client cert root", true, None);
+        let inter = issue("client cert inter", true, Some(&root));
+        let leaf = issue("client cert leaf", false, Some(&inter));
+        let inter_sha1 = sha1(inter.0.der());
+        let _unpublish = Unpublish(vec![inter_sha1]);
+
+        let cert = import(&leaf, &[&inter.0]);
+        assert!(!published(&inter_sha1));
+        let _config = crate::schannel::ClientConfig::new().set_client_cert(cert);
+        assert!(published(&inter_sha1));
+    }
+
+    /// STATEMENT: `ChainPublishing::UserOnly` adds the chain to the current user's intermediate CA store only, the local machine's is not opened.
+    ///
+    /// HOW:
+    /// - Check the stores of `UserOnly` are the current user's alone, and those of `MachineThenUser` the local machine's, then the current user's.
+    /// - Import a leaf with its intermediate, leaving out the root so the chain stays partial, and publish it with `UserOnly`.
+    /// - Check the intermediate is published and is not in the local machine store.
+    #[test]
+    fn test_publish_chain_user_only() {
+        use crate::x509::digest::sha1;
+
+        let names = |mode| -> Vec<_> {
+            ca_stores(mode)
+                .unwrap()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        };
+        assert_eq!(names(ChainPublishing::UserOnly), ["current user"]);
+        assert_eq!(
+            names(ChainPublishing::MachineThenUser),
+            ["local machine", "current user"]
+        );
+
+        let root = issue("user only root", true, None);
+        let inter = issue("user only inter", true, Some(&root));
+        let leaf = issue("user only leaf", false, Some(&inter));
+        let inter_sha1 = sha1(inter.0.der());
+        let _unpublish = Unpublish(vec![inter_sha1]);
+
+        let cert = import(&leaf, &[&inter.0]);
+        cert.publish_chain_as(ChainPublishing::UserOnly);
+        assert!(published(&inter_sha1));
+        assert!(!in_local_machine(&inter_sha1));
+    }
+
+    /// STATEMENT: `ChainPublishing::Off` adds nothing and leaves the chain to be added when the certificate is used with another setting.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate, leaving out the root so the chain stays partial.
+    /// - Publish it with `Off`; check the intermediate is not published.
+    /// - Publish it again with `MachineThenUser`; check the intermediate is published now.
+    #[test]
+    fn test_publish_chain_off() {
+        use crate::x509::digest::sha1;
+
+        let root = issue("off root", true, None);
+        let inter = issue("off inter", true, Some(&root));
+        let leaf = issue("off leaf", false, Some(&inter));
+        let inter_sha1 = sha1(inter.0.der());
+        let _unpublish = Unpublish(vec![inter_sha1]);
+
+        let cert = import(&leaf, &[&inter.0]);
+        cert.publish_chain_as(ChainPublishing::Off);
+        assert!(!published(&inter_sha1));
+        cert.publish_chain_as(ChainPublishing::MachineThenUser);
+        assert!(published(&inter_sha1));
+    }
+
+    /// STATEMENT: `set_chain_publishing` applies to the client and server configurations of the whole process.
+    ///
+    /// HOW:
+    /// - Rerun this test in a child process, so the process-wide setting does not affect tests running in parallel.
+    /// - In the child, set `Off`, import a leaf with its intermediate (root left out), set it on a `ClientConfig` and create a `ServerConfig` with it; check the intermediate is not published.
+    /// - Set `UserOnly` and create another `ServerConfig` with the certificate; check the intermediate is published and is not in the local machine store.
+    #[test]
+    fn test_set_chain_publishing() {
+        use crate::x509::digest::sha1;
+
+        const CHILD: &str = "NTEX_TLS_CHAIN_PUBLISHING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "schannel::cert::tests::test_set_chain_publishing",
+                    "--exact",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let root = issue("setting root", true, None);
+        let inter = issue("setting inter", true, Some(&root));
+        let leaf = issue("setting leaf", false, Some(&inter));
+        let inter_sha1 = sha1(inter.0.der());
+        let _unpublish = Unpublish(vec![inter_sha1]);
+
+        let cert = import(&leaf, &[&inter.0]);
+        set_chain_publishing(ChainPublishing::Off);
+        let _client = crate::schannel::ClientConfig::new().set_client_cert(cert.clone());
+        let _server = crate::schannel::ServerConfig::new(cert.clone()).unwrap();
+        assert!(!published(&inter_sha1));
+
+        set_chain_publishing(ChainPublishing::UserOnly);
+        let _server = crate::schannel::ServerConfig::new(cert).unwrap();
+        assert!(published(&inter_sha1));
+        assert!(!in_local_machine(&inter_sha1));
     }
 }

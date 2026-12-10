@@ -759,6 +759,52 @@ async fn ip_target<B: Backend>() {
     }
 }
 
+/// STATEMENT: A server certificate given as a custom root is trusted by itself, a
+/// CA-issued one only on backends that support it, and the host name is still checked.
+///
+/// HOW:
+/// - Trust only the server certificate, which the private CA issued. With
+///   `issued_trusted`, connecting to `localhost` succeeds whether the server sends only
+///   that certificate or the CA too; otherwise both are rejected.
+/// - Trust only a self-signed `localhost` server certificate: connecting to `localhost`
+///   succeeds on every backend.
+/// - Connecting as `example.com` is rejected for each server.
+async fn pinned_leaf<B: Backend>(issued_trusted: bool) {
+    let pki = pki();
+    let pinned = connector::<B>(&TlsClientConfig::new().roots([pki.server.clone()]));
+    let with_ca = ServerOpts {
+        chain: vec![pki.ca.clone()],
+        ..ServerOpts::default()
+    };
+    for server in [Server::plain(&pki), Server::new(&pki, &with_ca)] {
+        let (client, srv) = handshake(&pinned, "localhost", &server).await;
+        if issued_trusted {
+            round_trip(&client.unwrap(), &srv.unwrap()).await;
+        } else {
+            assert!(client.is_err());
+        }
+        let (client, _) = handshake(&pinned, "example.com", &server).await;
+        assert!(client.is_err());
+    }
+
+    let key = testgen::key();
+    let san = San {
+        dns: &["localhost"],
+        ..San::default()
+    };
+    let self_signed = Pki {
+        server: testgen::cert("localhost", false, None, &key, &san, (-1, 1)),
+        server_key: key,
+        ..pki
+    };
+    let server = Server::plain(&self_signed);
+    let pinned = connector::<B>(&TlsClientConfig::new().roots([self_signed.server.clone()]));
+    let (client, srv) = handshake(&pinned, "localhost", &server).await;
+    round_trip(&client.unwrap(), &srv.unwrap()).await;
+    let (client, _) = handshake(&pinned, "example.com", &server).await;
+    assert!(client.is_err());
+}
+
 /// STATEMENT: An intermediate CA in the custom roots is a trust anchor, and it doesn't
 /// make its issuer trusted.
 ///
@@ -991,7 +1037,7 @@ mod openssl {
     use ntex_tls::client::TlsClientConfig;
     use tls_openssl::ssl::SslVerifyMode;
 
-    use super::{Server, build_error, connector, handshake, pki, round_trip};
+    use super::{Server, build_error, connector, handshake, pki};
 
     common_tests!(ntex_tls::client::Openssl);
 
@@ -1020,19 +1066,11 @@ mod openssl {
     /// by itself, and still checks the host name.
     ///
     /// HOW:
-    /// - Trust only the server certificate, which the private CA issued; the server sends
-    ///   only that certificate.
-    /// - Connecting to `localhost` succeeds; connecting as `example.com` is rejected.
+    /// - Run `pinned_leaf` with the OpenSSL backend, expecting the CA-issued server
+    ///   certificate to be trusted.
     #[ntex::test]
     async fn pinned_leaf() {
-        let pki = pki();
-        let server = Server::plain(&pki);
-        let pinned = connector::<B>(&TlsClientConfig::new().roots([pki.server.clone()]));
-        let (client, srv) = handshake(&pinned, "localhost", &server).await;
-        round_trip(&client.unwrap(), &srv.unwrap()).await;
-
-        let (client, _) = handshake(&pinned, "example.com", &server).await;
-        assert!(client.is_err());
+        super::pinned_leaf::<B>(true).await;
     }
 
     /// STATEMENT: The OpenSSL hook runs after the neutral settings and its errors fail `new`.
@@ -1100,6 +1138,17 @@ mod rustls {
     #[ntex::test]
     async fn client_identity() {
         super::client_identity::<B>().await;
+    }
+
+    /// STATEMENT: rustls trusts a server certificate given as a custom root by itself only
+    /// when it is self-signed, and still checks the host name.
+    ///
+    /// HOW:
+    /// - Run `pinned_leaf` with the rustls backend, expecting the CA-issued server
+    ///   certificate to be rejected.
+    #[ntex::test]
+    async fn pinned_leaf() {
+        super::pinned_leaf::<B>(false).await;
     }
 
     /// Ring provider without TLS 1.3 cipher suites.
@@ -1344,6 +1393,17 @@ mod schannel {
     };
 
     common_tests!(ntex_tls::client::Schannel);
+
+    /// STATEMENT: Schannel trusts a CA-issued server certificate given as a custom root
+    /// by itself, and still checks the host name.
+    ///
+    /// HOW:
+    /// - Run `pinned_leaf` with the Schannel backend, expecting the CA-issued server
+    ///   certificate to be trusted.
+    #[ntex::test]
+    async fn pinned_leaf() {
+        super::pinned_leaf::<B>(true).await;
+    }
 
     /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput`.
     ///

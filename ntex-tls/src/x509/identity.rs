@@ -27,9 +27,11 @@
 //! [`ClientIdentity`] imports use ephemeral keys instead.
 //!
 //! Schannel sends the chain it builds from the system stores. When they can't complete it,
-//! the other certificates of an [`Identity`] import are added to the local machine's
-//! intermediate CA store (the current user's without access) the first time Schannel
-//! credentials are acquired, as .NET does; they stay there.
+//! the certificates of an [`Identity`] import that are on its chain are added to an
+//! intermediate CA store, as .NET does, when the identity is first used by a Schannel client
+//! or server configuration; the local machine's store is used, or the current user's when
+//! access to it is denied. They stay there. On Windows, `schannel::set_chain_publishing`
+//! selects the store or turns this off.
 //!
 //! Key material is never logged, `Debug` redacts the key.
 //!

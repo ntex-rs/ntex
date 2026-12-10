@@ -20,14 +20,19 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 ///   [`Identity`](crate::x509::Identity) loaders, which persist the key.
 ///
 /// Schannel sends the identity's chain as it builds it from the system stores;
-/// imported identities add missing certificates to an intermediate CA store,
-/// see [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12).
+/// imported identities add the missing certificates of their chain to an
+/// intermediate CA store when the connector is built, see
+/// [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12);
+/// [`set_chain_publishing`](crate::schannel::set_chain_publishing) selects the
+/// store or turns this off.
 ///
 /// With custom trust roots, Schannel's own validation is disabled and the
 /// server certificate is checked once the handshake completes; a failure sends
 /// a fatal alert and fails the handshake with [`io::ErrorKind::InvalidData`]:
 /// - only the configured roots are trusted, the Windows trust store is not
-///   used; a configured intermediate CA is a trust anchor too (partial chain);
+///   used; a configured intermediate CA is a trust anchor too (partial chain),
+///   and so is a configured server certificate, which is then trusted by
+///   itself;
 /// - the chain is built from the certificates sent by the server and the
 ///   configured roots, no certificates are downloaded (AIA);
 /// - every certificate must be valid at the time of the check, including the

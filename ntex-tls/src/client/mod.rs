@@ -168,9 +168,9 @@ impl TlsClientConfig {
     /// so it can be an intermediate CA: the server's chain has to reach one of
     /// them, not a self-signed root.
     ///
-    /// A server certificate given here is trusted by itself on OpenSSL; rustls
-    /// trusts it only when it is self-signed. The host name is checked either
-    /// way.
+    /// A server certificate given here is trusted by itself on OpenSSL and
+    /// Schannel; rustls trusts it only when it is self-signed. The host name is
+    /// checked either way.
     ///
     /// OpenSSL and Schannel reject a certificate given here that is expired or
     /// not yet valid; rustls ignores the validity period of these certificates.

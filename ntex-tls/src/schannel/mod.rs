@@ -11,7 +11,9 @@
 //! Windows policy. Custom trust roots are available through
 //! [`crate::client::TlsClientConfig::roots`]. [`ServerConfig::request_client_cert`] requests an optional
 //! certificate but leaves its trust validation to the application. Certificate
-//! identities come from a PFX archive or an existing Windows certificate store.
+//! identities come from a PFX archive or an existing Windows certificate store;
+//! [`set_chain_publishing`] selects where imported identities add their chain
+//! for Schannel to send it.
 //!
 //! Protocol versions and cipher suites follow system policy and OS support.
 //! Both configurations offer `h2` and `http/1.1` by default. Metadata queries
@@ -46,7 +48,7 @@ use crate::win::ServerVerifier;
 use crate::{PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
 pub use self::accept::TlsAcceptor;
-pub use self::cert::{CertStoreLocation, Certificate};
+pub use self::cert::{CertStoreLocation, Certificate, ChainPublishing, set_chain_publishing};
 pub use self::connect::TlsConnector;
 
 /// Windows Schannel client configuration.
@@ -146,8 +148,15 @@ impl ClientConfig {
     /// Without it, no certificate is sent. The certificate and its private key
     /// are retained by the configuration and acquired credentials. This creates
     /// a fresh credential cache without changing other clones.
+    ///
+    /// For a certificate imported with [`Certificate::from_pkcs12`], the archive
+    /// certificates the system stores need to complete its chain are added to
+    /// an intermediate CA store here, once per certificate, see
+    /// [`set_chain_publishing`].
     #[must_use]
     pub fn set_client_cert(mut self, cert: Certificate) -> Self {
+        // publish before the first connection, not under the credentials lock
+        cert.publish_chain();
         self.cert = Some(cert);
         // credentials carry the certificate
         self.cred = Arc::default();
