@@ -166,7 +166,7 @@ pub(crate) async fn accept_slot() -> CounterGuard {
 
 /// Maps exactly `h2` to HTTP/2; absent or other ALPN values fall back to HTTP/1.
 pub(crate) fn http_protocol(alpn: Option<&[u8]>) -> HttpProtocol {
-    if alpn == Some(b"h2") {
+    if alpn == Some(crate::ALPN_H2.as_bytes()) {
         HttpProtocol::Http2
     } else {
         HttpProtocol::Http1

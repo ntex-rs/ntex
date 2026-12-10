@@ -732,7 +732,7 @@ async fn handshake<F: Filter>(io: Io<F>, ctx: Context) -> io::Result<Io<Layer<Sc
 }
 
 /// ALPN protocols offered or accepted by default.
-const DEFAULT_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
+const DEFAULT_ALPN: &[&[u8]] = &[crate::ALPN_H2.as_bytes(), crate::ALPN_HTTP1.as_bytes()];
 
 /// Encodes ALPN wire names inside a native-endian SSPI application-protocols buffer.
 ///

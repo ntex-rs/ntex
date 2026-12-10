@@ -49,7 +49,7 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 /// and cannot be reused to log in elsewhere.
 ///
 /// The OpenSSL hook is ignored.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Schannel;
 
 impl private::Sealed for Schannel {}

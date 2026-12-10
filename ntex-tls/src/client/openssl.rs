@@ -15,7 +15,7 @@ use crate::{TlsVersion, openssl::SslFilter};
 /// up client sessions by itself, and the session to resume must be set on each
 /// connection. The rustls and Schannel backends resume sessions with servers
 /// they connected to before.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Openssl;
 
 impl private::Sealed for Openssl {}

@@ -21,7 +21,7 @@ use crate::{TlsVersion, rustls::TlsClientFilter};
 /// system trust store is loaded when the configuration is built. TLS 1.2 and
 /// TLS 1.3 are supported; a minimum below TLS 1.2 allows both. The OpenSSL
 /// hook is ignored.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Rustls;
 
 impl private::Sealed for Rustls {}

@@ -6,7 +6,7 @@ use ntex_io::{Filter, Io, Layer};
 use ntex_net::connect::{Address, Connect, ConnectError, Connector};
 use ntex_service::{Ctx, IntoService, Service, cfg::SharedCfg};
 
-use super::{Backend, TlsClientConfig};
+use super::{Backend, DefaultBackend, TlsClientConfig};
 use crate::TlsConfig;
 
 /// Opens a transport and upgrades it to client-side TLS with backend `B`.
@@ -23,8 +23,22 @@ pub struct TlsClientConnector<B: Backend, S> {
     config: B::Config,
 }
 
+impl<A: Address> TlsClientConnector<DefaultBackend, Connector<A>> {
+    /// Creates a connector with [`DefaultBackend`] and the default network connector.
+    ///
+    /// Same as [`new`](Self::new) with `DefaultBackend::default()`.
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings and settings the backend can't honor return
+    /// [`io::ErrorKind::InvalidInput`].
+    pub fn with_default(cfg: &TlsClientConfig) -> io::Result<Self> {
+        Self::new(cfg, DefaultBackend::default())
+    }
+}
+
 impl<B: Backend, A: Address> TlsClientConnector<B, Connector<A>> {
-    /// Creates a connector using the default network connector.
+    /// Creates a connector with `backend` and the default network connector.
     ///
     /// Builds the backend configuration; this may block.
     ///
@@ -32,7 +46,8 @@ impl<B: Backend, A: Address> TlsClientConnector<B, Connector<A>> {
     ///
     /// Invalid settings and settings the backend can't honor return
     /// [`io::ErrorKind::InvalidInput`].
-    pub fn new(cfg: &TlsClientConfig) -> io::Result<Self> {
+    pub fn new(cfg: &TlsClientConfig, backend: B) -> io::Result<Self> {
+        let _ = backend;
         Ok(TlsClientConnector {
             svc: Connector::default(),
             config: B::build(cfg)?,

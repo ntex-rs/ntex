@@ -105,6 +105,12 @@ pub use self::types::{
     PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
 };
 
+/// ALPN protocol identifier of HTTP/2.
+pub const ALPN_H2: &str = "h2";
+
+/// ALPN protocol identifier of HTTP/1.1.
+pub const ALPN_HTTP1: &str = "http/1.1";
+
 /// Sets the per-worker limit on concurrent server TLS handshakes.
 ///
 /// Every server handshake takes a slot before it starts and holds it until it
