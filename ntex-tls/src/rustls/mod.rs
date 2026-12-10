@@ -28,7 +28,9 @@ mod stream;
 pub use self::accept::TlsAcceptor;
 pub use self::client::TlsClientFilter;
 pub use self::connect::TlsConnector;
-pub use self::identity::{certified_key, client_certified_key};
+pub use self::identity::{
+    certified_key, certified_key_with, client_certified_key, client_certified_key_with,
+};
 pub use self::server::{TlsServerFilter, accept};
 
 use self::stream::Stream;

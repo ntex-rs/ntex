@@ -6,6 +6,7 @@ use std::fmt;
 #[cfg(not(windows))]
 use std::sync::Arc;
 
+use super::crypto::Provider;
 use super::{Certificate, Error, KeyType};
 
 /// Hash algorithm used by a signature scheme.
@@ -42,21 +43,30 @@ pub struct PrivateKey {
     key: tls_openssl::pkey::PKey<tls_openssl::pkey::Private>,
     #[cfg(windows)]
     pub(crate) native: super::cng::CngKey,
+    pub(crate) provider: Provider,
 }
 
 impl PrivateKey {
-    /// Imports unencrypted PKCS#8 and verifies that it matches `cert`.
-    pub(crate) fn from_pkcs8(cert: &Certificate, der: &[u8]) -> Result<Self, Error> {
+    /// Imports unencrypted PKCS#8 with `provider` and verifies that it matches `cert`.
+    pub(crate) fn from_pkcs8(
+        cert: &Certificate,
+        der: &[u8],
+        provider: Provider,
+    ) -> Result<Self, Error> {
         #[cfg(windows)]
         {
             let native = super::cng::from_pkcs8(cert, der)?;
-            Ok(Self::from_native(cert.clone(), native))
+            Ok(Self {
+                cert: cert.clone(),
+                native,
+                provider,
+            })
         }
         #[cfg(all(not(windows), feature = "rustls"))]
         {
             use tls_rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-            let provider = super::crypto::provider()?;
             let key = provider
+                .get()
                 .key_provider
                 .load_private_key(PrivatePkcs8KeyDer::from(der.to_vec()).into())
                 .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
@@ -71,6 +81,7 @@ impl PrivateKey {
                 cert: cert.clone(),
                 der: Arc::new(zeroize::Zeroizing::new(der.to_vec())),
                 signing_key: key,
+                provider,
             })
         }
         #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
@@ -88,13 +99,18 @@ impl PrivateKey {
                 cert: cert.clone(),
                 der: Arc::new(zeroize::Zeroizing::new(der.to_vec())),
                 key,
+                provider,
             })
         }
     }
 
     #[cfg(windows)]
     pub(crate) fn from_native(cert: Certificate, native: super::cng::CngKey) -> Self {
-        Self { cert, native }
+        Self {
+            cert,
+            native,
+            provider: Provider {},
+        }
     }
 
     /// The public key's recognized algorithm, or `None` for other provider-supported types.
@@ -305,6 +321,7 @@ mod tests {
             let key = PrivateKey::from_pkcs8(
                 identity.cert(),
                 identity.private_key().export_pkcs8_der().unwrap(),
+                Provider::current().unwrap(),
             )
             .unwrap();
             let signature = key.sign(SignScheme::Ecdsa(hash), b"message").unwrap();

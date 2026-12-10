@@ -218,6 +218,12 @@ impl TlsClientConfig {
     /// Without it the rustls backend uses the process default provider, or ring
     /// when none is installed and the `rustls-ring` feature is enabled. Other
     /// backends ignore it.
+    ///
+    /// Outside Windows the client identity signs with this provider too: its key is
+    /// loaded again with it, unless the identity was loaded with the same `Arc`, see
+    /// [`ClientIdentity::from_der_with_provider`](crate::x509::ClientIdentity::from_der_with_provider).
+    /// A key the provider can't load fails [`TlsClientConnector::new`] with
+    /// `InvalidInput`.
     #[cfg(feature = "rustls")]
     #[must_use]
     pub fn rustls_provider(

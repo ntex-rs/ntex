@@ -1,4 +1,5 @@
 //! Adapters from portable identities to rustls signing keys, including opaque CNG keys.
+use tls_rustls::crypto::CryptoProvider;
 use tls_rustls::pki_types::CertificateDer;
 use tls_rustls::sign::CertifiedKey;
 
@@ -6,7 +7,9 @@ use crate::x509::{ClientIdentity, Error, Identity};
 
 /// Packages an identity for a rustls client/server certificate resolver.
 ///
-/// The chain is ordered and excludes the self-signed root. Native keys sign in place.
+/// The chain is ordered and excludes the self-signed root. The key is the one the identity
+/// was loaded with, see [`certified_key_with`] to sign with another provider. Native keys
+/// sign in place.
 ///
 /// # Errors
 /// See [`Identity::ordered_chain`].
@@ -15,21 +18,79 @@ pub fn certified_key(identity: &Identity) -> Result<CertifiedKey, Error> {
     Ok(client_certified_key(&client))
 }
 
+/// Like [`certified_key`], with the key loaded by `provider`.
+///
+/// Use the provider of the rustls configuration, so that it also signs the handshake. See
+/// [`client_certified_key_with`].
+///
+/// # Errors
+/// See [`Identity::ordered_chain`] and [`client_certified_key_with`].
+pub fn certified_key_with(
+    identity: &Identity,
+    provider: &CryptoProvider,
+) -> Result<CertifiedKey, Error> {
+    let client = ClientIdentity::from_identity(identity.clone())?;
+    client_certified_key_with(&client, provider)
+}
+
 /// Packages an already ordered client identity for a rustls certificate resolver.
 ///
-/// On Windows the adapter retains the native key owner; no private key is exported.
+/// The key is the one the identity was loaded with. On Windows the adapter retains the
+/// native key owner; no private key is exported.
 #[must_use]
 pub fn client_certified_key(identity: &ClientIdentity) -> CertifiedKey {
-    let chain = identity
-        .chain()
-        .iter()
-        .map(|cert| CertificateDer::from(cert.der().to_vec()))
-        .collect();
     #[cfg(not(windows))]
     let key = identity.private_key().signing_key.clone();
     #[cfg(windows)]
     let key = std::sync::Arc::new(NativeKey(identity.private_key().clone()));
-    CertifiedKey::new(chain, key)
+    CertifiedKey::new(chain(identity), key)
+}
+
+/// Like [`client_certified_key`], with the key loaded by `provider`.
+///
+/// The identity's key is reused when the identity was loaded with this provider (the same
+/// `Arc`), otherwise `provider` loads the PKCS#8 key again. On Windows the native key signs
+/// and `provider` is ignored.
+///
+/// # Errors
+/// [`Error::InvalidIdentity`] if `provider` cannot load the key or it does not match the
+/// certificate.
+pub fn client_certified_key_with(
+    identity: &ClientIdentity,
+    provider: &CryptoProvider,
+) -> Result<CertifiedKey, Error> {
+    #[cfg(not(windows))]
+    {
+        use std::sync::Arc;
+        use tls_rustls::pki_types::PrivatePkcs8KeyDer;
+
+        if std::ptr::eq(Arc::as_ptr(identity.private_key().provider.get()), provider) {
+            return Ok(client_certified_key(identity));
+        }
+        let invalid = |e: tls_rustls::Error| Error::InvalidIdentity(e.to_string());
+        let key = provider
+            .key_provider
+            .load_private_key(
+                PrivatePkcs8KeyDer::from(identity.private_key_pkcs8_der().to_vec()).into(),
+            )
+            .map_err(invalid)?;
+        let certified = CertifiedKey::new(chain(identity), key);
+        certified.keys_match().map_err(invalid)?;
+        Ok(certified)
+    }
+    #[cfg(windows)]
+    {
+        let _ = provider;
+        Ok(client_certified_key(identity))
+    }
+}
+
+fn chain(identity: &ClientIdentity) -> Vec<CertificateDer<'static>> {
+    identity
+        .chain()
+        .iter()
+        .map(|cert| CertificateDer::from(cert.der().to_vec()))
+        .collect()
 }
 
 #[cfg(windows)]

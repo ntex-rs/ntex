@@ -907,11 +907,24 @@ mod openssl {
 
 #[cfg(feature = "rustls")]
 mod rustls {
+    #[cfg(not(windows))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{io, sync::Arc};
 
     use ntex_tls::{TlsVersion, client::TlsClientConfig};
     use tls_rustls::crypto::{CryptoProvider, ring};
+    #[cfg(not(windows))]
+    use {
+        ntex_tls::PeerCertChainDer,
+        ntex_tls::x509::{self, ClientIdentity, testgen},
+        tls_rustls::crypto::KeyProvider,
+        tls_rustls::pki_types::{PrivateKeyDer, SubjectPublicKeyInfoDer},
+        tls_rustls::sign::{Signer, SigningKey},
+        tls_rustls::{SignatureAlgorithm, SignatureScheme},
+    };
 
+    #[cfg(not(windows))]
+    use super::{ClientPki, client_auth_server, client_pki};
     use super::{Server, build_error, connector, handshake, pki};
 
     common_tests!(ntex_tls::client::Rustls);
@@ -967,6 +980,189 @@ mod rustls {
         assert_eq!(version(&cfg).await, Some(TlsVersion::Tls12));
 
         let cfg = cfg.min_version(TlsVersion::Tls13);
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Key provider that counts loaded keys and signatures, or refuses every key.
+    #[cfg(not(windows))]
+    #[derive(Debug, Default)]
+    struct CountingKeys {
+        refuse: bool,
+        loads: AtomicUsize,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl KeyProvider for CountingKeys {
+        fn load_private_key(
+            &self,
+            key_der: PrivateKeyDer<'static>,
+        ) -> Result<Arc<dyn SigningKey>, tls_rustls::Error> {
+            if self.refuse {
+                return Err(tls_rustls::Error::General("key refused".into()));
+            }
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            #[allow(deprecated)] // This test suite deliberately uses the ring provider.
+            let inner = ring::default_provider()
+                .key_provider
+                .load_private_key(key_der)?;
+            Ok(Arc::new(CountingKey {
+                inner,
+                signs: self.signs.clone(),
+            }))
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[derive(Debug)]
+    struct CountingKey {
+        inner: Arc<dyn SigningKey>,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl SigningKey for CountingKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            let inner = self.inner.choose_scheme(offered)?;
+            Some(Box::new(CountingSigner {
+                inner,
+                signs: self.signs.clone(),
+            }))
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            self.inner.public_key()
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.inner.algorithm()
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[derive(Debug)]
+    struct CountingSigner {
+        inner: Box<dyn Signer>,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl Signer for CountingSigner {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, tls_rustls::Error> {
+            self.signs.fetch_add(1, Ordering::SeqCst);
+            self.inner.sign(message)
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            self.inner.scheme()
+        }
+    }
+
+    /// Ring provider that loads keys with `keys`.
+    #[cfg(not(windows))]
+    fn keys_provider(keys: CountingKeys) -> (&'static CountingKeys, Arc<CryptoProvider>) {
+        let keys: &'static CountingKeys = Box::leak(Box::new(keys));
+        #[allow(deprecated)] // This test suite deliberately uses the ring provider.
+        let provider = CryptoProvider {
+            key_provider: keys,
+            ..ring::default_provider()
+        };
+        (keys, Arc::new(provider))
+    }
+
+    /// STATEMENT: The rustls backend signs the client identity with the configured crypto
+    /// provider, and reuses the key of an identity loaded with that same provider.
+    ///
+    /// HOW:
+    /// - A ring provider whose key provider counts loaded keys and signatures; the server
+    ///   requires a client certificate.
+    /// - An identity loaded with the process default: building the connector loads the key
+    ///   once with the configured provider, and the handshake signs once with it.
+    /// - An identity loaded with `from_der_with_provider` and the same `Arc`: the key is
+    ///   loaded once when the identity is built, not again by the connector, and the
+    ///   handshake signs once with it.
+    /// - In both cases the server sees the chain `[leaf, intermediate]`.
+    #[cfg(not(windows))]
+    #[ntex::test]
+    async fn identity_signs_with_rustls_provider() {
+        let pki = pki();
+        let client_pki = client_pki();
+        let server = client_auth_server(&pki, &client_pki);
+        let ClientPki {
+            inter,
+            leaf,
+            leaf_key,
+            ..
+        } = &client_pki;
+        let check = async |keys: &CountingKeys, cfg: &TlsClientConfig| {
+            let connector = connector::<B>(cfg);
+            assert_eq!(keys.loads.load(Ordering::SeqCst), 1);
+            let (client, srv) = handshake(&connector, "localhost", &server).await;
+            client.unwrap();
+            let chain = srv
+                .unwrap()
+                .query::<PeerCertChainDer>()
+                .into_inner()
+                .unwrap();
+            assert_eq!(chain.0, [leaf.der().clone(), inter.der().clone()]);
+            assert_eq!(keys.signs.load(Ordering::SeqCst), 1);
+        };
+
+        let (keys, provider) = keys_provider(CountingKeys::default());
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .identity(testgen::client(leaf, leaf_key, &[inter]))
+            .rustls_provider(provider);
+        check(keys, &cfg).await;
+
+        let (keys, provider) = keys_provider(CountingKeys::default());
+        let identity = ClientIdentity::from_der_with_provider(
+            &[leaf.der().as_ref(), inter.der().as_ref()],
+            &leaf_key.pkcs8_der(),
+            provider.clone(),
+        )
+        .unwrap();
+        assert_eq!(keys.loads.load(Ordering::SeqCst), 1);
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .identity(identity)
+            .rustls_provider(provider);
+        check(keys, &cfg).await;
+    }
+
+    /// STATEMENT: A provider that cannot load the identity's key fails identity loading
+    /// with `InvalidIdentity` and connector construction with `InvalidInput`.
+    ///
+    /// HOW:
+    /// - A ring provider whose key provider refuses every key.
+    /// - `ClientIdentity::from_der_with_provider` with it returns `InvalidIdentity`.
+    /// - A connector with an identity loaded with the process default and that provider
+    ///   fails `new` with `InvalidInput`.
+    #[cfg(not(windows))]
+    #[test]
+    fn rustls_provider_refuses_identity_key() {
+        let ClientPki {
+            inter,
+            leaf,
+            leaf_key,
+            ..
+        } = client_pki();
+        let (_, provider) = keys_provider(CountingKeys {
+            refuse: true,
+            ..CountingKeys::default()
+        });
+        let err = ClientIdentity::from_der_with_provider(
+            &[leaf.der().as_ref()],
+            &leaf_key.pkcs8_der(),
+            provider.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, x509::Error::InvalidIdentity(_)), "{err:?}");
+
+        let cfg = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .identity(testgen::client(&leaf, &leaf_key, &[&inter]))
+            .rustls_provider(provider);
         assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
     }
 }
