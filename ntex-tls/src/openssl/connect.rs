@@ -1,6 +1,4 @@
 //! Client service that composes transport establishment with an OpenSSL handshake.
-use std::io;
-
 use ntex_error::Error;
 use ntex_io::{Filter, Io, Layer};
 use ntex_net::connect::{Address, Connect, ConnectError, Connector};
@@ -61,7 +59,8 @@ impl<S> SslConnector<S> {
     ///
     /// # Errors
     ///
-    /// OpenSSL configuration failures become [`io::ErrorKind::InvalidInput`].
+    /// A `host` OpenSSL rejects (empty, over 255 bytes, with a NUL byte or
+    /// otherwise invalid) becomes [`std::io::ErrorKind::InvalidInput`].
     /// Configuration, handshake, timeout, and transport failures are wrapped as
     /// [`ConnectError`] and tagged with the TLS configuration's service identity.
     pub async fn connect<F: Filter>(
@@ -72,11 +71,7 @@ impl<S> SslConnector<S> {
     ) -> Result<Io<Layer<SslFilter, F>>, Error<ConnectError>> {
         let cfg = cfg.get::<TlsConfig>();
         crate::utils::connect(&cfg, host, async {
-            let ssl = self
-                .openssl
-                .configure()
-                .and_then(|config| config.into_ssl(host))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let ssl = super::client_ssl(&self.openssl, host)?;
             super::handshake(io, ssl, false).await
         })
         .await
@@ -134,5 +129,34 @@ mod tests {
             .call(Connect::new("").set_addr(Some(server.addr())))
             .await;
         assert!(result.is_err());
+    }
+
+    /// STATEMENT: `SslConnector::connect` rejects a host OpenSSL can't use with
+    /// `InvalidInput` instead of panicking.
+    ///
+    /// HOW:
+    /// - Connect an in-memory transport with an empty host and with a host containing
+    ///   a NUL byte.
+    /// - Each call fails with `ConnectError::Io` of kind `InvalidInput`.
+    #[ntex::test]
+    async fn test_openssl_connect_invalid_host() {
+        let ssl = OpensslConnector::builder(SslMethod::tls()).unwrap();
+        let connector = SslConnector::<Connector<&'static str>>::new(ssl.build());
+        for host in ["", "a\0b"] {
+            let (client, _server) = ntex_io::testing::IoTest::create();
+            let cfg = SharedCfg::new("CLI").build();
+            let err = connector
+                .connect(Io::new(client, cfg.clone()), host, &cfg)
+                .await
+                .unwrap_err();
+            let ConnectError::Io(err) = &*err else {
+                panic!("unexpected connector error for {host:?}: {err:?}");
+            };
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "host {host:?}"
+            );
+        }
     }
 }

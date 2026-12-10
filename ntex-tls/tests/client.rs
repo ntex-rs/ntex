@@ -651,6 +651,33 @@ async fn handshake_timeout<B: Backend>() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
+/// STATEMENT: A host the backend can't use as a server name fails `connect` with
+/// `InvalidInput`.
+///
+/// HOW:
+/// - Connect over an in-memory transport with an empty host, a 256-byte host, a host
+///   with a space and a host with a NUL byte.
+/// - Each call fails within 5 s with `ConnectError::Io` of kind `InvalidInput`.
+async fn invalid_host<B: Backend>() {
+    let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
+    let long = "a".repeat(256);
+    for host in ["", long.as_str(), "a b", "a\0b"] {
+        let (client, _server) = pair();
+        let io = Io::new(client, SharedCfg::new("CLI"));
+        let err = timeout(
+            Millis(5_000),
+            connector.connect(io, host, &SharedCfg::new("CLI").build()),
+        )
+        .await
+        .expect("connector accepted an invalid host")
+        .unwrap_err();
+        let ConnectError::Io(err) = &*err else {
+            panic!("unexpected connector error for {host:?}: {err:?}");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "host {host:?}");
+    }
+}
+
 /// STATEMENT: Custom roots replace the system roots and the host name is verified.
 ///
 /// HOW:
@@ -874,6 +901,15 @@ mod openssl {
         super::min_version::<B>().await;
     }
 
+    /// STATEMENT: OpenSSL rejects a host it can't use as a server name with `InvalidInput`.
+    ///
+    /// HOW:
+    /// - Run `invalid_host` with the OpenSSL backend.
+    #[ntex::test]
+    async fn invalid_host() {
+        super::invalid_host::<B>().await;
+    }
+
     // OpenSSL can't use the non-exportable CNG keys `testgen` makes on Windows.
     #[cfg(not(windows))]
     #[ntex::test]
@@ -932,6 +968,15 @@ mod rustls {
     #[ntex::test]
     async fn min_version() {
         super::min_version::<B>().await;
+    }
+
+    /// STATEMENT: rustls rejects a host it can't use as a server name with `InvalidInput`.
+    ///
+    /// HOW:
+    /// - Run `invalid_host` with the rustls backend.
+    #[ntex::test]
+    async fn invalid_host() {
+        super::invalid_host::<B>().await;
     }
 
     #[ntex::test]

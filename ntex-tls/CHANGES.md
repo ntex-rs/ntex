@@ -16,6 +16,11 @@
   `TlsClientConfig::rustls_provider` instead of the process default; a key the
   provider can't load fails `TlsClientConnector::new` with `InvalidInput`
 
+* client, openssl: `connect` with a host containing a NUL byte returns
+  `InvalidInput` instead of panicking, in `TlsClientConnector` and
+  `openssl::SslConnector`; a failure to create the OpenSSL session is `Other`,
+  only a rejected host is `InvalidInput`
+
 ## [4.11.0] - 2026-12-10
 
 * new `client` module (openssl, rustls or Windows): backend-neutral client TLS
