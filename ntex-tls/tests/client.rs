@@ -335,7 +335,7 @@ mod imp {
 
 fn build<B: Backend>(cfg: &TlsClientConfig) -> io::Result<TlsConnector<B>> {
     init();
-    TlsConnector::<B>::new(cfg)
+    TlsConnector::<B>::new(cfg, B::default())
 }
 
 fn connector<B: Backend>(cfg: &TlsClientConfig) -> TlsConnector<B> {
@@ -956,6 +956,24 @@ fn default_backend() {
         "openssl"
     };
     assert_eq!(<DefaultBackend as Backend>::NAME, expected);
+}
+
+/// STATEMENT: `TlsClientConnector::with_default` builds a `DefaultBackend` connector from
+/// the given settings.
+///
+/// HOW:
+/// - Build a `TlsConnector<DefaultBackend>` with `with_default` from settings with
+///   `danger_accept_invalid_certs(true)`.
+/// - Connect to the private CA server and exchange data, which passes only if the
+///   settings were applied.
+#[ntex::test]
+async fn with_default_connector() {
+    init();
+    let pki = pki();
+    let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let connector: TlsConnector<DefaultBackend> = TlsClientConnector::with_default(&cfg).unwrap();
+    let (client, server) = handshake(&connector, "localhost", &Server::plain(&pki)).await;
+    round_trip(&client.unwrap(), &server.unwrap()).await;
 }
 
 /// Instantiates the tests every backend runs, for backend `$backend`.

@@ -1,6 +1,18 @@
 # Changes
 
-## [4.12.0] - unreleased
+## [4.12.0] - 2026-12-11
+
+* `TlsClientConnector::new(&cfg, backend)` takes the backend marker
+  as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
+  uses `DefaultBackend`
+
+* client: `Backend` requires `Default + Copy`, and the backend markers
+  implement `Default`
+
+* client: `TlsClientConfig::alpn_protocols` returns the ALPN protocols offered
+  to the server
+
+* `ALPN_H2` and `ALPN_HTTP1` name the HTTP/2 and HTTP/1.1 ALPN protocols
 
 * x509: `*_with_provider` constructors (`Identity::from_der_with_provider`,
   `from_pem_with_provider`, `from_pkcs12_with_provider`,

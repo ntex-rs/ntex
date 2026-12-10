@@ -1,22 +1,22 @@
 use ntex::client::{Client, ClientConfig, error::ClientError};
 use ntex::{SharedCfg, error::Error, time::Seconds};
-use tls_openssl::ssl::{self, SslMethod, SslVerifyMode};
+use ntex_tls::ALPN_H2;
+use ntex_tls::client::{Openssl, TlsClientConfig};
 
 #[ntex::main]
 async fn main() -> Result<(), Error<ClientError>> {
     env_logger::init();
     println!("Connecting to openssl webserver: 127.0.0.1:8443");
 
-    // load ssl keys
-    let mut builder = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-
-    // h2 alpn config
-    builder.set_alpn_protos(b"\x02h2").unwrap();
+    // the example server uses a self-signed certificate; h2 alpn config
+    let tls = TlsClientConfig::new()
+        .danger_accept_invalid_certs(true)
+        .alpn([ALPN_H2]);
 
     // create client
     let client = Client::builder()
-        .openssl(builder.build())
+        .secure(tls, Openssl)
+        .unwrap()
         .build(SharedCfg::new("H").add(ClientConfig::new().set_response_timeout(Seconds(5))));
 
     // Create request builder, configure request and send

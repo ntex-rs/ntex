@@ -14,9 +14,11 @@
 //! ```no_run
 //! use ntex_net::connect::Connector;
 //! use ntex_tls::client::{DefaultBackend, TlsClientConfig, TlsClientConnector};
+//! use ntex_tls::{ALPN_H2, ALPN_HTTP1};
 //!
-//! let cfg = TlsClientConfig::new().alpn(["h2", "http/1.1"]);
-//! let connector = TlsClientConnector::<DefaultBackend, Connector<&str>>::new(&cfg).unwrap();
+//! let cfg = TlsClientConfig::new().alpn([ALPN_H2, ALPN_HTTP1]);
+//! let connector: TlsClientConnector<DefaultBackend, Connector<&str>> =
+//!     TlsClientConnector::with_default(&cfg).unwrap();
 //! ```
 use std::{fmt, future::Future, io};
 
@@ -48,8 +50,9 @@ mod private {
 /// A TLS backend usable by [`TlsClientConnector`].
 ///
 /// Implemented by the backend marker types of this crate only. A marker type
-/// exists only when its backend is compiled.
-pub trait Backend: private::Sealed + 'static {
+/// exists only when its backend is compiled. Generic code gets a marker value
+/// with `B::default()`.
+pub trait Backend: private::Sealed + Default + Copy + 'static {
     /// Filter installed on top of the transport by the handshake.
     type Filter: FilterLayer;
 
@@ -80,7 +83,7 @@ pub trait Backend: private::Sealed + 'static {
     ) -> impl Future<Output = io::Result<Io<Layer<Self::Filter, F>>>>;
 }
 
-/// Backend used by [`TlsClientConnector`] when none is named.
+/// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
 /// Name a backend explicitly when the choice matters; enabling another backend
@@ -88,7 +91,7 @@ pub trait Backend: private::Sealed + 'static {
 #[cfg(windows)]
 pub type DefaultBackend = Schannel;
 
-/// Backend used by [`TlsClientConnector`] when none is named.
+/// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
 /// Name a backend explicitly when the choice matters; enabling another backend
@@ -96,7 +99,7 @@ pub type DefaultBackend = Schannel;
 #[cfg(all(not(windows), feature = "rustls"))]
 pub type DefaultBackend = Rustls;
 
-/// Backend used by [`TlsClientConnector`] when none is named.
+/// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
 /// Name a backend explicitly when the choice matters; enabling another backend
@@ -182,11 +185,17 @@ impl TlsClientConfig {
 
     /// Sets the ALPN protocols offered to the server, in preference order.
     ///
-    /// Each protocol must be 1 to 255 bytes long.
+    /// Each protocol must be 1 to 255 bytes long. [`ALPN_H2`](crate::ALPN_H2)
+    /// and [`ALPN_HTTP1`](crate::ALPN_HTTP1) name HTTP/2 and HTTP/1.1.
     #[must_use]
     pub fn alpn<P: AsRef<[u8]>>(mut self, protocols: impl IntoIterator<Item = P>) -> Self {
         self.alpn = protocols.into_iter().map(|p| p.as_ref().to_vec()).collect();
         self
+    }
+
+    /// Returns the ALPN protocols offered to the server, in preference order.
+    pub fn alpn_protocols(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.alpn.iter().map(Vec::as_slice)
     }
 
     /// Sets the minimum protocol version.
