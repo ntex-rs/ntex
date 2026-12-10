@@ -521,6 +521,12 @@ async fn fetch(config: rustls::ClientConfig) -> Result<(), Box<dyn std::error::E
 Build the client once and reuse it. Its connection pool lets later requests
 to the same host skip the TLS handshake.
 
+When the pool opens another connection to the same host, rustls (with its
+default `resumption` setting) and Schannel resume the earlier TLS session.
+Resumption skips certificate verification, and with TLS 1.2 it also saves a
+round trip. The OpenSSL connector does not resume sessions, so every new
+connection runs a full handshake.
+
 If you have a custom TLS connector service, including Schannel, pass it to
 `secure_connector`:
 

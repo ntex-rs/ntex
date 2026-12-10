@@ -232,7 +232,7 @@ impl Identity {
     /// # Errors
     /// Rejects empty chains, invalid certificates/keys, mismatched keys and unsupported key
     /// algorithms. On the rustls backend, [`Error::Backend`] without a default provider:
-    /// install one, enable `rustls-ring` or use [`Self::from_der_with_provider`].
+    /// install one, enable `rustls-ring` or use `Identity::from_der_with_provider`.
     pub fn from_der(certificates: &[&[u8]], private_key: &[u8]) -> Result<Self, Error> {
         Self::der(certificates, private_key, None)
     }

@@ -105,6 +105,9 @@ impl<M> ClientBuilder<M> {
     /// verification follows the connector's `configure()` defaults, so it is
     /// enabled unless `set_verify(SslVerifyMode::NONE)` disables verification
     /// altogether.
+    ///
+    /// TLS sessions are not resumed, so each new connection runs a full
+    /// handshake. A rustls connector resumes them by default.
     pub fn openssl(self, config: OpensslConnector) -> Self {
         use crate::connect::openssl::SslConnector;
 

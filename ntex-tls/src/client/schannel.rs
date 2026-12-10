@@ -9,8 +9,10 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 
 /// Windows Schannel client backend.
 ///
-/// Uses the Windows trust store and system protocol policy. Not supported, so
-/// [`Backend::build`] fails with [`io::ErrorKind::InvalidInput`]:
+/// Verifies the server with the Windows trust store, or only with the
+/// configured [`roots`](TlsClientConfig::roots) when set, and follows the
+/// system protocol policy. Not supported, so [`Backend::build`] fails with
+/// [`io::ErrorKind::InvalidInput`]:
 /// - minimum version TLS 1.3 (lower minimums follow the system policy);
 /// - client identities with an ephemeral key (PEM, DER or PKCS#12
 ///   [`ClientIdentity`](crate::x509::ClientIdentity) loaders); load the
@@ -34,6 +36,12 @@ use crate::schannel::{ClientConfig, SchannelFilter};
 /// - the host name is matched by the Windows SSL policy;
 /// - revocation is not checked;
 /// - renegotiated or post-handshake certificates are not checked again.
+///
+/// Because of this late check, a server that asks for a client certificate
+/// receives the client identity's certificate chain and handshake signature
+/// before its own certificate is checked. An impostor server learns which
+/// identity the client holds, but the signature covers only that handshake
+/// and cannot be reused to log in elsewhere.
 ///
 /// The OpenSSL hook is ignored.
 #[derive(Debug, Clone, Copy)]
