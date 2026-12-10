@@ -907,15 +907,12 @@ fn start_server(cfg: TestServerConfig, factory: AppFactory) -> TestServer {
     let client = {
         #[cfg(feature = "openssl")]
         {
-            use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+            use crate::tls::client::{Openssl, TlsClientConfig};
 
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            builder.set_verify(SslVerifyMode::NONE);
-            let _ = builder
-                .set_alpn_protos(b"\x02h2\x08http/1.1")
-                .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
+            let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
             Client::builder()
-                .openssl(builder.build())
+                .secure(tls, Openssl)
+                .expect("TLS client configuration")
                 .build(cfg.clone())
         }
         #[cfg(not(feature = "openssl"))]
@@ -1168,16 +1165,12 @@ impl TestServer {
     pub async fn ws_at(&self, path: &str) -> Result<WsConnection<Sealed>, Error<WsClientError>> {
         #[cfg(feature = "openssl")]
         if self.ssl {
-            use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+            use crate::tls::client::{Openssl, TlsClientConfig};
 
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            builder.set_verify(SslVerifyMode::NONE);
-            let _ = builder
-                .set_alpn_protos(b"\x08http/1.1")
-                .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
-
+            let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
             return WsClient::new(self.url(path), &self.cfg)
-                .openssl(builder.build())
+                .secure(tls, Openssl)
+                .expect("TLS client configuration")
                 .connect()
                 .await
                 .map(WsConnection::seal);

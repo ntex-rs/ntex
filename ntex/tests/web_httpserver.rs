@@ -97,15 +97,14 @@ fn ssl_acceptor() -> std::io::Result<SslAcceptorBuilder> {
 
 #[cfg(feature = "openssl")]
 async fn client() -> ntex::client::Client {
-    use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder
-        .set_alpn_protos(b"\x02h2\x08http/1.1")
-        .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
+    use ntex::tls::client::{Openssl, TlsClientConfig};
 
     ntex::client::Client::builder()
-        .openssl(builder.build())
+        .secure(
+            TlsClientConfig::new().danger_accept_invalid_certs(true),
+            Openssl,
+        )
+        .unwrap()
         .build(
             SharedCfg::new("TEST")
                 .add(IoConfig::new().set_connect_timeout(30))
@@ -489,22 +488,26 @@ async fn test_bind_error() {
 }
 
 #[cfg(feature = "openssl")]
-async fn client_alpn(protos: &[u8]) -> ntex::client::Client {
-    use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    builder.set_alpn_protos(protos).unwrap();
+async fn client_alpn(protos: &[&str]) -> ntex::client::Client {
+    use ntex::tls::client::{Openssl, TlsClientConfig};
 
+    let cfg = TlsClientConfig::new()
+        .danger_accept_invalid_certs(true)
+        .alpn(protos);
     ntex::client::Client::builder()
-        .openssl(builder.build())
+        .secure(cfg, Openssl)
+        .unwrap()
         .build(SharedCfg::default())
 }
 
-/// STATEMENT: An OpenSSL listener negotiates supported ALPN and falls back to HTTP/1.1 for unknown protocols.
+/// STATEMENT: An OpenSSL listener negotiates supported ALPN and falls back to HTTP/1.1 for unknown
+/// protocols; `ClientBuilder::secure` offers HTTP/2 only when the config sets no ALPN.
 ///
 /// HOW:
 /// - Serve the request version from a supplied OpenSSL TCP listener.
-/// - Offer HTTP/2 plus HTTP/1.1, HTTP/1.1 only, and an unknown protocol; assert successful responses with versions HTTP/2, HTTP/1.1, and HTTP/1.1 respectively.
+/// - Build clients with `ClientBuilder::secure` offering no ALPN, HTTP/2 plus HTTP/1.1, HTTP/1.1
+///   only, and an unknown protocol; assert successful responses with versions HTTP/2, HTTP/2,
+///   HTTP/1.1, and HTTP/1.1 respectively.
 #[ntex::test]
 #[cfg(feature = "openssl")]
 async fn test_listen_openssl() {
@@ -538,10 +541,13 @@ async fn test_listen_openssl() {
 
     let host = format!("https://{addr}");
     for (protos, version) in [
-        (&b"\x02h2\x08http/1.1"[..], "HTTP/2.0"),
-        (&b"\x08http/1.1"[..], "HTTP/1.1"),
+        // `secure` offers h2 and http/1.1
+        (&[][..], "HTTP/2.0"),
+        (&["h2", "http/1.1"][..], "HTTP/2.0"),
+        // an explicit list is kept
+        (&["http/1.1"][..], "HTTP/1.1"),
         // unknown protocol, server does not select alpn protocol
-        (&b"\x06spdy/1"[..], "HTTP/1.1"),
+        (&["spdy/1"][..], "HTTP/1.1"),
     ] {
         let client = client_alpn(protos).await;
         let response = client.get(host.clone()).send().await.unwrap();

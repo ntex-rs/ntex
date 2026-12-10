@@ -1,13 +1,15 @@
 #![recursion_limit = "256"]
 #![cfg(feature = "openssl")]
-use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering};
+use std::{io, mem};
 
 use tls_openssl::ssl::{
-    AlpnError, SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode,
+    AlpnError, SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode, select_next_proto,
 };
 
-use ntex::client::Client;
+use ntex::client::{Client, ClientBuilder};
 use ntex::http::{self, HttpService, Version, test::server as test_server};
+use ntex::tls::{ALPN_HTTP1, client::Openssl, client::TlsClientConfig};
 use ntex::web::{self, App, HttpResponse};
 use ntex::{SharedCfg, service, time::Seconds};
 
@@ -30,6 +32,32 @@ fn ssl_acceptor() -> SslAcceptor {
     });
     builder.set_alpn_protos(b"\x02h2").unwrap();
     builder.build()
+}
+
+/// Acceptor that records each ALPN list a client offers and prefers `h2`.
+fn recording_acceptor(offered: Arc<Mutex<Vec<Vec<u8>>>>) -> SslAcceptor {
+    let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+    builder
+        .set_private_key_file("./tests/key.pem", SslFiletype::PEM)
+        .unwrap();
+    builder
+        .set_certificate_chain_file("./tests/cert.pem")
+        .unwrap();
+    builder.set_alpn_select_callback(move |_, protos| {
+        offered.lock().unwrap().push(protos.to_vec());
+        select_next_proto(b"\x02h2\x08http/1.1", protos).ok_or(AlpnError::NOACK)
+    });
+    builder.build()
+}
+
+/// Client builder that skips certificate verification and offers HTTP/2 and HTTP/1.1.
+fn insecure_client() -> ClientBuilder {
+    Client::builder()
+        .secure(
+            TlsClientConfig::new().danger_accept_invalid_certs(true),
+            Openssl,
+        )
+        .unwrap()
 }
 
 /// STATEMENT: The OpenSSL HTTP client reuses one negotiated HTTP/2 connection.
@@ -56,16 +84,7 @@ async fn test_connection_reuse_h2() {
         ))
     });
 
-    // disable ssl verification
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder
-        .set_alpn_protos(b"\x02h2\x08http/1.1")
-        .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
-
-    let client = Client::builder()
-        .openssl(builder.build())
-        .build(SharedCfg::default());
+    let client = insecure_client().build(SharedCfg::default());
 
     // req 1
     let request = client.get(srv.surl("/")).timeout(Seconds(30)).send();
@@ -118,11 +137,7 @@ async fn test_h2_stream_limit_waits_for_payload() {
         ))
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-
-    let client = Client::builder().openssl(builder.build()).build(
+    let client = insecure_client().build(
         SharedCfg::new("CLI")
             .add(
                 ClientConfig::new()
@@ -180,11 +195,7 @@ async fn test_h2_keepalive_waits_for_request_body() {
         ))
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-
-    let client = Client::builder().openssl(builder.build()).build(
+    let client = insecure_client().build(
         SharedCfg::new("CLI")
             .add(ClientConfig::new().set_h2_keepalive(Seconds(1)))
             .build(),
@@ -230,12 +241,7 @@ async fn test_h2_unread_request_body_is_reset() {
         )
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-    let client = Client::builder()
-        .openssl(builder.build())
-        .build(SharedCfg::default());
+    let client = insecure_client().build(SharedCfg::default());
 
     struct Guard(Arc<AtomicBool>);
     impl Drop for Guard {
@@ -292,12 +298,7 @@ async fn test_h2_stalled_request_body_is_dropped_on_reset() {
         )
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-    let client = Client::builder()
-        .openssl(builder.build())
-        .build(SharedCfg::default());
+    let client = insecure_client().build(SharedCfg::default());
 
     struct Guard(Arc<AtomicBool>);
     impl Drop for Guard {
@@ -360,12 +361,7 @@ async fn test_h2_request_body_dropped_after_response_is_reset() {
         )
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-    let client = Client::builder()
-        .openssl(builder.build())
-        .build(SharedCfg::default());
+    let client = insecure_client().build(SharedCfg::default());
 
     struct Guard(Arc<AtomicBool>);
     impl Drop for Guard {
@@ -445,6 +441,7 @@ async fn test_default_client_rejects_untrusted_certificate() {
 /// - Trust the self-signed test certificate as a root.
 /// - Request `https://www.example.com` routed to the test server with
 ///   `address()` and assert a successful HTTP/2 response.
+#[allow(deprecated)]
 #[ntex::test]
 async fn test_trusted_peer_is_verified() {
     let srv = verify_server();
@@ -465,6 +462,7 @@ async fn test_trusted_peer_is_verified() {
 /// - Trust the self-signed `www.example.com` test certificate as a root.
 /// - Request `https://localhost` on the test server and assert it fails with a
 ///   certificate verification error.
+#[allow(deprecated)]
 #[ntex::test]
 async fn test_hostname_mismatch_is_rejected() {
     let srv = verify_server();
@@ -493,6 +491,7 @@ async fn test_hostname_mismatch_is_rejected() {
 ///   `ClientBuilder::openssl`.
 /// - Request the self-signed test server through a mismatched host and assert
 ///   success.
+#[allow(deprecated)]
 #[ntex::test]
 async fn test_explicit_insecure_connector() {
     let srv = verify_server();
@@ -532,15 +531,95 @@ async fn test_h2_empty_body_and_path() {
         )
     });
 
-    let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    builder.set_verify(SslVerifyMode::NONE);
-    let _ = builder.set_alpn_protos(b"\x02h2\x08http/1.1");
-    let client = Client::builder()
-        .openssl(builder.build())
-        .build(SharedCfg::default());
+    let client = insecure_client().build(SharedCfg::default());
 
     let url = format!("https://localhost:{}", srv.addr().port());
     let response = client.post(url).send_body(Body::Empty).await.unwrap();
     assert_eq!(response.version(), Version::HTTP_2);
     assert_eq!(response.body().await.unwrap(), "/ 0");
+}
+
+/// Server that serves `/` over HTTP/2 or HTTP/1.1 and records the ALPN lists clients offer.
+fn alpn_server() -> (http::test::TestServer, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    let offered2 = offered.clone();
+    let srv = test_server(async move |_| {
+        http::openssl(
+            recording_acceptor(offered2.clone()),
+            HttpService::new(
+                App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
+            ),
+        )
+    });
+    (srv, offered)
+}
+
+/// STATEMENT: `ClientBuilder::secure` offers `h2` and `http/1.1` when the settings list no
+/// ALPN protocols, keeps a configured list, and rejects an invalid list with `InvalidInput`.
+///
+/// HOW:
+/// - Record the ALPN lists an OpenSSL server receives; the server prefers `h2`.
+/// - No ALPN: `h2, http/1.1` offered, the response is HTTP/2.
+/// - `alpn([ALPN_HTTP1])`: only `http/1.1` offered, the response is HTTP/1.1.
+/// - `alpn([""])`: `secure` returns `InvalidInput`.
+#[ntex::test]
+async fn test_secure_alpn() {
+    let (srv, offered) = alpn_server();
+    let cfg = || TlsClientConfig::new().danger_accept_invalid_certs(true);
+
+    let client = Client::builder()
+        .secure(cfg(), Openssl)
+        .unwrap()
+        .build(SharedCfg::default());
+    let response = client.get(srv.surl("/")).send().await.unwrap();
+    assert_eq!(response.version(), Version::HTTP_2);
+    assert_eq!(
+        mem::take(&mut *offered.lock().unwrap()),
+        [b"\x02h2\x08http/1.1".to_vec()]
+    );
+
+    let client = Client::builder()
+        .secure(cfg().alpn([ALPN_HTTP1]), Openssl)
+        .unwrap()
+        .build(SharedCfg::default());
+    let response = client.get(srv.surl("/")).send().await.unwrap();
+    assert_eq!(response.version(), Version::HTTP_11);
+    assert_eq!(
+        mem::take(&mut *offered.lock().unwrap()),
+        [b"\x08http/1.1".to_vec()]
+    );
+
+    let err = Client::builder().secure(cfg().alpn([""]), Openssl).err();
+    assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+}
+
+/// STATEMENT: `WsClient::secure` offers only `http/1.1` when the settings list no ALPN
+/// protocols, and rejects an invalid list with `InvalidInput`.
+///
+/// HOW:
+/// - Record the ALPN lists an OpenSSL server receives; the server prefers `h2`.
+/// - No ALPN: only `http/1.1` offered; the server has no WebSocket route, so the
+///   handshake ends with its HTTP/1.1 200 response.
+/// - `alpn([""])`: `secure` returns `InvalidInput`.
+#[cfg(feature = "ws")]
+#[ntex::test]
+async fn test_ws_secure_alpn() {
+    use ntex::http::StatusCode;
+    use ntex::ws::{WsClient, WsClientConfig, error::WsClientError};
+
+    let (srv, offered) = alpn_server();
+    let cfg = || TlsClientConfig::new().danger_accept_invalid_certs(true);
+    let ws = || WsClient::new(srv.surl("/"), WsClientConfig::new().set_address(srv.addr()));
+
+    let Err(err) = ws().secure(cfg(), Openssl).unwrap().connect().await else {
+        panic!("WebSocket handshake succeeded without a WebSocket route");
+    };
+    assert!(
+        matches!(*err, WsClientError::InvalidResponseStatus(StatusCode::OK)),
+        "{err:?}"
+    );
+    assert_eq!(*offered.lock().unwrap(), [b"\x08http/1.1".to_vec()]);
+
+    let err = ws().secure(cfg().alpn([""]), Openssl).err();
+    assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
 }

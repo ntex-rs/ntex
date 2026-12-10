@@ -400,14 +400,13 @@ impl TestServer {
     fn create_client(cfg: SharedCfg) -> Client {
         #[cfg(feature = "openssl")]
         {
-            use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+            use crate::tls::client::{Openssl, TlsClientConfig};
 
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            builder.set_verify(SslVerifyMode::NONE);
-            let _ = builder
-                .set_alpn_protos(b"\x02h2\x08http/1.1")
-                .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
-            Client::builder().openssl(builder.build()).build(cfg)
+            let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
+            Client::builder()
+                .secure(tls, Openssl)
+                .expect("TLS client configuration")
+                .build(cfg)
         }
         #[cfg(not(feature = "openssl"))]
         {
@@ -493,16 +492,12 @@ impl TestServer {
         WsConnection<crate::io::Layer<crate::connect::openssl::SslFilter>>,
         Error<WsClientError>,
     > {
-        use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use crate::tls::client::{Openssl, TlsClientConfig};
 
-        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-        builder.set_verify(SslVerifyMode::NONE);
-        let _ = builder
-            .set_alpn_protos(b"\x08http/1.1")
-            .map_err(|e| log::error!("Cannot set alpn protocol: {e:?}"));
-
+        let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
         WsClient::new(self.url(path), &self.cfg)
-            .openssl(builder.build())
+            .secure(tls, Openssl)
+            .expect("TLS client configuration")
             .connect()
             .await
     }

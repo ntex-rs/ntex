@@ -10,6 +10,11 @@ use super::pool::ConnectionPool;
 use super::service::{ServiceRequest, ServiceResponse};
 use super::{Client, ClientConfig, Connect, ConnectorPipeline, sender::Sender};
 
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+use crate::tls::client::{Backend, TlsClientConfig, TlsClientConnector};
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+use crate::tls::{ALPN_H2, ALPN_HTTP1};
+
 #[cfg(feature = "openssl")]
 use tls_openssl::ssl::SslConnector as OpensslConnector;
 
@@ -46,7 +51,7 @@ impl ClientBuilder<Identity> {
     /// bundled `webpki-roots`. Without either feature, HTTPS is unavailable.
     ///
     /// To trust private roots, or to skip verification for testing, pass your
-    /// own configuration to `openssl()`, `rustls()` or
+    /// own settings to [`secure`](Self::secure) or your own connector to
     /// [`secure_connector`](Self::secure_connector).
     pub fn new() -> Self {
         let svc = ConnectorPipeline::new(
@@ -72,13 +77,13 @@ impl ClientBuilder<Identity> {
                 .set_alpn_protos(b"\x02h2\x08http/1.1")
                 .map_err(|e| log::error!("Cannot set ALPN protocol: {e:?}"));
 
-            builder.openssl(ssl.build())
+            builder.secure_connector(connect::openssl::SslConnector::new(ssl.build()))
         }
         #[cfg(all(not(feature = "openssl"), feature = "rustls"))]
         {
             use tls_rustls::RootCertStore;
 
-            let protos = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let protos = vec![ALPN_H2.as_bytes().to_vec(), ALPN_HTTP1.as_bytes().to_vec()];
             let cert_store = webpki_roots::TLS_SERVER_ROOTS
                 .iter()
                 .cloned()
@@ -87,7 +92,7 @@ impl ClientBuilder<Identity> {
                 .with_root_certificates(cert_store)
                 .with_no_client_auth();
             config.alpn_protocols = protos;
-            builder.rustls(config)
+            builder.secure_connector(connect::rustls::TlsConnector::new(config))
         }
         #[cfg(not(any(feature = "openssl", feature = "rustls")))]
         {
@@ -97,8 +102,61 @@ impl ClientBuilder<Identity> {
 }
 
 impl<M> ClientBuilder<M> {
+    #[cfg(any(feature = "openssl", feature = "rustls", windows))]
+    /// Uses TLS `backend` with `cfg` for secure connections.
+    ///
+    /// When `cfg` offers no ALPN protocols, the client offers
+    /// [`ALPN_H2`](crate::tls::ALPN_H2) and [`ALPN_HTTP1`](crate::tls::ALPN_HTTP1),
+    /// so HTTP/2 is used when the server supports it. Builds the backend
+    /// configuration, which may block (for example, while loading system roots).
+    ///
+    /// The rustls backend needs a crypto provider: the one set with
+    /// [`TlsClientConfig::rustls_provider`], else the process default, else
+    /// ring with the `ntex-tls/rustls-ring` feature.
+    ///
+    /// For settings that [`TlsClientConfig`] does not cover, such as a custom
+    /// rustls certificate verifier, use [`secure_connector`](Self::secure_connector).
+    ///
+    /// ```rust,no_run
+    /// use ntex::client::Client;
+    /// # #[cfg(feature = "rustls")]
+    /// use ntex::tls::client::{Rustls, TlsClientConfig};
+    ///
+    /// # #[cfg(feature = "rustls")]
+    /// #[ntex::main]
+    /// async fn main() -> std::io::Result<()> {
+    ///     // uses the process default rustls crypto provider
+    ///     let client = Client::builder()
+    ///         .secure(TlsClientConfig::new(), Rustls)?
+    ///         .build(ntex::SharedCfg::default());
+    ///
+    ///     let response = client.get("https://www.rust-lang.org").send().await;
+    ///     println!("{response:?}");
+    ///     Ok(())
+    /// }
+    /// # #[cfg(not(feature = "rustls"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings and settings the backend can't honor return
+    /// [`io::ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput).
+    pub fn secure<B: Backend>(self, cfg: TlsClientConfig, backend: B) -> std::io::Result<Self> {
+        let cfg = if cfg.alpn_protocols().next().is_none() {
+            cfg.alpn([ALPN_H2, ALPN_HTTP1])
+        } else {
+            cfg
+        };
+        Ok(self.secure_connector(TlsClientConnector::new(&cfg, backend)?))
+    }
+
     #[must_use]
     #[cfg(feature = "openssl")]
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::client::Openssl`, or `secure_connector`"
+    )]
     /// Uses an OpenSSL connector for secure connections.
     ///
     /// The connector's verification settings are used as given. Hostname
@@ -116,6 +174,10 @@ impl<M> ClientBuilder<M> {
 
     #[must_use]
     #[cfg(feature = "rustls")]
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::client::Rustls`, or `secure_connector`"
+    )]
     /// Uses a rustls connector for secure connections.
     pub fn rustls(self, config: RustlsClientConfig) -> Self {
         use crate::connect::rustls::TlsConnector;
