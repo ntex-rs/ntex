@@ -503,20 +503,37 @@ clients, so use the section that matches your application.
 
 ### HTTP client
 
-For HTTPS, install a secure connector on the client builder. Pass an OpenSSL
-configuration to `ClientBuilder::openssl(config)`. For rustls, use
-`ClientBuilder::rustls(config)`. Request and response handling stay the same:
+For HTTPS with your own settings, call `ClientBuilder::secure(cfg, backend)`.
+`cfg` is a backend-neutral `ntex::tls::client::TlsClientConfig`, and `backend`
+is `Openssl`, `Rustls`, or `Schannel` on Windows. Request and response handling
+stay the same:
 
 ```rust,no_run
-async fn fetch(config: rustls::ClientConfig) -> Result<(), Box<dyn std::error::Error>> {
+use ntex::tls::client::{Rustls, TlsClientConfig};
+use ntex::tls::x509::Certificate;
+
+async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
+    let ca = Certificate::from_pem(&std::fs::read("../certs/ca.pem")?)?;
     let client = ntex::client::Client::builder()
-        .rustls(config)
+        .secure(TlsClientConfig::new().roots([ca]), Rustls)?
         .build(ntex::SharedCfg::new("HTTPS"));
     let response = client.get("https://localhost:8443/").send().await?;
     println!("{}: {}", response.status(), String::from_utf8_lossy(&response.body().await?));
     Ok(())
 }
 ```
+
+`TlsClientConfig` verifies the server's certificate and name. It trusts the
+operating system's roots unless you replace them with `roots`. It also sets
+the client identity (`identity`), the ALPN protocols (`alpn`) and the minimum
+protocol version (`min_version`). When it offers no ALPN protocols, `secure`
+offers `h2` and `http/1.1`. Two settings apply to one backend only:
+`rustls_provider` selects the rustls crypto provider, and `openssl_hook`
+adjusts the OpenSSL connector builder. A setting the backend can't honor makes
+`secure` fail with `InvalidInput`.
+
+`ClientBuilder::openssl(config)` and `ClientBuilder::rustls(config)`, which take
+a native configuration, are deprecated since 4.13.0.
 
 Build the client once and reuse it. Its connection pool lets later requests
 to the same host skip the TLS handshake.
@@ -527,8 +544,10 @@ Resumption skips certificate verification, and with TLS 1.2 it also saves a
 round trip. The OpenSSL connector does not resume sessions, so every new
 connection runs a full handshake.
 
-If you have a custom TLS connector service, including Schannel, pass it to
-`secure_connector`:
+For settings that `TlsClientConfig` does not cover, such as a custom rustls
+certificate verifier, pass your own TLS connector service to
+`secure_connector`. For example, a Schannel connector with a native
+configuration:
 
 ```rust,no_run
 #[cfg(windows)]
@@ -545,13 +564,12 @@ the HTTPS connector unchanged.
 
 The built-in default OpenSSL connector verifies server certificates against
 OpenSSL's default trust store (the system roots) and checks the request host.
-To trust a private root, supply your own configuration, such as the OpenSSL
-configuration above.
+To trust a private root, call `secure` with `TlsClientConfig::roots`, as above.
 
 The default rustls configuration uses webpki roots and sends no client identity.
 If you enable both backend features, the default HTTP client selects OpenSSL.
-On Windows without either feature, install Schannel explicitly through
-`secure_connector`.
+On Windows without either feature, install Schannel explicitly with
+`secure(cfg, Schannel)`.
 
 The [HTTP client example][http-client-example] shows a custom HTTPS connector.
 The backend examples also show how to use private trust roots and client
@@ -567,21 +585,22 @@ error type or `Box<dyn std::error::Error>`. Avoid converting it to an
 `Client`. Its default connector uses plain TCP: **a `wss://` URL alone does
 not enable TLS.**
 
-Install a TLS connector explicitly. These WebSocket APIs use an HTTP/1.1
-upgrade rather than HTTP/2 extended CONNECT. Offer `http/1.1` instead of `h2`:
+Install TLS explicitly with `WsClient::secure(cfg, backend)`, which takes the
+same `TlsClientConfig` and backends as the HTTP client. These WebSocket APIs
+use an HTTP/1.1 upgrade rather than HTTP/2 extended CONNECT, so when the
+configuration offers no ALPN protocols, `secure` offers only `http/1.1`. If you
+set ALPN yourself, offer `http/1.1` instead of `h2`:
 
 ```rust,no_run
+use ntex::tls::client::{Openssl, TlsClientConfig};
+use ntex::tls::x509::Certificate;
 use ntex::{SharedCfg, ws::WsClient};
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 
 #[ntex::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = SslConnector::builder(SslMethod::tls())?;
-    config.set_verify(SslVerifyMode::PEER);
-    config.set_ca_file("../../tls/certs/ca.pem")?;
-    config.set_alpn_protos(b"\x08http/1.1")?;
+    let ca = Certificate::from_pem(&std::fs::read("../../tls/certs/ca.pem")?)?;
     let connection = WsClient::new("wss://localhost:8443/ws/", SharedCfg::default())
-        .openssl(config.build())
+        .secure(TlsClientConfig::new().roots([ca]), Openssl)?
         .connect()
         .await?
         .seal();
@@ -590,11 +609,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-With rustls, set `config.alpn_protocols = vec![b"http/1.1".to_vec()]`.
-Then pass the configuration to `.rustls(Arc::new(config))`.
-
-With Schannel, restrict ALPN in `ClientConfig`. Pass the configuration to
-`.connector(TlsConnector::with_config(config))`.
+`WsClient::openssl` and `WsClient::rustls` are deprecated since 4.13.0. For a
+connector you configured yourself, use `WsClient::connector`, and restrict its
+ALPN protocols to `http/1.1`.
 
 Unlike the HTTP client's `connector`, `WsClient::connector` replaces the whole
 connector for this connection, including its TLS behavior.

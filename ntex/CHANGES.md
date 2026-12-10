@@ -1,6 +1,18 @@
 # Changes
 
-## [4.12.5] - unreleased
+## [4.13.0] - 2026-12-11
+
+* client: `ClientBuilder::secure(cfg, backend)` configures HTTPS with a
+  backend-neutral `ntex::tls::client::TlsClientConfig` and a backend
+  (`Openssl`, `Rustls`, `Schannel`); without ALPN protocols in `cfg` it offers
+  h2 and http/1.1
+
+* ws: `WsClient::secure(cfg, backend)` configures TLS the same way; without
+  ALPN protocols in `cfg` it offers http/1.1
+
+* client, ws: Deprecate `ClientBuilder::openssl`, `ClientBuilder::rustls`,
+  `WsClient::openssl` and `WsClient::rustls`; use `secure`, or pass a native
+  connector to `ClientBuilder::secure_connector` or `WsClient::connector`
 
 * ws: Avoid two temporary allocations when validating `Sec-WebSocket-Key` and
   building the `Sec-WebSocket-Accept` response header

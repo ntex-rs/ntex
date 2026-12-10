@@ -16,13 +16,14 @@ use ntex::http::{
 use ntex::io::{Filter, IoConfig};
 use ntex::service::cfg::SharedCfg;
 use ntex::time::{Millis, Seconds, sleep, timeout};
+use ntex::tls::client::Rustls;
 use ntex::util::{Bytes, BytesMut, Either, select};
 use ntex::ws::{self, WsClient, WsClientConfig, WsConnection, handshake_response};
 use ntex::{channel::oneshot, client, rt, web::error::InternalError};
 use ntex_tls::TlsConfig;
 
 mod rustls_utils;
-use rustls_utils::{tls_acceptor, tls_connector};
+use rustls_utils::{insecure_client_config, tls_acceptor};
 
 /// rustls client with the same settings as the test server's client
 struct RustlsClient {
@@ -54,9 +55,10 @@ impl RustlsClient {
             )
             .build();
 
-        let mut config = tls_connector();
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let client = client::Client::builder().rustls(config).build(cfg.clone());
+        let client = client::Client::builder()
+            .secure(insecure_client_config(), Rustls)
+            .unwrap()
+            .build(cfg.clone());
 
         RustlsClient { addr, cfg, client }
     }
@@ -71,11 +73,9 @@ impl RustlsClient {
     }
 
     async fn wss(&self) -> WsConnection<impl Filter> {
-        let mut config = tls_connector();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-
         WsClient::new(self.surl("/"), &self.cfg)
-            .rustls(Arc::new(config))
+            .secure(insecure_client_config(), Rustls)
+            .unwrap()
             .connect()
             .await
             .unwrap()

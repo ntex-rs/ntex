@@ -1,6 +1,6 @@
 [package]
 name = "ntex"
-version = "4.12.4"
+version = "4.13.0"
 authors = ["ntex contributors <team@ntex.rs>"]
 description = "Framework for composable network services"
 readme = "README.md"

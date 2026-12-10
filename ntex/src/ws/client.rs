@@ -11,6 +11,12 @@ use crate::connect::rustls::{TlsClientFilter, TlsConnector};
 #[cfg(feature = "rustls")]
 use tls_rustls::ClientConfig as RustlsClientConfig;
 
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+use crate::tls::{
+    ALPN_HTTP1,
+    client::{Backend, TlsClientConfig, TlsClientConnector},
+};
+
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
 use urly::Url;
 
@@ -72,8 +78,8 @@ impl WsClient<Base> {
     /// [`connect`](Self::connect).
     ///
     /// The default connector is plain TCP, so `wss` and `https` URIs fail with
-    /// [`WsConfigError::TlsRequired`] unless a TLS connector is installed
-    /// with `openssl()`, `rustls()` or [`connector`](WsClient::connector).
+    /// [`WsConfigError::TlsRequired`] unless TLS is installed with
+    /// [`secure`](WsClient::secure) or [`connector`](WsClient::connector).
     pub fn new<U>(uri: U, cfg: impl Into<Cfg<WsClientConfig>>) -> Self
     where
         Url: TryFrom<U>,
@@ -129,13 +135,69 @@ impl<F> WsClient<F> {
         }
     }
 
+    #[cfg(any(feature = "openssl", feature = "rustls", windows))]
+    /// Uses TLS `backend` with `cfg` to establish the connection.
+    ///
+    /// Like [`connector`](Self::connector), TLS is used for every scheme.
+    /// When `cfg` offers no ALPN protocols, the client offers
+    /// [`ALPN_HTTP1`](crate::tls::ALPN_HTTP1), since WebSocket runs over HTTP/1.1.
+    /// Builds the backend configuration, which may block (for example, while
+    /// loading system roots).
+    ///
+    /// The rustls backend needs a crypto provider: the one set with
+    /// [`TlsClientConfig::rustls_provider`], else the process default, else
+    /// ring with the `ntex-tls/rustls-ring` feature.
+    ///
+    /// ```rust,no_run
+    /// # #[cfg(feature = "rustls")]
+    /// use ntex::tls::client::{Rustls, TlsClientConfig};
+    /// use ntex::ws::{WsClient, WsClientConfig};
+    ///
+    /// # #[cfg(feature = "rustls")]
+    /// #[ntex::main]
+    /// async fn main() -> std::io::Result<()> {
+    ///     // uses the process default rustls crypto provider
+    ///     let client = WsClient::new("wss://localhost/socket", WsClientConfig::new())
+    ///         .secure(TlsClientConfig::new(), Rustls)?;
+    ///     let _con = client.connect().await;
+    ///     Ok(())
+    /// }
+    /// # #[cfg(not(feature = "rustls"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings and settings the backend can't honor return
+    /// [`io::ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput).
+    pub fn secure<B: Backend>(
+        self,
+        cfg: TlsClientConfig,
+        backend: B,
+    ) -> std::io::Result<WsClient<Layer<B::Filter>>> {
+        let cfg = if cfg.alpn_protocols().next().is_none() {
+            cfg.alpn([ALPN_HTTP1])
+        } else {
+            cfg
+        };
+        Ok(self.connector(TlsClientConnector::new(&cfg, backend)?))
+    }
+
     #[cfg(feature = "openssl")]
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::client::Openssl`, or `connector`"
+    )]
     /// Uses the supplied OpenSSL connector for secure connections.
     pub fn openssl(self, config: SslConnector) -> WsClient<Layer<openssl::SslFilter>> {
         self.connector(openssl::SslConnector::new(config))
     }
 
     #[cfg(feature = "rustls")]
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::client::Rustls`, or `connector`"
+    )]
     /// Uses the supplied rustls connector for secure connections.
     pub fn rustls(
         self,

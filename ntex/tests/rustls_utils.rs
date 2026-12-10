@@ -11,6 +11,16 @@ pub(crate) fn tls_connector() -> ClientConfig {
         .with_no_client_auth()
 }
 
+/// `secure` configuration that skips certificate verification and uses ring.
+pub(crate) fn insecure_client_config() -> ntex::tls::client::TlsClientConfig {
+    // deprecated for lacking post-quantum key exchange, which the tests do not need
+    #[allow(deprecated)]
+    let provider = tls_rustls::crypto::ring::default_provider();
+    ntex::tls::client::TlsClientConfig::new()
+        .danger_accept_invalid_certs(true)
+        .rustls_provider(Arc::new(provider))
+}
+
 pub(crate) fn tls_acceptor_arc() -> Arc<tls_rustls::ServerConfig> {
     Arc::new(tls_acceptor())
 }

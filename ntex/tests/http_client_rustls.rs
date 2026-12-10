@@ -4,6 +4,7 @@ use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
 
 use ntex::client::Client;
 use ntex::http::{self, HttpService, Version, test::server as test_server};
+use ntex::tls::client::Rustls;
 use ntex::web::{self, App, HttpResponse};
 use ntex::{SharedCfg, service};
 
@@ -12,7 +13,8 @@ mod rustls_utils;
 /// STATEMENT: The rustls HTTP client reuses one negotiated HTTP/2 connection.
 ///
 /// HOW:
-/// - Count server connections and configure the rustls client to offer HTTP/2 and HTTP/1.1.
+/// - Count server connections and build the client with `ClientBuilder::secure` and the rustls
+///   backend, which offers HTTP/2 and HTTP/1.1.
 /// - Send GET then POST, assert successful statuses and HTTP/2 on the latter, and assert one accepted connection.
 #[ntex::test]
 async fn test_connection_reuse_h2() {
@@ -34,11 +36,10 @@ async fn test_connection_reuse_h2() {
         ))
     });
 
-    // disable ssl verification
-    let mut config = rustls_utils::tls_connector();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    let client = Client::builder().rustls(config).build(SharedCfg::default());
+    let client = Client::builder()
+        .secure(rustls_utils::insecure_client_config(), Rustls)
+        .unwrap()
+        .build(SharedCfg::default());
 
     // req 1
     let response = client.get(srv.surl("/")).send().await.unwrap();
