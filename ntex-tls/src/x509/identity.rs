@@ -40,11 +40,25 @@
 //!
 //! Chain ordering checks issuer metadata and signatures, but does not check trust or dates.
 //! Rustls adapters are provided in `crate::rustls` when that feature is enabled.
+//!
+//! # Crypto provider
+//!
+//! On the rustls backend outside Windows, an identity is bound to the rustls `CryptoProvider`
+//! it was loaded with: it loads the key, signs and verifies the chain signatures. The
+//! constructors without a provider use the process default provider (or ring with the
+//! `rustls-ring` feature); the `*_with_provider` constructors take one explicitly, for
+//! applications that install no default provider. Windows keys stay in CNG and the provider
+//! is ignored there.
 use std::{fmt, str::FromStr};
 
 use base64::Engine;
 
-use crate::x509::{BASE64, Certificate, Error, PrivateKey, crypto};
+use crate::x509::crypto::{self, Provider};
+use crate::x509::{BASE64, Certificate, Error, PrivateKey};
+
+/// Shared rustls provider handle taken by the `*_with_provider` constructors.
+#[cfg(feature = "rustls")]
+type RustlsProvider = std::sync::Arc<tls_rustls::crypto::CryptoProvider>;
 
 #[cfg(windows)]
 pub use crate::x509::cng::CngKey;
@@ -162,11 +176,24 @@ impl IdentitySource {
     /// [`Error::NotFound`] if the file cannot be read, otherwise see [`Identity::from_pkcs12`]
     /// or [`Identity::from_pem`]. Store loading is Windows-only.
     pub fn load(&self) -> Result<Identity, Error> {
+        self.load_with(None)
+    }
+
+    /// Loads the identity with `provider`, see [`Identity::from_pem_with_provider`].
+    ///
+    /// # Errors
+    /// See [`Self::load`].
+    #[cfg(feature = "rustls")]
+    pub fn load_with_provider(&self, provider: RustlsProvider) -> Result<Identity, Error> {
+        self.load_with(Some(Provider::rustls(provider)))
+    }
+
+    fn load_with(&self, provider: Option<Provider>) -> Result<Identity, Error> {
         match self {
             IdentitySource::Pkcs12File(path) => {
                 let der =
                     std::fs::read(path).map_err(|e| Error::NotFound(format!("{path}: {e}")))?;
-                Identity::from_pkcs12(&der, "")
+                Identity::pkcs12(&der, "", provider)
             }
             IdentitySource::PemFiles {
                 certificates,
@@ -178,7 +205,7 @@ impl IdentitySource {
                     std::fs::read(private_key)
                         .map_err(|e| Error::NotFound(format!("{private_key}: {e}")))?,
                 );
-                Identity::from_pem(&certs, &key)
+                Identity::pem(&certs, &key, provider)
             }
             IdentitySource::Store {
                 location,
@@ -204,13 +231,36 @@ impl Identity {
     ///
     /// # Errors
     /// Rejects empty chains, invalid certificates/keys, mismatched keys and unsupported key
-    /// algorithms. On the rustls backend, install a provider or enable `rustls-ring`.
+    /// algorithms. On the rustls backend, [`Error::Backend`] without a default provider:
+    /// install one, enable `rustls-ring` or use [`Self::from_der_with_provider`].
     pub fn from_der(certificates: &[&[u8]], private_key: &[u8]) -> Result<Self, Error> {
+        Self::der(certificates, private_key, None)
+    }
+
+    /// Like [`Self::from_der`], with the key loaded and the chain signatures verified by
+    /// `provider` instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Self::from_der`]; [`Error::InvalidIdentity`] if `provider` cannot load the key.
+    #[cfg(feature = "rustls")]
+    pub fn from_der_with_provider(
+        certificates: &[&[u8]],
+        private_key: &[u8],
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::der(certificates, private_key, Some(Provider::rustls(provider)))
+    }
+
+    fn der(
+        certificates: &[&[u8]],
+        private_key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
         let certs = certificates
             .iter()
             .map(|der| Certificate::from_der(ntex_bytes::Bytes::copy_from_slice(der)))
             .collect::<Result<_, _>>()?;
-        Self::from_certificates(certs, private_key)
+        Self::from_certificates(certs, private_key, provider)
     }
 
     /// Loads PEM certificates and one unencrypted `PRIVATE KEY` (PKCS#8) block.
@@ -220,15 +270,46 @@ impl Identity {
     /// # Errors
     /// See [`Self::from_der`]; malformed PEM or multiple private keys are rejected.
     pub fn from_pem(certificates: &[u8], private_key: &[u8]) -> Result<Self, Error> {
-        let key = pkcs8_pem(private_key)?;
-        Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key)
+        Self::pem(certificates, private_key, None)
     }
 
-    fn from_certificates(mut certs: Vec<Certificate>, key: &[u8]) -> Result<Self, Error> {
+    /// Like [`Self::from_pem`], with the key loaded and the chain signatures verified by
+    /// `provider` instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Self::from_der_with_provider`].
+    #[cfg(feature = "rustls")]
+    pub fn from_pem_with_provider(
+        certificates: &[u8],
+        private_key: &[u8],
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::pem(certificates, private_key, Some(Provider::rustls(provider)))
+    }
+
+    fn pem(
+        certificates: &[u8],
+        private_key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
+        let key = pkcs8_pem(private_key)?;
+        Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key, provider)
+    }
+
+    /// `provider`, or the default provider resolved after the input is parsed.
+    fn from_certificates(
+        mut certs: Vec<Certificate>,
+        key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
         if certs.is_empty() {
             return Err(Error::InvalidIdentity("Certificate is missing".into()));
         }
-        let private_key = PrivateKey::from_pkcs8(&certs[0], key)?;
+        let provider = match provider {
+            Some(provider) => provider,
+            None => Provider::current()?,
+        };
+        let private_key = PrivateKey::from_pkcs8(&certs[0], key, provider)?;
         #[cfg(not(windows))]
         {
             let cert = certs.remove(0);
@@ -260,6 +341,26 @@ impl Identity {
     /// certificate/private key (on Windows also for malformed archive contents);
     /// [`Error::Unsupported`] outside Windows unless Unix and `openssl` are enabled.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
+        Self::pkcs12(der, password, None)
+    }
+
+    /// Like [`Self::from_pkcs12`], with the key loaded and the chain signatures verified by
+    /// `provider` instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Self::from_pkcs12`]; [`Error::InvalidIdentity`] if `provider` cannot load the key.
+    #[cfg(feature = "rustls")]
+    pub fn from_pkcs12_with_provider(
+        der: &[u8],
+        password: &str,
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::pkcs12(der, password, Some(Provider::rustls(provider)))
+    }
+
+    // CNG loads the key on Windows, the provider is unused there.
+    #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
+    fn pkcs12(der: &[u8], password: &str, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(all(unix, feature = "openssl"))]
         {
             let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
@@ -285,10 +386,11 @@ impl Identity {
                     .map(|c| Certificate::from_der(c.to_der().map_err(invalid)?))
                     .collect::<Result<Vec<_>, _>>()?,
             );
-            Self::from_certificates(chain, &key)
+            Self::from_certificates(chain, &key, provider)
         }
         #[cfg(windows)]
         {
+            let _ = provider;
             crate::x509::cng::check_pfx(der)?;
             let schannel = crate::schannel::Certificate::from_pkcs12(der, password)
                 .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
@@ -297,6 +399,7 @@ impl Identity {
         #[cfg(not(any(windows, all(unix, feature = "openssl"))))]
         {
             let _ = (der, password);
+            drop(provider);
             Err(Error::Unsupported(
                 "PKCS#12 loading requires the openssl feature on Unix".into(),
             ))
@@ -386,11 +489,19 @@ impl Identity {
     /// are dropped and logged at info level. A self-signed leaf gets no chain, and any
     /// provided chain is logged as a warning.
     ///
+    /// On the rustls backend, signatures are verified with the provider the identity was
+    /// loaded with.
+    ///
     /// # Errors
-    /// Certificate decoding errors or [`Error::Backend`] when the selected crypto provider
-    /// is unavailable. Unsupported signatures cannot establish an issuer relationship.
+    /// Certificate decoding errors. Unsupported signatures cannot establish an issuer
+    /// relationship.
     pub fn ordered_chain(&self, include_root: bool) -> Result<Vec<Certificate>, Error> {
-        order_chain(&self.cert, self.chain.clone(), include_root)
+        order_chain(
+            &self.cert,
+            self.chain.clone(),
+            include_root,
+            &self.key.provider,
+        )
     }
 
     /// Portable signing key; native keys need not be exportable.
@@ -437,11 +548,33 @@ impl ClientIdentity {
     /// # Errors
     /// See [`Identity::from_der`]. The resulting chain omits the self-signed root.
     pub fn from_der(certificates: &[&[u8]], private_key: &[u8]) -> Result<Self, Error> {
+        Self::der(certificates, private_key, None)
+    }
+
+    /// Like [`Self::from_der`], with the key loaded and the chain ordered by `provider`
+    /// instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Identity::from_der_with_provider`].
+    #[cfg(feature = "rustls")]
+    pub fn from_der_with_provider(
+        certificates: &[&[u8]],
+        private_key: &[u8],
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::der(certificates, private_key, Some(Provider::rustls(provider)))
+    }
+
+    fn der(
+        certificates: &[&[u8]],
+        private_key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
         let certs = certificates
             .iter()
             .map(|der| Certificate::from_der(ntex_bytes::Bytes::copy_from_slice(der)))
             .collect::<Result<_, _>>()?;
-        Self::from_certificates(certs, private_key)
+        Self::from_certificates(certs, private_key, provider)
     }
 
     /// Loads PEM certificates and an unencrypted PKCS#8 key, without persisting native keys.
@@ -449,18 +582,49 @@ impl ClientIdentity {
     /// # Errors
     /// See [`Identity::from_pem`].
     pub fn from_pem(certificates: &[u8], private_key: &[u8]) -> Result<Self, Error> {
-        let key = pkcs8_pem(private_key)?;
-        Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key)
+        Self::pem(certificates, private_key, None)
     }
 
-    fn from_certificates(mut certs: Vec<Certificate>, private_key: &[u8]) -> Result<Self, Error> {
+    /// Like [`Self::from_pem`], with the key loaded and the chain ordered by `provider`
+    /// instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Identity::from_der_with_provider`].
+    #[cfg(feature = "rustls")]
+    pub fn from_pem_with_provider(
+        certificates: &[u8],
+        private_key: &[u8],
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::pem(certificates, private_key, Some(Provider::rustls(provider)))
+    }
+
+    fn pem(
+        certificates: &[u8],
+        private_key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
+        let key = pkcs8_pem(private_key)?;
+        Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key, provider)
+    }
+
+    /// `provider`, or the default provider resolved after the input is parsed.
+    fn from_certificates(
+        mut certs: Vec<Certificate>,
+        private_key: &[u8],
+        provider: Option<Provider>,
+    ) -> Result<Self, Error> {
         if certs.is_empty() {
             return Err(Error::InvalidIdentity("Certificate is missing".into()));
         }
+        let provider = match provider {
+            Some(provider) => provider,
+            None => Provider::current()?,
+        };
         let cert = certs.remove(0);
-        let key = PrivateKey::from_pkcs8(&cert, private_key)?;
+        let key = PrivateKey::from_pkcs8(&cert, private_key, provider)?;
         let mut chain = vec![cert.clone()];
-        chain.extend(order_chain(&cert, certs, false)?);
+        chain.extend(order_chain(&cert, certs, false, &key.provider)?);
         Ok(Self { chain, key })
     }
 
@@ -471,12 +635,33 @@ impl ClientIdentity {
     /// built and [`Error::Unsupported`] for key algorithms other than RSA and EC P-256/384/521.
     /// On Unix, [`Error::InvalidIdentity`] if an issuer certificate or public key cannot be decoded.
     pub fn load(source: &IdentitySource) -> Result<Self, Error> {
+        Self::load_with(source, None)
+    }
+
+    /// Like [`Self::load`], with the key loaded and the chain ordered by `provider` instead of
+    /// the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Self::load`] and [`Identity::from_der_with_provider`].
+    #[cfg(feature = "rustls")]
+    pub fn load_with_provider(
+        source: &IdentitySource,
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::load_with(source, Some(Provider::rustls(provider)))
+    }
+
+    // CNG loads the key on Windows, the provider is unused there.
+    #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
+    fn load_with(source: &IdentitySource, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(not(windows))]
         {
-            Self::from_identity(source.load()?)
+            Self::from_identity(source.load_with(provider)?)
         }
         #[cfg(windows)]
         {
+            // CNG loads the key and orders the chain.
+            let _ = provider;
             let (chain, key) = match source {
                 IdentitySource::Pkcs12File(path) => {
                     let der =
@@ -514,12 +699,33 @@ impl ClientIdentity {
     /// certificate or public key cannot be decoded (Unix),
     /// [`Error::Unsupported`] for unsupported key algorithms or unavailable PKCS#12 loading.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
+        Self::pkcs12(der, password, None)
+    }
+
+    /// Like [`Self::from_pkcs12`], with the key loaded and the chain ordered by `provider`
+    /// instead of the default provider, see the [module docs](self).
+    ///
+    /// # Errors
+    /// See [`Identity::from_pkcs12_with_provider`].
+    #[cfg(feature = "rustls")]
+    pub fn from_pkcs12_with_provider(
+        der: &[u8],
+        password: &str,
+        provider: RustlsProvider,
+    ) -> Result<Self, Error> {
+        Self::pkcs12(der, password, Some(Provider::rustls(provider)))
+    }
+
+    // CNG loads the key on Windows, the provider is unused there.
+    #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
+    fn pkcs12(der: &[u8], password: &str, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(not(windows))]
         {
-            Identity::from_pkcs12(der, password).and_then(Self::from_identity)
+            Identity::pkcs12(der, password, provider).and_then(Self::from_identity)
         }
         #[cfg(windows)]
         {
+            let _ = provider;
             let (chain, key) = crate::x509::cng::from_pkcs12(der, password)?;
             let key = PrivateKey::from_native(chain[0].clone(), key);
             Ok(ClientIdentity { chain, key })
@@ -528,11 +734,13 @@ impl ClientIdentity {
 
     /// Converts an identity into a leaf-first client chain without a self-signed root.
     ///
+    /// The chain is ordered by the identity's provider.
+    ///
     /// # Errors
     /// See [`Identity::ordered_chain`].
     pub fn from_identity(id: Identity) -> Result<Self, Error> {
         let mut chain = vec![id.cert.clone()];
-        chain.extend(order_chain(&id.cert, id.chain, false)?);
+        chain.extend(order_chain(&id.cert, id.chain, false, &id.key.provider)?);
         Ok(ClientIdentity { chain, key: id.key })
     }
 
@@ -583,8 +791,9 @@ fn order_chain(
     leaf: &Certificate,
     extras: Vec<Certificate>,
     include_root: bool,
+    provider: &Provider,
 ) -> Result<Vec<Certificate>, Error> {
-    if crypto::is_self_signed(leaf)? {
+    if crypto::is_self_signed(leaf, provider)? {
         if !extras.is_empty() {
             log::warn!(
                 "TLS certificate is self-signed, but certificate chain was provided. Excluded: [{}]",
@@ -599,7 +808,7 @@ fn order_chain(
     let mut roots = Vec::new();
     let mut candidates = Vec::new();
     for cert in extras {
-        if crypto::is_self_signed(&cert)? {
+        if crypto::is_self_signed(&cert, provider)? {
             roots.push(cert);
         } else {
             candidates.push(cert);
@@ -607,10 +816,11 @@ fn order_chain(
     }
 
     let mut chain = Vec::new();
-    while let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &candidates)? {
+    while let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &candidates, provider)? {
         chain.push(candidates.remove(pos));
     }
-    if include_root && let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &roots)? {
+    if include_root && let Some(pos) = find_issuer(chain.last().unwrap_or(leaf), &roots, provider)?
+    {
         chain.push(roots.remove(pos));
     }
 
@@ -627,9 +837,13 @@ fn order_chain(
 }
 
 /// Position of the first certificate in `candidates` that issued `cert`.
-fn find_issuer(cert: &Certificate, candidates: &[Certificate]) -> Result<Option<usize>, Error> {
+fn find_issuer(
+    cert: &Certificate,
+    candidates: &[Certificate],
+    provider: &Provider,
+) -> Result<Option<usize>, Error> {
     for (pos, candidate) in candidates.iter().enumerate() {
-        if crypto::is_issuer(cert, candidate)? {
+        if crypto::is_issuer(cert, candidate, provider)? {
             return Ok(Some(pos));
         }
     }
@@ -727,6 +941,10 @@ pub(crate) fn ecdsa_p1363_to_der(raw: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::x509::testgen::{self, San};
+
+    fn default_provider() -> Provider {
+        Provider::current().unwrap()
+    }
 
     /// STATEMENT: PEM and DER identities load matching keys and produce usable TLS adapters.
     ///
@@ -961,22 +1179,22 @@ mod tests {
             Certificate::from_pem(include_bytes!("../../tests/testdata/other.pem")).unwrap();
         let extras = vec![other, root.clone(), inter.clone()];
         assert_eq!(
-            order_chain(&leaf, extras.clone(), false).unwrap(),
+            order_chain(&leaf, extras.clone(), false, &default_provider()).unwrap(),
             vec![inter.clone()]
         );
         assert_eq!(
-            order_chain(&leaf, extras, true).unwrap(),
+            order_chain(&leaf, extras, true, &default_provider()).unwrap(),
             vec![inter.clone(), root.clone()]
         );
         assert_eq!(
-            order_chain(&leaf, vec![root.clone()], true).unwrap(),
+            order_chain(&leaf, vec![root.clone()], true, &default_provider()).unwrap(),
             Vec::<Certificate>::new()
         );
         let mut der = inter.der().to_vec();
         *der.last_mut().unwrap() ^= 1;
         let corrupt = Certificate::from_der(der).unwrap();
         assert_eq!(
-            order_chain(&corrupt, vec![root], true).unwrap(),
+            order_chain(&corrupt, vec![root], true, &default_provider()).unwrap(),
             Vec::<Certificate>::new()
         );
     }
@@ -1413,7 +1631,7 @@ mod tests {
 
         // self-signed leaf: no chain
         assert_eq!(
-            order_chain(&root, vec![inter.clone()], true).unwrap(),
+            order_chain(&root, vec![inter.clone()], true, &default_provider()).unwrap(),
             Vec::<Certificate>::new()
         );
         // missing intermediate: nothing to present
@@ -1426,9 +1644,107 @@ mod tests {
             (-1, 10),
         );
         assert_eq!(
-            order_chain(&leaf2, vec![root.clone()], true).unwrap(),
+            order_chain(&leaf2, vec![root.clone()], true, &default_provider()).unwrap(),
             Vec::<Certificate>::new()
         );
+    }
+
+    /// STATEMENT: An identity built with an explicit provider loads its key and orders its
+    /// chain with that provider, not with the default provider.
+    ///
+    /// HOW:
+    /// - Use a ring provider without signature verification algorithms, so it links no
+    ///   intermediate to the leaf; the default provider links it.
+    /// - The default constructors present `[leaf, intermediate]`; every `*_with_provider`
+    ///   constructor (DER, PEM, PEM files, PKCS#12 with OpenSSL) presents only the leaf, for
+    ///   `Identity::ordered_chain` and `ClientIdentity::chain`.
+    /// - The key of each identity is bound to the explicit provider (`Arc::ptr_eq`).
+    #[cfg(all(not(windows), feature = "rustls"))]
+    #[test]
+    fn explicit_provider_orders_chain() {
+        use std::sync::Arc;
+
+        crate::x509::test_provider();
+        let san = San::default();
+        let rk = testgen::key();
+        let root = testgen::cert("root", true, None, &rk, &san, (-1, 10));
+        let ik = testgen::key();
+        let inter = testgen::cert("inter", true, Some((&root, &rk)), &ik, &san, (-1, 10));
+        let lk = testgen::key();
+        let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
+        #[allow(deprecated)]
+        let mut provider = tls_rustls::crypto::ring::default_provider();
+        provider.signature_verification_algorithms.all = &[];
+        let provider = Arc::new(provider);
+        let bound = |key: &PrivateKey| Arc::ptr_eq(key.provider.get(), &provider);
+
+        let certs = [&leaf, &inter].map(|c| c.der().as_ref());
+        let key = lk.pkcs8_der();
+        let pem_certs = [&leaf, &inter]
+            .map(|c| crate::x509::pem_encode("CERTIFICATE", c.der()))
+            .concat();
+        let pem_key = crate::x509::pem_encode("PRIVATE KEY", &key);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let cert_path = dir.join(format!("ntex-tls-x509-provider-{pid}.crt"));
+        let key_path = dir.join(format!("ntex-tls-x509-provider-{pid}.key"));
+        std::fs::write(&cert_path, &pem_certs).unwrap();
+        std::fs::write(&key_path, &pem_key).unwrap();
+        let source = IdentitySource::PemFiles {
+            certificates: cert_path.to_string_lossy().into(),
+            private_key: key_path.to_string_lossy().into(),
+        };
+
+        assert_eq!(
+            ClientIdentity::from_der(&certs, &key).unwrap().chain(),
+            [leaf.clone(), inter.clone()]
+        );
+        assert_eq!(
+            Identity::from_der(&certs, &key)
+                .unwrap()
+                .ordered_chain(false)
+                .unwrap(),
+            std::slice::from_ref(&inter)
+        );
+
+        #[cfg(feature = "openssl")]
+        let pfx = testgen::pkcs12(&leaf, &lk, &[&inter], "");
+        let identities = [
+            Identity::from_der_with_provider(&certs, &key, provider.clone()).unwrap(),
+            Identity::from_pem_with_provider(
+                pem_certs.as_bytes(),
+                pem_key.as_bytes(),
+                provider.clone(),
+            )
+            .unwrap(),
+            source.load_with_provider(provider.clone()).unwrap(),
+            #[cfg(feature = "openssl")]
+            Identity::from_pkcs12_with_provider(&pfx, "", provider.clone()).unwrap(),
+        ];
+        let clients = [
+            ClientIdentity::from_der_with_provider(&certs, &key, provider.clone()).unwrap(),
+            ClientIdentity::from_pem_with_provider(
+                pem_certs.as_bytes(),
+                pem_key.as_bytes(),
+                provider.clone(),
+            )
+            .unwrap(),
+            ClientIdentity::load_with_provider(&source, provider.clone()).unwrap(),
+            #[cfg(feature = "openssl")]
+            ClientIdentity::from_pkcs12_with_provider(&pfx, "", provider.clone()).unwrap(),
+        ];
+        std::fs::remove_file(&cert_path).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        for id in identities {
+            assert!(bound(id.private_key()));
+            assert_eq!(id.ordered_chain(false).unwrap(), []);
+            let client = ClientIdentity::from_identity(id).unwrap();
+            assert_eq!(client.chain(), std::slice::from_ref(&leaf));
+        }
+        for client in clients {
+            assert!(bound(client.private_key()));
+            assert_eq!(client.chain(), std::slice::from_ref(&leaf));
+        }
     }
 
     /// STATEMENT: OpenSSL issuer matching retains canonical distinguished-name comparison.
@@ -1452,7 +1768,7 @@ mod tests {
             (-1, 10),
         );
         assert_eq!(
-            order_chain(&leaf, vec![alias.clone()], true).unwrap(),
+            order_chain(&leaf, vec![alias.clone()], true, &default_provider()).unwrap(),
             vec![alias]
         );
     }
@@ -1543,13 +1859,13 @@ mod tests {
         ] {
             let extras: Vec<_> = order.iter().map(|&i| certs[i].clone()).collect();
             assert_eq!(
-                order_chain(&leaf, extras.clone(), false).unwrap(),
+                order_chain(&leaf, extras.clone(), false, &default_provider()).unwrap(),
                 [inter.clone(), cross.clone()],
                 "{order:?}"
             );
             let extras = std::iter::once(old.clone()).chain(extras).collect();
             assert_eq!(
-                order_chain(&leaf, extras, true).unwrap(),
+                order_chain(&leaf, extras, true, &default_provider()).unwrap(),
                 [inter.clone(), cross.clone(), old.clone()],
                 "{order:?}"
             );
@@ -1584,12 +1900,12 @@ mod tests {
             vec![link.clone(), inter.clone(), new.clone()],
         ] {
             assert_eq!(
-                order_chain(&leaf, extras.clone(), false).unwrap(),
+                order_chain(&leaf, extras.clone(), false, &default_provider()).unwrap(),
                 [inter.clone(), link.clone()]
             );
             let extras = std::iter::once(old.clone()).chain(extras).collect();
             assert_eq!(
-                order_chain(&leaf, extras, true).unwrap(),
+                order_chain(&leaf, extras, true, &default_provider()).unwrap(),
                 [inter.clone(), link.clone(), old.clone()]
             );
         }
@@ -1623,7 +1939,7 @@ mod tests {
         for (first, second) in [(&ca_a, &ca_b), (&ca_b, &ca_a)] {
             let extras = vec![inter.clone(), first.clone(), other.clone(), second.clone()];
             assert_eq!(
-                order_chain(&leaf, extras, false).unwrap(),
+                order_chain(&leaf, extras, false, &default_provider()).unwrap(),
                 [inter.clone(), first.clone()]
             );
         }
@@ -1651,12 +1967,15 @@ mod tests {
 
         let extras = vec![other.clone(), root.clone()];
         assert_eq!(
-            order_chain(&direct, extras.clone(), false).unwrap(),
+            order_chain(&direct, extras.clone(), false, &default_provider()).unwrap(),
             Vec::<Certificate>::new()
         );
-        assert_eq!(order_chain(&direct, extras, true).unwrap(), [root]);
         assert_eq!(
-            order_chain(&leaf, vec![other, inter.clone()], true).unwrap(),
+            order_chain(&direct, extras, true, &default_provider()).unwrap(),
+            [root]
+        );
+        assert_eq!(
+            order_chain(&leaf, vec![other, inter.clone()], true, &default_provider()).unwrap(),
             [inter]
         );
     }

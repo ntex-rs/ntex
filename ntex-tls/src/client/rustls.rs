@@ -52,10 +52,11 @@ impl Backend for Rustls {
         } else {
             builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+                .with_custom_certificate_verifier(Arc::new(NoVerify(provider.clone())))
         };
         let mut config = if let Some(identity) = &cfg.identity {
-            let key = crate::rustls::client_certified_key(identity);
+            let key = crate::rustls::client_certified_key_with(identity, &provider)
+                .map_err(|e| invalid(e.to_string()))?;
             builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(key)))
         } else {
             builder.with_no_client_auth()

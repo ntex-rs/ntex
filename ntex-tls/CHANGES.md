@@ -1,5 +1,21 @@
 # Changes
 
+## [4.12.0] - unreleased
+
+* x509: `*_with_provider` constructors (`Identity::from_der_with_provider`,
+  `from_pem_with_provider`, `from_pkcs12_with_provider`,
+  `IdentitySource::load_with_provider` and the `ClientIdentity` equivalents)
+  load the key and order the chain with an explicit rustls `CryptoProvider`
+  instead of the process default
+
+* rustls: `certified_key_with` and `client_certified_key_with` sign with the
+  given provider; the identity's key is reused when it was loaded with the same
+  `Arc`, otherwise it is loaded again with the provider
+
+* client, rustls: the client identity signs with the provider set by
+  `TlsClientConfig::rustls_provider` instead of the process default; a key the
+  provider can't load fails `TlsClientConnector::new` with `InvalidInput`
+
 ## [4.11.0] - 2026-12-10
 
 * new `client` module (openssl, rustls or Windows): backend-neutral client TLS

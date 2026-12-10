@@ -7,21 +7,70 @@ use super::{Certificate, Error};
 #[cfg(feature = "rustls")]
 pub(crate) fn provider() -> Result<std::sync::Arc<tls_rustls::crypto::CryptoProvider>, Error> {
     let provider = tls_rustls::crypto::CryptoProvider::get_default().cloned();
-    // deprecated for lacking post-quantum key exchange, which certificate operations do not use
+    // One shared fallback, so identities and connectors that use it hold the same provider.
     #[cfg(feature = "rustls-ring")]
-    #[allow(deprecated)]
     let provider = provider.or_else(|| {
-        Some(std::sync::Arc::new(
-            tls_rustls::crypto::ring::default_provider(),
-        ))
+        static RING: std::sync::OnceLock<std::sync::Arc<tls_rustls::crypto::CryptoProvider>> =
+            std::sync::OnceLock::new();
+        // deprecated for lacking post-quantum key exchange, which certificate operations do not use
+        #[allow(deprecated)]
+        let ring =
+            RING.get_or_init(|| std::sync::Arc::new(tls_rustls::crypto::ring::default_provider()));
+        Some(ring.clone())
     });
     provider.ok_or_else(|| {
         Error::Backend("install a rustls CryptoProvider or enable rustls-ring".into())
     })
 }
 
+/// Provider an identity is bound to: it loads the key and verifies the chain signatures.
+///
+/// Only the rustls backend outside Windows has one; OpenSSL and CNG need no provider.
+#[derive(Clone)]
+pub(crate) struct Provider {
+    #[cfg(all(not(windows), feature = "rustls"))]
+    rustls: std::sync::Arc<tls_rustls::crypto::CryptoProvider>,
+}
+
+impl Provider {
+    /// The provider of [`provider`] on the rustls backend.
+    // Only the rustls backend can fail.
+    #[cfg_attr(
+        not(all(not(windows), feature = "rustls")),
+        allow(clippy::unnecessary_wraps)
+    )]
+    pub(crate) fn current() -> Result<Self, Error> {
+        Ok(Self {
+            #[cfg(all(not(windows), feature = "rustls"))]
+            rustls: provider()?,
+        })
+    }
+
+    /// An explicit rustls provider, ignored on Windows.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn rustls(provider: std::sync::Arc<tls_rustls::crypto::CryptoProvider>) -> Self {
+        #[cfg(windows)]
+        drop(provider);
+        Self {
+            #[cfg(all(not(windows), feature = "rustls"))]
+            rustls: provider,
+        }
+    }
+
+    #[cfg(all(not(windows), feature = "rustls"))]
+    pub(crate) fn get(&self) -> &std::sync::Arc<tls_rustls::crypto::CryptoProvider> {
+        &self.rustls
+    }
+}
+
 /// Checks a certificate signature, without imposing trust or validity policy.
-pub(crate) fn verify_signature(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error> {
+pub(crate) fn verify_signature(
+    cert: &Certificate,
+    issuer: &Certificate,
+    provider: &Provider,
+) -> Result<bool, Error> {
+    #[cfg(not(all(not(windows), feature = "rustls")))]
+    let _ = provider;
     #[cfg(windows)]
     {
         super::cng::verify_signature(cert, issuer)
@@ -53,7 +102,8 @@ pub(crate) fn verify_signature(cert: &Certificate, issuer: &Certificate) -> Resu
         let (_, signature_algorithm) = data(rest)?;
         let (_, spki) = data(issuer.public_key().raw)?;
         let (_, key_algorithm) = data(spki.data)?;
-        Ok(provider()?
+        Ok(provider
+            .rustls
             .signature_verification_algorithms
             .all
             .iter()
@@ -76,7 +126,11 @@ pub(crate) fn verify_signature(cert: &Certificate, issuer: &Certificate) -> Resu
 /// OpenSSL's `X509_check_issued` is not used: it treats a self-issued parent with the
 /// child's issuer name and serial number as the child itself, and then rejects a parent
 /// that is not self-signed (for example a rollover CA signed by the previous root).
-pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error> {
+pub(crate) fn is_issuer(
+    cert: &Certificate,
+    issuer: &Certificate,
+    provider: &Provider,
+) -> Result<bool, Error> {
     use x509_parser::extensions::{GeneralName, ParsedExtension};
     use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -128,7 +182,7 @@ pub(crate) fn is_issuer(cert: &Certificate, issuer: &Certificate) -> Result<bool
             }
         }
     }
-    verify_signature(cert, issuer)
+    verify_signature(cert, issuer, provider)
 }
 
 /// Compares distinguished names like the selected backend does when it builds chains.
@@ -154,7 +208,7 @@ fn same_name(
 }
 
 /// Self-issuance is only a root candidate until its self-signature verifies.
-pub(crate) fn is_self_signed(cert: &Certificate) -> Result<bool, Error> {
+pub(crate) fn is_self_signed(cert: &Certificate, provider: &Provider) -> Result<bool, Error> {
     #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
     let self_issued = {
         use tls_openssl::x509::X509;
@@ -167,7 +221,7 @@ pub(crate) fn is_self_signed(cert: &Certificate) -> Result<bool, Error> {
     };
     #[cfg(any(windows, feature = "rustls"))]
     let self_issued = cert.is_self_issued();
-    Ok(self_issued && verify_signature(cert, cert)?)
+    Ok(self_issued && verify_signature(cert, cert, provider)?)
 }
 
 #[cfg(all(test, not(windows)))]
@@ -177,6 +231,10 @@ mod tests {
         BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyIdMethod,
         KeyPair, KeyUsagePurpose, SigningKey,
     };
+
+    fn default_provider() -> Provider {
+        Provider::current().unwrap()
+    }
 
     /// Splits a DER element into its content and the bytes that follow it.
     fn element(der: &[u8]) -> (&[u8], &[u8]) {
@@ -232,26 +290,26 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(is_issuer(&cert, &parent).unwrap());
+        assert!(is_issuer(&cert, &parent, &default_provider()).unwrap());
         ca.key_identifier_method = KeyIdMethod::PreSpecified(vec![2]);
         let wrong_ski =
             Certificate::from_der(ca.self_signed(&key).unwrap().der().to_vec()).unwrap();
-        assert!(verify_signature(&cert, &wrong_ski).unwrap());
-        assert!(!is_issuer(&cert, &wrong_ski).unwrap());
+        assert!(verify_signature(&cert, &wrong_ski, &default_provider()).unwrap());
+        assert!(!is_issuer(&cert, &wrong_ski, &default_provider()).unwrap());
         ca.key_identifier_method = KeyIdMethod::PreSpecified(vec![1]);
         ca.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let wrong_usage =
             Certificate::from_der(ca.self_signed(&key).unwrap().der().to_vec()).unwrap();
-        assert!(verify_signature(&cert, &wrong_usage).unwrap());
-        assert!(!is_issuer(&cert, &wrong_usage).unwrap());
+        assert!(verify_signature(&cert, &wrong_usage, &default_provider()).unwrap());
+        assert!(!is_issuer(&cert, &wrong_usage, &default_provider()).unwrap());
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         let mut renamed = ca.clone();
         renamed.distinguished_name = rcgen::DistinguishedName::new();
         renamed.distinguished_name.push(DnType::CommonName, "CB");
         let wrong_name =
             Certificate::from_der(renamed.self_signed(&key).unwrap().der().to_vec()).unwrap();
-        assert!(verify_signature(&cert, &wrong_name).unwrap());
-        assert!(!is_issuer(&cert, &wrong_name).unwrap());
+        assert!(verify_signature(&cert, &wrong_name, &default_provider()).unwrap());
+        assert!(!is_issuer(&cert, &wrong_name, &default_provider()).unwrap());
         leaf.use_authority_key_identifier_extension = false;
         for (issuer, serial, accepted) in [(b'A', 7, true), (b'A', 8, false), (b'B', 7, false)] {
             // AKI with directoryName(CN=CA/CB) and authorityCertSerialNumber=7/8.
@@ -267,9 +325,9 @@ mod tests {
                     .to_vec(),
             )
             .unwrap();
-            assert!(verify_signature(&cert, &parent).unwrap());
+            assert!(verify_signature(&cert, &parent, &default_provider()).unwrap());
             assert_eq!(
-                is_issuer(&cert, &parent).unwrap(),
+                is_issuer(&cert, &parent, &default_provider()).unwrap(),
                 accepted,
                 "issuer CN=C{}, serial={serial}",
                 char::from(issuer)
@@ -324,9 +382,9 @@ mod tests {
             .to_vec(),
         )
         .unwrap();
-        assert!(is_issuer(&inter_cert, &root_cert).unwrap());
-        assert!(is_issuer(&leaf, &inter_cert).unwrap());
-        assert!(!is_issuer(&leaf, &root_cert).unwrap());
+        assert!(is_issuer(&inter_cert, &root_cert, &default_provider()).unwrap());
+        assert!(is_issuer(&leaf, &inter_cert, &default_provider()).unwrap());
+        assert!(!is_issuer(&leaf, &root_cert, &default_provider()).unwrap());
     }
 
     /// STATEMENT: A certificate whose inner and outer signature algorithms differ is rejected
@@ -366,10 +424,10 @@ mod tests {
             let body = [tbs, algorithm, &tlv(0x03, &bits)].concat();
             Certificate::from_der(tlv(0x30, &body)).unwrap()
         };
-        assert!(verify_signature(&resign(tbs), &parent).unwrap());
+        assert!(verify_signature(&resign(tbs), &parent, &default_provider()).unwrap());
         let at = tbs.windows(SHA256.len()).position(|w| w == SHA256).unwrap();
         let mut sha384 = tbs.to_vec();
         sha384[at + SHA256.len() - 1] = 3;
-        assert!(!verify_signature(&resign(&sha384), &parent).unwrap());
+        assert!(!verify_signature(&resign(&sha384), &parent, &default_provider()).unwrap());
     }
 }

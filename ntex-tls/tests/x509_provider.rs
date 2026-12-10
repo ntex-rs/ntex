@@ -1,12 +1,17 @@
 //! Process-isolated coverage for rustls provider configuration and backend precedence.
 #![cfg(all(feature = "rustls", not(windows)))]
 
+use std::sync::Arc;
+
 use ntex_tls::x509::{CaCerts, Certificate, Error, Identity, PeerCerts, TrustError};
 
-/// STATEMENT: Only the explicit ring feature permits fallback, and installed providers take priority.
+/// STATEMENT: Only the explicit ring feature permits fallback, an explicit provider needs no
+/// process default, and installed providers take priority.
 ///
 /// HOW:
 /// - Hash without a provider; key loading and trust require the explicit ring fallback feature.
+/// - With an explicit ring provider and no process default, `Identity::from_pem_with_provider`,
+///   `ordered_chain` and `rustls::certified_key_with` succeed in both feature modes.
 /// - Install a ring-based provider with no certificate-verification algorithms.
 /// - Load its matching key but reject a valid chain, without falling back to another backend.
 #[test]
@@ -35,6 +40,14 @@ fn configured_provider() {
             Err(TrustError::Internal(_))
         ));
     }
+
+    #[allow(deprecated)]
+    let ring = Arc::new(tls_rustls::crypto::ring::default_provider());
+    let identity = Identity::from_pem_with_provider(cert, key, ring.clone()).unwrap();
+    assert!(identity.ordered_chain(true).unwrap().is_empty());
+    let certified = ntex_tls::rustls::certified_key_with(&identity, &ring).unwrap();
+    assert_eq!(certified.cert[0].as_ref(), identity.cert().der().as_ref());
+    assert!(tls_rustls::crypto::CryptoProvider::get_default().is_none());
 
     #[allow(deprecated)]
     let mut provider = tls_rustls::crypto::ring::default_provider();

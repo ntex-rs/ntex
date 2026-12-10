@@ -428,6 +428,36 @@ process-wide provider explicitly. Install it before using a default builder
 that needs a provider. `builder_with_provider` configures only that builder.
 It does not select a provider for other builders or X.509 operations.
 
+An identity loads its private key, and orders its chain, with the process-wide
+provider, or with ring when none is installed and `ntex-tls/rustls-ring` is
+enabled. To sign with the provider of your rustls configuration, load the
+identity with a `*_with_provider` constructor and pass the same provider to the
+builder:
+
+```rust,no_run
+use std::sync::Arc;
+use ntex::tls::{rustls::certified_key, x509::Identity};
+use rustls::{ServerConfig, sign::SingleCertAndKey};
+
+fn server_config() -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let identity = Identity::from_pem_with_provider(
+        &std::fs::read("../certs/server.pem")?,
+        &std::fs::read("../certs/server.key")?,
+        provider.clone(),
+    )?;
+    let key = certified_key(&identity)?;
+    Ok(ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(key))))
+}
+```
+
+For an identity that is already loaded, `certified_key_with(&identity, &provider)`
+loads its key again with `provider`. The client connector does this for its
+identity when you set `TlsClientConfig::rustls_provider`.
+
 ### Windows Schannel
 
 The [Schannel example][schannel-example] uses Windows' native TLS backend.
@@ -715,7 +745,7 @@ determines whether the backend can use the identity's private key.
 | Backend | Adapter | Important limitation |
 | --- | --- | --- |
 | OpenSSL | `ntex::tls::openssl::set_identity(&mut context, &identity)` | Requires an exportable PKCS#8 key; cannot use opaque Windows CNG keys through this adapter |
-| rustls | `certified_key(&identity)` or `client_certified_key(&client_identity)` | Install the result through a certificate resolver; native Windows keys can sign without being exported |
+| rustls | `certified_key(&identity)` or `client_certified_key(&client_identity)`; `certified_key_with` and `client_certified_key_with` sign with a given provider | Install the result through a certificate resolver; native Windows keys can sign without being exported |
 | Schannel | `identity.schannel().clone()` | Windows-only native identity for client/server configuration |
 
 For rustls, use `SingleCertAndKey` when you have one configured identity. It
@@ -984,7 +1014,7 @@ certificate verification, or the application protocol:
 | WebSocket upgrade fails after TLS | Offer HTTP/1.1, not HTTP/2 |
 | Unknown issuer | Configure the verifier's roots; sending a root from the peer does not establish trust |
 | Hostname mismatch | Check SANs and the request host separately from the destination address and SNI |
-| No compatible rustls provider | Select a provider and configure X.509's provider/fallback too |
+| No compatible rustls provider | Select a provider and configure X.509's provider/fallback too, or load identities with a `*_with_provider` constructor |
 | Identity import fails | Check PKCS#8 encoding, encryption, key/leaf matching, and PKCS#12 backend support |
 | Only some clients fail verification | Check missing intermediates, validity, EKU and platform policy |
 | No peer certificate | Make sure the server requests one and the client explicitly supplies an identity |
