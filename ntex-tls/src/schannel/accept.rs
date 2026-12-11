@@ -1563,7 +1563,8 @@ mod tests {
         }
     }
 
-    /// A sans-IO TLS 1.2 openssl server, it can start a renegotiation.
+    /// A sans-IO openssl peer, a TLS 1.2 server unless created by `client`;
+    /// it can start a renegotiation.
     #[cfg(feature = "openssl")]
     struct SslPeer {
         io: IoTest,
@@ -1590,6 +1591,16 @@ mod tests {
                 .unwrap();
             let mut ssl = Ssl::new(builder.build().context()).unwrap();
             ssl.set_accept_state();
+            Self::with_ssl(io, ssl)
+        }
+
+        /// A client, `ssl` is configured by the caller.
+        fn client(io: IoTest, mut ssl: tls_openssl::ssl::Ssl) -> Self {
+            ssl.set_connect_state();
+            Self::with_ssl(io, ssl)
+        }
+
+        fn with_ssl(io: IoTest, ssl: tls_openssl::ssl::Ssl) -> Self {
             Self {
                 io,
                 ssl: tls_openssl::ssl::SslStream::new(ssl, Mem::default()).unwrap(),
@@ -1649,7 +1660,7 @@ mod tests {
             self.flush();
         }
 
-        /// Sends `HelloRequest`.
+        /// Sends `HelloRequest`, or a `ClientHello` from a client.
         fn renegotiate(&mut self) {
             use foreign_types_shared::ForeignTypeRef;
 
@@ -1677,6 +1688,31 @@ mod tests {
         fn close_notify(&mut self) {
             let _ = self.ssl.shutdown();
             self.flush();
+        }
+
+        /// Replaces the certificate sent in the next handshake, `None` removes it.
+        fn set_cert(
+            &mut self,
+            cert: Option<&(
+                tls_openssl::x509::X509,
+                tls_openssl::pkey::PKey<tls_openssl::pkey::Private>,
+            )>,
+        ) {
+            use foreign_types_shared::ForeignTypeRef;
+
+            unsafe extern "C" {
+                fn SSL_certs_clear(ssl: *mut openssl_sys::SSL);
+            }
+            let ssl = self.ssl.ssl().as_ptr();
+            // SAFETY: `self.ssl` owns a live `SSL`, `SSL_use_*` take their own
+            // references to the live certificate and key.
+            unsafe {
+                SSL_certs_clear(ssl);
+                if let Some((cert, key)) = cert {
+                    assert_eq!(openssl_sys::SSL_use_certificate(ssl, cert.as_ptr()), 1);
+                    assert_eq!(openssl_sys::SSL_use_PrivateKey(ssl, key.as_ptr()), 1);
+                }
+            }
         }
     }
 
@@ -2102,6 +2138,118 @@ mod tests {
                 .await
                 .unwrap_or_else(|()| panic!("{case}: shutdown does not complete"))
                 .unwrap();
+        }
+    }
+
+    /// STATEMENT: A server refuses a client's TLS 1.2 renegotiation, so the client can't replace or drop a verified certificate.
+    ///
+    /// HOW:
+    /// - Accept OpenSSL TLS 1.2 clients without client auth, with an optional verifier and no certificate, and with a required verifier and a trusted leaf.
+    /// - Have each client send `hello`, switch to a leaf of another chain or to no certificate, and renegotiate.
+    /// - Check the server receives `hello`, then fails with `InvalidData` and no longer reports a peer certificate.
+    /// - Check the client receives a fatal `handshake_failure` alert.
+    #[cfg(feature = "openssl")]
+    #[ntex::test]
+    async fn test_accept_refuses_renegotiation() {
+        use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+
+        let [leaf, intermediate, _] = crate::openssl::tests::cert_chain();
+        let [untrusted, ..] = crate::openssl::tests::cert_chain();
+        let roots = || {
+            let ca = crate::x509::Certificate::from_der(intermediate.0.to_der().unwrap()).unwrap();
+            crate::x509::CaCerts::from_certs([ca])
+        };
+        let plain = ServerConfig::new(identity()).unwrap();
+        let optional = ServerConfig::new(identity())
+            .unwrap()
+            .verify_client_cert(roots(), false);
+        let required = ServerConfig::new(identity())
+            .unwrap()
+            .verify_client_cert(roots(), true);
+        let cases = [
+            ("no client auth", &plain, None, None),
+            ("optional, untrusted", &optional, None, Some(&untrusted)),
+            (
+                "required, untrusted",
+                &required,
+                Some(&leaf),
+                Some(&untrusted),
+            ),
+            ("required, no certificate", &required, Some(&leaf), None),
+        ];
+
+        for (case, config, initial, renegotiated) in cases {
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            builder
+                .set_max_proto_version(Some(SslVersion::TLS1_2))
+                .unwrap();
+            if let Some((cert, key)) = initial {
+                builder.set_certificate(cert).unwrap();
+                builder.set_private_key(key).unwrap();
+            }
+            let ssl = builder
+                .build()
+                .configure()
+                .unwrap()
+                .into_ssl("localhost")
+                .unwrap();
+            let (cli, srv) = IoTest::create();
+            cli.remote_buffer_cap(1 << 20);
+            srv.remote_buffer_cap(1 << 20);
+            let mut peer = SslPeer::client(cli, ssl);
+            let (server, ()) = timeout(
+                Millis(5_000),
+                join(
+                    accept_io(Io::new(srv, SharedCfg::new("SRV")), config),
+                    peer.handshake(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|()| panic!("{case}: handshake stalled"));
+            let server = server.unwrap();
+            assert_eq!(
+                server.query::<PeerCertDer>().into_inner().map(|c| c.0),
+                initial.map(|(cert, _)| Bytes::from(cert.to_der().unwrap())),
+                "{case}"
+            );
+
+            peer.ssl.ssl_write(b"hello").unwrap();
+            peer.flush();
+            let received = timeout(Millis(5_000), server.recv(&BytesCodec))
+                .await
+                .unwrap_or_else(|()| panic!("{case}: no data"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&received[..], b"hello", "{case}");
+
+            peer.set_cert(renegotiated);
+            peer.renegotiate();
+            let err = timeout(Millis(5_000), server.recv(&BytesCodec))
+                .await
+                .unwrap_or_else(|()| panic!("{case}: renegotiation was not refused"))
+                .unwrap_err();
+            let ntex_util::future::Either::Right(err) = err else {
+                panic!("{case}: unexpected codec error: {err:?}");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+            assert_eq!(
+                err.to_string(),
+                "TLS renegotiation is not supported",
+                "{case}"
+            );
+            assert!(server.query::<PeerCertDer>().as_ref().is_none(), "{case}");
+
+            // the server answered the ClientHello with a fatal alert
+            let alert = timeout(Millis(5_000), peer.recv())
+                .await
+                .unwrap_or_else(|()| panic!("{case}: no alert"));
+            assert!(alert, "{case}: closed without an alert");
+            let err = peer.ssl.ssl_read(&mut [0; 64]).unwrap_err();
+            assert!(
+                err.to_string().contains("alert handshake failure"),
+                "{case}: {err}"
+            );
         }
     }
 }

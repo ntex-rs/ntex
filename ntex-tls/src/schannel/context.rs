@@ -88,6 +88,8 @@ pub(super) struct Context {
     coalesce: bool,
     /// Protocol negotiated by ALPN
     negotiated_alpn: Option<Vec<u8>>,
+    /// TLS version negotiated by the initial handshake
+    version: Option<TlsVersion>,
     /// The handshake waits for the peer's messages, Schannel must not be
     /// called without input, e.g. `DecryptMessage` fails after that during
     /// a TLS 1.2 renegotiation
@@ -222,6 +224,7 @@ impl Context {
             cert_requested: false,
             servername: None,
             negotiated_alpn: None,
+            version: None,
             awaiting_peer: false,
             server_handshake: ServerHandshake::default(),
         }
@@ -244,8 +247,10 @@ impl Context {
     /// so a client certificate or `Finished` is never sent to an untrusted
     /// server. On first completion, validates the client certificate with the
     /// server's client verifier (a failure sends a fatal alert), then caches
-    /// ALPN and record sizes. Later post-handshake exchanges are not validated
-    /// again and preserve the original ALPN result.
+    /// the protocol version, ALPN and record sizes. Later post-handshake
+    /// exchanges preserve the original ALPN result and are not validated
+    /// again; the server allows only TLS 1.3 ones, see
+    /// [`check_renegotiation`](Self::check_renegotiation).
     pub(super) fn handshake_step(
         &mut self,
         mut input: Option<&mut BytesMut>,
@@ -362,6 +367,7 @@ impl Context {
                 // Schannel does not report the protocol after a post-handshake
                 // message, e.g. a TLS 1.3 session ticket
                 self.negotiated_alpn = self.query_alpn_protocol();
+                self.version = self.protocol_version();
             }
             self.query_stream_sizes()?;
             Ok(HandshakeState::Done)
@@ -440,6 +446,27 @@ impl Context {
             return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
         }
         Ok(())
+    }
+
+    /// Refuses a TLS 1.2 or earlier renegotiation on the server.
+    ///
+    /// Schannel would complete it without the client verifier, and the client
+    /// could replace or drop the verified certificate. TLS 1.3 post-handshake
+    /// messages, e.g. key updates, are allowed. On refusal appends a fatal
+    /// alert to `output`, best effort, and fails with `InvalidData`.
+    pub(super) fn check_renegotiation(
+        &mut self,
+        output: &mut ntex_bytes::BytePages,
+    ) -> io::Result<()> {
+        if !self.is_server() || self.version == Some(TlsVersion::Tls13) {
+            return Ok(());
+        }
+        // sent as `handshake_failure`, `no_renegotiation` is a warning only
+        let _ = self.fatal_alert(SEC_I_RENEGOTIATE, output);
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS renegotiation is not supported",
+        ))
     }
 
     /// Reads the server name and ALPN protocols of the complete `ClientHello`
