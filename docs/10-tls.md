@@ -754,7 +754,7 @@ your policy unnoticed:
 
 | Setting | OpenSSL | rustls | Schannel |
 | --- | --- | --- | --- |
-| `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.3 is rejected; lower versions follow Windows policy |
+| `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3 (TLS 1.3 needs Windows Server 2022, Windows 11 or newer); lower versions keep TLS 1.2, even where Windows policy enables TLS 1.0 or 1.1 |
 | `cipher_suites`, `groups` | Supported | Filter the provider's suites and groups | Rejected; Windows policy applies |
 | `Optional`, `Required` | Verified during the handshake | Verified during the handshake | Verified once the handshake completes; a rejected certificate fails with `InvalidData` after a fatal alert. TLS 1.2 renegotiation is refused the same way, so the certificate can't be replaced later |
 | Identity | Needs an exportable key, so not on Windows | Any key the provider can load, or the CNG key on Windows | Persisted key |

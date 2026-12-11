@@ -346,6 +346,70 @@ async fn relay_handshake<B: Backend>(
     (client, server, sent)
 }
 
+/// `ClientHello` record that offers only protocol `version` (no `supported_versions`
+/// extension) with ECDHE-ECDSA suites: AES-GCM for TLS 1.2, AES-CBC for older versions.
+fn client_hello(version: [u8; 2]) -> Vec<u8> {
+    fn push16(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(data);
+    }
+    let mut extensions = Vec::new();
+    for (kind, data) in [
+        // supported_groups: secp256r1, x25519
+        (0x000a_u16, &[0, 4, 0, 0x17, 0, 0x1d][..]),
+        // ec_point_formats: uncompressed
+        (0x000b, &[1, 0]),
+        // signature_algorithms: ecdsa_secp256r1_sha256
+        (0x000d, &[0, 2, 4, 3]),
+        // extended_master_secret
+        (0x0017, &[]),
+        // renegotiation_info of an initial handshake
+        (0xff01, &[0]),
+    ] {
+        extensions.extend_from_slice(&kind.to_be_bytes());
+        push16(&mut extensions, data);
+    }
+    let mut hello = version.to_vec();
+    hello.extend_from_slice(&[7; 32]); // random
+    hello.push(0); // no session id
+    // TLS_ECDHE_ECDSA_WITH_AES_{128_GCM_SHA256, 256_GCM_SHA384, 128_CBC_SHA, 256_CBC_SHA}
+    push16(
+        &mut hello,
+        &[0xc0, 0x2b, 0xc0, 0x2c, 0xc0, 0x09, 0xc0, 0x0a],
+    );
+    hello.extend_from_slice(&[1, 0]); // null compression
+    push16(&mut hello, &extensions);
+
+    let len = u32::try_from(hello.len()).unwrap().to_be_bytes();
+    let mut handshake = vec![1, len[1], len[2], len[3]];
+    handshake.extend_from_slice(&hello);
+    let mut record = vec![0x16, 3, 1];
+    push16(&mut record, &handshake);
+    record
+}
+
+/// Sends [`client_hello`] for `version` and returns the server's first reply, empty if
+/// the server closes without one.
+async fn hello_reply<B: Backend>(acceptor: &TlsServerAcceptor<B>, version: [u8; 2]) -> Bytes {
+    let (client, server) = pair();
+    client.write(client_hello(version));
+    let (_, reply) = timeout(
+        Millis(5_000),
+        join(
+            acceptor.accept(Io::new(server, SharedCfg::new("SRV"))),
+            async move {
+                let reply = client.read().await.unwrap();
+                // ends a handshake that waits for the client's next flight
+                drop(client);
+                reply
+            },
+        ),
+    )
+    .await
+    .expect("handshake stalled");
+    reply
+}
+
 /// Checks application data in both directions.
 async fn round_trip<F: Filter, T: Filter>(client: &Io<F>, server: &Io<T>) {
     client
@@ -926,6 +990,45 @@ async fn min_version_tls12<B: Backend>() {
     round_trip(&client, &server).await;
 }
 
+/// STATEMENT: TLS 1.0 and 1.1 are refused without a minimum and with a TLS 1.0, 1.1 or
+/// 1.2 minimum, also on Schannel where Windows policy enables them.
+///
+/// HOW:
+/// - Build acceptors without a minimum and with each of these minimums.
+/// - Send each a hand-built `ClientHello` offering only TLS 1.2: the reply is a TLS 1.2
+///   `ServerHello`, so the hello is valid.
+/// - Send the same hello offering only TLS 1.0, then only TLS 1.1: the reply is an alert
+///   or nothing.
+async fn legacy_versions_refused<B: Backend>() {
+    let identity = identity();
+    for min in [
+        None,
+        Some(TlsVersion::Tls10),
+        Some(TlsVersion::Tls11),
+        Some(TlsVersion::Tls12),
+    ] {
+        let mut cfg = TlsServerConfig::new(identity.clone());
+        if let Some(min) = min {
+            cfg = cfg.min_version(min);
+        }
+        let acceptor = acceptor::<B>(&cfg);
+        let reply = hello_reply(&acceptor, [3, 3]).await;
+        // record type handshake, message type server_hello, server_version
+        assert!(
+            reply.len() > 10 && reply[0] == 0x16 && reply[5] == 2,
+            "{min:?}: {reply:?}"
+        );
+        assert_eq!(reply[9..11], [3, 3], "{min:?}");
+        for version in [[3, 1], [3, 2]] {
+            let reply = hello_reply(&acceptor, version).await;
+            assert!(
+                reply.first().is_none_or(|&kind| kind == 0x15),
+                "{min:?} {version:?}: {reply:?}"
+            );
+        }
+    }
+}
+
 /// STATEMENT: Sessions resume with TLS 1.3 and TLS 1.2, and a resumed session still
 /// exposes the client certificate accepted by `RequestUnverified`.
 ///
@@ -1211,6 +1314,11 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn min_version_tls12() {
             super::min_version_tls12::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn legacy_versions_refused() {
+            super::legacy_versions_refused::<B>().await;
         }
 
         #[cfg(feature = "rustls")]
@@ -1705,22 +1813,43 @@ mod rustls {
 mod schannel {
     use std::io;
 
-    use ntex_tls::{TlsVersion, server::TlsServerConfig};
+    use ntex_tls::server::TlsServerConfig;
 
     use super::{build_error, identity};
 
     common_tests!(ntex_tls::server::Schannel);
 
+    /// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients on Windows with a TLS 1.3
+    /// server, and fails `new` with `InvalidInput` naming the engine on older Windows.
+    ///
+    /// HOW:
+    /// - Build an acceptor with minimum TLS 1.3.
+    /// - If that succeeds, run `min_version_tls13`: a client limited to TLS 1.2 fails on
+    ///   the server, and a default client gets TLS 1.3.
+    /// - Otherwise the error is `InvalidInput` and starts with `schannel:`.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn min_version_tls13() {
+        let cfg = TlsServerConfig::new(identity()).min_version(ntex_tls::TlsVersion::Tls13);
+        match super::build::<B>(&cfg) {
+            Ok(_) => super::min_version_tls13::<B>().await,
+            // Windows before Server 2022 has no TLS 1.3 server
+            Err(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert!(err.to_string().starts_with("schannel:"), "{err}");
+            }
+        }
+    }
+
     /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput` naming the
     /// engine.
     ///
     /// HOW:
-    /// - Build acceptors with minimum TLS 1.3, with `cipher_suites` and with `groups`.
+    /// - Build acceptors with `cipher_suites` and with `groups`.
     #[test]
     fn unsupported_settings() {
         let identity = identity();
         let cases = [
-            TlsServerConfig::new(identity.clone()).min_version(TlsVersion::Tls13),
             TlsServerConfig::new(identity.clone()).cipher_suites(["TLS_AES_256_GCM_SHA384"]),
             TlsServerConfig::new(identity).groups(["secp384r1"]),
         ];

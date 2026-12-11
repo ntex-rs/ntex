@@ -17,9 +17,16 @@ impl Backend for Schannel {
     const ENGINE: Engine = Engine::Schannel;
 
     fn build(cfg: &TlsServerConfig) -> io::Result<ServerConfig> {
-        if cfg.min_version == Some(TlsVersion::Tls13) {
-            return Err(invalid("schannel: a TLS 1.3 minimum is not supported"));
-        }
+        let min_version = match cfg.min_version {
+            Some(TlsVersion::Tls13) if !crate::schannel::supports_tls13_server() => {
+                return Err(invalid(
+                    "schannel: a TLS 1.3 minimum needs Windows Server 2022, Windows 11 or newer",
+                ));
+            }
+            Some(TlsVersion::Tls13) => TlsVersion::Tls13,
+            // like the other engines, never TLS 1.0 or 1.1, whatever Windows policy allows
+            _ => TlsVersion::Tls12,
+        };
         if cfg.cipher_suites.is_some() {
             return Err(invalid(
                 "schannel: cipher suites follow Windows policy and can't be set",
@@ -35,7 +42,8 @@ impl Backend for Schannel {
             crate::utils::alpn_wire(&cfg.alpn)?;
         }
         let mut config =
-            ServerConfig::new(cfg.identity.schannel().clone())?.set_alpn_protocols(&cfg.alpn);
+            ServerConfig::with_min_version(cfg.identity.schannel().clone(), Some(min_version))?
+                .set_alpn_protocols(&cfg.alpn);
         if cfg.alpn_mismatch == AlpnMismatch::Ignore && !cfg.alpn.is_empty() {
             config = config.ignore_alpn_mismatch();
         }

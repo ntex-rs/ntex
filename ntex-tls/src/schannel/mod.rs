@@ -33,8 +33,10 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_NO_DEFAULT_CREDS, SCH_CRED_NO_SERVERNAME_CHECK,
     SCH_CRED_NO_SYSTEM_MAPPER, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO,
     SCHANNEL_CRED, SCHANNEL_CRED_VERSION, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND,
-    SP_PROT_SSL2_CLIENT, SP_PROT_SSL3_CLIENT, SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_1_CLIENT,
-    SP_PROT_TLS1_2_CLIENT, SecApplicationProtocolNegotiationExt_ALPN, TLS_PARAMETERS, UNISP_NAME_W,
+    SP_PROT_SSL2_CLIENT, SP_PROT_SSL2_SERVER, SP_PROT_SSL3_CLIENT, SP_PROT_SSL3_SERVER,
+    SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_0_SERVER, SP_PROT_TLS1_1_CLIENT, SP_PROT_TLS1_1_SERVER,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER, SecApplicationProtocolNegotiationExt_ALPN,
+    TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -252,12 +254,24 @@ impl ServerConfig {
     /// Fails if Schannel rejects the certificate, for example if its private
     /// key is not accessible.
     pub fn new(cert: Certificate) -> io::Result<Self> {
+        Self::with_min_version(cert, None)
+    }
+
+    /// Like [`new`](Self::new); a `min_version` disables older protocols on the
+    /// credentials, which Windows policy can't enable again.
+    ///
+    /// A TLS 1.3 minimum needs `SCH_CREDENTIALS` (Windows 10 1809 and later) and
+    /// a Windows version with a TLS 1.3 server, see [`supports_tls13_server`].
+    pub(crate) fn with_min_version(
+        cert: Certificate,
+        min_version: Option<TlsVersion>,
+    ) -> io::Result<Self> {
         Ok(Self {
             alpn: alpn_buffer(DEFAULT_ALPN),
             request_client_cert: false,
             client_verifier: None,
             ignore_alpn_mismatch: false,
-            cred: Arc::new(Credentials::inbound(cert)?),
+            cred: Arc::new(Credentials::inbound(cert, min_version)?),
         })
     }
 
@@ -345,10 +359,10 @@ impl Credentials {
     }
 
     /// Acquires server credentials.
-    fn inbound(cert: Certificate) -> io::Result<Self> {
+    fn inbound(cert: Certificate, min_version: Option<TlsVersion>) -> io::Result<Self> {
         // do not map client certificates to Windows accounts
         let flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
-        Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert), None)
+        Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert), min_version)
     }
 
     /// Acquires inbound or outbound credentials using the OS-supported configuration structure.
@@ -385,7 +399,7 @@ impl Credentials {
             };
             if let Some(version) = min_version {
                 tls_params = TLS_PARAMETERS {
-                    grbitDisabledProtocols: disabled_client_protocols(version),
+                    grbitDisabledProtocols: disabled_protocols(direction, version),
                     ..Default::default()
                 };
                 sch_cred.cTlsParameters = 1;
@@ -393,12 +407,22 @@ impl Credentials {
             }
             (&raw mut sch_cred).cast()
         } else {
+            // zero enables the system default protocols
+            let enabled = match min_version {
+                None => 0,
+                Some(version) => enabled_protocols(direction, version).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "schannel: a TLS 1.3 minimum needs Windows 10 1809 or newer",
+                    )
+                })?,
+            };
             schannel_cred = SCHANNEL_CRED {
                 dwVersion: SCHANNEL_CRED_VERSION,
                 dwFlags: flags,
                 cCreds: num_certs,
                 paCred: certs_ptr,
-                grbitEnabledProtocols: min_version.map_or(0, enabled_client_protocols),
+                grbitEnabledProtocols: enabled,
                 ..Default::default()
             };
             (&raw mut schannel_cred).cast()
@@ -431,40 +455,62 @@ impl Credentials {
     }
 }
 
-/// Client protocols to disable in `TLS_PARAMETERS::grbitDisabledProtocols` for `min_version`.
-fn disabled_client_protocols(min_version: TlsVersion) -> u32 {
-    let mut disabled = SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT;
+/// SSL 2.0, SSL 3.0, TLS 1.0, TLS 1.1 and TLS 1.2 flags for credentials of `direction`.
+fn protocol_flags(direction: u32) -> [u32; 5] {
+    if direction == SECPKG_CRED_INBOUND {
+        [
+            SP_PROT_SSL2_SERVER,
+            SP_PROT_SSL3_SERVER,
+            SP_PROT_TLS1_0_SERVER,
+            SP_PROT_TLS1_1_SERVER,
+            SP_PROT_TLS1_2_SERVER,
+        ]
+    } else {
+        [
+            SP_PROT_SSL2_CLIENT,
+            SP_PROT_SSL3_CLIENT,
+            SP_PROT_TLS1_0_CLIENT,
+            SP_PROT_TLS1_1_CLIENT,
+            SP_PROT_TLS1_2_CLIENT,
+        ]
+    }
+}
+
+/// Protocols to disable in `TLS_PARAMETERS::grbitDisabledProtocols` for `min_version`.
+fn disabled_protocols(direction: u32, min_version: TlsVersion) -> u32 {
+    let [ssl2, ssl3, tls10, tls11, tls12] = protocol_flags(direction);
+    let mut disabled = ssl2 | ssl3;
     if matches!(
         min_version,
         TlsVersion::Tls11 | TlsVersion::Tls12 | TlsVersion::Tls13
     ) {
-        disabled |= SP_PROT_TLS1_0_CLIENT;
+        disabled |= tls10;
     }
     if matches!(min_version, TlsVersion::Tls12 | TlsVersion::Tls13) {
-        disabled |= SP_PROT_TLS1_1_CLIENT;
+        disabled |= tls11;
     }
     if matches!(min_version, TlsVersion::Tls13) {
-        disabled |= SP_PROT_TLS1_2_CLIENT;
+        disabled |= tls12;
     }
     disabled
 }
 
-/// Client protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for `min_version`.
-fn enabled_client_protocols(min_version: TlsVersion) -> u32 {
+/// Protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for `min_version`.
+///
+/// `None` for TLS 1.3, which `SCHANNEL_CRED` can't enable; zero would enable
+/// the system default protocols instead.
+fn enabled_protocols(direction: u32, min_version: TlsVersion) -> Option<u32> {
+    let [_, _, tls10, tls11, tls12] = protocol_flags(direction);
     match min_version {
-        TlsVersion::Tls10 => SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT,
-        TlsVersion::Tls11 => SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT,
-        TlsVersion::Tls12 => SP_PROT_TLS1_2_CLIENT,
-        TlsVersion::Tls13 => 0,
+        TlsVersion::Tls10 => Some(tls10 | tls11 | tls12),
+        TlsVersion::Tls11 => Some(tls11 | tls12),
+        TlsVersion::Tls12 => Some(tls12),
+        TlsVersion::Tls13 => None,
     }
 }
 
-/// `SCH_CREDENTIALS` is supported since Windows 10 1809, earlier versions
-/// support `SCHANNEL_CRED` only.
-///
-/// Errors of `SCH_CREDENTIALS` are reported as is, a fallback to
-/// `SCHANNEL_CRED` would hide them and offer older protocols only.
-fn supports_sch_credentials() -> bool {
+/// Major version and build number of the running Windows.
+fn os_version() -> (u32, u32) {
     let mut info = OSVERSIONINFOW::default();
     #[allow(clippy::cast_possible_truncation)]
     {
@@ -473,7 +519,22 @@ fn supports_sch_credentials() -> bool {
     // unlike GetVersionExW, not affected by the application manifest
     // SAFETY: `info` is an `OSVERSIONINFOW` with its size field set.
     unsafe { RtlGetVersion(&raw mut info) };
-    (info.dwMajorVersion, info.dwBuildNumber) >= (10, 17763)
+    (info.dwMajorVersion, info.dwBuildNumber)
+}
+
+/// `SCH_CREDENTIALS` is supported since Windows 10 1809, earlier versions
+/// support `SCHANNEL_CRED` only.
+///
+/// Errors of `SCH_CREDENTIALS` are reported as is, a fallback to
+/// `SCHANNEL_CRED` would hide them and offer older protocols only.
+fn supports_sch_credentials() -> bool {
+    os_version() >= (10, 17763)
+}
+
+/// Schannel has a TLS 1.3 server since Windows Server 2022 (build 20348),
+/// which Windows 11 includes.
+pub(crate) fn supports_tls13_server() -> bool {
+    os_version() >= (10, 20348)
 }
 
 impl std::fmt::Debug for Credentials {
