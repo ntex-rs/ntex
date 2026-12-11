@@ -17,10 +17,9 @@ use tls_rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore,
     SignatureScheme,
 };
-use x509_parser::extensions::ExtendedKeyUsage;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::x509::crypto::is_ca;
+use crate::x509::crypto::{eku_allows, is_ca};
 
 /// Registered certificates, split into CA anchors and exact pins.
 #[derive(Debug)]
@@ -57,17 +56,12 @@ impl Roots {
         if is_ca(&cert) {
             self.anchors.add(CertificateDer::from(der.to_vec()))?;
         } else {
-            let eku = cert.extended_key_usage();
-            let allows = |purpose: fn(&ExtendedKeyUsage<'_>) -> bool| {
-                eku.as_ref()
-                    .is_ok_and(|eku| eku.as_ref().is_none_or(|eku| purpose(eku.value)))
-            };
             self.pins.push(Pin {
                 der: der.to_vec(),
                 not_before: cert.validity().not_before.timestamp(),
                 not_after: cert.validity().not_after.timestamp(),
-                server_auth: allows(|eku| eku.server_auth),
-                client_auth: allows(|eku| eku.client_auth),
+                server_auth: eku_allows(&cert, |eku| eku.server_auth),
+                client_auth: eku_allows(&cert, |eku| eku.client_auth),
             });
         }
         self.subjects.push(subject);

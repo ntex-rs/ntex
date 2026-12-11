@@ -1110,18 +1110,19 @@ chains, regardless of the digest you choose.
 
 If your application runs on several platforms, check how each backend applies
 your trust policy. Crypt32, WebPKI, and OpenSSL do not necessarily accept the
-same certificates. They differ in supported algorithms and Extended Key Usage
-(EKU) checks for client authentication. They also handle directly trusted leaf
-certificates differently.
+same certificates. They differ in supported algorithms and in some key usage
+checks. They also handle directly trusted leaf certificates differently.
 
 `CaCerts` does not check revocation.
 
-For example, Windows and WebPKI check validity rather than performing
-ordinary chain validation for a pinned leaf. Every backend decides whether a
-registered certificate is a CA by OpenSSL's rule, so one that isn't never
-issues. OpenSSL also handles EKU on intermediate certificates differently from
-Crypt32 and WebPKI. Check the [`CaCerts` documentation][CaCerts] when your
-policy needs to work consistently across platforms.
+Every backend requires the client authentication Extended Key Usage (EKU) on a
+leaf and on the intermediates the client sends, if they have an EKU extension.
+That includes a pinned leaf. Windows and WebPKI check only the validity and EKU
+of a pinned leaf rather than performing ordinary chain validation. OpenSSL also
+checks the EKU of the registered anchor, and the key usage of the leaf. Every
+backend decides whether a registered certificate is a CA by OpenSSL's rule, so
+one that isn't never issues. Check the [`CaCerts` documentation][CaCerts] when
+your policy needs to work consistently across platforms.
 
 ## Operational guidance
 

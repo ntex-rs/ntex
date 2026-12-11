@@ -5,7 +5,9 @@ use foreign_types_shared::ForeignTypeRef;
 use tls_openssl::asn1::{Asn1Time, Asn1TimeRef};
 use tls_openssl::stack::Stack;
 use tls_openssl::x509::store::{X509Store, X509StoreBuilder};
-use tls_openssl::x509::{X509, X509StoreContext, X509StoreContextRef, verify::X509VerifyFlags};
+use tls_openssl::x509::{
+    X509, X509PurposeId, X509StoreContext, X509StoreContextRef, verify::X509VerifyFlags,
+};
 
 use super::TrustError;
 use crate::x509::{Certificate, PeerCerts};
@@ -27,6 +29,11 @@ impl Builder {
         builder
             .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
             .expect("set_flags is infallible");
+        // Client-auth key usage on the whole path, as libssl requires when a TLS server
+        // verifies a client; without a purpose OpenSSL checks no key usage.
+        builder
+            .set_purpose(X509PurposeId::SSL_CLIENT)
+            .expect("SSL_CLIENT is a built-in purpose");
         Builder(builder)
     }
 

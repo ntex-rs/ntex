@@ -7,6 +7,8 @@
 //! - a registered certificate that is not a CA (OpenSSL's `X509_check_ca` rule) pins itself:
 //!   a peer presenting exactly that leaf is trusted, and no certificate it issued is;
 //! - certificates sent by the peer ([`PeerCerts::chain`]) are untrusted intermediates;
+//! - a leaf, including a pinned one, and the intermediates sent by the peer must not have an
+//!   extended key usage extension without `clientAuth`;
 //! - validity periods of all certificates on the verified path, including the anchor, are
 //!   checked against `now`;
 //! - on success the earliest `not_after` of the verified path (leaf, intermediates and
@@ -18,24 +20,28 @@
 //! | Target  | Backend                                                         |
 //! |---------|-----------------------------------------------------------------|
 //! | rustls, non-Windows | `WebPKI` with the rustls crypto provider |
-//! | OpenSSL only, non-Windows | OpenSSL `X509Store` with `PARTIAL_CHAIN`, default purpose checks |
+//! | OpenSSL only, non-Windows | OpenSSL `X509Store` with `PARTIAL_CHAIN` and the `sslclient` purpose |
 //! | windows | Crypt32 private chain engine (exclusive roots)                  |
 //!
+//! OpenSSL applies the `sslclient` purpose, as libssl does for a TLS server, so it also
+//! checks the extended key usage of the anchor, and the key usage of the leaf, pinned or
+//! not: it must allow `digitalSignature` or `keyAgreement` if present. OpenSSL, `WebPKI`
+//! and the pinned-leaf check of every backend don't accept `anyExtendedKeyUsage` in place
+//! of `clientAuth`.
+//!
 //! The Crypt32 backend (Windows) differs from OpenSSL in these accepted ways:
-//! - a certificate with an extended key usage extension that does not contain
-//!   `clientAuth` is rejected (OpenSSL ignores EKU of intermediates);
 //! - weak signature algorithms (e.g. SHA-1) follow the Windows weak crypto policy;
 //! - basic constraints of certificates sent by the peer, X.509 v1 and critical extension
-//!   handling follow Crypt32 rules;
-//! - a pinned leaf (leaf DER equal to a registered certificate) is trusted after a validity
-//!   check only, without the chain engine, so its extended key usage is not checked;
+//!   handling follow Crypt32 rules, and so do the extended key usage of the anchor and
+//!   `anyExtendedKeyUsage` on a chain that isn't a pinned leaf;
+//! - a pinned leaf skips the chain engine, only its validity and extended key usage are
+//!   checked;
 //! - error strings in [`TrustError`] differ.
 //!
-//! `WebPKI` also enforces client-authentication EKU and its own encoding/algorithm policy.
-//! It ignores the path length constraint and EKU of a registered CA. A pinned leaf is
-//! trusted after a validity check only, as with Crypt32.
-//! It does not support verification times before 1970. SHA-1 thumbprints remain supported
-//! even when the crypto provider rejects SHA-1 certificate signatures.
+//! `WebPKI` also enforces its own encoding/algorithm policy. It ignores the path length
+//! constraint and EKU of a registered CA, and the key usage of the leaf. It does not
+//! support verification times before 1970. SHA-1 thumbprints remain supported even when
+//! the crypto provider rejects SHA-1 certificate signatures.
 use std::{fmt, time::SystemTime};
 
 use ntex_bytes::ByteString;
@@ -401,13 +407,13 @@ mod tests {
         ));
     }
 
-    /// STATEMENT: CA trust enforces client-auth EKU while exact leaf pinning remains explicit.
+    /// STATEMENT: CA trust and exact leaf pins both enforce client-auth EKU.
     ///
     /// HOW:
     /// - Issue leaves without EKU, with client-auth, with both, and server-auth only.
-    /// - Reject only the server-auth leaf under the CA, but permit each exact leaf pin.
+    /// - Verify each under the CA and as its own pin; only the server-auth leaf is rejected,
+    ///   and an accepted pin expires with the leaf.
     /// - Reject a client-auth leaf issued by a server-auth-only intermediate.
-    #[cfg(any(windows, feature = "rustls"))]
     #[test]
     fn client_auth_usage() {
         use crate::x509::testgen::ExtKeyUsage::{ClientAuth, ServerAuth};
@@ -428,10 +434,16 @@ mod tests {
             let peer = PeerCerts::new(issue((&ca, &ck), false, eku), vec![]);
             assert_eq!(store.is_trusted(&peer, now).is_ok(), accepted, "{eku:?}");
             let pinned = CaCerts::from_certs([peer.leaf().clone()]);
-            assert_eq!(
-                pinned.is_trusted(&peer, now).unwrap(),
-                peer.leaf().not_after()
-            );
+            match pinned.is_trusted(&peer, now) {
+                Ok(expiry) => {
+                    assert!(accepted, "pinned {eku:?}");
+                    assert_eq!(expiry, peer.leaf().not_after());
+                }
+                Err(e) => {
+                    assert!(!accepted, "pinned {eku:?}: {e:?}");
+                    assert!(matches!(e, TrustError::Unauthenticated(_)));
+                }
+            }
         }
 
         let ik = testgen::key();
