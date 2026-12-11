@@ -587,7 +587,7 @@ async fn alpn<B: Backend>() {
 ///
 /// HOW:
 /// - Server `[h2]`, client `[mqtt]`: the server fails, and the client's error names the
-///   `no_application_protocol` alert.
+///   `no_application_protocol` alert, or its number 120 (OpenSSL 1.1.1 has no name for it).
 /// - A client without ALPN exchanges data with the same acceptor.
 async fn alpn_reject<B: Backend>() {
     let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()).alpn(["h2"]));
@@ -602,7 +602,10 @@ async fn alpn_reject<B: Backend>() {
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>()
         .to_ascii_lowercase();
-    assert!(flat.contains("noapplicationprotocol"), "{err}");
+    assert!(
+        flat.contains("noapplicationprotocol") || flat.contains("alertnumber120"),
+        "{err}"
+    );
 
     let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
     round_trip(&client.unwrap(), &server.unwrap()).await;
