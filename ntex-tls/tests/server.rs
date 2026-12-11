@@ -1415,6 +1415,8 @@ mod openssl {
     use tls_openssl::ssl::SslAcceptorBuilder;
     use tls_openssl::x509::X509;
 
+    #[cfg(feature = "rustls")]
+    use super::{ClientAuth, client_pki, identity_cert, relay_handshake, tls12_client};
     use super::{
         TwoCerts, acceptor, build_error, cipher_name, client_cfg, connector, handshake, identity,
         round_trip, x25519_client,
@@ -1497,6 +1499,82 @@ mod openssl {
                 .rustls_hook(|_| Err(io::Error::other("rustls hook")));
             let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
             round_trip(&client.unwrap(), &server.unwrap()).await;
+        }
+    }
+
+    /// Hook installing the same session ticket keys on every acceptor it builds, and
+    /// the session ID context `sid` when given.
+    #[cfg(feature = "rustls")]
+    fn shared_tickets(
+        sid: Option<&'static [u8]>,
+    ) -> impl Fn(&mut SslAcceptorBuilder) -> Result<(), ErrorStack> + Send + Sync + 'static {
+        // `SSL_CTRL_SET_TLSEXT_TICKET_KEYS`, which openssl-sys doesn't name
+        const SET_TICKET_KEYS: std::ffi::c_int = 59;
+        move |builder| {
+            let mut keys = [7u8; 80];
+            // SAFETY: `keys` is valid for the call, and OpenSSL copies the 80 bytes.
+            let set = unsafe {
+                openssl_sys::SSL_CTX_ctrl(
+                    builder.as_ptr(),
+                    SET_TICKET_KEYS,
+                    80,
+                    keys.as_mut_ptr().cast(),
+                )
+            };
+            if set != 1 {
+                return Err(ErrorStack::get());
+            }
+            sid.map_or(Ok(()), |sid| builder.set_session_id_context(sid))
+        }
+    }
+
+    /// STATEMENT: Sessions don't resume on another acceptor, even with ticket keys
+    /// shared through `openssl_hook`, so a session from an acceptor without client
+    /// authentication doesn't skip it on another; a session ID context the hook sets
+    /// on both makes them resume.
+    ///
+    /// HOW:
+    /// - Every acceptor is built with a hook that installs the same ticket keys.
+    /// - A client without a certificate connects to a `ClientAuth::None` acceptor, then
+    ///   to a `ClientAuth::Required` one: the second server fails.
+    /// - The client connects to two `ClientAuth::None` acceptors, counting the bytes the
+    ///   server sends: the second handshake sends more than the first less the server
+    ///   certificate's size, so it is a full handshake.
+    /// - When the hook also sets the same session ID context, the second handshake
+    ///   sends at least the server certificate's size less, so the session resumed.
+    /// - Each case runs with TLS 1.3 and TLS 1.2.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn session_id_context() {
+        let (identity, server_cert) = identity_cert();
+        let open = TlsServerConfig::new(identity);
+        let required = open
+            .clone()
+            .client_auth(ClientAuth::Required(vec![client_pki().root]));
+        for client in [client_cfg(), tls12_client()] {
+            let conn = connector(&client);
+            let first = acceptor::<B>(&open.clone().openssl_hook(shared_tickets(None)));
+            let (c, s) = handshake(&first, &conn).await;
+            round_trip(&c.unwrap(), &s.unwrap()).await;
+            let second = acceptor::<B>(&required.clone().openssl_hook(shared_tickets(None)));
+            let (_c, s) = handshake(&second, &conn).await;
+            assert!(s.is_err(), "resumed without a client certificate");
+
+            for (sid, resumed) in [(None, false), (Some(&b"shared"[..]), true)] {
+                let conn = connector(&client);
+                let mut sent = Vec::new();
+                for _ in 0..2 {
+                    let cfg = open.clone().openssl_hook(shared_tickets(sid));
+                    let (c, s, bytes) = relay_handshake(&acceptor::<B>(&cfg), &conn, false).await;
+                    round_trip(&c.unwrap(), &s.unwrap()).await;
+                    sent.push(bytes.get());
+                }
+                assert_eq!(
+                    sent[1] + server_cert.der().len() <= sent[0],
+                    resumed,
+                    "{sid:?}: {sent:?}"
+                );
+            }
         }
     }
 }

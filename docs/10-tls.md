@@ -745,13 +745,19 @@ once before starting the server and clone it into the workers. It applies the
 Three settings apply to one engine only, and the others ignore them:
 
 - `openssl_hook` adjusts the OpenSSL acceptor builder after the portable
-  settings, and may replace them.
+  settings, and may replace them. Each acceptor sets a random session ID
+  context, so its sessions resume only on that acceptor, even with ticket keys
+  or a session cache shared through the hook. To resume across servers, set the
+  same context in the hook, and only where the client authentication is the
+  same: a resumed session skips the client certificate check.
 - `rustls_provider` selects the rustls crypto provider: ring, aws-lc-rs,
   SymCrypt, or your own. Configure its cipher suites and groups on the provider
   itself; the portable lists then filter them further. Without it, the
   process-wide default provider is used, or ring with `ntex-tls/rustls-ring`.
 - `rustls_hook` adjusts the rustls `ServerConfig` last, for example to add a
-  session ticketer.
+  session ticketer. rustls resumes any session from its `session_storage` or
+  `ticketer` without checking the client certificate again, so share them only
+  between configurations with the same client authentication.
 
 The engines do not silently ignore a portable setting. If the engine can't
 honor one, `new` fails with `InvalidInput`, so switching engines can't weaken

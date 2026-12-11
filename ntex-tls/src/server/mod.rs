@@ -362,6 +362,14 @@ impl TlsServerConfig {
     /// Runs last, after every other setting is applied, so it can override
     /// them, for example replace the cipher list, TLS 1.3 suites or groups,
     /// or add another certificate. Other engines ignore it.
+    ///
+    /// Each acceptor sets a random session ID context, so its sessions resume
+    /// only on the same acceptor, even when the hook shares session ticket keys
+    /// or a session cache with others. A resumed session skips the client
+    /// certificate check. To resume across acceptors, for example on servers
+    /// that share ticket keys, set the same context with
+    /// `set_session_id_context`, and only where the client authentication is
+    /// the same.
     #[cfg(feature = "openssl")]
     #[must_use]
     pub fn openssl_hook<H>(mut self, hook: H) -> Self
@@ -411,6 +419,11 @@ impl TlsServerConfig {
     /// Other engines ignore it. With [`AlpnMismatch::Ignore`], the
     /// configuration used for clients without a matching protocol is a copy of
     /// the adjusted one without ALPN.
+    ///
+    /// rustls resumes any session found in the configuration's `session_storage`
+    /// or decrypted by its `ticketer`, and a resumed session skips the client
+    /// certificate check. Share them only between configurations with the
+    /// same client authentication.
     #[cfg(feature = "rustls")]
     #[must_use]
     pub fn rustls_hook<H>(mut self, hook: H) -> Self
