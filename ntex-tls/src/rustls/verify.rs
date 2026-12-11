@@ -5,12 +5,16 @@
 //! registered certificate is trusted only when the peer presents exactly it, after the
 //! validity and extended key usage checks `WebPKI` applies to a leaf, like OpenSSL with
 //! `X509_V_FLAG_PARTIAL_CHAIN`.
-use std::sync::Arc;
+//!
+//! A `WebPKI` anchor also omits the validity period of its certificate. Only the anchors
+//! valid at verification time take part in path building, as OpenSSL and the Windows
+//! chain checks require.
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tls_rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use tls_rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use tls_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use tls_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tls_rustls::pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tls_rustls::server::{ParsedCertificate, VerifierBuilderError, WebPkiClientVerifier};
 use tls_rustls::{
@@ -25,6 +29,10 @@ use crate::x509::crypto::{eku_allows, is_ca};
 #[derive(Debug)]
 pub(crate) struct Roots {
     pub(crate) anchors: RootCertStore,
+    /// Validity period of each anchor, in seconds since the Unix epoch.
+    validity: Vec<(i64, i64)>,
+    /// Whether anchors are trusted only within their validity period.
+    dated: bool,
     pub(crate) pins: Vec<Pin>,
     /// Subjects of every certificate in the order added, encoded like
     /// `RootCertStore::subjects`.
@@ -32,11 +40,23 @@ pub(crate) struct Roots {
 }
 
 impl Roots {
+    /// Roots whose CA anchors are trusted only within their validity period.
     pub(crate) fn new() -> Self {
         Self {
             anchors: RootCertStore::empty(),
+            validity: Vec::new(),
+            dated: true,
             pins: Vec::new(),
             subjects: Vec::new(),
+        }
+    }
+
+    /// Roots of the system trust store, whose CA anchors are trusted at any time, as by
+    /// `WebPKI`.
+    pub(crate) fn system() -> Self {
+        Self {
+            dated: false,
+            ..Self::new()
         }
     }
 
@@ -55,6 +75,14 @@ impl Roots {
         );
         if is_ca(&cert) {
             self.anchors.add(CertificateDer::from(der.to_vec()))?;
+            self.validity.push(if self.dated {
+                (
+                    cert.validity().not_before.timestamp(),
+                    cert.validity().not_after.timestamp(),
+                )
+            } else {
+                (i64::MIN, i64::MAX)
+            });
         } else {
             self.pins.push(Pin {
                 der: der.to_vec(),
@@ -85,6 +113,64 @@ pub(crate) struct Pin {
     client_auth: bool,
 }
 
+/// CA anchors and a value built from them, such as a verifier, for the anchors valid at
+/// verification time.
+#[derive(Debug)]
+struct DatedAnchors<T> {
+    anchors: Vec<TrustAnchor<'static>>,
+    /// Validity period of each anchor, in seconds since the Unix epoch.
+    validity: Vec<(i64, i64)>,
+    /// Built from every anchor.
+    all: T,
+    /// Which anchors were valid at the last verification where some were not, and the
+    /// value built from them.
+    some: Mutex<Option<(Vec<bool>, T)>>,
+}
+
+impl<T: Clone> DatedAnchors<T> {
+    /// `all` is built from every anchor.
+    fn new(anchors: Vec<TrustAnchor<'static>>, validity: Vec<(i64, i64)>, all: T) -> Self {
+        Self {
+            anchors,
+            validity,
+            all,
+            some: Mutex::new(None),
+        }
+    }
+
+    /// Returns the value for the anchors valid at `now`. While some anchors are not valid,
+    /// `build` makes it from the valid ones, once per change of that set.
+    fn at(&self, now: UnixTime, build: impl FnOnce(RootCertStore) -> T) -> T {
+        let now = secs(now);
+        let valid = |&(from, until): &(i64, i64)| from <= now && now <= until;
+        if self.validity.iter().all(valid) {
+            return self.all.clone();
+        }
+        let mask: Vec<bool> = self.validity.iter().map(valid).collect();
+        let mut some = self.some.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((last, value)) = &*some
+            && *last == mask
+        {
+            return value.clone();
+        }
+        let value = build(RootCertStore {
+            roots: self
+                .anchors
+                .iter()
+                .zip(&mask)
+                .filter(|(_, valid)| **valid)
+                .map(|(anchor, _)| anchor.clone())
+                .collect(),
+        });
+        *some = Some((mask, value.clone()));
+        value
+    }
+}
+
+fn secs(now: UnixTime) -> i64 {
+    i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+}
+
 #[derive(Clone, Copy)]
 enum Purpose {
     ServerAuth,
@@ -102,7 +188,7 @@ fn check_pin(
     purpose: Purpose,
 ) -> Option<Result<(), Error>> {
     let pin = pins.iter().find(|pin| pin.der == end_entity.as_ref())?;
-    let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+    let now = secs(now);
     let allowed = match purpose {
         Purpose::ServerAuth => pin.server_auth,
         Purpose::ClientAuth => pin.client_auth,
@@ -118,18 +204,25 @@ fn check_pin(
     })
 }
 
-/// Verifies server certificates: a pin by itself, anything else by `WebPKI` up to a CA anchor.
+/// Verifies server certificates: a pin by itself, anything else by `WebPKI` up to a CA anchor
+/// valid at verification time.
 ///
 /// Mirrors `WebPkiServerVerifier`, without revocation checks.
 #[derive(Debug)]
 pub(crate) struct PinnedServer {
-    roots: Roots,
+    pins: Vec<Pin>,
+    anchors: DatedAnchors<Arc<RootCertStore>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl PinnedServer {
     pub(crate) fn new(roots: Roots, provider: Arc<CryptoProvider>) -> Self {
-        Self { roots, provider }
+        let all = Arc::new(roots.anchors);
+        Self {
+            pins: roots.pins,
+            anchors: DatedAnchors::new(all.roots.clone(), roots.validity, all),
+            provider,
+        }
     }
 }
 
@@ -143,11 +236,11 @@ impl ServerCertVerifier for PinnedServer {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let cert = ParsedCertificate::try_from(end_entity)?;
-        match check_pin(&self.roots.pins, end_entity, now, Purpose::ServerAuth) {
+        match check_pin(&self.pins, end_entity, now, Purpose::ServerAuth) {
             Some(pinned) => pinned?,
             None => verify_server_cert_signed_by_trust_anchor(
                 &cert,
-                &self.roots.anchors,
+                &self.anchors.at(now, Arc::new),
                 intermediates,
                 now,
                 self.provider.signature_verification_algorithms.all,
@@ -193,12 +286,12 @@ impl ServerCertVerifier for PinnedServer {
 }
 
 /// Verifies client certificates: a pin by itself, anything else with `WebPkiClientVerifier`
-/// over the CA anchors.
+/// over the CA anchors valid at verification time.
 #[derive(Debug)]
 pub(crate) struct PinnedClient {
     pins: Vec<Pin>,
     /// `None` without CA anchors.
-    inner: Option<Arc<dyn ClientCertVerifier>>,
+    inner: DatedAnchors<Option<Arc<dyn ClientCertVerifier>>>,
     hints: Vec<DistinguishedName>,
     mandatory: bool,
     provider: Arc<CryptoProvider>,
@@ -211,25 +304,29 @@ impl PinnedClient {
         mandatory: bool,
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, VerifierBuilderError> {
-        let inner = if roots.anchors.is_empty() {
-            None
-        } else {
-            Some(
-                WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(roots.anchors),
-                    provider.clone(),
-                )
-                .build()?,
-            )
-        };
+        let anchors = roots.anchors.roots.clone();
+        let all = webpki_client(roots.anchors, &provider)?;
         Ok(Self {
             pins: roots.pins,
-            inner,
+            inner: DatedAnchors::new(anchors, roots.validity, all),
             hints: roots.subjects,
             mandatory,
             provider,
         })
     }
+}
+
+/// `WebPkiClientVerifier` over `anchors`, `None` without anchors.
+fn webpki_client(
+    anchors: RootCertStore,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Option<Arc<dyn ClientCertVerifier>>, VerifierBuilderError> {
+    if anchors.is_empty() {
+        return Ok(None);
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(anchors), provider.clone())
+        .build()
+        .map(Some)
 }
 
 impl ClientCertVerifier for PinnedClient {
@@ -250,7 +347,11 @@ impl ClientCertVerifier for PinnedClient {
         if let Some(pinned) = check_pin(&self.pins, end_entity, now, Purpose::ClientAuth) {
             return pinned.map(|()| ClientCertVerified::assertion());
         }
-        match &self.inner {
+        // building fails only on CRLs, none are set
+        let inner = self.inner.at(now, |anchors| {
+            webpki_client(anchors, &self.provider).ok().flatten()
+        });
+        match inner {
             Some(inner) => inner.verify_client_cert(end_entity, intermediates, now),
             None => Err(CertificateError::UnknownIssuer.into()),
         }

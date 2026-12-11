@@ -53,6 +53,11 @@
   leaf given by itself, as OpenSSL and Schannel do; before, rustls trusted only
   a self-signed one
 
+* rustls: a CA certificate in `TlsClientConfig::roots` or `ClientAuth` roots
+  is trusted only within its validity period, as with OpenSSL and Schannel;
+  before, rustls trusted it before and after, so certificates issued by an
+  expired CA were accepted. The system trust store is unchanged
+
 * openssl without rustls: `CaCerts` checks the client authentication purpose,
   as an OpenSSL TLS server does: the leaf, intermediates and anchor must not
   have an Extended Key Usage without `clientAuth`, and the leaf's key usage, if
