@@ -34,8 +34,11 @@ use windows_sys::Win32::Security::Authentication::Identity::{
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::Security::Cryptography::CERT_CONTEXT;
 
-use super::{ClientConfig, Credentials, ServerConfig, sspi_error};
+use super::{
+    ALPN_BUFFER_HEADER, ClientConfig, ClientVerifier, Credentials, ServerConfig, sspi_error,
+};
 use crate::win::{CertContext, ServerVerifier};
+use crate::x509::TrustError;
 use crate::{TlsCipher, TlsVersion};
 
 /// Outcome of decrypting a record, including transitions requiring handshake processing.
@@ -61,6 +64,11 @@ pub(super) struct Context {
     cred: Arc<Credentials>,
     /// Validates the server certificate against custom roots, Schannel does not.
     verifier: Option<Arc<ServerVerifier>>,
+    /// Validates the client certificate, Schannel only requests it.
+    client_verifier: Option<Arc<ClientVerifier>>,
+    /// The server continues without ALPN when the client offers no
+    /// configured protocol, instead of rejecting it.
+    ignore_alpn_mismatch: bool,
     /// Security-context handle, owned only once `have_ctxt` is set.
     ctxt: SecHandle,
     /// Whether SSPI has initialized a handle that must be deleted.
@@ -136,11 +144,14 @@ impl Context {
         if config.request_client_cert {
             flags |= ASC_REQ_MUTUAL_AUTH;
         }
-        Self::new(
+        let mut ctx = Self::new(
             config.cred.clone(),
             Role::Server(flags),
             config.alpn.clone(),
-        )
+        );
+        ctx.client_verifier.clone_from(&config.client_verifier);
+        ctx.ignore_alpn_mismatch = config.ignore_alpn_mismatch;
+        ctx
     }
 
     /// Creates uninitialized context storage, enabling plaintext coalescing for servers.
@@ -148,6 +159,8 @@ impl Context {
         Self {
             cred,
             verifier: None,
+            client_verifier: None,
+            ignore_alpn_mismatch: false,
             ctxt: SecHandle::default(),
             have_ctxt: false,
             coalesce: matches!(role, Role::Server(_)),
@@ -174,7 +187,8 @@ impl Context {
     /// an alert even when SSPI did not return one.
     ///
     /// On first completion, validates the server certificate against custom
-    /// roots (a failure sends a fatal alert), then caches ALPN and record sizes.
+    /// roots or the client certificate with the server's client verifier (a
+    /// failure sends a fatal alert), then caches ALPN and record sizes.
     /// Later post-handshake exchanges are not validated again and preserve the
     /// original ALPN result.
     pub(super) fn handshake_step(
@@ -194,7 +208,7 @@ impl Context {
                 };
                 if !self.have_ctxt {
                     // the context is created once the ClientHello is complete
-                    self.servername = client_hello_servername(&src[..len]);
+                    self.client_hello(&src[..len], output)?;
                 }
                 held = src.len() - len;
                 len
@@ -263,6 +277,7 @@ impl Context {
         if status == SEC_E_OK {
             if self.sizes.is_none() {
                 self.verify_server(output)?;
+                self.verify_client(output)?;
                 // Schannel does not report the protocol after a post-handshake
                 // message, e.g. a TLS 1.3 session ticket
                 self.negotiated_alpn = self.query_alpn_protocol();
@@ -298,6 +313,71 @@ impl Context {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Validates the client certificate with the server's client verifier, if any.
+    ///
+    /// On failure appends a fatal alert to `output`, best effort.
+    fn verify_client(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+        let Some(verifier) = self.client_verifier.clone() else {
+            return Ok(());
+        };
+        let result = match self.peer_cert_chain() {
+            Some(mut chain) => {
+                let leaf = chain.remove(0);
+                match crate::x509::PeerCerts::from_der(leaf, chain) {
+                    Ok(peer) => match verifier.roots.is_trusted(&peer, SystemTime::now()) {
+                        Ok(_) => Ok(()),
+                        Err(TrustError::Unauthenticated(msg) | TrustError::Internal(msg)) => {
+                            Err(msg.to_string())
+                        }
+                    },
+                    Err(e) => Err(format!("Client certificate was rejected: {e}")),
+                }
+            }
+            None if verifier.required => {
+                Err("Client certificate was rejected: no certificate".to_string())
+            }
+            None => Ok(()),
+        };
+        if let Err(msg) = result {
+            let _ = self.fatal_alert(SEC_E_UNTRUSTED_ROOT, output);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+        }
+        Ok(())
+    }
+
+    /// Reads the server name and ALPN protocols of the complete `ClientHello`
+    /// at the start of `src`, before Schannel creates the server context.
+    ///
+    /// Without a common ALPN protocol, either disables ALPN for this
+    /// connection or appends a fatal `no_application_protocol` alert to
+    /// `output` and fails, Schannel fails without an alert.
+    fn client_hello(&mut self, src: &[u8], output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+        let Some(record) = client_hello_record(src) else {
+            self.servername = None;
+            return Ok(());
+        };
+        self.servername = record_servername(&record);
+        let mismatch = self.alpn.as_deref().is_some_and(|alpn| {
+            client_hello_alpn(&record[5..]).is_some_and(|offered| {
+                // the configured protocols follow the list headers
+                let configured = alpn.get(ALPN_BUFFER_HEADER..).unwrap_or_default();
+                !alpn_protocols(offered).any(|p| alpn_protocols(configured).any(|c| c == p))
+            })
+        });
+        if !mismatch {
+            Ok(())
+        } else if self.ignore_alpn_mismatch {
+            self.alpn = None;
+            Ok(())
+        } else {
+            output.put_slice(&NO_APPLICATION_PROTOCOL_ALERT);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS client offered no supported ALPN protocol",
+            ))
+        }
     }
 
     /// Calls `InitializeSecurityContextW` or `AcceptSecurityContext` and
@@ -809,6 +889,8 @@ const ASC_FLAGS: u32 = ASC_REQ_SEQUENCE_DETECT
 const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
 /// TLS handshake record content type.
 const CONTENT_HANDSHAKE: u8 = 22;
+/// TLS `ClientHello` handshake message type.
+const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 /// The largest plaintext record payload
 const MAX_RECORD: usize = 16 * 1024;
 /// The largest handshake data held back until a message is complete
@@ -891,9 +973,9 @@ fn alert_number(status: windows_sys::core::HRESULT) -> u32 {
     }
 }
 
-/// Server name indication of the `ClientHello` in the leading handshake
-/// records of `src`.
-fn client_hello_servername(src: &[u8]) -> Option<String> {
+/// The `ClientHello` in the leading handshake records of `src`, as a single
+/// record.
+fn client_hello_record(src: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut records = records(src).take_while(|(ty, _)| *ty == CONTENT_HANDSHAKE);
     let (_, payload) = records.next()?;
     let mut record = Cow::Borrowed(&src[..5 + payload.len()]);
@@ -906,7 +988,12 @@ fn client_hello_servername(src: &[u8]) -> Option<String> {
         record[1..3].copy_from_slice(&[3, 1]);
         record[3..5].copy_from_slice(&len.to_be_bytes());
     }
+    Some(record)
+}
 
+/// Server name indication of the `ClientHello` record built by
+/// [`client_hello_record`].
+fn record_servername(record: &[u8]) -> Option<String> {
     let mut name = ptr::null_mut();
     let mut len = 0u32;
     // SAFETY: `record` is valid for its length, the out pointers are locals.
@@ -923,8 +1010,71 @@ fn client_hello_servername(src: &[u8]) -> Option<String> {
         return None;
     }
     // the name lies within `record`, it is located rather than read through
-    let name = within(&record, name, len as usize)?;
+    let name = within(record, name, len as usize)?;
     std::str::from_utf8(name).ok().map(str::to_owned)
+}
+
+/// Fatal `no_application_protocol` alert record, sent in plaintext before
+/// the server's first handshake message: content type alert, TLS 1.2 record
+/// version, length 2, level fatal, description 120.
+const NO_APPLICATION_PROTOCOL_ALERT: [u8; 7] = [21, 3, 3, 0, 2, 2, 120];
+
+/// ALPN wire list offered by the `ClientHello` message at the start of `msg`.
+///
+/// Returns `None` if the message offers no ALPN protocols or is malformed;
+/// Schannel then handles it.
+fn client_hello_alpn(msg: &[u8]) -> Option<&[u8]> {
+    /// `application_layer_protocol_negotiation` extension type.
+    const EXT_ALPN: [u8; 2] = [0, 16];
+
+    let mut src = msg;
+    if take(&mut src, 1)? != [HANDSHAKE_CLIENT_HELLO] {
+        return None;
+    }
+    let mut body = take_vec(&mut src, 3)?;
+    // legacy_version, random, session_id, cipher_suites, compression_methods
+    take(&mut body, 2 + 32)?;
+    take_vec(&mut body, 1)?;
+    take_vec(&mut body, 2)?;
+    take_vec(&mut body, 1)?;
+    let mut extensions = take_vec(&mut body, 2)?;
+    while !extensions.is_empty() {
+        let ty = take(&mut extensions, 2)?;
+        let mut data = take_vec(&mut extensions, 2)?;
+        if ty == EXT_ALPN {
+            let list = take_vec(&mut data, 2)?;
+            // the list holds one or more non-empty protocols and nothing follows it
+            let mut rest = list;
+            while !rest.is_empty() {
+                if take_vec(&mut rest, 1)?.is_empty() {
+                    return None;
+                }
+            }
+            return (data.is_empty() && !list.is_empty()).then_some(list);
+        }
+    }
+    None
+}
+
+/// Protocols of an ALPN wire list, up to the first malformed entry.
+fn alpn_protocols(mut wire: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || take_vec(&mut wire, 1))
+}
+
+/// Splits `len` bytes off the front of `src`.
+fn take<'a>(src: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (head, rest) = src.split_at_checked(len)?;
+    *src = rest;
+    Some(head)
+}
+
+/// Splits a vector with a big-endian length prefix of `prefix` bytes off the
+/// front of `src`.
+fn take_vec<'a>(src: &mut &'a [u8], prefix: usize) -> Option<&'a [u8]> {
+    let len = take(src, prefix)?
+        .iter()
+        .fold(0, |len, byte| (len << 8) | usize::from(*byte));
+    take(src, len)
 }
 
 /// Content type and payload of the complete records at the start of `src`.
@@ -1258,7 +1408,6 @@ mod tests {
     }
 
     const CONTENT_APPLICATION_DATA: u8 = 23;
-    const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 
     /// STATEMENT: Decrypted payload and extra-byte counts are selected by buffer type, not position.
     ///
@@ -1395,34 +1544,171 @@ mod tests {
         (len, buf.to_vec())
     }
 
+    fn client_hello_servername(src: &[u8]) -> Option<String> {
+        record_servername(&client_hello_record(src)?)
+    }
+
     fn server_context() -> Context {
+        Context::server(&server_config())
+    }
+
+    fn server_config() -> ServerConfig {
         let pfx = include_bytes!("../../examples/identity.pfx");
         let cert = super::super::Certificate::from_pkcs12(pfx, "ntex").unwrap();
-        Context::server(&ServerConfig::new(cert).unwrap())
+        ServerConfig::new(cert).unwrap()
     }
 
     /// `ClientHello` handshake message with a server name extension.
     fn client_hello_message(name: &str) -> Vec<u8> {
+        client_hello_with(name, None)
+    }
+
+    /// ALPN extension data offering `protocols`.
+    fn alpn_ext(protocols: &[&[u8]]) -> Vec<u8> {
+        let wire = alpn_wire(protocols);
+        let mut data = u16::try_from(wire.len()).unwrap().to_be_bytes().to_vec();
+        data.extend(wire);
+        data
+    }
+
+    /// ALPN wire list of `protocols`.
+    fn alpn_wire(protocols: &[&[u8]]) -> Vec<u8> {
+        protocols
+            .iter()
+            .flat_map(|p| [&[u8::try_from(p.len()).unwrap()][..], p].concat())
+            .collect()
+    }
+
+    /// `ClientHello` handshake message with a server name extension and, if
+    /// `alpn` is set, an ALPN extension carrying that data.
+    fn client_hello_with(name: &str, alpn: Option<&[u8]>) -> Vec<u8> {
         let name = name.as_bytes();
         let len = u16::try_from(name.len()).unwrap();
-        let mut sni = vec![0, 0];
-        sni.extend_from_slice(&(len + 5).to_be_bytes());
-        sni.extend_from_slice(&(len + 3).to_be_bytes());
-        sni.push(0);
-        sni.extend_from_slice(&len.to_be_bytes());
-        sni.extend_from_slice(name);
+        let mut ext = vec![0, 0];
+        ext.extend_from_slice(&(len + 5).to_be_bytes());
+        ext.extend_from_slice(&(len + 3).to_be_bytes());
+        ext.push(0);
+        ext.extend_from_slice(&len.to_be_bytes());
+        ext.extend_from_slice(name);
+        if let Some(data) = alpn {
+            ext.extend([0, 16]);
+            ext.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            ext.extend_from_slice(data);
+        }
 
         let mut body = vec![3, 3];
         body.extend([7; 32]);
         // no session id, one cipher suite, null compression
         body.extend([0, 0, 2, 0xc0, 0x2f, 1, 0]);
-        body.extend_from_slice(&u16::try_from(sni.len()).unwrap().to_be_bytes());
-        body.extend(sni);
+        body.extend_from_slice(&u16::try_from(ext.len()).unwrap().to_be_bytes());
+        body.extend(ext);
 
         let mut msg = vec![HANDSHAKE_CLIENT_HELLO];
         msg.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
         msg.extend(body);
         msg
+    }
+
+    /// STATEMENT: The offered ALPN list is read only from a well-formed `ClientHello`.
+    ///
+    /// HOW:
+    /// - Parse a `ClientHello` offering `h2` and `http/1.1`; check the returned
+    ///   wire list, its protocols, and that the server name is still parsed.
+    /// - Check `None` for a message without the extension, an empty list, an
+    ///   empty or truncated protocol, data after the list, a list longer than the
+    ///   extension, a truncated message, and another message type.
+    #[test]
+    fn test_client_hello_alpn() {
+        let wire = alpn_wire(&[b"h2", b"http/1.1"]);
+        let msg = client_hello_with("example.com", Some(&alpn_ext(&[b"h2", b"http/1.1"])));
+        assert_eq!(client_hello_alpn(&msg), Some(&wire[..]));
+        assert_eq!(
+            alpn_protocols(&wire).collect::<Vec<_>>(),
+            [&b"h2"[..], b"http/1.1"]
+        );
+        let name = client_hello_servername(&record(CONTENT_HANDSHAKE, &msg));
+        assert_eq!(name.as_deref(), Some("example.com"));
+
+        let mut other = msg.clone();
+        other[0] = 2;
+        let trailing = [&alpn_ext(&[b"h2"])[..], &[0]].concat();
+        for (case, msg) in [
+            ("absent", client_hello_message("example.com")),
+            ("empty list", client_hello_with("a", Some(&[0, 0]))),
+            (
+                "empty protocol",
+                client_hello_with("a", Some(&[0, 3, 0, 1, b'a'])),
+            ),
+            (
+                "truncated protocol",
+                client_hello_with("a", Some(&[0, 2, 5, b'h'])),
+            ),
+            ("trailing data", client_hello_with("a", Some(&trailing))),
+            (
+                "long list",
+                client_hello_with("a", Some(&[0, 9, 2, b'h', b'2'])),
+            ),
+            ("truncated message", msg[..msg.len() - 1].to_vec()),
+            ("other message", other),
+        ] {
+            assert_eq!(client_hello_alpn(&msg), None, "{case}");
+        }
+    }
+
+    /// STATEMENT: Without a common ALPN protocol, the server sends a fatal
+    /// `no_application_protocol` alert, or continues without ALPN when
+    /// mismatches are ignored.
+    ///
+    /// HOW:
+    /// - Pass `ClientHello` records offering `foo`, in one record and
+    ///   fragmented, to a server configured with `h2`.
+    /// - With the default policy, check the step fails with `InvalidData`
+    ///   before Schannel runs and writes exactly the plaintext alert record.
+    /// - With mismatches ignored, check the connection drops its ALPN buffer
+    ///   and the step does not fail with the mismatch error.
+    /// - Check offers including `h2`, and a `ClientHello` without ALPN, keep
+    ///   the buffer under both policies.
+    #[test]
+    fn test_client_hello_alpn_mismatch() {
+        const MISMATCH: &str = "TLS client offered no supported ALPN protocol";
+
+        let step = |ignore: bool, msg: &[u8], cuts: &[usize]| {
+            let mut config = server_config().set_alpn_protocols(&["h2"]);
+            if ignore {
+                config = config.ignore_alpn_mismatch();
+            }
+            let mut ctx = Context::server(&config);
+            let mut src = BytesMut::copy_from_slice(fragments(msg, cuts));
+            let mut out = ntex_bytes::BytePages::default();
+            let res = ctx.handshake_step(Some(&mut src), &mut out);
+            (ctx, res, out.freeze())
+        };
+
+        let foo = client_hello_with("example.com", Some(&alpn_ext(&[b"foo"])));
+        for cuts in [&[][..], &[1, 50]] {
+            let (ctx, res, out) = step(false, &foo, cuts);
+            let err = res.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{cuts:?}");
+            assert_eq!(err.to_string(), MISMATCH);
+            assert!(!ctx.have_ctxt, "Schannel must not see the ClientHello");
+            assert_eq!(&out[..], NO_APPLICATION_PROTOCOL_ALERT, "{cuts:?}");
+            assert_eq!(ctx.servername.as_deref(), Some("example.com"));
+
+            let (ctx, res, _) = step(true, &foo, cuts);
+            assert!(ctx.alpn.is_none(), "{cuts:?}");
+            assert!(!matches!(res, Err(e) if e.to_string() == MISMATCH));
+        }
+
+        for msg in [
+            client_hello_with("example.com", Some(&alpn_ext(&[b"foo", b"h2"]))),
+            client_hello_message("example.com"),
+        ] {
+            for ignore in [false, true] {
+                let (ctx, res, _) = step(ignore, &msg, &[]);
+                assert!(ctx.alpn.is_some(), "ignore {ignore}");
+                assert!(!matches!(res, Err(e) if e.to_string() == MISMATCH));
+            }
+        }
     }
 
     /// STATEMENT: SNI parsing accepts a complete leading `ClientHello`, including fragmented records.

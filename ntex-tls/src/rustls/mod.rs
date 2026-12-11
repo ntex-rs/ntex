@@ -34,6 +34,7 @@ pub use self::identity::{
 pub use self::server::{TlsServerFilter, accept};
 
 use self::stream::Stream;
+pub(crate) use self::stream::cipher_name;
 
 /// The peer's end-entity certificate as a rustls certificate value.
 ///

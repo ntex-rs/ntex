@@ -173,6 +173,34 @@ pub(crate) fn http_protocol(alpn: Option<&[u8]>) -> HttpProtocol {
     }
 }
 
+/// Encodes ALPN protocols in wire format (length-prefixed).
+///
+/// Each protocol must be 1 to 255 bytes long and the list at most 65535 bytes;
+/// otherwise fails with `InvalidInput`.
+pub(crate) fn alpn_wire(protocols: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let mut wire = Vec::new();
+    for proto in protocols {
+        let len = u8::try_from(proto.len())
+            .ok()
+            .filter(|len| *len > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ALPN protocol length must be 1..=255, got {}", proto.len()),
+                )
+            })?;
+        wire.push(len);
+        wire.extend_from_slice(proto);
+    }
+    if wire.len() > usize::from(u16::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ALPN protocol list is too long",
+        ));
+    }
+    Ok(wire)
+}
+
 /// Strips the port and IPv6 brackets from a connect host.
 ///
 /// Accepts `host`, `host:port`, `[v6]`, `[v6]:port` and a bare `v6` address.

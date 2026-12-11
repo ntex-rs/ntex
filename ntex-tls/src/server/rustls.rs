@@ -1,0 +1,266 @@
+//! rustls server backend.
+use std::{fmt, io, sync::Arc};
+
+use ntex_io::{Filter, Io, Layer};
+use tls_rustls::client::danger::HandshakeSignatureValid;
+use tls_rustls::crypto::{
+    CryptoProvider, SupportedKxGroup, verify_tls12_signature, verify_tls13_signature,
+};
+use tls_rustls::pki_types::{CertificateDer, UnixTime};
+use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use tls_rustls::server::{Acceptor, WebPkiClientVerifier};
+use tls_rustls::{
+    DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
+    SupportedCipherSuite, SupportedProtocolVersion, sign::SingleCertAndKey, version,
+};
+
+use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
+use crate::{Engine, Rustls, TlsVersion, rustls::TlsServerFilter};
+
+/// rustls server configuration built by the [`Rustls`] backend.
+///
+/// With [`AlpnMismatch::Ignore`] and ALPN protocols configured, it also holds a
+/// copy without ALPN, used for clients that offer no matching protocol.
+#[derive(Clone)]
+pub struct RustlsConfig {
+    config: Arc<ServerConfig>,
+    no_alpn: Option<Arc<ServerConfig>>,
+}
+
+impl RustlsConfig {
+    /// Returns the rustls configuration.
+    pub fn config(&self) -> &Arc<ServerConfig> {
+        &self.config
+    }
+}
+
+impl fmt::Debug for RustlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RustlsConfig")
+            .field("config", &self.config)
+            .field("no_alpn", &self.no_alpn.is_some())
+            .finish()
+    }
+}
+
+impl private::Sealed for Rustls {}
+
+impl Backend for Rustls {
+    type Filter = TlsServerFilter;
+    type Config = RustlsConfig;
+
+    const ENGINE: Engine = Engine::Rustls;
+
+    fn build(cfg: &TlsServerConfig) -> io::Result<RustlsConfig> {
+        let err = |e: &dyn fmt::Display| invalid(format!("rustls: {e}"));
+
+        crate::utils::alpn_wire(&cfg.alpn)?;
+        let app = match &cfg.rustls_provider {
+            Some(provider) => provider.clone(),
+            None => crate::x509::crypto::provider().map_err(io::Error::other)?,
+        };
+        let provider = filter_provider(&app, cfg)?;
+        let versions: &[&'static SupportedProtocolVersion] = match cfg.min_version {
+            Some(TlsVersion::Tls13) => &[&version::TLS13],
+            _ => &[&version::TLS12, &version::TLS13],
+        };
+        let builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(versions)
+            .map_err(|e| err(&e))?;
+        let builder = match &cfg.client_auth {
+            ClientAuth::None => builder.with_no_client_auth(),
+            ClientAuth::RequestUnverified => {
+                builder.with_client_cert_verifier(Arc::new(AnyClientCert(provider.clone())))
+            }
+            ClientAuth::Optional(roots) | ClientAuth::Required(roots) => {
+                let mut store = RootCertStore::empty();
+                for root in client_roots(roots, Engine::Rustls)? {
+                    store
+                        .add(CertificateDer::from(root.der().to_vec()))
+                        .map_err(|e| err(&e))?;
+                }
+                let mut verifier =
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider.clone());
+                if matches!(cfg.client_auth, ClientAuth::Optional(_)) {
+                    verifier = verifier.allow_unauthenticated();
+                }
+                builder.with_client_cert_verifier(verifier.build().map_err(|e| err(&e))?)
+            }
+        };
+        // the app's `Arc`, so an identity loaded with it keeps its key
+        let key = crate::rustls::certified_key_with(&cfg.identity, &app).map_err(|e| err(&e))?;
+        let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
+        config.alpn_protocols.clone_from(&cfg.alpn);
+        if let Some(hook) = &cfg.rustls_hook {
+            hook(&mut config)?;
+        }
+
+        let no_alpn = (cfg.alpn_mismatch == AlpnMismatch::Ignore
+            && !config.alpn_protocols.is_empty())
+        .then(|| {
+            let mut config = config.clone();
+            config.alpn_protocols.clear();
+            Arc::new(config)
+        });
+        Ok(RustlsConfig {
+            config: Arc::new(config),
+            no_alpn,
+        })
+    }
+
+    async fn accept<F: Filter>(
+        cfg: &RustlsConfig,
+        io: Io<F>,
+    ) -> io::Result<Io<Layer<TlsServerFilter, F>>> {
+        let _slot = crate::utils::accept_slot().await;
+        let config = match &cfg.no_alpn {
+            Some(no_alpn) if !offers_alpn(&io, &cfg.config.alpn_protocols).await? => {
+                no_alpn.clone()
+            }
+            _ => cfg.config.clone(),
+        };
+        TlsServerFilter::handshake(io, config).await
+    }
+}
+
+/// Applies the portable cipher suite and group lists to the app's provider.
+fn filter_provider(
+    app: &Arc<CryptoProvider>,
+    cfg: &TlsServerConfig,
+) -> io::Result<Arc<CryptoProvider>> {
+    if cfg.cipher_suites.is_none() && cfg.groups.is_none() {
+        return Ok(app.clone());
+    }
+    let mut provider = CryptoProvider::clone(app);
+    if let Some(names) = &cfg.cipher_suites {
+        let mut suites: Vec<SupportedCipherSuite> = Vec::new();
+        for name in names {
+            for suite in &app.cipher_suites {
+                if crate::rustls::cipher_name(suite.suite()) == Some(name.as_str())
+                    && !suites.iter().any(|s| s.suite() == suite.suite())
+                {
+                    suites.push(*suite);
+                }
+            }
+        }
+        if suites.is_empty() {
+            return Err(invalid(
+                "rustls: none of the cipher suites is supported by the crypto provider",
+            ));
+        }
+        provider.cipher_suites = suites;
+    }
+    if let Some(names) = &cfg.groups {
+        let mut groups: Vec<&'static dyn SupportedKxGroup> = Vec::new();
+        for name in names {
+            for group in &app.kx_groups {
+                let known = group
+                    .name()
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name));
+                if known && !groups.iter().any(|g| g.name() == group.name()) {
+                    groups.push(*group);
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Err(invalid(
+                "rustls: none of the groups is supported by the crypto provider",
+            ));
+        }
+        provider.kx_groups = groups;
+    }
+    Ok(Arc::new(provider))
+}
+
+/// Whether the client offers no ALPN protocols or one of `protocols`.
+///
+/// Parses a copy of the buffered `ClientHello`, reading more as needed;
+/// nothing is consumed. Returns `true` if the hello can't be parsed, so that
+/// the handshake reports the error.
+async fn offers_alpn<F: Filter>(io: &Io<F>, protocols: &[Vec<u8>]) -> io::Result<bool> {
+    let mut acceptor = Acceptor::default();
+    let mut fed = 0;
+    loop {
+        let hello = io.with_read_dst(|buf| {
+            let mut rd = &buf[fed.min(buf.len())..];
+            fed = buf.len();
+            while !rd.is_empty() {
+                if !matches!(acceptor.read_tls(&mut rd), Ok(n) if n > 0) {
+                    return Err(());
+                }
+            }
+            acceptor.accept().map_err(|_| ())
+        });
+        match hello {
+            Ok(Some(accepted)) => {
+                return Ok(accepted
+                    .client_hello()
+                    .alpn()
+                    .is_none_or(|mut offered| offered.any(|p| protocols.iter().any(|s| s == p))));
+            }
+            Ok(None) => {
+                if io.read_more().await?.is_none() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Disconnected"));
+                }
+            }
+            Err(()) => return Ok(true),
+        }
+    }
+}
+
+/// Requests a client certificate and accepts any, or none; handshake
+/// signatures are still checked.
+#[derive(Debug)]
+struct AnyClientCert(Arc<CryptoProvider>);
+
+impl ClientCertVerifier for AnyClientCert {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, tls_rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tls_rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, tls_rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}

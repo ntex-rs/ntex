@@ -5,7 +5,7 @@ use ntex_io::{Filter, FilterBuf, FilterLayer, Io, Layer};
 use ntex_util::time::Millis;
 use tls_rustls::{ServerConfig, ServerConnection};
 
-use crate::{Servername, rustls::Stream};
+use crate::{Engine, Servername, rustls::Stream};
 
 #[derive(Debug)]
 /// Encrypts and decrypts a server connection using rustls.
@@ -45,8 +45,12 @@ pub async fn accept<F: Filter>(
 
 impl FilterLayer for TlsServerFilter {
     /// Returns `None` while the session is busy, for example when a
-    /// certificate resolver queries its own connection during the handshake.
+    /// certificate resolver queries its own connection during the handshake;
+    /// [`Engine`] is always available.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+        if id == any::TypeId::of::<Engine>() {
+            return Some(Box::new(Engine::Rustls));
+        }
         let mut session = self.session.try_borrow_mut().ok()?;
         if id == any::TypeId::of::<Servername>() {
             let name = session.server_name()?;
@@ -100,7 +104,7 @@ impl TlsServerFilter {
     }
 
     /// Installs the filter and drives the handshake, with no timeout or slot.
-    async fn handshake<F: Filter>(
+    pub(crate) async fn handshake<F: Filter>(
         io: Io<F>,
         cfg: Arc<ServerConfig>,
     ) -> io::Result<Io<Layer<TlsServerFilter, F>>> {

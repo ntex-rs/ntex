@@ -1,0 +1,1769 @@
+//! Engine-neutral TLS server suite, run against every compiled server backend.
+//!
+//! Each backend module runs the common tests from `common_tests!` plus the settings
+//! only that backend supports. The test client is rustls when the `rustls` feature is
+//! enabled (always on Windows CI), OpenSSL otherwise.
+#![cfg(all(feature = "testgen", any(feature = "openssl", feature = "rustls")))]
+
+use std::{any, cell::Cell, fmt, io, rc::Rc, task::Context, task::Poll};
+
+use ntex::codec::BytesCodec;
+use ntex_bytes::Bytes;
+use ntex_error::Error;
+use ntex_io::{Filter, FilterCtx, Io, Layer, testing::IoTest, types::HttpProtocol};
+use ntex_net::connect::{ConnectError, Connector};
+use ntex_service::{Pipeline, cfg::SharedCfg};
+use ntex_tls::client::{self, TlsClientConfig, TlsClientConnector};
+use ntex_tls::server::{
+    AlpnMismatch, Backend, ClientAuth, DefaultBackend, TlsServerAcceptor, TlsServerConfig,
+};
+use ntex_tls::x509::testgen::{self, San};
+use ntex_tls::x509::{Certificate, Identity};
+use ntex_tls::{Engine, TlsConfig, TlsVersion};
+use ntex_util::future::{join, lazy};
+use ntex_util::time::{Millis, Seconds, sleep, timeout};
+
+#[cfg(feature = "rustls")]
+type ClientBackend = client::Rustls;
+#[cfg(not(feature = "rustls"))]
+type ClientBackend = client::Openssl;
+
+type TlsConnector = TlsClientConnector<ClientBackend, Connector<&'static str>>;
+type ClientResult =
+    Result<Io<Layer<<ClientBackend as client::Backend>::Filter>>, Error<ConnectError>>;
+type ServerIo<B> = Io<Layer<<B as Backend>::Filter>>;
+
+/// Installs the ring provider, which the rustls backend and key loading need.
+fn init() {
+    #[cfg(feature = "rustls")]
+    #[allow(deprecated)] // This test suite deliberately uses the ring provider.
+    let _ = tls_rustls::crypto::ring::default_provider().install_default();
+}
+
+fn localhost() -> San<'static> {
+    San {
+        dns: &["localhost"],
+        ..San::default()
+    }
+}
+
+/// Self-signed `localhost` server certificate and an identity without a chain.
+///
+/// On Windows, an identity with a chain publishes the intermediates to the CA store,
+/// so the suite serves leaf-only identities there.
+fn identity_cert() -> (Identity, Certificate) {
+    init();
+    let key = testgen::key();
+    let cert = testgen::cert("localhost", false, None, &key, &localhost(), (-1, 1));
+    let identity = Identity::from_der(&[&cert.der()[..]], &key.pkcs8_der()).unwrap();
+    (identity, cert)
+}
+
+fn identity() -> Identity {
+    identity_cert().0
+}
+
+/// Client certificate chain: root -> intermediate -> leaf with the client-auth usage.
+#[cfg(any(feature = "rustls", not(windows)))]
+struct ClientPki {
+    root: Certificate,
+    inter: Certificate,
+    leaf: Certificate,
+    leaf_key: testgen::Key,
+}
+
+#[cfg(any(feature = "rustls", not(windows)))]
+fn client_pki() -> ClientPki {
+    init();
+    let root_key = testgen::key();
+    let root = testgen::cert(
+        "client root",
+        true,
+        None,
+        &root_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let inter_key = testgen::key();
+    let inter = testgen::cert(
+        "client intermediate",
+        true,
+        Some((&root, &root_key)),
+        &inter_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let leaf_key = testgen::key();
+    let leaf = testgen::cert_with_eku(
+        "client leaf",
+        false,
+        Some((&inter, &inter_key)),
+        &leaf_key,
+        &San::default(),
+        (-1, 1),
+        &[testgen::ExtKeyUsage::ClientAuth],
+    );
+    ClientPki {
+        root,
+        inter,
+        leaf,
+        leaf_key,
+    }
+}
+
+/// Self-signed client certificate that no configured root trusts, and its identity.
+#[cfg(any(feature = "rustls", not(windows)))]
+fn rogue() -> (Certificate, ntex_tls::x509::ClientIdentity) {
+    init();
+    let key = testgen::key();
+    let cert = testgen::cert_with_eku(
+        "rogue client",
+        false,
+        None,
+        &key,
+        &San::default(),
+        (-1, 1),
+        &[testgen::ExtKeyUsage::ClientAuth],
+    );
+    let identity = testgen::client(&cert, &key, &[]);
+    (cert, identity)
+}
+
+fn build<B: Backend>(cfg: &TlsServerConfig) -> io::Result<TlsServerAcceptor<B>> {
+    init();
+    TlsServerAcceptor::new(cfg, B::default())
+}
+
+fn acceptor<B: Backend>(cfg: &TlsServerConfig) -> TlsServerAcceptor<B> {
+    build::<B>(cfg).unwrap()
+}
+
+fn build_error<B: Backend>(cfg: &TlsServerConfig) -> io::Error {
+    match build::<B>(cfg) {
+        Ok(_) => panic!("acceptor built from an unsupported configuration"),
+        Err(err) => err,
+    }
+}
+
+/// Client settings that accept the self-signed test server.
+fn client_cfg() -> TlsClientConfig {
+    TlsClientConfig::new().danger_accept_invalid_certs(true)
+}
+
+fn connector(cfg: &TlsClientConfig) -> TlsConnector {
+    init();
+    TlsConnector::new(cfg, ClientBackend::default()).unwrap()
+}
+
+/// The ring provider, which this suite uses for rustls.
+#[cfg(feature = "rustls")]
+fn ring() -> tls_rustls::crypto::CryptoProvider {
+    #[allow(deprecated)] // This test suite deliberately uses the ring provider.
+    tls_rustls::crypto::ring::default_provider()
+}
+
+/// Client settings with the ring provider changed by `f`.
+#[cfg(feature = "rustls")]
+fn ring_client(f: impl FnOnce(&mut tls_rustls::crypto::CryptoProvider)) -> TlsClientConfig {
+    let mut provider = ring();
+    f(&mut provider);
+    client_cfg().rustls_provider(std::sync::Arc::new(provider))
+}
+
+/// Client limited to TLS 1.2.
+#[cfg(feature = "rustls")]
+fn tls12_client() -> TlsClientConfig {
+    ring_client(|p| p.cipher_suites.retain(|suite| suite.tls13().is_none()))
+}
+
+/// Client limited to TLS 1.2.
+#[cfg(not(feature = "rustls"))]
+fn tls12_client() -> TlsClientConfig {
+    client_cfg()
+        .openssl_hook(|b| b.set_max_proto_version(Some(tls_openssl::ssl::SslVersion::TLS1_2)))
+}
+
+/// Client offering only AES-128-GCM suites, for TLS 1.3 and TLS 1.2.
+#[cfg(feature = "rustls")]
+fn aes128_client() -> TlsClientConfig {
+    use tls_rustls::crypto::ring::cipher_suite;
+    ring_client(|p| {
+        p.cipher_suites = vec![
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ];
+    })
+}
+
+/// Client offering only AES-128-GCM suites, for TLS 1.3 and TLS 1.2.
+#[cfg(all(not(feature = "rustls"), not(windows)))]
+fn aes128_client() -> TlsClientConfig {
+    client_cfg().openssl_hook(|b| {
+        b.set_ciphersuites("TLS_AES_128_GCM_SHA256")?;
+        b.set_cipher_list("ECDHE-ECDSA-AES128-GCM-SHA256")
+    })
+}
+
+/// Client offering only the X25519 key exchange group.
+#[cfg(feature = "rustls")]
+fn x25519_client() -> TlsClientConfig {
+    ring_client(|p| p.kx_groups = vec![tls_rustls::crypto::ring::kx_group::X25519])
+}
+
+/// Client offering only the X25519 key exchange group.
+#[cfg(all(not(feature = "rustls"), not(windows)))]
+fn x25519_client() -> TlsClientConfig {
+    client_cfg().openssl_hook(|b| b.set_groups_list("X25519"))
+}
+
+/// Client accepting only RSA handshake signatures.
+#[cfg(all(feature = "rustls", not(windows)))]
+fn rsa_only_client() -> TlsClientConfig {
+    use tls_rustls::SignatureScheme as S;
+    ring_client(|p| {
+        let algs = &mut p.signature_verification_algorithms;
+        let mapping: Vec<_> = algs
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| {
+                matches!(
+                    scheme,
+                    S::RSA_PSS_SHA256
+                        | S::RSA_PSS_SHA384
+                        | S::RSA_PSS_SHA512
+                        | S::RSA_PKCS1_SHA256
+                        | S::RSA_PKCS1_SHA384
+                        | S::RSA_PKCS1_SHA512
+                )
+            })
+            .copied()
+            .collect();
+        algs.mapping = Vec::leak(mapping);
+    })
+}
+
+/// Client accepting only RSA handshake signatures.
+#[cfg(all(not(feature = "rustls"), not(windows)))]
+fn rsa_only_client() -> TlsClientConfig {
+    client_cfg().openssl_hook(|b| {
+        b.set_sigalgs_list("rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pkcs1_sha256")
+    })
+}
+
+fn pair() -> (IoTest, IoTest) {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1 << 20);
+    server.remote_buffer_cap(1 << 20);
+    (client, server)
+}
+
+/// Runs the client handshake over `client` and the acceptor's handshake over `server`.
+async fn handshake_io<B: Backend, F: Filter>(
+    acceptor: &TlsServerAcceptor<B>,
+    connector: &TlsConnector,
+    client: IoTest,
+    server: Io<F>,
+) -> (ClientResult, io::Result<Io<Layer<B::Filter, F>>>) {
+    timeout(
+        Millis(5_000),
+        join(
+            connector.connect(
+                Io::new(client, SharedCfg::new("CLI")),
+                "localhost",
+                &SharedCfg::new("CLI").build(),
+            ),
+            acceptor.accept(server),
+        ),
+    )
+    .await
+    .expect("handshake stalled")
+}
+
+/// Runs a handshake over an in-memory pair.
+async fn handshake<B: Backend>(
+    acceptor: &TlsServerAcceptor<B>,
+    connector: &TlsConnector,
+) -> (ClientResult, io::Result<ServerIo<B>>) {
+    let (client, server) = pair();
+    handshake_io(
+        acceptor,
+        connector,
+        client,
+        Io::new(server, SharedCfg::new("SRV")),
+    )
+    .await
+}
+
+/// In-memory transport through a relay that counts the bytes the server sends.
+///
+/// With `split`, the first chunk from the client, its `ClientHello`, reaches the
+/// server in two parts, 20 ms apart. Returns the client and server ends.
+fn relay(split: bool) -> (IoTest, IoTest, Rc<Cell<usize>>) {
+    let (client, near) = pair();
+    let (far, server) = pair();
+    let sent = Rc::new(Cell::new(0));
+
+    // each task keeps a clone of the other's endpoint: dropping any clone closes it
+    let (from_client, to_server) = (near.clone(), far.clone());
+    ntex::rt::spawn_detached(async move {
+        let mut split = split;
+        while let Ok(data) = from_client.read().await {
+            if data.is_empty() {
+                break;
+            }
+            if std::mem::take(&mut split) {
+                let (head, tail) = data.split_at(data.len() / 2);
+                to_server.write(head);
+                sleep(Millis(20)).await;
+                to_server.write(tail);
+            } else {
+                to_server.write(&data);
+            }
+        }
+    });
+    let counter = sent.clone();
+    ntex::rt::spawn_detached(async move {
+        while let Ok(data) = far.read().await {
+            if data.is_empty() {
+                break;
+            }
+            counter.set(counter.get() + data.len());
+            near.write(&data);
+        }
+    });
+    (client, server, sent)
+}
+
+/// Runs a handshake through [`relay`]; also returns the server's byte counter.
+async fn relay_handshake<B: Backend>(
+    acceptor: &TlsServerAcceptor<B>,
+    connector: &TlsConnector,
+    split: bool,
+) -> (ClientResult, io::Result<ServerIo<B>>, Rc<Cell<usize>>) {
+    let (client, server, sent) = relay(split);
+    let server = Io::new(server, SharedCfg::new("SRV"));
+    let (client, server) = handshake_io(acceptor, connector, client, server).await;
+    (client, server, sent)
+}
+
+/// Checks application data in both directions.
+async fn round_trip<F: Filter, T: Filter>(client: &Io<F>, server: &Io<T>) {
+    client
+        .send(Bytes::from_static(b"ping"), &BytesCodec)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.recv(&BytesCodec).await.unwrap().unwrap(),
+        Bytes::from_static(b"ping")
+    );
+    server
+        .send(Bytes::from_static(b"pong"), &BytesCodec)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.recv(&BytesCodec).await.unwrap().unwrap(),
+        Bytes::from_static(b"pong")
+    );
+}
+
+fn protocol<F: Filter>(io: &Io<F>) -> Option<HttpProtocol> {
+    io.query::<HttpProtocol>().as_ref().copied()
+}
+
+fn version<F: Filter>(io: &Io<F>) -> Option<TlsVersion> {
+    io.query::<TlsVersion>().as_ref().copied()
+}
+
+fn engine<F: Filter>(io: &Io<F>) -> Option<Engine> {
+    io.query::<Engine>().as_ref().copied()
+}
+
+#[cfg(any(feature = "rustls", not(windows)))]
+fn peer_cert<F: Filter>(io: &Io<F>) -> Option<Bytes> {
+    io.query::<ntex_tls::PeerCertDer>()
+        .into_inner()
+        .map(|c| c.0)
+}
+
+#[cfg(any(feature = "rustls", not(windows)))]
+fn peer_chain<F: Filter>(io: &Io<F>) -> Option<Vec<Bytes>> {
+    io.query::<ntex_tls::PeerCertChainDer>()
+        .into_inner()
+        .map(|c| c.0)
+}
+
+#[cfg(any(feature = "rustls", not(windows)))]
+fn cipher<F: Filter>(io: &Io<F>) -> Option<ntex_tls::TlsCipher> {
+    io.query::<ntex_tls::TlsCipher>().as_ref().copied()
+}
+
+#[cfg(any(feature = "rustls", not(windows)))]
+fn cipher_name<F: Filter>(io: &Io<F>) -> Option<&'static str> {
+    cipher(io).and_then(|c| c.name)
+}
+
+/// Marker answered by [`Passthrough`].
+struct Below;
+
+/// Filter wrapping a whole chain, like an application's throughput filter; counts
+/// read callbacks and answers the [`Below`] query.
+struct Passthrough<F> {
+    inner: F,
+    reads: Rc<Cell<usize>>,
+}
+
+impl<F: Filter> Filter for Passthrough<F> {
+    fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+        if id == any::TypeId::of::<Below>() {
+            Some(Box::new(Below))
+        } else {
+            self.inner.query(id)
+        }
+    }
+
+    fn process_read_buf(&self, ctx: &mut FilterCtx<'_>) -> io::Result<()> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.process_read_buf(ctx)
+    }
+
+    fn process_write_buf(&self, ctx: &mut FilterCtx<'_>) -> io::Result<()> {
+        self.inner.process_write_buf(ctx)
+    }
+
+    fn shutdown(&self, ctx: &mut FilterCtx<'_>) -> io::Result<Poll<()>> {
+        self.inner.shutdown(ctx)
+    }
+
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_ready(cx)
+    }
+}
+
+fn assert_shared<T: Clone + Send + Sync + fmt::Debug>() {}
+
+/// STATEMENT: The acceptor upgrades I/O with its engine: the result keeps the engine's
+/// native filter type and reports `B::ENGINE`, also when called as a service.
+///
+/// HOW:
+/// - Accept a connection with default settings; `config()` is a `B::Config`,
+///   `filter()` is a `B::Filter`, and the `Engine` query returns `B::ENGINE`.
+/// - Exchange data.
+/// - Accept a second connection through `Pipeline::call` on a clone and exchange data.
+async fn handshake_round_trip<B: Backend>() {
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
+    let _: &B::Config = acceptor.config();
+    let connector = connector(&client_cfg());
+    let (client, server) = handshake(&acceptor, &connector).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let _: &B::Filter = server.filter();
+    assert_eq!(engine(&server), Some(B::ENGINE));
+    round_trip(&client, &server).await;
+
+    let pipeline: Pipeline<Io, ServerIo<B>, io::Error> = Pipeline::new((), acceptor.clone());
+    let (client, server) = pair();
+    let (client, server) = timeout(
+        Millis(5_000),
+        join(
+            connector.connect(
+                Io::new(client, SharedCfg::new("CLI")),
+                "localhost",
+                &SharedCfg::new("CLI").build(),
+            ),
+            pipeline.call(Io::new(server, SharedCfg::new("SRV"))),
+        ),
+    )
+    .await
+    .expect("handshake stalled");
+    let server = server.unwrap();
+    assert_eq!(engine(&server), Some(B::ENGINE));
+    round_trip(&client.unwrap(), &server).await;
+}
+
+/// STATEMENT: The acceptor and its settings can be shared across threads, and the
+/// acceptor's `Debug` output names the engine.
+///
+/// HOW:
+/// - Check the trait bounds at compile time.
+/// - Compare the `Debug` output of the acceptor and of its clone with the engine.
+fn acceptor_traits<B: Backend>() {
+    assert_shared::<TlsServerAcceptor<B>>();
+    assert_shared::<TlsServerConfig>();
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
+    let expected = format!("TlsServerAcceptor {{ engine: {:?} }}", B::ENGINE);
+    assert_eq!(format!("{acceptor:?}"), expected);
+    assert_eq!(format!("{:?}", acceptor.clone()), expected);
+}
+
+/// STATEMENT: ALPN follows the server's preference, and no protocol is negotiated
+/// when the server has none.
+///
+/// HOW:
+/// - Server `[h2, http/1.1]`, client `[http/1.1, h2]`: both ends report HTTP/2.
+/// - Server without ALPN, client `[h2]`: both ends report HTTP/1, so `h2` wasn't
+///   selected.
+async fn alpn<B: Backend>() {
+    let cfg = TlsServerConfig::new(identity()).alpn(["h2", "http/1.1"]);
+    let client = client_cfg().alpn(["http/1.1", "h2"]);
+    let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(protocol(&server), Some(HttpProtocol::Http2));
+    assert_eq!(protocol(&client), Some(HttpProtocol::Http2));
+    round_trip(&client, &server).await;
+
+    let cfg = TlsServerConfig::new(identity());
+    let client = client_cfg().alpn(["h2"]);
+    let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(protocol(&server), Some(HttpProtocol::Http1));
+    assert_eq!(protocol(&client), Some(HttpProtocol::Http1));
+}
+
+/// STATEMENT: By default an ALPN mismatch fails the handshake with the
+/// `no_application_protocol` alert, and clients without ALPN are accepted.
+///
+/// HOW:
+/// - Server `[h2]`, client `[mqtt]`: the server fails, and the client's error names the
+///   `no_application_protocol` alert.
+/// - A client without ALPN exchanges data with the same acceptor.
+async fn alpn_reject<B: Backend>() {
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()).alpn(["h2"]));
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg().alpn(["mqtt"]))).await;
+    assert!(server.is_err());
+    let err = format!(
+        "{:?}",
+        client.expect_err("client accepted an ALPN mismatch")
+    );
+    let flat: String = err
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    assert!(flat.contains("noapplicationprotocol"), "{err}");
+
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    round_trip(&client.unwrap(), &server.unwrap()).await;
+}
+
+/// STATEMENT: With `AlpnMismatch::Ignore` a mismatch continues without ALPN and a match
+/// is still selected, also when the `ClientHello` arrives in parts.
+///
+/// HOW:
+/// - Server `[h2]` with `Ignore`; connect through a relay, delivering the
+///   `ClientHello` whole and split across two reads.
+/// - Client `[mqtt]`: both ends report HTTP/1 and exchange data.
+/// - Client `[mqtt, h2]`: both ends report HTTP/2 and exchange data.
+async fn alpn_ignore<B: Backend>() {
+    let cfg = TlsServerConfig::new(identity())
+        .alpn(["h2"])
+        .alpn_mismatch(AlpnMismatch::Ignore);
+    let acceptor = acceptor::<B>(&cfg);
+    for split in [false, true] {
+        for (offer, expected) in [
+            (&["mqtt"][..], HttpProtocol::Http1),
+            (&["mqtt", "h2"][..], HttpProtocol::Http2),
+        ] {
+            let connector = connector(&client_cfg().alpn(offer));
+            let (client, server, _) = relay_handshake(&acceptor, &connector, split).await;
+            let (client, server) = (client.unwrap(), server.unwrap());
+            assert_eq!(protocol(&server), Some(expected), "{offer:?} split {split}");
+            assert_eq!(protocol(&client), Some(expected), "{offer:?} split {split}");
+            round_trip(&client, &server).await;
+        }
+    }
+}
+
+/// STATEMENT: ALPN lists that can't be encoded fail `new` with `InvalidInput`.
+///
+/// HOW:
+/// - Build acceptors with an empty protocol, a 256-byte protocol and a list longer
+///   than 65535 bytes.
+fn invalid_alpn<B: Backend>() {
+    let identity = identity();
+    let cases = [
+        vec![Vec::new()],
+        vec![vec![b'a'; 256]],
+        vec![vec![b'a'; 255]; 300],
+    ];
+    for alpn in cases {
+        let len = alpn.len();
+        let cfg = TlsServerConfig::new(identity.clone()).alpn(alpn);
+        assert_eq!(
+            build_error::<B>(&cfg).kind(),
+            io::ErrorKind::InvalidInput,
+            "{len} protocols"
+        );
+    }
+}
+
+/// STATEMENT: `ClientAuth::Required` accepts only clients with a certificate issued by
+/// a configured root, which may be an intermediate.
+///
+/// HOW:
+/// - Roots `[root]`: a client without a certificate and a client with a self-signed
+///   certificate fail on the server.
+/// - A client sending its leaf and intermediate succeeds and `PeerCertDer` is the leaf.
+/// - Roots `[intermediate]`: a client sending only its leaf succeeds.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn client_auth_required<B: Backend>() {
+    let ClientPki {
+        root,
+        inter,
+        leaf,
+        leaf_key,
+    } = &client_pki();
+    let cfg = TlsServerConfig::new(identity());
+    let by_root = acceptor::<B>(
+        &cfg.clone()
+            .client_auth(ClientAuth::Required(vec![root.clone()])),
+    );
+
+    let (_client, server) = handshake(&by_root, &connector(&client_cfg())).await;
+    assert!(server.is_err());
+
+    let rogue = client_cfg().identity(rogue().1);
+    let (_client, server) = handshake(&by_root, &connector(&rogue)).await;
+    assert!(server.is_err());
+
+    let trusted = client_cfg().identity(testgen::client(leaf, leaf_key, &[inter]));
+    let (client, server) = handshake(&by_root, &connector(&trusted)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+
+    let by_inter = acceptor::<B>(&cfg.client_auth(ClientAuth::Required(vec![inter.clone()])));
+    let leaf_only = client_cfg().identity(testgen::client(leaf, leaf_key, &[]));
+    let (client, server) = handshake(&by_inter, &connector(&leaf_only)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+}
+
+/// STATEMENT: `ClientAuth::Optional` accepts clients without a certificate and verifies
+/// a presented one.
+///
+/// HOW:
+/// - A client without a certificate succeeds and the server has no `PeerCertDer`.
+/// - A client with a certificate issued by the root succeeds and `PeerCertDer` is its
+///   leaf.
+/// - A client with a self-signed certificate fails on the server.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn client_auth_optional<B: Backend>() {
+    let ClientPki {
+        root,
+        inter,
+        leaf,
+        leaf_key,
+    } = &client_pki();
+    let cfg =
+        TlsServerConfig::new(identity()).client_auth(ClientAuth::Optional(vec![root.clone()]));
+    let acceptor = acceptor::<B>(&cfg);
+
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server), None);
+    round_trip(&client, &server).await;
+
+    let trusted = client_cfg().identity(testgen::client(leaf, leaf_key, &[inter]));
+    let (client, server) = handshake(&acceptor, &connector(&trusted)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+
+    let rogue = client_cfg().identity(rogue().1);
+    let (_client, server) = handshake(&acceptor, &connector(&rogue)).await;
+    assert!(server.is_err());
+}
+
+/// STATEMENT: `ClientAuth::RequestUnverified` accepts any client certificate, or none,
+/// and exposes the presented one.
+///
+/// HOW:
+/// - A client with a self-signed certificate succeeds; `PeerCertDer` is that
+///   certificate and `PeerCertChainDer` contains only it.
+/// - A client without a certificate succeeds and the server has no `PeerCertDer`.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn request_unverified<B: Backend>() {
+    let (cert, rogue) = rogue();
+    let cfg = TlsServerConfig::new(identity()).client_auth(ClientAuth::RequestUnverified);
+    let acceptor = acceptor::<B>(&cfg);
+
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg().identity(rogue))).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(cert.der()));
+    assert_eq!(peer_chain(&server), Some(vec![cert.der().clone()]));
+    round_trip(&client, &server).await;
+
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server), None);
+    round_trip(&client, &server).await;
+}
+
+/// STATEMENT: Client certificate verification without roots fails `new` with
+/// `InvalidInput`.
+///
+/// HOW:
+/// - Build acceptors with `Optional` and `Required` and empty root lists.
+fn empty_client_roots<B: Backend>() {
+    let identity = identity();
+    for auth in [ClientAuth::Optional(vec![]), ClientAuth::Required(vec![])] {
+        let cfg = TlsServerConfig::new(identity.clone()).client_auth(auth);
+        assert_eq!(
+            build_error::<B>(&cfg).kind(),
+            io::ErrorKind::InvalidInput,
+            "{cfg:?}"
+        );
+    }
+}
+
+/// STATEMENT: The handshake timeout comes from the `TlsConfig` of the connection.
+///
+/// HOW:
+/// - Accept a connection whose configuration sets a 1 s timeout; the client stays
+///   connected and silent.
+/// - The accept fails with `TimedOut` within 3 s.
+async fn handshake_timeout<B: Backend>() {
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
+    let (_client, server) = pair();
+    let io = Io::new(
+        server,
+        SharedCfg::new("SRV")
+            .service("tls-server")
+            .add(TlsConfig::new().set_handshake_timeout(Seconds(1))),
+    );
+    let err = timeout(Millis(3_000), acceptor.accept(io))
+        .await
+        .expect("acceptor ignored its handshake timeout")
+        .expect_err("handshake with a silent client succeeded");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+}
+
+/// STATEMENT: Layers stacked on the accepted typed I/O and then boxed carry data, and
+/// TLS and wrapper queries pass through them.
+///
+/// HOW:
+/// - Accept a client with a self-signed certificate under `RequestUnverified`.
+/// - On the server, add a WebSocket transport, wrap the chain with `Passthrough` and
+///   box it; the client adds a WebSocket transport in client mode.
+/// - Exchange data; `Passthrough` saw reads, and `TlsVersion`, `PeerCertDer`, `Engine`
+///   and `Below` are answered through the boxed I/O.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn typed_layers<B: Backend>() {
+    use ntex::ws::{self, WsTransport};
+
+    let (cert, rogue) = rogue();
+    let cfg = TlsServerConfig::new(identity()).client_auth(ClientAuth::RequestUnverified);
+    let client = client_cfg().identity(rogue);
+    let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+
+    let reads = Rc::new(Cell::new(0));
+    let server: Io<Layer<WsTransport, Layer<B::Filter>>> =
+        WsTransport::create(server, ws::Codec::new());
+    let server = server.map_filter(|inner| Passthrough {
+        inner,
+        reads: reads.clone(),
+    });
+    let boxed = ntex_io::IoBoxed::from(server);
+    let server: &Io<ntex_io::Sealed> = &boxed;
+    let client = WsTransport::create(client, ws::Codec::new().set_client_mode());
+    round_trip(&client, server).await;
+
+    assert!(reads.get() > 0);
+    assert!(version(server).is_some());
+    assert_eq!(peer_cert(server).as_ref(), Some(cert.der()));
+    assert_eq!(engine(server), Some(B::ENGINE));
+    assert!(server.query::<Below>().as_ref().is_some());
+}
+
+/// STATEMENT: TLS runs on top of an existing filter.
+///
+/// HOW:
+/// - Wrap the server transport with `Passthrough` before the handshake.
+/// - The result's filter is `B::Filter`; data round-trips, `Passthrough` saw reads, and
+///   `Below` and `Engine` are answered.
+async fn tls_over_filter<B: Backend>() {
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
+    let reads = Rc::new(Cell::new(0));
+    let (client, server) = pair();
+    let server = Io::new(server, SharedCfg::new("SRV")).map_filter(|inner| Passthrough {
+        inner,
+        reads: reads.clone(),
+    });
+    let (client, server) = handshake_io(&acceptor, &connector(&client_cfg()), client, server).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let _: &B::Filter = server.filter();
+    round_trip(&client, &server).await;
+    assert!(reads.get() > 0);
+    assert!(server.query::<Below>().as_ref().is_some());
+    assert_eq!(engine(&server), Some(B::ENGINE));
+}
+
+/// STATEMENT: A TLS 1.2 minimum accepts TLS 1.2 clients.
+///
+/// HOW:
+/// - Set minimum TLS 1.2 and connect with a client limited to TLS 1.2.
+/// - The server reports TLS 1.2 and data round-trips.
+async fn min_version_tls12<B: Backend>() {
+    let cfg = TlsServerConfig::new(identity()).min_version(TlsVersion::Tls12);
+    let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&tls12_client())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(version(&server), Some(TlsVersion::Tls12));
+    round_trip(&client, &server).await;
+}
+
+/// STATEMENT: Sessions resume with TLS 1.3 and TLS 1.2, and a resumed session still
+/// exposes the client certificate accepted by `RequestUnverified`.
+///
+/// HOW:
+/// - Connect twice with the same connector and a self-signed client certificate,
+///   counting the bytes the server sends; once with TLS 1.3 and once limited to TLS 1.2.
+/// - Both server connections report the client certificate.
+/// - The second handshake sends at least the server certificate's size less, as the
+///   server doesn't send its certificate when resuming.
+#[cfg(feature = "rustls")]
+async fn resumption<B: Backend>() {
+    let (identity, server_cert) = identity_cert();
+    let (cert, rogue) = rogue();
+    let cfg = TlsServerConfig::new(identity).client_auth(ClientAuth::RequestUnverified);
+    let acceptor = acceptor::<B>(&cfg);
+    for client in [client_cfg(), tls12_client()] {
+        let connector = connector(&client.identity(rogue.clone()));
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let (client, server, bytes) = relay_handshake(&acceptor, &connector, false).await;
+            let (client, server) = (client.unwrap(), server.unwrap());
+            assert_eq!(peer_cert(&server).as_ref(), Some(cert.der()));
+            round_trip(&client, &server).await;
+            sent.push((version(&server), bytes.get()));
+        }
+        assert!(
+            sent[1].1 + server_cert.der().len() <= sent[0].1,
+            "not resumed: {sent:?}"
+        );
+    }
+}
+
+/// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients.
+///
+/// HOW:
+/// - Set minimum TLS 1.3; a client limited to TLS 1.2 fails on the server.
+/// - A default client succeeds with TLS 1.3.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn min_version_tls13<B: Backend>() {
+    let cfg = TlsServerConfig::new(identity()).min_version(TlsVersion::Tls13);
+    let acceptor = acceptor::<B>(&cfg);
+    let (_client, server) = handshake(&acceptor, &connector(&tls12_client())).await;
+    assert!(server.is_err());
+
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(version(&server), Some(TlsVersion::Tls13));
+    round_trip(&client, &server).await;
+}
+
+/// STATEMENT: `cipher_suites` restricts the negotiated suites for TLS 1.3 and TLS 1.2,
+/// and a list without supported suites fails `new` with `InvalidInput`.
+///
+/// HOW:
+/// - Allow one TLS 1.2 and one TLS 1.3 suite with AES-256-GCM.
+/// - A default client negotiates the TLS 1.3 suite, a TLS 1.2 client the TLS 1.2 suite.
+/// - A client offering only AES-128-GCM suites fails on the server.
+/// - An unknown suite name alone fails `new` with `InvalidInput`.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn cipher_suites<B: Backend>() {
+    let cfg = TlsServerConfig::new(identity()).cipher_suites([
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_AES_256_GCM_SHA384",
+    ]);
+    let acceptor = acceptor::<B>(&cfg);
+    for (client, expected) in [
+        (client_cfg(), "TLS_AES_256_GCM_SHA384"),
+        (tls12_client(), "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"),
+    ] {
+        let (client, server) = handshake(&acceptor, &connector(&client)).await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        assert_eq!(cipher_name(&server), Some(expected));
+        round_trip(&client, &server).await;
+    }
+    let (_client, server) = handshake(&acceptor, &connector(&aes128_client())).await;
+    assert!(server.is_err());
+
+    let cfg = TlsServerConfig::new(identity()).cipher_suites(["TLS_NO_SUCH_SUITE"]);
+    assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
+}
+
+/// STATEMENT: `groups` restricts key exchange, and a list without supported groups
+/// fails `new` with `InvalidInput`.
+///
+/// HOW:
+/// - Allow only `secp384r1`: a default client succeeds, a client offering only X25519
+///   fails on the server.
+/// - An unknown group name alone fails `new` with `InvalidInput`.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn groups<B: Backend>() {
+    let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()).groups(["secp384r1"]));
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    round_trip(&client.unwrap(), &server.unwrap()).await;
+    let (_client, server) = handshake(&acceptor, &connector(&x25519_client())).await;
+    assert!(server.is_err());
+
+    let cfg = TlsServerConfig::new(identity()).groups(["no-such-group"]);
+    assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
+}
+
+/// Server certificates for the second-certificate tests: an EC and an RSA `localhost`
+/// leaf, each issued by its own intermediate under one root.
+#[cfg(not(windows))]
+struct TwoCerts {
+    leaf1: Certificate,
+    inter1: Certificate,
+    key1: testgen::Key,
+    leaf2: Certificate,
+    inter2: Certificate,
+    key2: testgen::Key,
+}
+
+#[cfg(not(windows))]
+impl TwoCerts {
+    fn new() -> Self {
+        init();
+        let root_key = testgen::key();
+        let root = testgen::cert(
+            "two certs root",
+            true,
+            None,
+            &root_key,
+            &San::default(),
+            (-1, 1),
+        );
+        let issue = |name: &str, key: testgen::Key| {
+            let inter_key = testgen::key();
+            let inter = testgen::cert(
+                name,
+                true,
+                Some((&root, &root_key)),
+                &inter_key,
+                &San::default(),
+                (-1, 1),
+            );
+            let leaf = testgen::cert(
+                "localhost",
+                false,
+                Some((&inter, &inter_key)),
+                &key,
+                &localhost(),
+                (-1, 1),
+            );
+            (leaf, inter, key)
+        };
+        let (leaf1, inter1, key1) = issue("ec intermediate", testgen::key());
+        let (leaf2, inter2, key2) = issue("rsa intermediate", testgen::rsa_key());
+        TwoCerts {
+            leaf1,
+            inter1,
+            key1,
+            leaf2,
+            inter2,
+            key2,
+        }
+    }
+
+    /// Identity of the EC leaf and its intermediate.
+    fn identity(&self) -> Identity {
+        Identity::from_der(
+            &[&self.leaf1.der()[..], &self.inter1.der()[..]],
+            &self.key1.pkcs8_der(),
+        )
+        .unwrap()
+    }
+}
+
+/// STATEMENT: A certificate added by an engine hook is served with its own chain to
+/// clients that can only use it, also when an ALPN mismatch is ignored.
+///
+/// HOW:
+/// - `cfg` has the EC identity and a hook adding the RSA leaf with its intermediate.
+/// - A client accepting only RSA signatures receives `[RSA leaf, its intermediate]`, a
+///   default client `[EC leaf, its intermediate]`.
+/// - Repeat with ALPN `[h2]`, `AlpnMismatch::Ignore` and clients offering `[mqtt]`.
+#[cfg(not(windows))]
+async fn second_cert<B: Backend>(certs: &TwoCerts, cfg: TlsServerConfig) {
+    let rsa = vec![certs.leaf2.der().clone(), certs.inter2.der().clone()];
+    let ec = vec![certs.leaf1.der().clone(), certs.inter1.der().clone()];
+    let ignoring = cfg.clone().alpn(["h2"]).alpn_mismatch(AlpnMismatch::Ignore);
+    for (cfg, offer) in [(cfg, &[][..]), (ignoring, &["mqtt"][..])] {
+        let acceptor = acceptor::<B>(&cfg);
+        for (client, expected) in [(rsa_only_client(), &rsa), (client_cfg(), &ec)] {
+            let (client, server) = handshake(&acceptor, &connector(&client.alpn(offer))).await;
+            let (client, server) = (client.unwrap(), server.unwrap());
+            assert_eq!(peer_chain(&client).as_ref(), Some(expected), "{offer:?}");
+            assert_eq!(protocol(&server), Some(HttpProtocol::Http1));
+            round_trip(&client, &server).await;
+        }
+    }
+}
+
+/// Instantiates the tests every backend runs, for backend `$backend`.
+macro_rules! common_tests {
+    ($backend:ty) => {
+        type B = $backend;
+
+        #[ntex::test]
+        async fn handshake_round_trip() {
+            super::handshake_round_trip::<B>().await;
+        }
+
+        #[test]
+        fn acceptor_traits() {
+            super::acceptor_traits::<B>();
+        }
+
+        #[ntex::test]
+        async fn alpn() {
+            super::alpn::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn alpn_reject() {
+            super::alpn_reject::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn alpn_ignore() {
+            super::alpn_ignore::<B>().await;
+        }
+
+        #[test]
+        fn invalid_alpn() {
+            super::invalid_alpn::<B>();
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn client_auth_required() {
+            super::client_auth_required::<B>().await;
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn client_auth_optional() {
+            super::client_auth_optional::<B>().await;
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn request_unverified() {
+            super::request_unverified::<B>().await;
+        }
+
+        #[test]
+        fn empty_client_roots() {
+            super::empty_client_roots::<B>();
+        }
+
+        #[ntex::test]
+        async fn handshake_timeout() {
+            super::handshake_timeout::<B>().await;
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn typed_layers() {
+            super::typed_layers::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn tls_over_filter() {
+            super::tls_over_filter::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn min_version_tls12() {
+            super::min_version_tls12::<B>().await;
+        }
+
+        #[cfg(feature = "rustls")]
+        #[ntex::test]
+        async fn resumption() {
+            super::resumption::<B>().await;
+        }
+    };
+}
+
+/// Instantiates the tests of the portable settings OpenSSL and rustls implement.
+macro_rules! engine_tests {
+    () => {
+        #[ntex::test]
+        async fn min_version_tls13() {
+            super::min_version_tls13::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn cipher_suites() {
+            super::cipher_suites::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn groups() {
+            super::groups::<B>().await;
+        }
+    };
+}
+
+#[cfg(all(feature = "openssl", not(windows)))]
+mod openssl {
+    use std::io;
+
+    use foreign_types_shared::ForeignType;
+    use ntex_tls::server::TlsServerConfig;
+    use tls_openssl::error::ErrorStack;
+    use tls_openssl::pkey::PKey;
+    use tls_openssl::ssl::SslAcceptorBuilder;
+    use tls_openssl::x509::X509;
+
+    use super::{
+        TwoCerts, acceptor, build_error, cipher_name, client_cfg, connector, handshake, identity,
+        round_trip, x25519_client,
+    };
+
+    common_tests!(ntex_tls::server::Openssl);
+    engine_tests!();
+
+    /// Hook serving the RSA leaf of `certs` with its own intermediate, next to the
+    /// identity's certificate.
+    fn add_rsa_cert(
+        certs: &TwoCerts,
+    ) -> impl Fn(&mut SslAcceptorBuilder) -> Result<(), ErrorStack> + Send + Sync + 'static {
+        let leaf = X509::from_der(certs.leaf2.der()).unwrap();
+        let inter = X509::from_der(certs.inter2.der()).unwrap();
+        let key = PKey::private_key_from_pkcs8(&certs.key2.pkcs8_der()).unwrap();
+        move |builder| {
+            builder.set_certificate(&leaf)?;
+            builder.set_private_key(&key)?;
+            // SAFETY: both pointers are valid for the call, and `SSL_CTX_add1_chain_cert`
+            // (`larg` 1) takes its own reference to the certificate.
+            let added = unsafe {
+                openssl_sys::SSL_CTX_ctrl(
+                    builder.as_ptr(),
+                    openssl_sys::SSL_CTRL_CHAIN_CERT,
+                    1,
+                    inter.as_ptr().cast(),
+                )
+            };
+            if added > 0 { Ok(()) } else { Err(ErrorStack::get()) }
+        }
+    }
+
+    /// STATEMENT: A certificate added with `openssl_hook` is served with its own chain,
+    /// next to the identity served with the identity's chain.
+    ///
+    /// HOW:
+    /// - Run `second_cert` with a hook that adds the RSA leaf and its intermediate with
+    ///   `SSL_CTX_add1_chain_cert`.
+    #[ntex::test]
+    async fn second_cert() {
+        let certs = TwoCerts::new();
+        let cfg = TlsServerConfig::new(certs.identity()).openssl_hook(add_rsa_cert(&certs));
+        super::second_cert::<B>(&certs, cfg).await;
+    }
+
+    /// STATEMENT: The OpenSSL hook runs after the portable settings and may replace them,
+    /// its errors fail `new`, and the rustls hook is not used.
+    ///
+    /// HOW:
+    /// - `cipher_suites` names AES-256-GCM and the hook sets ChaCha20: ChaCha20 is
+    ///   negotiated.
+    /// - `groups` names `secp384r1` and the hook sets X25519: an X25519-only client
+    ///   succeeds.
+    /// - A hook setting an unknown cipher list fails `new` with `ErrorKind::Other`.
+    /// - With rustls compiled, a failing rustls hook doesn't affect the OpenSSL acceptor.
+    #[ntex::test]
+    async fn openssl_hook() {
+        let cfg = TlsServerConfig::new(identity())
+            .cipher_suites(["TLS_AES_256_GCM_SHA384"])
+            .openssl_hook(|b| b.set_ciphersuites("TLS_CHACHA20_POLY1305_SHA256"));
+        let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
+        let server = server.unwrap();
+        assert_eq!(cipher_name(&server), Some("TLS_CHACHA20_POLY1305_SHA256"));
+        round_trip(&client.unwrap(), &server).await;
+
+        let cfg = TlsServerConfig::new(identity())
+            .groups(["secp384r1"])
+            .openssl_hook(|b| b.set_groups_list("X25519"));
+        let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&x25519_client())).await;
+        round_trip(&client.unwrap(), &server.unwrap()).await;
+
+        let cfg =
+            TlsServerConfig::new(identity()).openssl_hook(|b| b.set_cipher_list("no-such-cipher"));
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::Other);
+
+        #[cfg(feature = "rustls")]
+        {
+            let cfg = TlsServerConfig::new(identity())
+                .rustls_hook(|_| Err(io::Error::other("rustls hook")));
+            let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
+            round_trip(&client.unwrap(), &server.unwrap()).await;
+        }
+    }
+}
+
+#[cfg(feature = "rustls")]
+mod rustls {
+    use std::{io, sync::Arc, sync::Mutex};
+
+    use ntex_io::types::HttpProtocol;
+    use ntex_tls::{TlsCipher, server::TlsServerConfig};
+    use tls_rustls::crypto::{CipherSuiteCommon, CryptoProvider, ring};
+    use tls_rustls::{CipherSuite, SupportedCipherSuite, Tls13CipherSuite};
+    #[cfg(not(windows))]
+    use {
+        ntex_tls::rustls::client_certified_key,
+        ntex_tls::x509::{Identity, testgen},
+        std::sync::atomic::{AtomicUsize, Ordering},
+        tls_rustls::crypto::KeyProvider,
+        tls_rustls::pki_types::{PrivateKeyDer, SubjectPublicKeyInfoDer},
+        tls_rustls::server::{ClientHello, ResolvesServerCert},
+        tls_rustls::sign::{CertifiedKey, Signer, SigningKey},
+        tls_rustls::{SignatureAlgorithm, SignatureScheme},
+    };
+
+    #[cfg(not(windows))]
+    use super::{TwoCerts, init, localhost};
+    use super::{
+        acceptor, build_error, cipher, cipher_name, client_cfg, connector, handshake, identity,
+        protocol, ring, round_trip, x25519_client,
+    };
+
+    common_tests!(ntex_tls::server::Rustls);
+    engine_tests!();
+
+    /// Picks the RSA certificate for clients that offer no ECDSA signature scheme.
+    #[cfg(not(windows))]
+    #[derive(Debug)]
+    struct RsaFallback {
+        rsa: Arc<CertifiedKey>,
+        inner: Arc<dyn ResolvesServerCert>,
+    }
+
+    #[cfg(not(windows))]
+    impl ResolvesServerCert for RsaFallback {
+        fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            let ecdsa = hello.signature_schemes().iter().any(|scheme| {
+                matches!(
+                    scheme,
+                    SignatureScheme::ECDSA_NISTP256_SHA256
+                        | SignatureScheme::ECDSA_NISTP384_SHA384
+                        | SignatureScheme::ECDSA_NISTP521_SHA512
+                )
+            });
+            if ecdsa {
+                self.inner.resolve(hello)
+            } else {
+                Some(self.rsa.clone())
+            }
+        }
+    }
+
+    /// STATEMENT: A certificate added with `rustls_hook` is served with its own chain,
+    /// also by the copy without ALPN used when a mismatch is ignored.
+    ///
+    /// HOW:
+    /// - Run `second_cert` with a hook that wraps the certificate resolver, picking the
+    ///   RSA leaf and its intermediate for clients without ECDSA schemes.
+    #[cfg(not(windows))]
+    #[ntex::test]
+    async fn second_cert() {
+        let certs = TwoCerts::new();
+        let identity = testgen::client(&certs.leaf2, &certs.key2, &[&certs.inter2]);
+        let rsa = Arc::new(client_certified_key(&identity));
+        let cfg = TlsServerConfig::new(certs.identity()).rustls_hook(move |config| {
+            config.cert_resolver = Arc::new(RsaFallback {
+                rsa: rsa.clone(),
+                inner: config.cert_resolver.clone(),
+            });
+            Ok(())
+        });
+        super::second_cert::<B>(&certs, cfg).await;
+    }
+
+    /// STATEMENT: The rustls hook runs after the portable settings and may replace them,
+    /// its error fails `new` unchanged, and the OpenSSL hook is not used.
+    ///
+    /// HOW:
+    /// - With ALPN `[h2]`, the hook records the ALPN list it sees and replaces it with
+    ///   `[http/1.1]`: it saw `[h2]`, the built configuration has `[http/1.1]`, and a
+    ///   client offering `[h2, http/1.1]` negotiates HTTP/1.
+    /// - A hook returning a `PermissionDenied` error fails `new` with that kind.
+    /// - With OpenSSL compiled, a failing OpenSSL hook doesn't affect the rustls acceptor.
+    #[ntex::test]
+    async fn rustls_hook() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let cfg = TlsServerConfig::new(identity())
+            .alpn(["h2"])
+            .rustls_hook(move |config| {
+                record.lock().unwrap().clone_from(&config.alpn_protocols);
+                config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                Ok(())
+            });
+        let hooked = acceptor::<B>(&cfg);
+        assert_eq!(*seen.lock().unwrap(), [b"h2".to_vec()]);
+        assert_eq!(
+            hooked.config().config().alpn_protocols,
+            [b"http/1.1".to_vec()]
+        );
+        let client = client_cfg().alpn(["h2", "http/1.1"]);
+        let (client, server) = handshake(&hooked, &connector(&client)).await;
+        let server = server.unwrap();
+        assert_eq!(protocol(&server), Some(HttpProtocol::Http1));
+        round_trip(&client.unwrap(), &server).await;
+
+        let cfg = TlsServerConfig::new(identity()).rustls_hook(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rustls hook",
+            ))
+        });
+        assert_eq!(
+            build_error::<B>(&cfg).kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        #[cfg(feature = "openssl")]
+        {
+            let cfg = TlsServerConfig::new(identity())
+                .openssl_hook(|b| b.set_cipher_list("no-such-cipher"));
+            let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
+            round_trip(&client.unwrap(), &server.unwrap()).await;
+        }
+    }
+
+    /// Ring provider with only `TLS13_AES_256_GCM_SHA384` and `secp384r1`.
+    fn reduced_provider() -> Arc<CryptoProvider> {
+        let mut provider = ring();
+        provider.cipher_suites = vec![ring::cipher_suite::TLS13_AES_256_GCM_SHA384];
+        provider.kx_groups = vec![ring::kx_group::SECP384R1];
+        Arc::new(provider)
+    }
+
+    /// STATEMENT: The configured provider is used instead of the process default, and
+    /// the portable lists select from that provider only.
+    ///
+    /// HOW:
+    /// - A ring provider reduced to `TLS13_AES_256_GCM_SHA384` and `secp384r1`, with an
+    ///   identity loaded with the process default.
+    /// - A default client negotiates that suite; an X25519-only client fails on the
+    ///   server.
+    /// - Portable lists naming that suite and group among others negotiate the same
+    ///   suite.
+    /// - Portable lists naming only a suite or only a group the provider lacks fail
+    ///   `new` with `InvalidInput`.
+    #[ntex::test]
+    async fn rustls_provider() {
+        let cfg = TlsServerConfig::new(identity()).rustls_provider(reduced_provider());
+        let reduced = acceptor::<B>(&cfg);
+        let (client, server) = handshake(&reduced, &connector(&client_cfg())).await;
+        let server = server.unwrap();
+        assert_eq!(cipher_name(&server), Some("TLS_AES_256_GCM_SHA384"));
+        round_trip(&client.unwrap(), &server).await;
+        let (_client, server) = handshake(&reduced, &connector(&x25519_client())).await;
+        assert!(server.is_err());
+
+        let listed = cfg
+            .clone()
+            .cipher_suites([
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_AES_256_GCM_SHA384",
+                "TLS_CHACHA20_POLY1305_SHA256",
+            ])
+            .groups(["x25519", "secp384r1"]);
+        let (client, server) = handshake(&acceptor::<B>(&listed), &connector(&client_cfg())).await;
+        let server = server.unwrap();
+        assert_eq!(cipher_name(&server), Some("TLS_AES_256_GCM_SHA384"));
+        round_trip(&client.unwrap(), &server).await;
+
+        for cfg in [
+            cfg.clone().cipher_suites(["TLS_AES_128_GCM_SHA256"]),
+            cfg.groups(["x25519"]),
+        ] {
+            assert_eq!(
+                build_error::<B>(&cfg).kind(),
+                io::ErrorKind::InvalidInput,
+                "{cfg:?}"
+            );
+        }
+    }
+
+    /// Ring provider whose only cipher suite is ring's `TLS13_AES_128_GCM_SHA256` under
+    /// the private-use code point `0xff01`.
+    fn private_suite_provider() -> Arc<CryptoProvider> {
+        let SupportedCipherSuite::Tls13(base) = ring::cipher_suite::TLS13_AES_128_GCM_SHA256 else {
+            unreachable!("TLS13_AES_128_GCM_SHA256 is a TLS 1.3 suite");
+        };
+        let suite: &'static Tls13CipherSuite = Box::leak(Box::new(Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: CipherSuite::from(0xff01),
+                hash_provider: base.common.hash_provider,
+                confidentiality_limit: base.common.confidentiality_limit,
+            },
+            hkdf_provider: base.hkdf_provider,
+            aead_alg: base.aead_alg,
+            quic: base.quic,
+        }));
+        let mut provider = ring();
+        provider.cipher_suites = vec![SupportedCipherSuite::Tls13(suite)];
+        Arc::new(provider)
+    }
+
+    /// STATEMENT: A provider's suites without an IANA name are used when no portable
+    /// list is set, and can't be selected by a portable list.
+    ///
+    /// HOW:
+    /// - Client and server providers whose only suite uses a private-use code point.
+    /// - The handshake succeeds, data round-trips, and `TlsCipher` on both ends reports
+    ///   that code point without a name.
+    /// - `cipher_suites(["TLS_AES_128_GCM_SHA256"])` with that provider fails `new` with
+    ///   `InvalidInput`.
+    #[ntex::test]
+    async fn private_cipher_suite() {
+        let provider = private_suite_provider();
+        let cfg = TlsServerConfig::new(identity()).rustls_provider(provider.clone());
+        let client = client_cfg().rustls_provider(provider);
+        let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client)).await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let expected = TlsCipher {
+            id: 0xff01,
+            name: None,
+        };
+        assert_eq!(cipher(&server), Some(expected));
+        assert_eq!(cipher(&client), Some(expected));
+        round_trip(&client, &server).await;
+
+        let cfg = cfg.cipher_suites(["TLS_AES_128_GCM_SHA256"]);
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Key provider that counts loaded keys and signatures, or refuses every key.
+    #[cfg(not(windows))]
+    #[derive(Debug, Default)]
+    struct CountingKeys {
+        refuse: bool,
+        loads: AtomicUsize,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl KeyProvider for CountingKeys {
+        fn load_private_key(
+            &self,
+            key_der: PrivateKeyDer<'static>,
+        ) -> Result<Arc<dyn SigningKey>, tls_rustls::Error> {
+            if self.refuse {
+                return Err(tls_rustls::Error::General("key refused".into()));
+            }
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            let inner = ring().key_provider.load_private_key(key_der)?;
+            Ok(Arc::new(CountingKey {
+                inner,
+                signs: self.signs.clone(),
+            }))
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[derive(Debug)]
+    struct CountingKey {
+        inner: Arc<dyn SigningKey>,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl SigningKey for CountingKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            let inner = self.inner.choose_scheme(offered)?;
+            Some(Box::new(CountingSigner {
+                inner,
+                signs: self.signs.clone(),
+            }))
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            self.inner.public_key()
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.inner.algorithm()
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[derive(Debug)]
+    struct CountingSigner {
+        inner: Box<dyn Signer>,
+        signs: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(windows))]
+    impl Signer for CountingSigner {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, tls_rustls::Error> {
+            self.signs.fetch_add(1, Ordering::SeqCst);
+            self.inner.sign(message)
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            self.inner.scheme()
+        }
+    }
+
+    /// Ring provider that loads keys with a leaked [`CountingKeys`].
+    #[cfg(not(windows))]
+    fn keys_provider(refuse: bool) -> (&'static CountingKeys, Arc<CryptoProvider>) {
+        let keys: &'static CountingKeys = Box::leak(Box::new(CountingKeys {
+            refuse,
+            ..CountingKeys::default()
+        }));
+        let provider = CryptoProvider {
+            key_provider: keys,
+            ..ring()
+        };
+        (keys, Arc::new(provider))
+    }
+
+    /// STATEMENT: The rustls backend signs with the configured provider, reuses the key of
+    /// an identity loaded with that same provider, and fails `new` with `InvalidInput`
+    /// when the provider can't load the key.
+    ///
+    /// HOW:
+    /// - A ring provider whose key provider counts loaded keys and signatures.
+    /// - An identity loaded with the process default: building the acceptor loads the
+    ///   key once with the configured provider, and a handshake signs once with it.
+    /// - An identity loaded with `from_der_with_provider` and the same `Arc`: the key is
+    ///   loaded when the identity is built, not again by the acceptor.
+    /// - A provider refusing every key fails `new` with `InvalidInput`.
+    #[cfg(not(windows))]
+    #[ntex::test]
+    async fn identity_key_provider() {
+        init();
+        let key = testgen::key();
+        let cert = testgen::cert("localhost", false, None, &key, &localhost(), (-1, 1));
+        let certs = [&cert.der()[..]];
+        let identity = || Identity::from_der(&certs, &key.pkcs8_der()).unwrap();
+
+        let (keys, provider) = keys_provider(false);
+        let cfg = TlsServerConfig::new(identity()).rustls_provider(provider);
+        let reloaded = acceptor::<B>(&cfg);
+        assert_eq!(keys.loads.load(Ordering::SeqCst), 1);
+        let (client, server) = handshake(&reloaded, &connector(&client_cfg())).await;
+        round_trip(&client.unwrap(), &server.unwrap()).await;
+        assert_eq!(keys.signs.load(Ordering::SeqCst), 1);
+
+        let (keys, provider) = keys_provider(false);
+        let loaded =
+            Identity::from_der_with_provider(&certs, &key.pkcs8_der(), provider.clone()).unwrap();
+        assert_eq!(keys.loads.load(Ordering::SeqCst), 1);
+        let _ = acceptor::<B>(&TlsServerConfig::new(loaded).rustls_provider(provider));
+        assert_eq!(keys.loads.load(Ordering::SeqCst), 1);
+
+        let (_, provider) = keys_provider(true);
+        let cfg = TlsServerConfig::new(identity()).rustls_provider(provider);
+        assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(windows)]
+mod schannel {
+    use std::io;
+
+    use ntex_tls::{TlsVersion, server::TlsServerConfig};
+
+    use super::{build_error, identity};
+
+    common_tests!(ntex_tls::server::Schannel);
+
+    /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput` naming the
+    /// engine.
+    ///
+    /// HOW:
+    /// - Build acceptors with minimum TLS 1.3, with `cipher_suites` and with `groups`.
+    #[test]
+    fn unsupported_settings() {
+        let identity = identity();
+        let cases = [
+            TlsServerConfig::new(identity.clone()).min_version(TlsVersion::Tls13),
+            TlsServerConfig::new(identity.clone()).cipher_suites(["TLS_AES_256_GCM_SHA384"]),
+            TlsServerConfig::new(identity).groups(["secp384r1"]),
+        ];
+        for cfg in &cases {
+            let err = build_error::<B>(cfg);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{cfg:?}");
+            assert!(err.to_string().starts_with("schannel:"), "{err}");
+        }
+    }
+}
+
+/// STATEMENT: `TlsServerAcceptor::with_default` builds a `DefaultBackend` acceptor from
+/// the given settings.
+///
+/// HOW:
+/// - Build an acceptor with `with_default`, typed as `TlsServerAcceptor<DefaultBackend>`.
+/// - Accept a connection and exchange data.
+#[ntex::test]
+async fn with_default_acceptor() {
+    init();
+    let acceptor: TlsServerAcceptor<DefaultBackend> =
+        TlsServerAcceptor::with_default(&TlsServerConfig::new(identity())).unwrap();
+    let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
+    round_trip(&client.unwrap(), &server.unwrap()).await;
+}
+
+/// STATEMENT: `DefaultBackend` follows the precedence Schannel (Windows), rustls, OpenSSL.
+///
+/// HOW:
+/// - Compare `DefaultBackend::ENGINE` with the engine expected for the enabled features.
+#[test]
+fn default_backend() {
+    let expected = if cfg!(windows) {
+        Engine::Schannel
+    } else if cfg!(feature = "rustls") {
+        Engine::Rustls
+    } else {
+        Engine::Openssl
+    };
+    assert_eq!(<DefaultBackend as Backend>::ENGINE, expected);
+}
+
+/// STATEMENT: The settings' `Debug` output lists every setting, shows ALPN protocols as
+/// text, and redacts the private key.
+///
+/// HOW:
+/// - Format settings with ALPN, client auth and a cipher suite list, and compare the
+///   fields with the configured values.
+#[test]
+fn config_debug() {
+    let cfg = TlsServerConfig::new(identity())
+        .alpn(["h2"])
+        .client_auth(ClientAuth::RequestUnverified)
+        .cipher_suites(["TLS_AES_256_GCM_SHA384"]);
+    let out = format!("{cfg:?}");
+    assert!(
+        out.starts_with("TlsServerConfig { identity: Identity {"),
+        "{out}"
+    );
+    assert!(out.contains(r#"key: "<redacted>""#), "{out}");
+    assert!(
+        out.contains(
+            r#"alpn: ["h2"], alpn_mismatch: Reject, min_version: None, client_auth: RequestUnverified, cipher_suites: Some(["TLS_AES_256_GCM_SHA384"]), groups: None"#
+        ),
+        "{out}"
+    );
+    #[cfg(feature = "openssl")]
+    assert!(out.contains("openssl_hook: false"), "{out}");
+    #[cfg(feature = "rustls")]
+    assert!(
+        out.contains("rustls_provider: false, rustls_hook: false"),
+        "{out}"
+    );
+}
+
+/// STATEMENT: The same settings give the same ALPN, version and client certificate
+/// outcome on every compiled engine.
+///
+/// HOW:
+/// - ALPN `[h2, http/1.1]` with `RequestUnverified`, and a client offering `[h2]` with a
+///   self-signed certificate: every engine reports HTTP/2, TLS 1.3 and that certificate.
+/// - `Required` with another root rejects that client on every engine.
+#[cfg(any(
+    all(feature = "openssl", feature = "rustls", not(windows)),
+    all(windows, feature = "rustls")
+))]
+#[ntex::test]
+async fn cross_engine() {
+    type Outcome = (Option<HttpProtocol>, Option<TlsVersion>, Option<Bytes>);
+
+    async fn outcome<B: Backend>(cfg: &TlsServerConfig, connector: &TlsConnector) -> Outcome {
+        let (client, server) = handshake(&acceptor::<B>(cfg), connector).await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        round_trip(&client, &server).await;
+        (protocol(&server), version(&server), peer_cert(&server))
+    }
+
+    async fn rejects<B: Backend>(cfg: &TlsServerConfig, connector: &TlsConnector) -> bool {
+        let (_client, server) = handshake(&acceptor::<B>(cfg), connector).await;
+        server.is_err()
+    }
+
+    let (cert, rogue) = rogue();
+    let connector = connector(&client_cfg().alpn(["h2"]).identity(rogue));
+    let cfg = TlsServerConfig::new(identity())
+        .alpn(["h2", "http/1.1"])
+        .client_auth(ClientAuth::RequestUnverified);
+    let required =
+        TlsServerConfig::new(identity()).client_auth(ClientAuth::Required(vec![client_pki().root]));
+
+    let mut outcomes = Vec::new();
+    let mut rejected = Vec::new();
+    #[cfg(not(windows))]
+    {
+        outcomes.push(outcome::<ntex_tls::server::Openssl>(&cfg, &connector).await);
+        rejected.push(rejects::<ntex_tls::server::Openssl>(&required, &connector).await);
+    }
+    outcomes.push(outcome::<ntex_tls::server::Rustls>(&cfg, &connector).await);
+    rejected.push(rejects::<ntex_tls::server::Rustls>(&required, &connector).await);
+    #[cfg(windows)]
+    {
+        outcomes.push(outcome::<ntex_tls::server::Schannel>(&cfg, &connector).await);
+        rejected.push(rejects::<ntex_tls::server::Schannel>(&required, &connector).await);
+    }
+
+    let expected = (
+        Some(HttpProtocol::Http2),
+        Some(TlsVersion::Tls13),
+        Some(cert.der().clone()),
+    );
+    assert!(outcomes.iter().all(|o| *o == expected), "{outcomes:?}");
+    assert!(rejected.iter().all(|r| *r), "{rejected:?}");
+}
+
+/// STATEMENT: Readiness follows the handshake limit of the thread that runs the acceptor,
+/// and a freed slot wakes a waiting readiness check.
+///
+/// HOW:
+/// - Build the acceptor on the test thread and use it on a new thread whose limit is set
+///   to one with `max_concurrent_ssl_accept`; the global default is restored for other
+///   threads.
+/// - A bound pipeline is ready; a handshake with a silent client, polled once, takes
+///   the slot.
+/// - The pipeline is no longer ready, and readiness doesn't complete within 50 ms.
+/// - Dropping the handshake frees the slot and readiness completes.
+#[test]
+fn readiness_across_threads() {
+    let acceptor = acceptor::<DefaultBackend>(&TlsServerConfig::new(identity()));
+    std::thread::spawn(move || {
+        ntex::rt::System::new("readiness", ntex::rt::DefaultRuntime).block_on(async move {
+            ntex_tls::max_concurrent_ssl_accept(1);
+            std::thread::spawn(|| ntex_tls::max_concurrent_ssl_accept(256))
+                .join()
+                .unwrap();
+
+            let pipeline: Pipeline<Io, ServerIo<DefaultBackend>, io::Error> =
+                Pipeline::new((), acceptor.clone());
+            pipeline.ready().await.unwrap();
+            assert!(pipeline.is_ready());
+
+            let (_client, server) = pair();
+            let mut accept = Box::pin(acceptor.accept(Io::new(server, SharedCfg::new("SRV"))));
+            assert!(lazy(|cx| accept.as_mut().poll(cx)).await.is_pending());
+            assert!(!pipeline.is_ready());
+            assert!(timeout(Millis(50), pipeline.ready()).await.is_err());
+
+            drop(accept);
+            timeout(Millis(1_000), pipeline.ready())
+                .await
+                .expect("readiness not woken by the freed slot")
+                .unwrap();
+        });
+    })
+    .join()
+    .unwrap();
+}

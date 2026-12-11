@@ -673,12 +673,12 @@ async fn handshake_timeout<B: Backend>() {
 ///
 /// HOW:
 /// - Connect over an in-memory transport with an empty host, a 256-byte host, a host
-///   with a space and a host with a NUL byte.
+///   with a NUL byte and the backend-specific `extra` hosts.
 /// - Each call fails within 5 s with `ConnectError::Io` of kind `InvalidInput`.
-async fn invalid_host<B: Backend>() {
+async fn invalid_host<B: Backend>(extra: &[&str]) {
     let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
     let long = "a".repeat(256);
-    for host in ["", long.as_str(), "a b", "a\0b"] {
+    for host in [&["", long.as_str(), "a\0b"], extra].concat() {
         let (client, _server) = pair();
         let io = Io::new(client, SharedCfg::new("CLI"));
         let err = timeout(
@@ -1067,10 +1067,18 @@ mod openssl {
     /// STATEMENT: OpenSSL rejects a host it can't use as a server name with `InvalidInput`.
     ///
     /// HOW:
-    /// - Run `invalid_host` with the OpenSSL backend.
+    /// - Run `invalid_host` with the OpenSSL backend; on OpenSSL 4 and later also
+    ///   with a host containing a space.
     #[ntex::test]
     async fn invalid_host() {
-        super::invalid_host::<B>().await;
+        // OpenSSL 3.x checks only the length of a host name and for NUL bytes;
+        // 4.0 also validates its characters.
+        let extra: &[&str] = if tls_openssl::version::number() >= 0x4000_0000 {
+            &["a b"]
+        } else {
+            &[]
+        };
+        super::invalid_host::<B>(extra).await;
     }
 
     // OpenSSL can't use the non-exportable CNG keys `testgen` makes on Windows.
@@ -1147,10 +1155,10 @@ mod rustls {
     /// STATEMENT: rustls rejects a host it can't use as a server name with `InvalidInput`.
     ///
     /// HOW:
-    /// - Run `invalid_host` with the rustls backend.
+    /// - Run `invalid_host` with the rustls backend, including a host with a space.
     #[ntex::test]
     async fn invalid_host() {
-        super::invalid_host::<B>().await;
+        super::invalid_host::<B>(&["a b"]).await;
     }
 
     #[ntex::test]

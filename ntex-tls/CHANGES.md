@@ -2,6 +2,26 @@
 
 ## [4.12.0] - 2026-12-11
 
+* new `server` module (openssl, rustls or Windows): engine-neutral server TLS
+  settings (`TlsServerConfig`: identity, ALPN with an `AlpnMismatch` policy,
+  minimum version, `ClientAuth`, cipher suites and key exchange groups by IANA
+  name, OpenSSL hook, rustls crypto provider and hook) and a typed acceptor
+  (`TlsServerAcceptor<B>`) that returns `Io<Layer<B::Filter, F>>`; the same
+  configuration works with OpenSSL, rustls (any crypto provider) and Schannel,
+  switching engines changes only the backend marker; a setting the engine
+  can't honor fails `TlsServerAcceptor::new` with `InvalidInput`
+
+* `Engine` names the TLS engine of a connection; every TLS filter answers
+  `query::<Engine>()`, also through layers stacked on top and boxed I/O
+
+* the backend markers `Openssl`, `Rustls` and `Schannel` moved to the crate
+  root and implement both `client::Backend` and `server::Backend`;
+  `client::{Openssl, Rustls, Schannel}` still re-export them
+
+* schannel: a server with ALPN protocols rejects a client that offers ALPN,
+  none of them configured, with a fatal `no_application_protocol` alert and
+  `InvalidData`; before, Schannel failed the handshake without an alert
+
 * `TlsClientConnector::new(&cfg, backend)` takes the backend marker
   as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
   uses `DefaultBackend`

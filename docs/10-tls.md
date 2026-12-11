@@ -649,7 +649,94 @@ There is no `bind_schannel` web-server helper. The
 [Schannel server][schannel-example] and both mutual-authentication examples
 show this service chain. Their HTTP service does not depend on the concrete
 TLS filter. They use a shared boxed error type to preserve errors from the
-handshake, authentication, and HTTP layers.
+handshake, authentication, and HTTP layers. For an acceptor that works the
+same on every backend, Schannel included, use the
+[engine-neutral server acceptor](#engine-neutral-server-acceptor).
+
+### Engine-neutral server acceptor
+
+`ntex::tls::server` configures a server without naming a TLS engine.
+`TlsServerConfig` holds the identity, ALPN protocols, minimum protocol version,
+client authentication, cipher suites and key exchange groups.
+`TlsServerAcceptor::new(&cfg, backend)` builds an acceptor for one engine. The
+backend is the marker the HTTP client uses: `Openssl`, `Rustls`, or `Schannel`.
+Switching engines changes only that marker:
+
+```rust,no_run
+use ntex::http::{HttpService, Response};
+use ntex::server::TlsError;
+use ntex::service::Service;
+use ntex::tls::server::{Backend, TlsServerAcceptor, TlsServerConfig};
+use ntex::tls::{ALPN_H2, ALPN_HTTP1, x509::Identity};
+
+async fn serve<B: Backend>(backend: B) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = Identity::from_pem(
+        &std::fs::read("certs/server.pem")?,
+        &std::fs::read("certs/server.key")?,
+    )?;
+    let cfg = TlsServerConfig::new(identity).alpn([ALPN_H2, ALPN_HTTP1]);
+    let acceptor = TlsServerAcceptor::new(&cfg, backend)?;
+
+    ntex::server::build()
+        .bind("https", "127.0.0.1:8443", ntex::SharedCfg::new("HTTPS"), async move |_| {
+            let http = HttpService::new(async |_| {
+                Ok::<_, std::io::Error>(Response::Ok().body("Hello over TLS!"))
+            });
+            acceptor
+                .clone()
+                .map_err(TlsError::Tls)
+                .and_then(http.map_err(TlsError::Service))
+        })?
+        .run()
+        .await?;
+    Ok(())
+}
+
+// serve(ntex::tls::Rustls), serve(ntex::tls::Openssl) or serve(ntex::tls::Schannel)
+```
+
+`TlsServerAcceptor::with_default(&cfg)` uses `DefaultBackend`: Schannel on
+Windows, then rustls, then OpenSSL. Building the acceptor may block, so build it
+once before starting the server and clone it into the workers. It applies the
+`TlsConfig` handshake timeout and the
+[handshake limit](#handshake-limits), like the backend-specific acceptors.
+
+| Setting | Behavior |
+| --- | --- |
+| `alpn` | Protocols in the server's preference order |
+| `alpn_mismatch` | When the client offers ALPN but none of the server's protocols: `Reject` (the default) fails with a `no_application_protocol` alert, `Ignore` continues without ALPN |
+| `min_version` | Minimum protocol version |
+| `client_auth` | `None` (the default); `RequestUnverified` asks for a certificate and accepts any, for the application to check; `Optional(roots)` verifies a certificate if one is sent; `Required(roots)` also rejects clients without one |
+| `cipher_suites`, `groups` | IANA names in preference order; unknown names are skipped, and a list with no usable name fails |
+
+Three settings apply to one engine only, and the others ignore them:
+
+- `openssl_hook` adjusts the OpenSSL acceptor builder after the portable
+  settings, and may replace them.
+- `rustls_provider` selects the rustls crypto provider: ring, aws-lc-rs,
+  SymCrypt, or your own. Configure its cipher suites and groups on the provider
+  itself; the portable lists then filter them further. Without it, the
+  process-wide default provider is used, or ring with `ntex-tls/rustls-ring`.
+- `rustls_hook` adjusts the rustls `ServerConfig` last, for example to add a
+  session ticketer.
+
+The engines do not silently ignore a portable setting. If the engine can't
+honor one, `new` fails with `InvalidInput`, so switching engines can't weaken
+your policy unnoticed:
+
+| Setting | OpenSSL | rustls | Schannel |
+| --- | --- | --- | --- |
+| `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.3 is rejected; lower versions follow Windows policy |
+| `cipher_suites`, `groups` | Supported | Filter the provider's suites and groups | Rejected; Windows policy applies |
+| `Optional`, `Required` | Verified during the handshake | Verified during the handshake | Verified once the handshake completes; a rejected certificate fails with `InvalidData` after a fatal alert |
+| Identity | Needs an exportable key, so not on Windows | Any key the provider can load, or the CNG key on Windows | Persisted key |
+
+The acceptor returns `Io<Layer<B::Filter, F>>`, which keeps the engine's
+filter type. Stack further layers, such as a WebSocket transport, on that typed
+I/O and box only after the last one. Layers added on top of sealed or boxed
+I/O cost a dynamic call per filter callback. `io.query::<ntex::tls::Engine>()`
+reports the engine through any layers and boxed I/O, as do `TlsVersion`,
+`PeerCertDer`, and the other connection metadata.
 
 ### Shared handshake configuration
 
@@ -774,6 +861,9 @@ determines whether the backend can use the identity's private key.
 For rustls, use `SingleCertAndKey` when you have one configured identity. It
 works for both clients and servers.
 
+`TlsServerConfig::new(identity)` adapts the identity to whichever engine its
+`TlsServerAcceptor` uses, with the limitations above.
+
 To prepare an ordered client chain from an existing identity, use
 `ClientIdentity::from_identity`. You can also load a `ClientIdentity` directly
 from PEM, DER, or PKCS#12.
@@ -803,6 +893,7 @@ Start by configuring the server to ask for or require a client certificate:
 
 | Backend | Requiring or requesting a client identity |
 | --- | --- |
+| Any, with `TlsServerAcceptor` | `ClientAuth::Required(roots)` requires and verifies a certificate; `Optional(roots)` verifies one if sent |
 | OpenSSL | Set `PEER \| FAIL_IF_NO_PEER_CERT` and configure client trust anchors |
 | rustls | Configure `WebPkiClientVerifier` with client roots; do not enable anonymous clients when a certificate is mandatory |
 | Schannel | `request_client_cert(true)` requests an optional certificate and proof of key possession; the application must require and verify it |
@@ -817,10 +908,13 @@ In OpenSSL, `PEER` alone does not require the client to send a certificate.
 In rustls, making the verifier optional is not the same as turning off client
 authentication altogether.
 
-**Schannel only requests a certificate; it does not enforce your authentication
-policy.** The handshake can succeed without a certificate. It also does not
-check trust in the client's certificate here. Your application must reject
-missing or unacceptable identities before doing any protected work.
+**Schannel's own `ServerConfig` only requests a certificate; it does not
+enforce your authentication policy.** The handshake can succeed without a
+certificate. It also does not check trust in the client's certificate here.
+Your application must reject missing or unacceptable identities before doing
+any protected work. `TlsServerAcceptor` with `ClientAuth::Required(roots)`
+rejects missing and untrusted certificates on Schannel too; checking which
+identity connected is still up to your application.
 
 The example checks the identity before `HttpService`. A rejection therefore
 closes the connection without sending an HTTP response.
