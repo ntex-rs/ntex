@@ -112,13 +112,14 @@ async fn client() -> ntex::client::Client {
         )
 }
 
-/// STATEMENT: An OpenSSL-bound `HttpServer` exposes secure app configuration to handlers.
+/// STATEMENT: A deprecated `bind_openssl` `HttpServer` exposes secure app configuration to handlers.
 ///
 /// HOW:
 /// - Start `bind_openssl` with `WebAppConfig::set_secure` and assert `req.app_config().secure()` in the route.
 /// - Send HTTPS GET with the OpenSSL client, assert success, and stop the server.
 #[ntex::test]
 #[cfg(feature = "openssl")]
+#[allow(deprecated)] // covers the deprecated wrapper
 async fn test_openssl() {
     use ntex::web::HttpRequest;
 
@@ -168,13 +169,14 @@ async fn test_openssl() {
     sys.stop();
 }
 
-/// STATEMENT: A rustls-bound `HttpServer` exposes secure app configuration to handlers.
+/// STATEMENT: A deprecated `bind_rustls` `HttpServer` exposes secure app configuration to handlers.
 ///
 /// HOW:
 /// - Start `bind_rustls` with secure app configuration and assert `req.app_config().secure()` in the route.
 /// - Send HTTPS GET with the OpenSSL client, assert success, and stop the server.
 #[ntex::test]
 #[cfg(all(unix, feature = "rustls", feature = "openssl"))]
+#[allow(deprecated)] // covers the deprecated wrapper
 async fn test_rustls() {
     use ntex::web::HttpRequest;
 
@@ -500,8 +502,9 @@ async fn client_alpn(protos: &[&str]) -> ntex::client::Client {
         .build(SharedCfg::default())
 }
 
-/// STATEMENT: An OpenSSL listener negotiates supported ALPN and falls back to HTTP/1.1 for unknown
-/// protocols; `ClientBuilder::secure` offers HTTP/2 only when the config sets no ALPN.
+/// STATEMENT: A deprecated `listen_openssl` listener negotiates supported ALPN and falls back to
+/// HTTP/1.1 for unknown protocols; `ClientBuilder::secure` offers HTTP/2 only when the config
+/// sets no ALPN.
 ///
 /// HOW:
 /// - Serve the request version from a supplied OpenSSL TCP listener.
@@ -510,6 +513,7 @@ async fn client_alpn(protos: &[&str]) -> ntex::client::Client {
 ///   HTTP/1.1, and HTTP/1.1 respectively.
 #[ntex::test]
 #[cfg(feature = "openssl")]
+#[allow(deprecated)] // covers the deprecated wrapper
 async fn test_listen_openssl() {
     let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = lst.local_addr().unwrap();
@@ -560,13 +564,14 @@ async fn test_listen_openssl() {
     sys.stop();
 }
 
-/// STATEMENT: `HttpServer::listen_rustls` serves HTTPS from a supplied TCP listener.
+/// STATEMENT: Deprecated `HttpServer::listen_rustls` serves HTTPS from a supplied TCP listener.
 ///
 /// HOW:
 /// - Start a rustls server using an existing listener and its TLS configuration.
 /// - Send HTTPS GET with an OpenSSL client, assert success, and stop the server and system.
 #[ntex::test]
 #[cfg(all(feature = "rustls", feature = "openssl"))]
+#[allow(deprecated)] // covers the deprecated wrapper
 async fn test_listen_rustls() {
     let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = lst.local_addr().unwrap();
@@ -732,6 +737,7 @@ async fn test_plain_listeners_one_endpoint() {
 ///   `ntex-web-R` and `ntex-web`.
 #[ntex::test]
 #[cfg(all(feature = "openssl", feature = "rustls"))]
+#[allow(deprecated)] // covers the deprecated wrapper
 async fn test_tls_listeners_own_endpoints() {
     let plain1 = TestServer::unused_addr();
     let lst2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -814,4 +820,280 @@ async fn test_tls_listeners_own_endpoints() {
     srv.stop(false).await;
     thread::sleep(Duration::from_millis(25));
     sys.stop();
+}
+
+/// TLS settings for the test certificate offering `alpn`, with ring for rustls.
+#[cfg(feature = "openssl")]
+fn tls_config(alpn: &[&str]) -> ntex::tls::server::TlsServerConfig {
+    use ntex::tls::{server::TlsServerConfig, x509::Identity};
+
+    let cert = std::fs::read("tests/cert.pem").unwrap();
+    let key = std::fs::read("tests/key.pem").unwrap();
+    #[cfg(not(feature = "rustls"))]
+    let tls = TlsServerConfig::new(Identity::from_pem(&cert, &key).unwrap());
+    #[cfg(feature = "rustls")]
+    let tls = {
+        #[allow(deprecated)] // the tests don't need post-quantum key exchange
+        let provider = Arc::new(tls_rustls::crypto::ring::default_provider());
+        let identity = Identity::from_pem_with_provider(&cert, &key, provider.clone()).unwrap();
+        TlsServerConfig::new(identity).rustls_provider(provider)
+    };
+    tls.alpn(alpn)
+}
+
+/// Runs `start` on a new system thread and returns the server it starts.
+#[cfg(feature = "openssl")]
+fn spawn_server<F>(start: F) -> (ntex::server::Server, ntex::rt::System)
+where
+    F: FnOnce() -> ntex::server::Server + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
+        sys.run(move || {
+            let _ = tx.send((start(), ntex::rt::System::current()));
+            Ok(())
+        })
+    });
+    rx.recv().unwrap()
+}
+
+/// Responds with the request's HTTP version.
+#[cfg(feature = "openssl")]
+async fn req_version(req: web::HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().body(format!("{:?}", req.version()))
+}
+
+/// Checks the ALPN handling of `bind_secure` with `backend`.
+#[cfg(feature = "openssl")]
+async fn bind_secure_alpn<B: ntex::tls::server::Backend + Send>(backend: B) {
+    use ntex::tls::server::AlpnMismatch;
+
+    let default = TestServer::unused_addr();
+    let preset = TestServer::unused_addr();
+    let ignore = TestServer::unused_addr();
+    let (srv, sys) = spawn_server(move || {
+        HttpServer::new(async |_| App::new().service(web::resource("/").to(req_version)))
+            .workers(1)
+            .graceful_shutdown_timeout(Seconds(1))
+            .stop_runtime()
+            .disable_signals()
+            .bind_secure(default, &tls_config(&[]), backend, SharedCfg::new("D"))
+            .unwrap()
+            .bind_secure(
+                preset,
+                &tls_config(&["http/1.1"]),
+                backend,
+                SharedCfg::new("P"),
+            )
+            .unwrap()
+            .bind_secure(
+                ignore,
+                &tls_config(&[]).alpn_mismatch(AlpnMismatch::Ignore),
+                backend,
+                SharedCfg::new("I"),
+            )
+            .unwrap()
+            .run()
+    });
+
+    for (addr, protos, version) in [
+        // `secure` offers h2 and http/1.1
+        (default, &[][..], Some("HTTP/2.0")),
+        (default, &["h2", "http/1.1"][..], Some("HTTP/2.0")),
+        (default, &["http/1.1"][..], Some("HTTP/1.1")),
+        // no protocol in common
+        (default, &["spdy/1"][..], None),
+        // the server's list is kept
+        (preset, &["h2", "http/1.1"][..], Some("HTTP/1.1")),
+        (ignore, &["h2", "http/1.1"][..], Some("HTTP/2.0")),
+        (ignore, &["spdy/1"][..], Some("HTTP/1.1")),
+    ] {
+        let client = client_alpn(protos).await;
+        let res = client.get(format!("https://{addr}")).send().await;
+        if let Some(version) = version {
+            let response = res.unwrap();
+            assert!(response.status().is_success());
+            assert_eq!(response.body().await.unwrap(), version, "{protos:?}");
+        } else {
+            assert!(res.is_err(), "{protos:?}");
+        }
+    }
+
+    srv.stop(false).await;
+    thread::sleep(Duration::from_millis(25));
+    sys.stop();
+}
+
+/// STATEMENT: `bind_secure` with OpenSSL offers h2 and http/1.1 when the TLS settings set no
+/// ALPN, keeps an ALPN list the settings set, and applies the settings' ALPN mismatch policy.
+///
+/// HOW:
+/// - Run `bind_secure_alpn` with `Openssl`: one server with three `bind_secure` endpoints
+///   with no ALPN, with `http/1.1` only, and with no ALPN and `AlpnMismatch::Ignore`.
+/// - Request each with clients offering different ALPN lists and check the served HTTP
+///   version: HTTP/2 for h2 clients on the default endpoint, HTTP/1.1 on the `http/1.1`
+///   endpoint, a failed handshake for an unknown protocol, and HTTP/1.1 for it with `Ignore`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", not(windows)))]
+async fn test_bind_secure_alpn_openssl() {
+    bind_secure_alpn(ntex::tls::Openssl).await;
+}
+
+/// STATEMENT: `bind_secure` with rustls offers h2 and http/1.1 when the TLS settings set no
+/// ALPN, keeps an ALPN list the settings set, and applies the settings' ALPN mismatch policy.
+///
+/// HOW:
+/// - Run `bind_secure_alpn` with `Rustls`: one server with three `bind_secure` endpoints
+///   with no ALPN, with `http/1.1` only, and with no ALPN and `AlpnMismatch::Ignore`.
+/// - Request each with clients offering different ALPN lists and check the served HTTP
+///   version: HTTP/2 for h2 clients on the default endpoint, HTTP/1.1 on the `http/1.1`
+///   endpoint, a failed handshake for an unknown protocol, and HTTP/1.1 for it with `Ignore`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", feature = "rustls"))]
+async fn test_bind_secure_alpn_rustls() {
+    bind_secure_alpn(ntex::tls::Rustls).await;
+}
+
+/// STATEMENT: `bind_secure` with Schannel offers h2 and http/1.1 when the TLS settings set no
+/// ALPN, keeps an ALPN list the settings set, and applies the settings' ALPN mismatch policy.
+///
+/// HOW:
+/// - Run `bind_secure_alpn` with `Schannel`: one server with three `bind_secure` endpoints
+///   with no ALPN, with `http/1.1` only, and with no ALPN and `AlpnMismatch::Ignore`.
+/// - Request each with clients offering different ALPN lists and check the served HTTP
+///   version: HTTP/2 for h2 clients on the default endpoint, HTTP/1.1 on the `http/1.1`
+///   endpoint, a failed handshake for an unknown protocol, and HTTP/1.1 for it with `Ignore`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", windows))]
+async fn test_bind_secure_alpn_schannel() {
+    bind_secure_alpn(ntex::tls::Schannel).await;
+}
+
+/// Checks `listen_secure` with `backend` next to a plain `bind` in one `HttpServer`.
+#[cfg(feature = "openssl")]
+async fn listen_secure_with_plain<B: ntex::tls::server::Backend + Send>(backend: B) {
+    let plain = TestServer::unused_addr();
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let secure = lst.local_addr().unwrap();
+    let (srv, sys) = spawn_server(move || {
+        HttpServer::new(async |_| {
+            App::new().service(web::resource("/").to(async |req: web::HttpRequest| {
+                let tag = req.io().map_or("none", |io| io.tag());
+                HttpResponse::Ok().body(format!("{tag} {}", req.app_config().secure()))
+            }))
+        })
+        .workers(1)
+        .graceful_shutdown_timeout(Seconds(1))
+        .stop_runtime()
+        .disable_signals()
+        .bind(plain, SharedCfg::new("P"))
+        .unwrap()
+        .listen_secure(
+            lst,
+            &tls_config(&[]),
+            backend,
+            SharedCfg::new("S").add(WebAppConfig::new().set_secure()),
+        )
+        .unwrap()
+        .run()
+    });
+
+    let response = ntex::client::Client::new()
+        .get(format!("http://{plain}"))
+        .send()
+        .await
+        .unwrap()
+        .body()
+        .await
+        .unwrap();
+    assert_eq!(response, "P false");
+    let response = client()
+        .await
+        .get(format!("https://{secure}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.version(), ntex::http::Version::HTTP_2);
+    assert_eq!(response.body().await.unwrap(), "S true");
+
+    let mut names: Vec<_> = srv
+        .metrics()
+        .endpoints
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ntex-web-P", "ntex-web-S"]);
+
+    srv.stop(false).await;
+    thread::sleep(Duration::from_millis(25));
+    sys.stop();
+}
+
+/// STATEMENT: `listen_secure` with OpenSSL serves HTTPS from a supplied listener as its own
+/// endpoint, next to the plain HTTP endpoint of the same `HttpServer`.
+///
+/// HOW:
+/// - Run `listen_secure_with_plain` with `Openssl`: `bind` (tag `P`) and `listen_secure`
+///   (tag `S`, `WebAppConfig::set_secure`), with a route that returns the connection's tag
+///   and `req.app_config().secure()`.
+/// - Check `P false` over HTTP, `S true` over HTTP/2 with TLS, and the endpoints
+///   `ntex-web-P` and `ntex-web-S`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", not(windows)))]
+async fn test_listen_secure_openssl() {
+    listen_secure_with_plain(ntex::tls::Openssl).await;
+}
+
+/// STATEMENT: `listen_secure` with rustls serves HTTPS from a supplied listener as its own
+/// endpoint, next to the plain HTTP endpoint of the same `HttpServer`.
+///
+/// HOW:
+/// - Run `listen_secure_with_plain` with `Rustls`: `bind` (tag `P`) and `listen_secure`
+///   (tag `S`, `WebAppConfig::set_secure`), with a route that returns the connection's tag
+///   and `req.app_config().secure()`.
+/// - Check `P false` over HTTP, `S true` over HTTP/2 with TLS, and the endpoints
+///   `ntex-web-P` and `ntex-web-S`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", feature = "rustls"))]
+async fn test_listen_secure_rustls() {
+    listen_secure_with_plain(ntex::tls::Rustls).await;
+}
+
+/// STATEMENT: `listen_secure` with Schannel serves HTTPS from a supplied listener as its own
+/// endpoint, next to the plain HTTP endpoint of the same `HttpServer`.
+///
+/// HOW:
+/// - Run `listen_secure_with_plain` with `Schannel`: `bind` (tag `P`) and `listen_secure`
+///   (tag `S`, `WebAppConfig::set_secure`), with a route that returns the connection's tag
+///   and `req.app_config().secure()`.
+/// - Check `P false` over HTTP, `S true` over HTTP/2 with TLS, and the endpoints
+///   `ntex-web-P` and `ntex-web-S`.
+#[ntex::test]
+#[cfg(all(feature = "openssl", windows))]
+async fn test_listen_secure_schannel() {
+    listen_secure_with_plain(ntex::tls::Schannel).await;
+}
+
+/// STATEMENT: `bind_secure` checks the TLS settings before binding: invalid settings fail with
+/// `InvalidInput` even when the address is in use.
+///
+/// HOW:
+/// - Keep a TCP listener open and call `bind_secure` on its address with
+///   `ClientAuth::Required` and no roots, for the default backend.
+/// - Assert the error kind is `InvalidInput`, not `AddrInUse`.
+#[ntex::test]
+#[cfg(feature = "openssl")]
+async fn test_bind_secure_invalid_config() {
+    use ntex::tls::server::{ClientAuth, DefaultBackend};
+
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
+
+    let tls = tls_config(&[]).client_auth(ClientAuth::Required(vec![]));
+    let res = HttpServer::new(async |_| App::new().service(web::resource("/").to(req_version)))
+        .disable_signals()
+        .bind_secure(addr, &tls, DefaultBackend::default(), SharedCfg::default());
+    assert_eq!(res.err().unwrap().kind(), std::io::ErrorKind::InvalidInput);
 }

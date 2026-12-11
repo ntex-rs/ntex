@@ -27,9 +27,8 @@ async fn test_connection_reuse_h2() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(http::rustls(
-            rustls_utils::tls_acceptor(),
-            http::ALPN_PROTO_H2,
+        .and_then(http::secure(
+            rustls_utils::rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
             ),

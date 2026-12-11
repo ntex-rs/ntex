@@ -14,6 +14,26 @@
   `WsClient::openssl` and `WsClient::rustls`; use `secure`, or pass a native
   connector to `ClientBuilder::secure_connector` or `WsClient::connector`
 
+* http: `http::secure(acceptor, service)` serves an HTTP service through any
+  TLS acceptor, including `ntex::tls::server::TlsServerAcceptor`; it adds no
+  ALPN protocols of its own
+
+* web: `HttpServer::bind_secure(addr, &tls, backend, cfg)` and
+  `HttpServer::listen_secure` serve HTTPS with a backend-neutral
+  `ntex::tls::server::TlsServerConfig` and a backend (`Openssl`, `Rustls`,
+  `Schannel`); without ALPN protocols in `tls` they offer h2 and http/1.1, and
+  a client offering only other protocols is rejected unless the config sets
+  `AlpnMismatch::Ignore`
+
+* web: `web::test::TestServerConfig::secure(acceptor)` runs the test server
+  over TLS with any `Send + Sync` acceptor
+
+* http, web: Deprecate `http::openssl`, `http::rustls`,
+  `HttpServer::bind_openssl`, `HttpServer::bind_rustls`,
+  `HttpServer::listen_openssl`, `HttpServer::listen_rustls`,
+  `TestServerConfig::openssl` and `TestServerConfig::rustls`; use `secure`,
+  `bind_secure` or `listen_secure`
+
 * ws: Avoid two temporary allocations when validating `Sec-WebSocket-Key` and
   building the `Sec-WebSocket-Accept` response header
 

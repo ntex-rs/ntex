@@ -724,13 +724,13 @@ reachable from other machines.
 
 The plain listeners of an `HttpServer` share one application per worker: the
 factory runs once per worker for all of them, and once more for each
-`bind_openssl` or `bind_rustls` call. Do not assume mutable state constructed
+`bind_secure` or `listen_secure` call. Do not assume mutable state constructed
 inside that closure is shared between HTTP and HTTPS listeners. Put
 worker-wide resources in `HttpServer::with_config` state, or clone a
 process-wide `Arc` into every application.
 
-For HTTP and HTTPS together, keep a plain `bind` and add a backend-specific
-`bind_openssl` or `bind_rustls` with its configured TLS acceptor. Certificate
+For HTTP and HTTPS together, keep a plain `bind` and add a `bind_secure` with
+the TLS settings and backend. Certificate
 loading, backend features, and a complete compiling HTTPS example are in
 [TLS](./10-tls.md); keep those checks rather than disabling verification to
 get a listener running. See [Server](./5-server.md) for binding existing

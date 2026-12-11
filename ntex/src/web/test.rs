@@ -12,20 +12,22 @@ use uuid::Uuid;
 use crate::client::error::ClientPayloadError;
 use crate::client::{Client, ClientConfig, ClientRequest, ClientResponse};
 use crate::error::Error;
-use crate::http::error::{HttpError, ResponseError};
+use crate::http::error::{DispatchError, HttpError, ResponseError};
 use crate::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use crate::http::test::TestRequest as HttpTestRequest;
 use crate::http::{self, HttpService, Method, Payload, Request, Response, StatusCode, Version};
 #[cfg(feature = "ws")]
 use crate::io::Sealed;
+use crate::io::{Filter, Io};
 use crate::router::{Path, ResourceDef};
-use crate::service::boxed::{self, BoxServiceFactory};
+use crate::server::{Server, TlsError};
+use crate::service::boxed::{self, BoxService, BoxServiceFactory};
 use crate::service::{IntoServiceFactory, Pipeline, fn_service};
 use crate::time::{Millis, Seconds};
 use crate::util::{Bytes, BytesMut, Stream, stream_recv};
 #[cfg(feature = "ws")]
 use crate::ws::{WsClient, WsClientConfig, WsConnection, error::WsClientError};
-use crate::{Service, ServiceFactory, SharedCfg, io::IoConfig, rt::System, server::Server};
+use crate::{Service, ServiceFactory, SharedCfg, io::IoConfig, rt::System};
 
 use crate::web::config::WebAppConfig;
 use crate::web::httprequest::HttpRequest;
@@ -776,13 +778,7 @@ fn start_server(cfg: TestServerConfig, factory: AppFactory) -> TestServer {
     let (tx, rx) = mpsc::channel();
     log::debug!("Starting {name:?} web server {id:?}");
 
-    let ssl = match cfg.stream {
-        StreamType::Tcp => false,
-        #[cfg(feature = "openssl")]
-        StreamType::Openssl(_) => true,
-        #[cfg(feature = "rustls")]
-        StreamType::Rustls(_) => true,
-    };
+    let ssl = matches!(cfg.stream, StreamType::Secure(_));
 
     // run server in separate thread
     thread::spawn(move || {
@@ -798,13 +794,7 @@ fn start_server(cfg: TestServerConfig, factory: AppFactory) -> TestServer {
 
         sys.run(move || {
             let builder = crate::server::build().workers(1).disable_signals();
-            let secure = match cfg.stream {
-                StreamType::Tcp => false,
-                #[cfg(feature = "openssl")]
-                StreamType::Openssl(_) => true,
-                #[cfg(feature = "rustls")]
-                StreamType::Rustls(_) => true,
-            };
+            let secure = matches!(cfg.stream, StreamType::Secure(_));
             let c = cfg.srv_cfg.clone().unwrap_or_else(|| {
                 SharedCfg::new("WEB-SRV")
                     .add(IoConfig::new())
@@ -834,42 +824,10 @@ fn start_server(cfg: TestServerConfig, factory: AppFactory) -> TestServer {
                         HttpService::new(factory(st).await)
                     }),
                 },
-                #[cfg(feature = "openssl")]
-                StreamType::Openssl(acceptor) => match cfg.tp {
-                    HttpVer::Http1 => builder.listen("test", tcp, c, async move |st| {
-                        http::openssl(acceptor.clone(), HttpService::h1(factory(st).await))
-                    }),
-                    HttpVer::Http2 => builder.listen("test", tcp, c, async move |st| {
-                        http::openssl(acceptor.clone(), HttpService::h2(factory(st).await))
-                    }),
-                    HttpVer::Both => builder.listen("test", tcp, c, async move |st| {
-                        http::openssl(acceptor.clone(), HttpService::new(factory(st).await))
-                    }),
-                },
-                #[cfg(feature = "rustls")]
-                StreamType::Rustls(config) => match cfg.tp {
-                    HttpVer::Http1 => builder.listen("test", tcp, c, async move |st| {
-                        http::rustls(
-                            config.clone(),
-                            http::ALPN_PROTO_H1,
-                            HttpService::h1(factory(st).await),
-                        )
-                    }),
-                    HttpVer::Http2 => builder.listen("test", tcp, c, async move |st| {
-                        http::rustls(
-                            config.clone(),
-                            http::ALPN_PROTO_H2,
-                            HttpService::h2(factory(st).await),
-                        )
-                    }),
-                    HttpVer::Both => builder.listen("test", tcp, c, async move |st| {
-                        http::rustls(
-                            config.clone(),
-                            http::ALPN_PROTOS,
-                            HttpService::new(factory(st).await),
-                        )
-                    }),
-                },
+                StreamType::Secure(make) => {
+                    let tp = cfg.tp.clone();
+                    builder.listen("test", tcp, c, async move |st| make(&tp, factory(st).await))
+                }
             }
             .unwrap()
             .run();
@@ -952,24 +910,27 @@ enum HttpVer {
     Both,
 }
 
-#[derive(Clone)]
-#[allow(clippy::large_enum_variant)]
 enum StreamType {
     Tcp,
-    #[cfg(feature = "openssl")]
-    Openssl(tls_openssl::ssl::SslAcceptor),
-    #[cfg(feature = "rustls")]
-    Rustls(tls_rustls::ServerConfig),
+    Secure(SecureFactory),
 }
+
+/// Type-erased constructor of the TLS server service of one worker, so
+/// `StreamType` does not depend on the acceptor type.
+type SecureFactory = Arc<
+    dyn Fn(
+            &HttpVer,
+            BoxServiceFactory<(), Request, Response, AppError, io::Error>,
+        ) -> BoxService<(), Io, (), TlsError<DispatchError>>
+        + Send
+        + Sync,
+>;
 
 impl fmt::Debug for StreamType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StreamType::Tcp => write!(f, "StreamType::Tcp"),
-            #[cfg(feature = "openssl")]
-            StreamType::Openssl(_) => write!(f, "StreamType::Openssl"),
-            #[cfg(feature = "rustls")]
-            StreamType::Rustls(_) => write!(f, "StreamType::Rustls"),
+            StreamType::Secure(_) => write!(f, "StreamType::Secure"),
         }
     }
 }
@@ -1016,18 +977,70 @@ impl TestServerConfig {
     }
 
     #[must_use]
-    /// Start openssl server.
-    #[cfg(feature = "openssl")]
-    pub fn openssl(mut self, acceptor: tls_openssl::ssl::SslAcceptor) -> Self {
-        self.stream = StreamType::Openssl(acceptor);
-        self
+    /// Serves the test server over TLS with `acceptor`.
+    ///
+    /// Any acceptor that is `Send` and `Sync` works, such as
+    /// `ntex::tls::server::TlsServerAcceptor`, see [`http::secure`]. ALPN is
+    /// the acceptor's: offer "h2" for an [`h2`](Self::h2) server, since the
+    /// test client speaks HTTP/1.1 when no protocol is negotiated.
+    pub fn secure<A, F>(self, acceptor: A) -> Self
+    where
+        A: Service<(), Io, Res = Io<F>, Error = io::Error> + Clone + Send + Sync + 'static,
+        F: Filter,
+    {
+        self.secure_with(move |_| acceptor.clone())
     }
 
     #[must_use]
-    /// Start rustls server.
+    #[cfg(feature = "openssl")]
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`"
+    )]
+    /// Start openssl server.
+    pub fn openssl(self, acceptor: tls_openssl::ssl::SslAcceptor) -> Self {
+        self.secure_with(move |_| crate::server::openssl::SslAcceptor::new(acceptor.clone()))
+    }
+
+    #[must_use]
     #[cfg(feature = "rustls")]
-    pub fn rustls(mut self, config: tls_rustls::ServerConfig) -> Self {
-        self.stream = StreamType::Rustls(config);
+    #[deprecated(
+        since = "4.13.0",
+        note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`"
+    )]
+    /// Start rustls server.
+    ///
+    /// When `config` has no ALPN protocols, the server offers the protocols
+    /// of its HTTP version.
+    pub fn rustls(self, config: tls_rustls::ServerConfig) -> Self {
+        self.secure_with(move |tp| {
+            let mut config = config.clone();
+            if config.alpn_protocols.is_empty() {
+                let protos = match tp {
+                    HttpVer::Http1 => http::ALPN_PROTO_H1,
+                    HttpVer::Http2 => http::ALPN_PROTO_H2,
+                    HttpVer::Both => http::ALPN_PROTOS,
+                };
+                config.alpn_protocols = protos.iter().map(|p| p.as_bytes().to_vec()).collect();
+            }
+            crate::server::rustls::TlsAcceptor::from(config)
+        })
+    }
+
+    #[must_use]
+    /// Serves the test server over TLS with the acceptor `make` creates in
+    /// the server thread.
+    fn secure_with<M, A, F>(mut self, make: M) -> Self
+    where
+        M: Fn(&HttpVer) -> A + Send + Sync + 'static,
+        A: Service<(), Io, Res = Io<F>, Error = io::Error> + 'static,
+        F: Filter,
+    {
+        self.stream = StreamType::Secure(Arc::new(move |tp, app| match tp {
+            HttpVer::Http1 => boxed::service(http::secure(make(tp), HttpService::h1(app))),
+            HttpVer::Http2 => boxed::service(http::secure(make(tp), HttpService::h2(app))),
+            HttpVer::Both => boxed::service(http::secure(make(tp), HttpService::new(app))),
+        }));
         self
     }
 
@@ -1591,12 +1604,14 @@ mod tests {
         builder.build()
     }
 
-    /// STATEMENT: OpenSSL test servers expose HTTPS URLs and negotiate the configured HTTP protocol.
+    /// STATEMENT: Deprecated `TestServerConfig::openssl` test servers expose HTTPS URLs and
+    /// negotiate the protocol the OpenSSL ALPN callback selects.
     ///
     /// HOW:
     /// - Start HTTP/1-only, HTTP/2-only, and automatic servers with matching ALPN selections.
-    /// - Assert OpenSSL debug identity, HTTPS URL scheme, OK status, and the expected response version.
+    /// - Assert the TLS debug identity, HTTPS URL scheme, OK status, and the expected response version.
     #[cfg(feature = "openssl")]
+    #[allow(deprecated)]
     #[crate::rt_test]
     async fn test_server_openssl() {
         for (cfg, h2, version) in [
@@ -1606,7 +1621,7 @@ mod tests {
             (config(), false, http::Version::HTTP_11),
         ] {
             let cfg = cfg.openssl(ssl_acceptor(h2));
-            assert!(format!("{cfg:?}").contains("StreamType::Openssl"));
+            assert!(format!("{cfg:?}").contains("StreamType::Secure"));
 
             let srv = server_with(cfg, async |()| {
                 App::new().service(web::resource("/").to(async || HttpResponse::Ok()))
@@ -1618,15 +1633,100 @@ mod tests {
         }
     }
 
-    /// STATEMENT: The test-server WebSocket helper connects to an OpenSSL-backed upgrade handler.
+    /// `TlsServerAcceptor` for the test certificate with `backend`, offering `alpn`.
+    #[cfg(feature = "openssl")]
+    fn tls_acceptor<B: crate::tls::server::Backend>(
+        backend: B,
+        alpn: &[&str],
+    ) -> crate::tls::server::TlsServerAcceptor<B> {
+        use crate::tls::{server::TlsServerAcceptor, server::TlsServerConfig, x509::Identity};
+
+        #[cfg(feature = "rustls")]
+        #[allow(deprecated)] // the tests don't need post-quantum key exchange
+        let _ = tls_rustls::crypto::ring::default_provider().install_default();
+
+        let identity = Identity::from_pem(
+            &std::fs::read("tests/cert.pem").unwrap(),
+            &std::fs::read("tests/key.pem").unwrap(),
+        )
+        .unwrap();
+        TlsServerAcceptor::new(&TlsServerConfig::new(identity).alpn(alpn), backend).unwrap()
+    }
+
+    /// Starts HTTP/1-only, HTTP/2-only, and automatic test servers behind
+    /// `TlsServerAcceptor` with `backend` and checks the negotiated HTTP version.
+    #[cfg(feature = "openssl")]
+    async fn server_secure<B: crate::tls::server::Backend>(backend: B) {
+        for (cfg, alpn, version) in [
+            (config().h1(), &["http/1.1"][..], http::Version::HTTP_11),
+            (config().h2(), &["h2"][..], http::Version::HTTP_2),
+            (config(), &["h2", "http/1.1"][..], http::Version::HTTP_2),
+            (config(), &[][..], http::Version::HTTP_11),
+        ] {
+            let cfg = cfg.secure(tls_acceptor(backend, alpn));
+            assert!(format!("{cfg:?}").contains("StreamType::Secure"));
+
+            let srv = server_with(cfg, async |()| {
+                App::new().service(web::resource("/").to(async || HttpResponse::Ok()))
+            });
+            assert!(srv.url("/").starts_with("https://"));
+            let res = srv.get("/").send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.version(), version, "ALPN {alpn:?}");
+        }
+    }
+
+    /// STATEMENT: `TestServerConfig::secure` with an OpenSSL `TlsServerAcceptor` serves HTTPS
+    /// with the HTTP version that the server mode and the acceptor's ALPN select.
     ///
     /// HOW:
-    /// - Start a TLS HTTP/1 server whose root handler calls `web::ws::start`.
+    /// - Run `server_secure` with `Openssl`: HTTP/1-only with `http/1.1`, HTTP/2-only with `h2`,
+    ///   automatic with both, and automatic without ALPN.
+    /// - Assert the TLS debug identity, HTTPS URL, OK status, and HTTP/1.1, HTTP/2, HTTP/2, HTTP/1.1.
+    #[cfg(all(feature = "openssl", not(windows)))]
+    #[crate::rt_test]
+    async fn test_server_secure_openssl() {
+        server_secure(crate::tls::Openssl).await;
+    }
+
+    /// STATEMENT: `TestServerConfig::secure` with a rustls `TlsServerAcceptor` serves HTTPS
+    /// with the HTTP version that the server mode and the acceptor's ALPN select.
+    ///
+    /// HOW:
+    /// - Run `server_secure` with `Rustls`: HTTP/1-only with `http/1.1`, HTTP/2-only with `h2`,
+    ///   automatic with both, and automatic without ALPN.
+    /// - Assert the TLS debug identity, HTTPS URL, OK status, and HTTP/1.1, HTTP/2, HTTP/2, HTTP/1.1.
+    #[cfg(all(feature = "openssl", feature = "rustls"))]
+    #[crate::rt_test]
+    async fn test_server_secure_rustls() {
+        server_secure(crate::tls::Rustls).await;
+    }
+
+    /// STATEMENT: `TestServerConfig::secure` with a Schannel `TlsServerAcceptor` serves HTTPS
+    /// with the HTTP version that the server mode and the acceptor's ALPN select.
+    ///
+    /// HOW:
+    /// - Run `server_secure` with `Schannel`: HTTP/1-only with `http/1.1`, HTTP/2-only with `h2`,
+    ///   automatic with both, and automatic without ALPN.
+    /// - Assert the TLS debug identity, HTTPS URL, OK status, and HTTP/1.1, HTTP/2, HTTP/2, HTTP/1.1.
+    #[cfg(all(feature = "openssl", windows))]
+    #[crate::rt_test]
+    async fn test_server_secure_schannel() {
+        server_secure(crate::tls::Schannel).await;
+    }
+
+    /// STATEMENT: The test-server WebSocket helper connects to an upgrade handler behind
+    /// `TestServerConfig::secure`.
+    ///
+    /// HOW:
+    /// - Start a TLS HTTP/1 server with the default-backend `TlsServerAcceptor`, whose root
+    ///   handler calls `web::ws::start`.
     /// - Await `srv.ws()` and assert the connection succeeds.
     #[cfg(all(feature = "openssl", feature = "ws"))]
     #[crate::rt_test]
-    async fn test_server_openssl_ws() {
-        let srv = server_with(config().h1().openssl(ssl_acceptor(false)), async |()| {
+    async fn test_server_secure_ws() {
+        let acceptor = tls_acceptor(crate::tls::server::DefaultBackend::default(), &[]);
+        let srv = server_with(config().h1().secure(acceptor), async |()| {
             App::new().service(
                 web::resource("/").route(web::to(async |req: web::HttpRequest| {
                     let _ = web::ws::start(&req, None, async |_: web::ws::Frame| {
@@ -1639,12 +1739,14 @@ mod tests {
         assert!(srv.ws().await.is_ok());
     }
 
-    /// STATEMENT: Rustls test-server configuration identifies its TLS stream type in debug output.
+    /// STATEMENT: Deprecated `TestServerConfig::rustls` configuration identifies its TLS stream
+    /// type in debug output.
     ///
     /// HOW:
     /// - Load the test certificate and private key and build a Rustls server configuration.
-    /// - Apply it to the test-server configuration and assert `StreamType::Rustls` appears in debug text.
+    /// - Apply it to the test-server configuration and assert `StreamType::Secure` appears in debug text.
     #[cfg(feature = "rustls")]
+    #[allow(deprecated)]
     #[test]
     fn test_server_config_rustls_debug() {
         use std::{fs::File, io::BufReader};
@@ -1659,7 +1761,7 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
             .unwrap();
-        assert!(format!("{:?}", config().rustls(cfg)).contains("StreamType::Rustls"));
+        assert!(format!("{:?}", config().rustls(cfg)).contains("StreamType::Secure"));
     }
 
     /// STATEMENT: `TestRequest::cookie` produces a request with a parseable named cookie.
