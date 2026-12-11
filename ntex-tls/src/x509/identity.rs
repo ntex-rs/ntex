@@ -339,8 +339,9 @@ impl Identity {
     /// # Errors
     /// [`Error::InvalidDer`] if the input is not a PKCS#12 archive or a certificate is not valid
     /// DER;
-    /// [`Error::InvalidIdentity`] if the archive cannot be decrypted with `password` or has no
-    /// certificate/private key (on Windows also for malformed archive contents);
+    /// [`Error::InvalidIdentity`] if `password` contains a NUL character, or the archive cannot
+    /// be decrypted with it or has no certificate/private key (on Windows also for malformed
+    /// archive contents);
     /// [`Error::Unsupported`] outside Windows unless Unix and `openssl` are enabled.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
         Self::pkcs12(der, password, None)
@@ -366,10 +367,15 @@ impl Identity {
         #[cfg(all(unix, feature = "openssl"))]
         {
             let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
-            let parsed = tls_openssl::pkcs12::Pkcs12::from_der(der)
-                .map_err(|e| Error::InvalidDer(e.to_string()))?
-                .parse2(password)
-                .map_err(invalid)?;
+            let pkcs12 = tls_openssl::pkcs12::Pkcs12::from_der(der)
+                .map_err(|e| Error::InvalidDer(e.to_string()))?;
+            // `parse2` panics on a NUL, as on Windows the password is rejected
+            if password.contains('\0') {
+                return Err(Error::InvalidIdentity(
+                    "PKCS #12 password contains a NUL character".into(),
+                ));
+            }
+            let parsed = pkcs12.parse2(password).map_err(invalid)?;
             // OpenSSL returns `cert` only when it matches the private key, so the key is
             // checked first: a certificate without a key ends up in `ca`.
             let key = parsed
@@ -412,7 +418,8 @@ impl Identity {
     ///
     /// # Errors
     /// [`Error::NotFound`] if the store or a matching certificate is not found,
-    /// [`Error::InvalidIdentity`] if it has no accessible private key,
+    /// [`Error::InvalidIdentity`] if `store` or the subject contains a NUL character or the
+    /// certificate has no accessible private key,
     /// [`Error::Unsupported`] on non-Windows platforms.
     pub fn from_store(
         location: StoreLocation,
@@ -697,8 +704,8 @@ impl ClientIdentity {
     ///
     /// # Errors
     /// [`Error::InvalidDer`] if the input is not a PKCS#12 archive,
-    /// [`Error::InvalidIdentity`] if the archive cannot be decrypted, has no key, or an issuer
-    /// certificate or public key cannot be decoded (Unix),
+    /// [`Error::InvalidIdentity`] if `password` contains a NUL character, the archive cannot be
+    /// decrypted, has no key, or an issuer certificate or public key cannot be decoded (Unix),
     /// [`Error::Unsupported`] for unsupported key algorithms or unavailable PKCS#12 loading.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
         Self::pkcs12(der, password, None)
@@ -1320,6 +1327,29 @@ mod tests {
         ));
     }
 
+    /// STATEMENT: A PKCS#12 password containing a NUL is rejected, not cut at the NUL.
+    ///
+    /// HOW:
+    /// - Build an archive with the password `pw`.
+    /// - Load it with `pw\0x` through both identity facades and check both fail with
+    ///   `Error::InvalidIdentity` naming the NUL; the cut password `pw` would decrypt it.
+    #[cfg(any(windows, all(unix, feature = "openssl")))]
+    #[test]
+    fn pkcs12_password_nul() {
+        let key = testgen::key();
+        let cert = testgen::cert("leaf", false, None, &key, &San::default(), (-1, 10));
+        let pfx = testgen::pkcs12(&cert, &key, &[], "pw");
+        for err in [
+            Identity::from_pkcs12(&pfx, "pw\0x").map(drop),
+            ClientIdentity::from_pkcs12(&pfx, "pw\0x").map(drop),
+        ] {
+            assert!(
+                matches!(&err, Err(Error::InvalidIdentity(e)) if e.contains("NUL")),
+                "{err:?}"
+            );
+        }
+    }
+
     /// STATEMENT: Password-less PKCS#12 files load both facades with usable EC and RSA keys, the
     /// client chain without its root.
     ///
@@ -1530,6 +1560,37 @@ mod tests {
             crate::win::CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "My").unwrap();
         for cert in [&older, &newer, &future, &keyless] {
             assert!(store.find_sha1(cert.sha1()).is_none());
+        }
+    }
+
+    /// STATEMENT: A store name or subject containing a NUL is rejected, not cut at the NUL.
+    ///
+    /// HOW:
+    /// - Load the current user's `My\0x` store by thumbprint, and `My` by the subject `x\0y`,
+    ///   through both identity facades.
+    /// - Check each fails with `Error::InvalidIdentity` naming the NUL, not `NotFound` from a
+    ///   lookup with the cut string.
+    #[cfg(windows)]
+    #[test]
+    fn store_source_nul() {
+        for (store, select) in [
+            ("My\0x", StoreSelector::Thumbprint([0; 20])),
+            ("My", StoreSelector::Subject("x\0y".into())),
+        ] {
+            let source = IdentitySource::Store {
+                location: StoreLocation::CurrentUser,
+                store: store.into(),
+                select,
+            };
+            for err in [
+                source.load().map(drop),
+                ClientIdentity::load(&source).map(drop),
+            ] {
+                assert!(
+                    matches!(&err, Err(Error::InvalidIdentity(e)) if e.contains("NUL")),
+                    "{source:?}: {err:?}"
+                );
+            }
         }
     }
 

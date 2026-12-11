@@ -38,8 +38,17 @@ use crate::x509::Certificate;
 const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 
 /// Encodes a Windows string and appends its terminating UTF-16 NUL.
-pub(crate) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+///
+/// Fails with `InvalidInput` if `s` contains a NUL, which would end the string early;
+/// `what` names the string in the error.
+pub(crate) fn wide(s: &str, what: &str) -> io::Result<Vec<u16>> {
+    if s.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{what} contains a NUL character"),
+        ));
+    }
+    Ok(s.encode_utf16().chain(Some(0)).collect())
 }
 
 /// Checks whether `der` looks like a PKCS #12 archive.
@@ -322,7 +331,7 @@ impl CertStore {
     }
 
     fn system(flags: u32, name: &str) -> io::Result<Self> {
-        let name = wide(name);
+        let name = wide(name, "certificate store name")?;
         // SAFETY: the system provider takes a NUL terminated wide store name.
         Self::from_handle(unsafe {
             CertOpenStore(
@@ -340,7 +349,7 @@ impl CertStore {
     /// `None` passes a NULL password, which differs from an empty one.
     pub(crate) fn from_pfx(der: &[u8], password: Option<&str>, flags: u32) -> io::Result<Self> {
         let blob = pfx_blob(der)?;
-        let password = password.map(wide);
+        let password = password.map(|p| wide(p, "PKCS #12 password")).transpose()?;
         let password = password.as_ref().map_or(ptr::null(), Vec::as_ptr);
         // SAFETY: `blob` points to `der`, the password is NUL terminated or null.
         Self::from_handle(unsafe { PFXImportCertStore(&raw const blob, password, flags) })
@@ -424,8 +433,14 @@ impl CertStore {
     }
 
     /// Visits the certificates whose subject contains `subject`, see `CERT_FIND_SUBJECT_STR_W`.
-    pub(crate) fn for_each_subject(&self, subject: &str, mut f: impl FnMut(&Cert)) {
-        let subject = wide(subject);
+    ///
+    /// Fails with `InvalidInput` if `subject` contains a NUL.
+    pub(crate) fn for_each_subject(
+        &self,
+        subject: &str,
+        mut f: impl FnMut(&Cert),
+    ) -> io::Result<()> {
+        let subject = wide(subject, "certificate subject")?;
         // SAFETY: the store is open.
         unsafe {
             scan(self.as_raw(), Query::Subject(&subject), |cert| {
@@ -433,6 +448,7 @@ impl CertStore {
                 None::<()>
             })
         };
+        Ok(())
     }
 }
 

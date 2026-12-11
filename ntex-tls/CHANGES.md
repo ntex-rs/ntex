@@ -42,6 +42,12 @@
   `min_version` on Windows Server 2022, Windows 11 or newer; older Windows
   rejects a TLS 1.3 minimum with `InvalidInput`
 
+* schannel and x509: a certificate store name, subject or PKCS #12 password
+  containing a NUL character is rejected with `InvalidInput` (x509:
+  `Error::InvalidIdentity`); before, Windows used the part before the NUL, so
+  `"pw\0x"` decrypted an archive protected with `"pw"`, and x509 on Unix with
+  OpenSSL panicked on such a password
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no

@@ -15,7 +15,7 @@
 //! stores, current user otherwise) from the archive certificates and the system stores, with
 //! no network access. Trust errors are ignored: this is the chain we present, not a chain we
 //! verify. A self-signed root is not sent.
-use std::{fmt, mem, ptr, sync::Arc};
+use std::{fmt, io, mem, ptr, sync::Arc};
 
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO, BCRYPT_SHA256_ALGORITHM,
@@ -187,8 +187,10 @@ pub(crate) fn from_pkcs12(der: &[u8], password: &str) -> Result<(Vec<Certificate
         // archives exported without a password may be encrypted with a NULL password
         store = CertStore::from_pfx(der, None, flags);
     }
-    let store =
-        store.map_err(|e| Error::InvalidIdentity(format!("PFXImportCertStore failed: {e}")))?;
+    let store = store.map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => Error::InvalidIdentity(e.to_string()),
+        _ => Error::InvalidIdentity(format!("PFXImportCertStore failed: {e}")),
+    })?;
     let (ctx, key) = store.find_map(acquire_key).ok_or_else(|| {
         Error::InvalidIdentity(
             "PKCS#12 archive has no certificate with a usable private key".into(),
@@ -207,8 +209,10 @@ pub(crate) fn from_store(
         StoreLocation::CurrentUser => (CERT_SYSTEM_STORE_CURRENT_USER, ptr::null_mut()),
         StoreLocation::LocalMachine => (CERT_SYSTEM_STORE_LOCAL_MACHINE, HCCE_LOCAL_MACHINE),
     };
-    let store = CertStore::open_system(flags, name)
-        .map_err(|e| Error::NotFound(format!("certificate store {name}: {e}")))?;
+    let store = CertStore::open_system(flags, name).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => Error::InvalidIdentity(e.to_string()),
+        _ => Error::NotFound(format!("certificate store {name}: {e}")),
+    })?;
 
     let (ctx, key) = match select {
         StoreSelector::Thumbprint(tp) => {
@@ -228,18 +232,20 @@ pub(crate) fn from_store(
         }
         StoreSelector::Subject(subject) => {
             let mut found: Option<(u64, CertContext, KeyHandle)> = None;
-            store.for_each_subject(subject, |cert| {
-                if !cert.is_time_valid() {
-                    return;
-                }
-                let not_after = cert.not_after();
-                if found.as_ref().is_some_and(|(last, ..)| not_after <= *last) {
-                    return;
-                }
-                if let Some(key) = acquire_key(cert) {
-                    found = Some((not_after, cert.duplicate(), key));
-                }
-            });
+            store
+                .for_each_subject(subject, |cert| {
+                    if !cert.is_time_valid() {
+                        return;
+                    }
+                    let not_after = cert.not_after();
+                    if found.as_ref().is_some_and(|(last, ..)| not_after <= *last) {
+                        return;
+                    }
+                    if let Some(key) = acquire_key(cert) {
+                        found = Some((not_after, cert.duplicate(), key));
+                    }
+                })
+                .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
             let (_, ctx, key) = found.ok_or_else(|| {
                 Error::NotFound(format!(
                     "no valid certificate with an accessible private key matches subject {subject:?} in {name}"
