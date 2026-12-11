@@ -34,6 +34,13 @@
   `TestServerConfig::openssl` and `TestServerConfig::rustls`; use `secure`,
   `bind_secure` or `listen_secure`
 
+* http: JSON bodies and payloads are encoded and decoded with `serde_json` by
+  default; `sonic-rs` is an optional dependency, enabled with the new
+  `sonic-rs` feature. The `ResponseError` and `WebResponseError` impls for
+  `sonic_rs::Error` and the `From<sonic_rs::Error>` impls for `JsonError` and
+  the client and web `JsonPayloadError` need that feature. The `serde` feature
+  has no effect and is kept for compatibility
+
 * ws: Avoid two temporary allocations when validating `Sec-WebSocket-Key` and
   building the `Sec-WebSocket-Accept` response header
 

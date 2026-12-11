@@ -1,21 +1,21 @@
 //! JSON encoding and decoding backend.
 //!
-//! JSON bodies are encoded and decoded with `sonic-rs`, or with `serde_json`
-//! when the `serde` feature is enabled.
+//! JSON bodies are encoded and decoded with `serde_json`, or with `sonic-rs`
+//! when the `sonic-rs` feature is enabled.
 use std::{error, fmt};
 
 use serde::{Serialize, de::DeserializeOwned};
 
-#[cfg(not(feature = "serde"))]
+#[cfg(feature = "sonic-rs")]
 use ntex_bytes::SpareWriter;
 
 use crate::util::{Bytes, BytesMut};
 
 /// An error that occurred while encoding or decoding a JSON body.
 ///
-/// JSON bodies are encoded and decoded with `sonic-rs`, or with `serde_json`
-/// when the `serde` feature is enabled. Errors of both crates convert into
-/// `JsonError`.
+/// JSON bodies are encoded and decoded with `serde_json`, or with `sonic-rs`
+/// when the `sonic-rs` feature is enabled. Errors of the enabled backends
+/// convert into `JsonError`.
 ///
 /// The `Display` text is a single line. It does not include the input
 /// fragment that `sonic-rs` appends to syntax errors.
@@ -23,6 +23,7 @@ pub struct JsonError(Inner);
 
 enum Inner {
     Serde(serde_json::Error),
+    #[cfg(feature = "sonic-rs")]
     Sonic(sonic_rs::Error),
 }
 
@@ -34,6 +35,7 @@ impl JsonError {
     pub fn line(&self) -> usize {
         match &self.0 {
             Inner::Serde(err) => err.line(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.line(),
         }
     }
@@ -45,6 +47,7 @@ impl JsonError {
     pub fn column(&self) -> usize {
         match &self.0 {
             Inner::Serde(err) => err.column(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.column(),
         }
     }
@@ -54,6 +57,7 @@ impl JsonError {
     pub fn is_io(&self) -> bool {
         match &self.0 {
             Inner::Serde(err) => err.is_io(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.is_io(),
         }
     }
@@ -62,6 +66,7 @@ impl JsonError {
     pub fn is_syntax(&self) -> bool {
         match &self.0 {
             Inner::Serde(err) => err.is_syntax(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.is_syntax(),
         }
     }
@@ -71,6 +76,7 @@ impl JsonError {
     pub fn is_data(&self) -> bool {
         match &self.0 {
             Inner::Serde(err) => err.is_data(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.is_unmatched_type() || err.is_not_found(),
         }
     }
@@ -79,6 +85,7 @@ impl JsonError {
     pub fn is_eof(&self) -> bool {
         match &self.0 {
             Inner::Serde(err) => err.is_eof(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.is_eof(),
         }
     }
@@ -90,6 +97,7 @@ impl From<serde_json::Error> for JsonError {
     }
 }
 
+#[cfg(feature = "sonic-rs")]
 impl From<sonic_rs::Error> for JsonError {
     fn from(err: sonic_rs::Error) -> Self {
         JsonError(Inner::Sonic(err))
@@ -100,6 +108,7 @@ impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Inner::Serde(err) => fmt::Display::fmt(err, f),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => {
                 // sonic-rs appends the input fragment on the following lines
                 let msg = err.to_string();
@@ -121,6 +130,7 @@ impl error::Error for JsonError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self.0 {
             Inner::Serde(err) => err.source(),
+            #[cfg(feature = "sonic-rs")]
             Inner::Sonic(err) => err.source(),
         }
     }
@@ -128,11 +138,11 @@ impl error::Error for JsonError {
 
 /// Deserializes a `T` from a JSON body.
 pub(crate) fn from_slice<T: DeserializeOwned>(body: &[u8]) -> Result<T, JsonError> {
-    #[cfg(feature = "serde")]
+    #[cfg(not(feature = "sonic-rs"))]
     {
         Ok(serde_json::from_slice(body)?)
     }
-    #[cfg(not(feature = "serde"))]
+    #[cfg(feature = "sonic-rs")]
     {
         Ok(sonic_rs::from_slice(body)?)
     }
@@ -146,19 +156,19 @@ pub(crate) fn to_bytes<T: ?Sized + Serialize>(value: &T) -> Result<Bytes, JsonEr
     let mut buf = BytesMut::with_capacity(INITIAL_CAPACITY);
     // The serializer issues many small writes, `SpareWriter` keeps the write
     // position local instead of updating the buffer header on every write.
-    #[cfg(feature = "serde")]
+    #[cfg(not(feature = "sonic-rs"))]
     serde_json::to_writer(buf.spare_writer(0), value)?;
-    #[cfg(not(feature = "serde"))]
+    #[cfg(feature = "sonic-rs")]
     sonic_rs::to_writer(SonicWriter(buf.spare_writer(0)), value)?;
     Ok(buf.freeze())
 }
 
 /// Lets `sonic-rs` encode strings directly into the spare capacity of a
 /// `BytesMut`.
-#[cfg(not(feature = "serde"))]
+#[cfg(feature = "sonic-rs")]
 struct SonicWriter<'a>(SpareWriter<'a>);
 
-#[cfg(not(feature = "serde"))]
+#[cfg(feature = "sonic-rs")]
 #[allow(clippy::inline_always)]
 impl std::io::Write for SonicWriter<'_> {
     #[inline(always)]
@@ -173,7 +183,7 @@ impl std::io::Write for SonicWriter<'_> {
     }
 }
 
-#[cfg(not(feature = "serde"))]
+#[cfg(feature = "sonic-rs")]
 #[allow(clippy::inline_always)]
 impl sonic_rs::writer::WriteExt for SonicWriter<'_> {
     #[inline(always)]
@@ -315,20 +325,24 @@ mod tests {
         assert!(err.is_data());
     }
 
-    /// STATEMENT: `JsonError` keeps the position of both backends and displays one line.
+    /// STATEMENT: `JsonError` keeps the position of each backend's errors and displays one
+    /// line.
     ///
     /// HOW:
-    /// - Convert `serde_json` and `sonic-rs` syntax errors for a multi-line input.
+    /// - Convert a `serde_json` syntax error for a multi-line input, and a `sonic-rs` one
+    ///   with the `sonic-rs` feature.
     /// - Assert line and column match the backend, `Display` has no newline and no input
     ///   fragment, and `Debug` wraps the same text.
     #[test]
     fn error_display() {
         let input = b"{\n  \"secret\": tru }";
-        let serde =
-            JsonError::from(serde_json::from_slice::<serde_json::Value>(input).unwrap_err());
-        let sonic = JsonError::from(sonic_rs::from_slice::<serde_json::Value>(input).unwrap_err());
+        let errors = [
+            JsonError::from(serde_json::from_slice::<serde_json::Value>(input).unwrap_err()),
+            #[cfg(feature = "sonic-rs")]
+            JsonError::from(sonic_rs::from_slice::<serde_json::Value>(input).unwrap_err()),
+        ];
 
-        for err in [serde, sonic] {
+        for err in errors {
             assert!(err.is_syntax());
             assert_eq!(err.line(), 2);
             assert!(err.column() > 0);

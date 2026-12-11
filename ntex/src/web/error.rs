@@ -211,6 +211,7 @@ impl From<serde_json::Error> for JsonPayloadError {
     }
 }
 
+#[cfg(feature = "sonic-rs")]
 impl From<sonic_rs::Error> for JsonPayloadError {
     fn from(err: sonic_rs::Error) -> Self {
         JsonPayloadError::Deserialize(JsonError::from(err))
@@ -1267,8 +1268,8 @@ mod tests {
     /// STATEMENT: Default renderers classify serialization, cancellation, and payload failures.
     ///
     /// HOW:
-    /// - Render `JsonError`, `serde_json::Error`, `sonic_rs::Error`, URL-encoding, header,
-    ///   URL-generation, and cancellation errors as 500.
+    /// - Render `JsonError`, `serde_json::Error`, `sonic_rs::Error` (with the `sonic-rs`
+    ///   feature), URL-encoding, header, URL-generation, and cancellation errors as 500.
     /// - Assert generic deserialization and client-payload failures return 400, overflow returns 413,
     ///   and an enabled OpenSSL error returns 400.
     #[test]
@@ -1285,8 +1286,11 @@ mod tests {
             status(&JsonError::from(err)),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        let err = sonic_rs::from_str::<i32>("x").unwrap_err();
-        assert_eq!(status(&err), StatusCode::INTERNAL_SERVER_ERROR);
+        #[cfg(feature = "sonic-rs")]
+        {
+            let err = sonic_rs::from_str::<i32>("x").unwrap_err();
+            assert_eq!(status(&err), StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let err = serde_urlencoded::to_string(1).unwrap_err();
         assert_eq!(status(&err), StatusCode::INTERNAL_SERVER_ERROR);
         let err = serde::de::value::Error::custom("bad");

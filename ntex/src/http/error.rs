@@ -65,6 +65,7 @@ impl ResponseError for JsonError {}
 impl ResponseError for serde_json::Error {}
 
 /// `InternalServerError` for `sonic_rs::Error`
+#[cfg(feature = "sonic-rs")]
 impl ResponseError for sonic_rs::Error {}
 
 /// Errors that can occur while encoding HTTP streams.

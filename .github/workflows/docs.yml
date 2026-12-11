@@ -95,7 +95,7 @@ jobs:
           DOCS_RS: "1"
         run: >
           cargo rustdoc --lib -p ntex
-          --features="tokio,openssl,rustls,compress,cookie,ws,tracker,ntex-tls/rustls-ring"
+          --features="tokio,openssl,rustls,compress,cookie,ws,tracker,sonic-rs,ntex-tls/rustls-ring"
           -- --cfg docsrs --cfg docsrs_dep
 
   deploy:
