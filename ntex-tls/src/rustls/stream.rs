@@ -260,7 +260,7 @@ fn write_pages<SD: SideData>(
 }
 
 /// Returns the IANA name, normalizing rustls's `TLS13_` names to `TLS_`.
-fn cipher_name(suite: CipherSuite) -> Option<&'static str> {
+pub(crate) fn cipher_name(suite: CipherSuite) -> Option<&'static str> {
     match suite {
         CipherSuite::TLS13_AES_128_GCM_SHA256 => Some("TLS_AES_128_GCM_SHA256"),
         CipherSuite::TLS13_AES_256_GCM_SHA384 => Some("TLS_AES_256_GCM_SHA384"),

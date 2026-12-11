@@ -45,7 +45,7 @@ mod context;
 
 use self::context::{Context, Decrypted, HandshakeState};
 use crate::win::ServerVerifier;
-use crate::{PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
+use crate::{Engine, PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
 pub use self::accept::TlsAcceptor;
 pub use self::cert::{CertStoreLocation, Certificate, ChainPublishing, set_chain_publishing};
@@ -209,8 +209,21 @@ pub struct ServerConfig {
     alpn: Option<Arc<[u8]>>,
     /// Requests proof of client key possession, not certificate trust validation.
     request_client_cert: bool,
+    /// Verifies client certificates once Schannel completes the handshake.
+    client_verifier: Option<Arc<ClientVerifier>>,
+    /// Continues without ALPN when the client offers no configured protocol.
+    ignore_alpn_mismatch: bool,
     /// Shared server credentials that retain the configured identity.
     cred: Arc<Credentials>,
+}
+
+/// Client certificate check of a server, Schannel only requests the certificate.
+#[derive(Debug)]
+struct ClientVerifier {
+    /// Trust anchors of client certificates.
+    roots: crate::x509::CaCerts,
+    /// A client without a certificate is rejected.
+    required: bool,
 }
 
 impl ServerConfig {
@@ -228,13 +241,17 @@ impl ServerConfig {
         Ok(Self {
             alpn: alpn_buffer(DEFAULT_ALPN),
             request_client_cert: false,
+            client_verifier: None,
+            ignore_alpn_mismatch: false,
             cred: Arc::new(Credentials::inbound(cert)?),
         })
     }
 
     /// Set ALPN protocols accepted from clients, in preference order.
     ///
-    /// An empty list disables ALPN.
+    /// An empty list disables ALPN. A client that offers ALPN protocols, none
+    /// of them configured, is rejected with a fatal `no_application_protocol`
+    /// alert.
     ///
     /// # Panics
     ///
@@ -256,6 +273,26 @@ impl ServerConfig {
     #[must_use]
     pub fn request_client_cert(mut self, request: bool) -> Self {
         self.request_client_cert = request;
+        self
+    }
+
+    /// Requests a client certificate and verifies it against `roots` once
+    /// Schannel completes the handshake; `required` also rejects clients
+    /// without one.
+    pub(crate) fn verify_client_cert(
+        mut self,
+        roots: crate::x509::CaCerts,
+        required: bool,
+    ) -> Self {
+        self.request_client_cert = true;
+        self.client_verifier = Some(Arc::new(ClientVerifier { roots, required }));
+        self
+    }
+
+    /// Continues the handshake without ALPN when the client offers no
+    /// configured protocol.
+    pub(crate) fn ignore_alpn_mismatch(mut self) -> Self {
+        self.ignore_alpn_mismatch = true;
         self
     }
 }
@@ -444,8 +481,12 @@ enum State {
 }
 
 impl FilterLayer for SchannelFilter {
-    /// Exposes established-session metadata; initial and failed handshakes expose none.
+    /// Exposes established-session metadata; initial and failed handshakes expose
+    /// none except [`Engine`], which is always available.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+        if id == any::TypeId::of::<Engine>() {
+            return Some(Box::new(Engine::Schannel));
+        }
         let inner = self.inner();
         if matches!(inner.state, State::Handshaking | State::Failed) {
             return None;
@@ -733,6 +774,10 @@ async fn handshake<F: Filter>(io: Io<F>, ctx: Context) -> io::Result<Io<Layer<Sc
 
 /// ALPN protocols offered or accepted by default.
 const DEFAULT_ALPN: &[&[u8]] = &[crate::ALPN_H2.as_bytes(), crate::ALPN_HTTP1.as_bytes()];
+
+/// Length of the `SECBUFFER_APPLICATION_PROTOCOLS` headers before the ALPN
+/// wire list built by [`alpn_buffer`].
+const ALPN_BUFFER_HEADER: usize = 4 + 4 + 2;
 
 /// Encodes ALPN wire names inside a native-endian SSPI application-protocols buffer.
 ///

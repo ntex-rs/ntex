@@ -319,3 +319,172 @@ async fn test_transport() {
     let item = io.recv(&codec).await.unwrap().unwrap();
     assert_eq!(item, ws::Frame::Close(Some(ws::CloseCode::Away.into())));
 }
+
+/// WebSocket servers behind the engine-neutral `ntex::tls::server::TlsServerAcceptor`.
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+mod tls_server {
+    use std::{io, sync::Arc, sync::Mutex};
+
+    use ntex::codec::BytesCodec;
+    use ntex::http::{HttpService, Response, StatusCode, body, h1, header, test};
+    use ntex::io::{Io, Layer, types::HttpProtocol};
+    use ntex::server::TlsError;
+    use ntex::service::Service;
+    use ntex::tls::client::TlsClientConfig;
+    use ntex::tls::server::{
+        AlpnMismatch, Backend, ClientAuth, TlsServerAcceptor, TlsServerConfig,
+    };
+    use ntex::tls::x509::{ClientIdentity, Identity};
+    use ntex::tls::{PeerCertDer, TlsVersion};
+    use ntex::util::Bytes;
+    use ntex::ws::{self, WsClient, WsClientConfig, WsTransport, handshake_response};
+
+    const CERT: &[u8] = include_bytes!("cert.pem");
+    const KEY: &[u8] = include_bytes!("key.pem");
+
+    // Windows keys live in CNG, which the OpenSSL backend can't use.
+    #[cfg(feature = "rustls")]
+    type ClientBackend = ntex::tls::client::Rustls;
+    #[cfg(all(not(feature = "rustls"), windows))]
+    type ClientBackend = ntex::tls::client::Schannel;
+    #[cfg(all(not(feature = "rustls"), not(windows)))]
+    type ClientBackend = ntex::tls::client::Openssl;
+
+    /// Runs a `wss` echo server with `B` and checks one connection.
+    ///
+    /// The server requests a client certificate without verifying it and offers
+    /// `[h2, http/1.1]`, ignoring ALPN mismatches. The client sends the self-signed
+    /// test certificate, offers http/1.1 and the `mqtt` subprotocol.
+    async fn wss<B: Backend>() {
+        #[cfg(feature = "rustls")]
+        #[allow(deprecated)] // the test doesn't need post-quantum key exchange
+        let _ = tls_rustls::crypto::ring::default_provider().install_default();
+
+        let identity = Identity::from_pem(CERT, KEY).unwrap();
+        let cfg = TlsServerConfig::new(identity.clone())
+            .alpn(["h2", "http/1.1"])
+            .alpn_mismatch(AlpnMismatch::Ignore)
+            .client_auth(ClientAuth::RequestUnverified);
+        let acceptor = TlsServerAcceptor::new(&cfg, B::default()).unwrap();
+        let peer = Arc::new(Mutex::new(None));
+        let srv = test::server({
+            let peer = peer.clone();
+            async move |_| {
+                let peer = peer.clone();
+                let h1 = HttpService::h1(async |_| Ok::<_, io::Error>(Response::NotFound()))
+                    .control(async move |req: h1::Control<_, _>| {
+                        let h1::Control::Upgrade(upg) = req else {
+                            return Ok::<_, io::Error>(req.ack());
+                        };
+                        let (ack, io, req, codec) = upg.handle();
+                        *peer.lock().unwrap() = Some((
+                            io.query::<PeerCertDer>()
+                                .as_ref()
+                                .map(|cert| cert.0.clone()),
+                            io.query::<HttpProtocol>().as_ref().copied(),
+                        ));
+
+                        let res = handshake_response(req.head())
+                            .header(header::SEC_WEBSOCKET_PROTOCOL, "mqtt")
+                            .build();
+                        io.encode(
+                            h1::Message::Item((res.drop_body(), body::BodySize::None)),
+                            &codec,
+                        )
+                        .unwrap();
+
+                        let io: Io<Layer<WsTransport, Layer<B::Filter>>> =
+                            WsTransport::create(io, ws::Codec::default());
+                        while let Some(item) =
+                            io.recv(&BytesCodec).await.map_err(|e| e.into_inner())?
+                        {
+                            io.send(item, &BytesCodec).await.unwrap();
+                        }
+                        Ok(ack)
+                    });
+                acceptor
+                    .clone()
+                    .map_err(TlsError::Tls)
+                    .and_then(h1.map_err(TlsError::Service))
+            }
+        });
+
+        // `from_identity` keeps the persisted key Schannel clients need.
+        let identity = ClientIdentity::from_identity(identity).unwrap();
+        let cert = identity.cert().der().clone();
+        let tls = TlsClientConfig::new()
+            .danger_accept_invalid_certs(true)
+            .identity(identity);
+        let conn = WsClient::new(
+            srv.url("/"),
+            WsClientConfig::new().set_protocols(["mqtt"]).unwrap(),
+        )
+        .secure(tls, ClientBackend::default())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+        assert_eq!(conn.response().status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            conn.response()
+                .headers()
+                .get(header::SEC_WEBSOCKET_PROTOCOL)
+                .unwrap(),
+            "mqtt"
+        );
+
+        let (io, codec, _) = conn.into_inner();
+        assert!(io.query::<TlsVersion>().as_ref().is_some());
+        let codec = codec.set_client_mode();
+        io.send(ws::Message::Binary(Bytes::from_static(b"frame")), &codec)
+            .await
+            .unwrap();
+        assert_eq!(
+            io.recv(&codec).await.unwrap().unwrap(),
+            ws::Frame::Binary(Bytes::from_static(b"frame"))
+        );
+        assert_eq!(
+            peer.lock().unwrap().take(),
+            Some((Some(cert), Some(HttpProtocol::Http1)))
+        );
+    }
+
+    /// STATEMENT: A `wss` server behind `TlsServerAcceptor<Openssl>` upgrades, echoes
+    /// WebSocket frames and exposes the unverified client certificate.
+    ///
+    /// HOW:
+    /// - Run `wss` with the OpenSSL backend: the client sees the `mqtt` subprotocol
+    ///   and its binary frame echoed, and the server saw the client certificate over
+    ///   HTTP/1.
+    #[cfg(all(feature = "openssl", not(windows)))]
+    #[ntex::test]
+    async fn wss_openssl() {
+        wss::<ntex::tls::server::Openssl>().await;
+    }
+
+    /// STATEMENT: A `wss` server behind `TlsServerAcceptor<Rustls>` upgrades, echoes
+    /// WebSocket frames and exposes the unverified client certificate.
+    ///
+    /// HOW:
+    /// - Run `wss` with the rustls backend: the client sees the `mqtt` subprotocol and
+    ///   its binary frame echoed, and the server saw the client certificate over
+    ///   HTTP/1.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn wss_rustls() {
+        wss::<ntex::tls::server::Rustls>().await;
+    }
+
+    /// STATEMENT: A `wss` server behind `TlsServerAcceptor<Schannel>` upgrades, echoes
+    /// WebSocket frames and exposes the unverified client certificate.
+    ///
+    /// HOW:
+    /// - Run `wss` with the Schannel backend: the client sees the `mqtt` subprotocol
+    ///   and its binary frame echoed, and the server saw the client certificate over
+    ///   HTTP/1.
+    #[cfg(windows)]
+    #[ntex::test]
+    async fn wss_schannel() {
+        wss::<ntex::tls::server::Schannel>().await;
+    }
+}

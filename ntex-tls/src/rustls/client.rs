@@ -5,6 +5,7 @@ use ntex_io::{Filter, FilterBuf, FilterLayer, Io, Layer};
 use tls_rustls::{ClientConfig, ClientConnection, pki_types::ServerName};
 
 use super::stream::Stream;
+use crate::Engine;
 
 #[derive(Debug)]
 /// Encrypts and decrypts a client connection using rustls.
@@ -20,8 +21,12 @@ pub struct TlsClientFilter {
 
 impl FilterLayer for TlsClientFilter {
     /// Returns `None` while the session is busy, for example when a
-    /// certificate verifier queries its own connection during the handshake.
+    /// certificate verifier queries its own connection during the handshake;
+    /// [`Engine`] is always available.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+        if id == any::TypeId::of::<Engine>() {
+            return Some(Box::new(Engine::Rustls));
+        }
         let mut session = self.session.try_borrow_mut().ok()?;
         Stream::new(&mut *session).query(id)
     }

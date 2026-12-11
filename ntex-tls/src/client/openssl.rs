@@ -6,17 +6,7 @@ use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use tls_openssl::x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags};
 
 use super::{Backend, TlsClientConfig, private};
-use crate::{TlsVersion, openssl::SslFilter};
-
-/// OpenSSL client backend.
-///
-/// TLS sessions are not resumed, so every connection runs a full handshake.
-/// [`TlsClientConfig::openssl_hook`] cannot change this: OpenSSL does not look
-/// up client sessions by itself, and the session to resume must be set on each
-/// connection. The rustls and Schannel backends resume sessions with servers
-/// they connected to before.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Openssl;
+use crate::{Openssl, TlsVersion, openssl::SslFilter};
 
 impl private::Sealed for Openssl {}
 
@@ -58,7 +48,7 @@ impl Backend for Openssl {
         }
         if !cfg.alpn.is_empty() {
             builder
-                .set_alpn_protos(&cfg.alpn_wire()?)
+                .set_alpn_protos(&crate::utils::alpn_wire(&cfg.alpn)?)
                 .map_err(|e| invalid(e.to_string()))?;
         }
         if let Some(identity) = &cfg.identity {

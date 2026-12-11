@@ -20,7 +20,9 @@ use openssl_sys as ffi;
 use tls_openssl::ssl::{self, NameType, SslStream};
 use tls_openssl::x509::X509;
 
-use crate::{PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion};
+use crate::{
+    Engine, PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
+};
 
 mod connect;
 pub use self::connect::SslConnector;
@@ -239,8 +241,12 @@ impl FilterLayer for SslFilter {
     /// Produces owned metadata, normalizing the DER chain to include the peer leaf.
     ///
     /// Returns `None` while the stream is busy, for example when a verify or
-    /// ALPN callback queries its own connection during the handshake.
+    /// ALPN callback queries its own connection during the handshake;
+    /// [`Engine`] is always available.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+        if id == any::TypeId::of::<Engine>() {
+            return Some(Box::new(Engine::Openssl));
+        }
         let stream = self.inner.try_borrow().ok()?;
         let ssl = stream.ssl();
         if id == any::TypeId::of::<types::HttpProtocol>() {

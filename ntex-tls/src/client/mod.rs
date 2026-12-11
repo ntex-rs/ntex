@@ -37,11 +37,11 @@ mod schannel;
 
 pub use self::connector::TlsClientConnector;
 #[cfg(feature = "openssl")]
-pub use self::openssl::Openssl;
+pub use crate::Openssl;
 #[cfg(feature = "rustls")]
-pub use self::rustls::Rustls;
+pub use crate::Rustls;
 #[cfg(windows)]
-pub use self::schannel::Schannel;
+pub use crate::Schannel;
 
 mod private {
     pub trait Sealed {}
@@ -250,31 +250,6 @@ impl TlsClientConfig {
     ) -> Self {
         self.rustls_provider = Some(provider);
         self
-    }
-
-    /// ALPN protocols in wire format (length-prefixed).
-    pub(crate) fn alpn_wire(&self) -> io::Result<Vec<u8>> {
-        let mut wire = Vec::new();
-        for proto in &self.alpn {
-            let len = u8::try_from(proto.len())
-                .ok()
-                .filter(|len| *len > 0)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("ALPN protocol length must be 1..=255, got {}", proto.len()),
-                    )
-                })?;
-            wire.push(len);
-            wire.extend_from_slice(proto);
-        }
-        if wire.len() > usize::from(u16::MAX) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ALPN protocol list is too long",
-            ));
-        }
-        Ok(wire)
     }
 }
 

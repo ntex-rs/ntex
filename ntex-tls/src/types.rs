@@ -3,8 +3,37 @@
 //! Queries return no value when a backend does not support the requested type
 //! or the negotiated session has no corresponding information. Reading a
 //! certificate is not a substitute for configuring certificate verification.
+use std::fmt;
 
 use ntex_bytes::Bytes;
+
+/// The TLS engine of a connection.
+///
+/// Every TLS filter of this crate answers this query, also through layers
+/// stacked on top of TLS and boxed I/O. Server backend markers report it as
+/// `server::Backend::ENGINE`. Variants exist whether or not the engine is
+/// compiled.
+#[non_exhaustive]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Engine {
+    /// OpenSSL, or a fork linked through `openssl-sys`.
+    Openssl,
+    /// rustls, with any crypto provider.
+    Rustls,
+    /// Windows Schannel.
+    Schannel,
+}
+
+impl fmt::Display for Engine {
+    /// Writes the lowercase engine name, for example `openssl`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Engine::Openssl => "openssl",
+            Engine::Rustls => "rustls",
+            Engine::Schannel => "schannel",
+        })
+    }
+}
 
 /// The pre-shared-key identity reported by OpenSSL.
 ///

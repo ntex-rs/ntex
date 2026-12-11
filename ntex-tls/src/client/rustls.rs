@@ -11,18 +11,7 @@ use tls_rustls::{
 };
 
 use super::{Backend, TlsClientConfig, private};
-use crate::{TlsVersion, rustls::TlsClientFilter};
-
-/// rustls client backend.
-///
-/// Uses [`TlsClientConfig::rustls_provider`] when set, else the process default
-/// `CryptoProvider`, or ring when none is installed and the `rustls-ring` feature
-/// is enabled. Without custom roots, the operating
-/// system trust store is loaded when the configuration is built. TLS 1.2 and
-/// TLS 1.3 are supported; a minimum below TLS 1.2 allows both. The OpenSSL
-/// hook is ignored.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Rustls;
+use crate::{Rustls, TlsVersion, rustls::TlsClientFilter};
 
 impl private::Sealed for Rustls {}
 
@@ -35,7 +24,7 @@ impl Backend for Rustls {
     fn build(cfg: &TlsClientConfig) -> io::Result<Arc<ClientConfig>> {
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
 
-        cfg.alpn_wire()?;
+        crate::utils::alpn_wire(&cfg.alpn)?;
         let provider = match &cfg.rustls_provider {
             Some(provider) => provider.clone(),
             None => crate::x509::crypto::provider().map_err(io::Error::other)?,

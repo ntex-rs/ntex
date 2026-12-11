@@ -22,8 +22,11 @@
 //! Explicitly enabling `x509` without a backend is an error.
 //!
 //! Certificate verification, identities, and ALPN are configured through the
-//! selected backend. For client connections, the `client` module (any backend)
-//! provides backend-neutral settings and a connector generic over the backend.
+//! selected backend. The `client` and `server` modules (any backend) provide
+//! backend-neutral settings with a connector and an acceptor generic over the
+//! backend marker (`Openssl`, `Rustls`, `Schannel`); switching engines
+//! changes only the marker. Server filters report their engine through
+//! [`Engine`].
 //! [`TlsConfig`] controls service handshake timeouts, while
 //! [`max_concurrent_ssl_accept`] limits concurrent server handshakes: acceptor
 //! services apply readiness backpressure, and every server handshake (acceptor
@@ -74,6 +77,19 @@ pub mod rustls;
 #[cfg(any(feature = "openssl", feature = "rustls", windows))]
 pub mod client;
 
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+pub mod server;
+
+#[cfg(any(feature = "openssl", feature = "rustls", windows))]
+mod backend;
+
+#[cfg(feature = "openssl")]
+pub use self::backend::Openssl;
+#[cfg(feature = "rustls")]
+pub use self::backend::Rustls;
+#[cfg(windows)]
+pub use self::backend::Schannel;
+
 #[cfg(windows)]
 pub mod schannel;
 
@@ -102,7 +118,7 @@ mod utils;
 pub use self::config::TlsConfig;
 pub use self::ready::TlsHandshakeReady;
 pub use self::types::{
-    PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
+    Engine, PeerCertChainDer, PeerCertDer, PskIdentity, Servername, TlsCipher, TlsVersion,
 };
 
 /// ALPN protocol identifier of HTTP/2.
