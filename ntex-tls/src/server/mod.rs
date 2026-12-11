@@ -40,8 +40,8 @@
 //!
 //! | Setting | OpenSSL | rustls | Schannel |
 //! |---|---|---|---|
-//! | base | Mozilla intermediate profile, TLS 1.2+ | the crypto provider's defaults | Windows policy |
-//! | [`min_version`](TlsServerConfig::min_version) | TLS 1.2 or 1.3; lower values keep TLS 1.2 | TLS 1.3 only, else TLS 1.2 and 1.3 | TLS 1.3 is rejected, lower values follow Windows policy |
+//! | base | Mozilla intermediate profile, TLS 1.2+ | the crypto provider's defaults | Windows policy, TLS 1.2+ |
+//! | [`min_version`](TlsServerConfig::min_version) | TLS 1.2 or 1.3; lower values keep TLS 1.2 | TLS 1.3 only, else TLS 1.2 and 1.3 | TLS 1.2 or 1.3 (Windows Server 2022, Windows 11 or newer); lower values keep TLS 1.2 |
 //! | [`cipher_suites`](TlsServerConfig::cipher_suites) | mapped to OpenSSL names (OpenSSL 1.1.1+) | filters the provider's suites | rejected |
 //! | [`groups`](TlsServerConfig::groups) | OpenSSL group list (OpenSSL 1.1.1+ or a fork) | filters the provider's groups | rejected |
 //! | [`ClientAuth::Optional`]/[`Required`](ClientAuth::Required) | verified during the handshake | verified during the handshake | verified after the handshake |
@@ -300,8 +300,11 @@ impl TlsServerConfig {
 
     /// Sets the minimum protocol version.
     ///
-    /// Versions below TLS 1.2 are not enabled; the OpenSSL hook can enable
-    /// them. Schannel doesn't support a TLS 1.3 minimum.
+    /// Versions below TLS 1.2 are never enabled, also without a minimum or when
+    /// Windows policy allows them; only the OpenSSL hook can enable them. With
+    /// Schannel, a TLS 1.3 minimum needs Windows Server 2022, Windows 11 or
+    /// newer, else [`TlsServerAcceptor::new`] fails with
+    /// [`io::ErrorKind::InvalidInput`].
     #[must_use]
     pub fn min_version(mut self, version: TlsVersion) -> Self {
         self.min_version = Some(version);

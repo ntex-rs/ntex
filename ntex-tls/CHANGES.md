@@ -27,6 +27,11 @@
   before, a client could renegotiate and replace or drop a verified client
   certificate, the new one was not checked
 
+* schannel: a `TlsServerConfig` server never enables TLS 1.0 or 1.1, also
+  where Windows policy does, as with OpenSSL and rustls, and enforces a TLS 1.3
+  `min_version` on Windows Server 2022, Windows 11 or newer; older Windows
+  rejects a TLS 1.3 minimum with `InvalidInput`
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no
