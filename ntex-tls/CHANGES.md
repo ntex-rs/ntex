@@ -22,6 +22,11 @@
   none of them configured, with a fatal `no_application_protocol` alert and
   `InvalidData`; before, Schannel failed the handshake without an alert
 
+* schannel: a server refuses TLS 1.2 renegotiation with a fatal
+  `handshake_failure` alert and fails the connection with `InvalidData`;
+  before, a client could renegotiate and replace or drop a verified client
+  certificate, the new one was not checked
+
 * `TlsClientConnector::new(&cfg, backend)` takes the backend marker
   as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
   uses `DefaultBackend`

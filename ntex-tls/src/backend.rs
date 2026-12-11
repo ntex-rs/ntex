@@ -96,7 +96,7 @@ pub struct Rustls;
 ///
 /// Cipher suites and groups follow the system policy, and client certificates
 /// are checked once the handshake completes, see the [`server`](crate::server)
-/// module.
+/// module. TLS 1.2 renegotiation is refused.
 #[cfg(windows)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Schannel;

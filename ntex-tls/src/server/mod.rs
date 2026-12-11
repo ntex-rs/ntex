@@ -49,7 +49,8 @@
 //!
 //! With Schannel a rejected client certificate fails the handshake with
 //! [`io::ErrorKind::InvalidData`] after a fatal alert, once Schannel completes
-//! it.
+//! it. A Schannel server refuses TLS 1.2 renegotiation the same way, so a
+//! client can't replace its certificate after the check.
 //!
 //! # Selecting an acceptor per connection
 //!

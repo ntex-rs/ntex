@@ -506,8 +506,10 @@ pub struct PeerCert(
 /// Encrypts and decrypts either side of a Windows Schannel TLS connection.
 ///
 /// Created by this module's handshake functions and services. Application
-/// writes wait during post-handshake negotiation. Shutdown sends `close_notify`
-/// after pending writes and waits for peer closure or transport EOF.
+/// writes wait during post-handshake negotiation. A server refuses TLS 1.2
+/// renegotiation: it would skip client certificate verification. Shutdown
+/// sends `close_notify` after pending writes and waits for peer closure or
+/// transport EOF.
 pub struct SchannelFilter {
     /// Single-threaded state, borrowed only within non-reentrant filter operations.
     inner: UnsafeCell<Schannel>,
@@ -535,7 +537,8 @@ enum State {
     Streaming,
     /// `close_notify` has been queued
     Closed,
-    /// The handshake failed and an alert has been queued
+    /// The handshake, or a refused renegotiation, failed and an alert has
+    /// been queued
     Failed,
     /// Post-handshake exchange, writes wait until it completes
     Renegotiating,
@@ -709,7 +712,8 @@ impl Schannel {
     /// peer's next handshake message.
     ///
     /// During a TLS 1.2 renegotiation Schannel decrypts records only after
-    /// the `ClientHello` has been generated.
+    /// the `ClientHello` has been generated. A server refuses a TLS 1.2
+    /// renegotiation, it fails the connection after a fatal alert.
     fn decrypt(&mut self, rb: &FilterBuf<'_>) -> io::Result<Decrypted> {
         let renegotiating = self.state == State::Renegotiating;
         let res = rb.with_read_buffers(|src, dst| -> io::Result<Decrypted> {
@@ -725,8 +729,17 @@ impl Schannel {
             }
             Ok(Decrypted::Pending)
         })?;
-        if res == Decrypted::Closed {
-            self.peer_closed = true;
+        match res {
+            Decrypted::Closed => self.peer_closed = true,
+            Decrypted::Renegotiate => {
+                if let Err(err) = rb.with_write_buffers(|_, dst| self.ctx.check_renegotiation(dst))
+                {
+                    // no application data follows the alert
+                    self.state = State::Failed;
+                    return Err(err);
+                }
+            }
+            Decrypted::Progress | Decrypted::Pending => {}
         }
         Ok(res)
     }
@@ -950,7 +963,7 @@ mod tests {
         drop(store);
         let cert = Certificate::from_context(cert);
 
-        let err = Credentials::outbound(false, Some(cert)).unwrap_err();
+        let err = Credentials::outbound(false, Some(cert), None).unwrap_err();
         let err = err.get_ref().unwrap().downcast_ref::<SspiError>().unwrap();
         assert_eq!(
             err.status,
