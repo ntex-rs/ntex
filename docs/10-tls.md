@@ -762,6 +762,7 @@ your policy unnoticed:
 | `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3 (TLS 1.3 needs Windows Server 2022, Windows 11 or newer); lower versions keep TLS 1.2, even where Windows policy enables TLS 1.0 or 1.1 |
 | `cipher_suites`, `groups` | Supported | Filter the provider's suites and groups | Rejected; Windows policy applies |
 | `Optional`, `Required` | Verified during the handshake | Verified during the handshake | Verified once Schannel completes the handshake; a rejected certificate fails with `InvalidData` after a fatal alert, which in TLS 1.2 replaces the server's `Finished`, so the client's handshake fails as with OpenSSL and rustls. TLS 1.2 renegotiation is refused the same way, so the certificate can't be replaced later |
+| Client's TLS 1.2 renegotiation | Refused with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+, BoringSSL, aws-lc; LibreSSL and older OpenSSL keep the library's default) | Refused with a `no_renegotiation` warning alert; a second request fails the connection | Refused with a fatal alert; the connection fails with `InvalidData` |
 | Identity | Needs an exportable key, so not on Windows | Any key the provider can load, or the CNG key on Windows | Persisted key |
 
 The acceptor returns `Io<Layer<B::Filter, F>>`, which keeps the engine's

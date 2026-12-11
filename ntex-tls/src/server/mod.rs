@@ -45,6 +45,7 @@
 //! | [`cipher_suites`](TlsServerConfig::cipher_suites) | mapped to OpenSSL names (OpenSSL 1.1.1+) | filters the provider's suites | rejected |
 //! | [`groups`](TlsServerConfig::groups) | OpenSSL group list (OpenSSL 1.1.1+ or a fork) | filters the provider's groups | rejected |
 //! | [`ClientAuth::Optional`]/[`Required`](ClientAuth::Required) | verified during the handshake | verified during the handshake | verified once Schannel completes the handshake, before the server's TLS 1.2 `Finished` is sent |
+//! | client's TLS 1.2 renegotiation | refused with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+, `BoringSSL`, `aws-lc`; `LibreSSL` and older OpenSSL keep the library's default) | refused with a `no_renegotiation` warning alert; a second request fails the connection | refused with a fatal alert; the connection fails with [`io::ErrorKind::InvalidData`] |
 //! | identity | key must be exportable, so not on Windows (keys stay in CNG) | key loaded with the provider (CNG key on Windows) | persisted key |
 //!
 //! With Schannel a rejected client certificate fails the handshake with

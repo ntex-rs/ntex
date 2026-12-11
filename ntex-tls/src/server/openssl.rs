@@ -22,6 +22,10 @@ impl Backend for Openssl {
     fn build(cfg: &TlsServerConfig) -> io::Result<SslContext> {
         let mut builder =
             SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(io::Error::other)?;
+        // A client can't renegotiate TLS 1.2, so it can't run handshakes outside the
+        // accept limits or replace its certificate; OpenSSL 3.0+ refuses by default.
+        #[cfg(ntex_openssl_no_reneg)]
+        builder.set_options(tls_openssl::ssl::SslOptions::NO_RENEGOTIATION);
         // enables session resumption with client certificates
         builder
             .set_session_id_context(b"ntex-tls")
@@ -265,5 +269,122 @@ mod tests {
         for name in ["", "a:b", "a\0b", "-x25519", "?x25519", "!ALL", "a/b"] {
             assert!(!plain_name(name), "{name:?}");
         }
+    }
+
+    /// In-memory transport for an `SslStream`.
+    #[cfg(all(ntex_openssl_no_reneg, not(windows)))]
+    #[derive(Default)]
+    struct Mem {
+        rd: Vec<u8>,
+        wr: Vec<u8>,
+    }
+
+    #[cfg(all(ntex_openssl_no_reneg, not(windows)))]
+    impl io::Read for Mem {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.rd.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.rd.len());
+            buf[..n].copy_from_slice(&self.rd[..n]);
+            self.rd.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[cfg(all(ntex_openssl_no_reneg, not(windows)))]
+    impl io::Write for Mem {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.wr.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// STATEMENT: The server refuses a client's TLS 1.2 renegotiation, so the client can't
+    /// present a certificate after the handshake.
+    ///
+    /// HOW:
+    /// - Build the server context with `ClientAuth::Optional([ca])` and complete a TLS 1.2
+    ///   handshake with an OpenSSL client that sends no certificate.
+    /// - Give the client a leaf issued by `ca` and renegotiate.
+    /// - Check the client's renegotiation fails with `no renegotiation` and the server
+    ///   still reports no peer certificate.
+    #[cfg(all(ntex_openssl_no_reneg, not(windows)))]
+    #[test]
+    fn refuses_client_renegotiation() {
+        use foreign_types_shared::ForeignTypeRef;
+        use tls_openssl::ssl::{ErrorCode, SslConnector, SslStream};
+
+        unsafe extern "C" {
+            fn SSL_renegotiate(ssl: *mut openssl_sys::SSL) -> std::ffi::c_int;
+        }
+
+        fn transfer(from: &mut SslStream<Mem>, to: &mut SslStream<Mem>) {
+            let data = std::mem::take(&mut from.get_mut().wr);
+            to.get_mut().rd.extend_from_slice(&data);
+        }
+
+        let [(cert, key), (ca, _), _] = crate::openssl::tests::cert_chain();
+        let identity = crate::x509::Identity::from_der(
+            &[&cert.to_der().unwrap()],
+            &key.private_key_to_pkcs8().unwrap(),
+        )
+        .unwrap();
+        let ca = crate::x509::Certificate::from_der(ca.to_der().unwrap()).unwrap();
+        let cfg = TlsServerConfig::new(identity).client_auth(ClientAuth::Optional(vec![ca]));
+        let mut ssl = Ssl::new(&Openssl::build(&cfg).unwrap()).unwrap();
+        ssl.set_accept_state();
+        let mut server = SslStream::new(ssl, Mem::default()).unwrap();
+
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let mut ssl = builder
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        ssl.set_connect_state();
+        let mut client = SslStream::new(ssl, Mem::default()).unwrap();
+        for _ in 0..10 {
+            let _ = client.do_handshake();
+            transfer(&mut client, &mut server);
+            let _ = server.do_handshake();
+            transfer(&mut server, &mut client);
+        }
+        assert!(client.ssl().is_init_finished() && server.ssl().is_init_finished());
+        assert!(server.ssl().peer_certificate().is_none());
+
+        let ssl = client.ssl().as_ptr();
+        // SAFETY: `client` owns a live `SSL`, `SSL_use_*` take their own references to
+        // the live certificate and key.
+        unsafe {
+            assert_eq!(openssl_sys::SSL_use_certificate(ssl, cert.as_ptr()), 1);
+            assert_eq!(openssl_sys::SSL_use_PrivateKey(ssl, key.as_ptr()), 1);
+            assert_eq!(SSL_renegotiate(ssl), 1);
+        }
+        let mut buf = [0; 1024];
+        let mut result = Ok(());
+        for _ in 0..10 {
+            result = client.do_handshake();
+            transfer(&mut client, &mut server);
+            match &result {
+                Err(err) if err.code() == ErrorCode::WANT_READ => {}
+                _ => break,
+            }
+            let _ = server.ssl_read(&mut buf);
+            transfer(&mut server, &mut client);
+        }
+        let err = result.expect_err("renegotiated");
+        assert!(err.to_string().contains("no renegotiation"), "{err}");
+        let _ = server.ssl_read(&mut buf);
+        assert!(server.ssl().peer_certificate().is_none());
     }
 }
