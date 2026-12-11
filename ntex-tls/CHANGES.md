@@ -54,6 +54,10 @@
   `"pw\0x"` decrypted an archive protected with `"pw"`, and x509 on Unix with
   OpenSSL panicked on such a password
 
+* x509: on Windows, `ClientIdentity::load` rejects a store source selecting
+  an empty subject with `Error::InvalidIdentity`, as `Identity` does; before,
+  the empty subject matched any certificate in the store
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no

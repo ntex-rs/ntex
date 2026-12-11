@@ -16,8 +16,9 @@
 //! - the existing store is opened read-only, a missing store is not created;
 //! - by thumbprint (40 hex chars, SHA-1 of DER): validity dates are ignored;
 //! - by subject: case-insensitive substring of the subject attribute values joined by `", "`
-//!   (attribute names such as `CN=` do not match), only currently valid certificates with a
-//!   private key are considered and the one that expires last wins;
+//!   (attribute names such as `CN=` do not match), an empty subject is rejected; only
+//!   currently valid certificates with a private key are considered and the one that expires
+//!   last wins;
 //! - no chain trust validation is performed, the private key must be accessible to the
 //!   service account.
 //!
@@ -418,8 +419,8 @@ impl Identity {
     ///
     /// # Errors
     /// [`Error::NotFound`] if the store or a matching certificate is not found,
-    /// [`Error::InvalidIdentity`] if `store` or the subject contains a NUL character or the
-    /// certificate has no accessible private key,
+    /// [`Error::InvalidIdentity`] if the subject is empty, `store` or the subject contains a NUL
+    /// character, or the certificate has no accessible private key,
     /// [`Error::Unsupported`] on non-Windows platforms.
     pub fn from_store(
         location: StoreLocation,
@@ -1588,6 +1589,35 @@ mod tests {
             ] {
                 assert!(
                     matches!(&err, Err(Error::InvalidIdentity(e)) if e.contains("NUL")),
+                    "{source:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// STATEMENT: A store source selecting an empty subject is rejected before the store is
+    /// opened, instead of matching any certificate in it.
+    ///
+    /// HOW:
+    /// - Select the subject `""` in the current user's `My` store and in a store that does not
+    ///   exist, through both identity facades.
+    /// - Check each fails with `Error::InvalidIdentity` naming the empty subject, not with
+    ///   `NotFound` or a loaded identity.
+    #[cfg(windows)]
+    #[test]
+    fn store_source_empty_subject() {
+        for store in ["My", "ntex-tls-missing-store"] {
+            let source = IdentitySource::Store {
+                location: StoreLocation::CurrentUser,
+                store: store.into(),
+                select: StoreSelector::Subject(String::new()),
+            };
+            for err in [
+                source.load().map(drop),
+                ClientIdentity::load(&source).map(drop),
+            ] {
+                assert!(
+                    matches!(&err, Err(Error::InvalidIdentity(e)) if e.contains("empty")),
                     "{source:?}: {err:?}"
                 );
             }

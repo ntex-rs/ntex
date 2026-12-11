@@ -205,6 +205,12 @@ pub(crate) fn from_store(
     name: &str,
     select: &StoreSelector,
 ) -> Result<(Vec<Certificate>, CngKey), Error> {
+    // an empty substring would match every certificate in the store
+    if matches!(select, StoreSelector::Subject(subject) if subject.is_empty()) {
+        return Err(Error::InvalidIdentity(
+            "certificate subject is empty".into(),
+        ));
+    }
     let (flags, engine) = match location {
         StoreLocation::CurrentUser => (CERT_SYSTEM_STORE_CURRENT_USER, ptr::null_mut()),
         StoreLocation::LocalMachine => (CERT_SYSTEM_STORE_LOCAL_MACHINE, HCCE_LOCAL_MACHINE),
