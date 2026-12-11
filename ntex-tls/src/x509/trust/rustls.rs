@@ -2,7 +2,8 @@
 //!
 //! A `WebPKI` anchor keeps only the subject, key and name constraints of its certificate, so
 //! any anchor can issue. Only CA certificates ([`crypto::is_ca`]) become anchors; every
-//! registered certificate also pins itself.
+//! registered certificate also pins itself, checked for validity and client-auth extended
+//! key usage like a `WebPKI` leaf.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
@@ -28,7 +29,8 @@ impl Builder {
         if crypto::is_ca(&parsed) {
             self.0.cas.push(cert.clone());
         }
-        self.0.certs.push(cert.clone());
+        let client_auth = crypto::eku_allows(&parsed, |eku| eku.client_auth);
+        self.0.certs.push((cert.clone(), client_auth));
         Ok(())
     }
 
@@ -38,8 +40,9 @@ impl Builder {
 }
 
 pub(super) struct Store {
-    /// Every registered certificate, each trusted as an exact pin.
-    certs: Vec<Certificate>,
+    /// Every registered certificate, each trusted as an exact pin, and whether its extended
+    /// key usage allows client authentication.
+    certs: Vec<(Certificate, bool)>,
     /// Registered CA certificates, the `WebPKI` anchors.
     cas: Vec<Certificate>,
 }
@@ -54,13 +57,17 @@ impl Store {
         let time = now.duration_since(UNIX_EPOCH).map_err(|_| {
             TrustError::Internal("WebPKI cannot verify at times before 1970".into())
         })?;
-        if self.certs.contains(peer.leaf()) {
-            return if peer.leaf().not_before() <= now && now <= peer.leaf().not_after() {
-                Ok(peer.leaf().not_after())
-            } else {
+        if let Some((leaf, client_auth)) = self.certs.iter().find(|(c, _)| c == peer.leaf()) {
+            return if now < leaf.not_before() || now > leaf.not_after() {
                 Err(rejected(
                     "Pinned certificate is outside its validity period".into(),
                 ))
+            } else if !client_auth {
+                Err(rejected(
+                    "Pinned certificate is not valid for client authentication".into(),
+                ))
+            } else {
+                Ok(leaf.not_after())
             };
         }
         let provider =

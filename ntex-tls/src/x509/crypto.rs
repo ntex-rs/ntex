@@ -235,6 +235,19 @@ pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
     }
 }
 
+/// Whether the extended key usage extension is absent or lists the purpose.
+///
+/// `anyExtendedKeyUsage` alone doesn't allow it, as in `WebPKI` and OpenSSL's SSL purposes.
+/// A malformed extension allows nothing.
+#[cfg(any(feature = "rustls", windows))]
+pub(crate) fn eku_allows(
+    cert: &x509_parser::prelude::X509Certificate<'_>,
+    purpose: fn(&x509_parser::extensions::ExtendedKeyUsage<'_>) -> bool,
+) -> bool {
+    cert.extended_key_usage()
+        .is_ok_and(|eku| eku.is_none_or(|eku| purpose(eku.value)))
+}
+
 /// [`is_ca`] for a DER certificate; a certificate that doesn't parse is not a CA.
 #[cfg(windows)]
 pub(crate) fn is_ca_der(der: &[u8]) -> bool {

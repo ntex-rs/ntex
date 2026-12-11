@@ -683,8 +683,9 @@ async fn client_auth_optional<B: Backend>() {
     assert!(server.is_err());
 }
 
-/// STATEMENT: A client certificate given as a root is trusted by itself, never as the
-/// issuer of another certificate, and doesn't stop CA roots from issuing.
+/// STATEMENT: A client certificate given as a root is trusted by itself if its extended key
+/// usage allows client authentication, never as the issuer of another certificate, and
+/// doesn't stop CA roots from issuing.
 ///
 /// HOW:
 /// - `Required` with roots `[leaf]`, a leaf issued by the client intermediate: a client
@@ -694,6 +695,8 @@ async fn client_auth_optional<B: Backend>() {
 ///   without a certificate fails on the server.
 /// - A client whose certificate `pin` issued fails on the server, whether or not it also
 ///   sends `pin`.
+/// - `Required` with roots `[server_auth]`, a self-signed certificate with only the
+///   `serverAuth` EKU: a client sending it fails on the server.
 /// - `Optional` with roots `[pin]`: a client without a certificate succeeds, and the
 ///   client whose certificate `pin` issued fails on the server.
 #[cfg(any(feature = "rustls", not(windows)))]
@@ -756,6 +759,24 @@ async fn client_auth_pinned_leaf<B: Backend>() {
         let (_client, server) = handshake(&by_pin, &connector(&forged)).await;
         assert!(server.is_err());
     }
+
+    let server_auth_key = testgen::key();
+    let server_auth = testgen::cert_with_eku(
+        "server-auth client",
+        false,
+        None,
+        &server_auth_key,
+        &San::default(),
+        (-1, 1),
+        &[testgen::ExtKeyUsage::ServerAuth],
+    );
+    let by_server_auth = acceptor::<B>(
+        &cfg.clone()
+            .client_auth(ClientAuth::Required(vec![server_auth.clone()])),
+    );
+    let client = client_cfg().identity(testgen::client(&server_auth, &server_auth_key, &[]));
+    let (_client, server) = handshake(&by_server_auth, &connector(&client)).await;
+    assert!(server.is_err());
 
     let optional = acceptor::<B>(&cfg.client_auth(ClientAuth::Optional(vec![pin.clone()])));
     let (client, server) = handshake(&optional, &connector(&client_cfg())).await;

@@ -38,6 +38,16 @@
   leaf given by itself, as OpenSSL and Schannel do; before, rustls trusted only
   a self-signed one
 
+* openssl without rustls: `CaCerts` checks the client authentication purpose,
+  as an OpenSSL TLS server does: the leaf, intermediates and anchor must not
+  have an Extended Key Usage without `clientAuth`, and the leaf's key usage, if
+  present, must allow `digitalSignature` or `keyAgreement`; before, no usage
+  was checked
+
+* rustls and Windows: `CaCerts` rejects a pinned leaf whose Extended Key Usage
+  doesn't contain `clientAuth`; before, only its validity was checked. This
+  also covers Schannel `ClientAuth` roots
+
 * `TlsClientConnector::new(&cfg, backend)` takes the backend marker
   as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
   uses `DefaultBackend`

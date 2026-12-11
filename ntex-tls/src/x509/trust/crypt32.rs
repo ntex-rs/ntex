@@ -15,16 +15,20 @@
 //! - the engine lets a registered certificate without basic constraints issue; a built chain
 //!   whose issuer is a registered certificate that is not a CA ([`crypto::is_ca`]) is rejected;
 //! - the client authentication usage is requested, a certificate with an extended key usage
-//!   that does not contain `clientAuth` invalidates the chain.
+//!   that does not contain `clientAuth` invalidates the chain;
+//! - a pinned leaf (equal to a registered certificate) skips the chain engine; its validity
+//!   and extended key usage ([`crypto::eku_allows`]) are checked directly.
 //!
 //! Weak signatures (e.g. SHA-1) follow the Windows weak crypto policy; by default SHA-1 is
 //! accepted for chains that end in a non-Microsoft root.
 use std::{mem, time::SystemTime};
 
 use windows_sys::Win32::Security::Cryptography::{
-    CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_NO_ERROR,
-    CERT_USAGE_MATCH, CTL_USAGE, USAGE_MATCH_TYPE_AND, szOID_PKIX_KP_CLIENT_AUTH,
+    CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_TRUST_IS_NOT_TIME_VALID,
+    CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CTL_USAGE,
+    USAGE_MATCH_TYPE_AND, szOID_PKIX_KP_CLIENT_AUTH,
 };
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::TrustError;
 use crate::win::{CertStore, ChainContext, Engine, error_names, filetime, memory_store};
@@ -34,6 +38,7 @@ pub(super) struct Builder {
     roots: Result<CertStore, String>,
     anchors: Vec<Certificate>,
     pins: Vec<Certificate>,
+    no_client_auth: Vec<Certificate>,
 }
 
 impl Builder {
@@ -42,6 +47,7 @@ impl Builder {
             roots: memory_store(),
             anchors: Vec::new(),
             pins: Vec::new(),
+            no_client_auth: Vec::new(),
         }
     }
 
@@ -50,8 +56,15 @@ impl Builder {
         roots
             .add_encoded_only(cert.der())
             .map_err(|e| e.to_string())?;
-        if !crypto::is_ca_der(cert.der()) {
+        let parsed = X509Certificate::from_der(cert.der()).ok();
+        if !parsed.as_ref().is_some_and(|(_, c)| crypto::is_ca(c)) {
             self.pins.push(cert.clone());
+        }
+        if !parsed
+            .as_ref()
+            .is_some_and(|(_, c)| crypto::eku_allows(c, |eku| eku.client_auth))
+        {
+            self.no_client_auth.push(cert.clone());
         }
         self.anchors.push(cert.clone());
         Ok(())
@@ -66,6 +79,7 @@ impl Builder {
             engine,
             anchors: self.anchors,
             pins: self.pins,
+            no_client_auth: self.no_client_auth,
         }
     }
 }
@@ -75,6 +89,9 @@ pub(super) struct Store {
     anchors: Vec<Certificate>,
     /// Registered certificates that are not CAs; they never issue.
     pins: Vec<Certificate>,
+    /// Registered certificates whose extended key usage does not allow client
+    /// authentication ([`crypto::eku_allows`]); they are not trusted as a pinned leaf.
+    no_client_auth: Vec<Certificate>,
 }
 
 fn rejected(e: impl std::fmt::Display) -> TrustError {
@@ -93,12 +110,15 @@ impl Store {
     ) -> Result<SystemTime, TrustError> {
         let leaf = peer.leaf();
 
-        // Pinned leaf: trusted after a validity check only, as in the WebPKI backend. The
-        // chain engine accepts it as an exclusive root too, but would also require the
-        // `clientAuth` usage.
+        // Pinned leaf: checked for validity and client-auth extended key usage, as in the
+        // WebPKI backend. The chain engine accepts it as an exclusive root too, but the
+        // issuer check below would reject a pin that is not a CA.
         if self.anchors.iter().any(|a| a.der() == leaf.der()) {
             if now < leaf.not_before() || now > leaf.not_after() {
                 return Err(rejected(error_names(CERT_TRUST_IS_NOT_TIME_VALID)));
+            }
+            if self.no_client_auth.iter().any(|c| c.der() == leaf.der()) {
+                return Err(rejected(error_names(CERT_TRUST_IS_NOT_VALID_FOR_USAGE)));
             }
             return Ok(leaf.not_after());
         }
