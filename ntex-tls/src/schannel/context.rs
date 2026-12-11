@@ -249,11 +249,12 @@ impl Context {
     /// Custom-roots server verification runs as soon as SSPI exposes the peer
     /// certificate, holding the step's output token until verification passes
     /// so a client certificate or `Finished` is never sent to an untrusted
-    /// server. On first completion, validates the client certificate with the
-    /// server's client verifier (a failure sends a fatal alert), then caches
-    /// the protocol version, ALPN and record sizes. Later post-handshake
-    /// exchanges preserve the original ALPN result and are not validated
-    /// again; the server allows only TLS 1.3 ones, see
+    /// server. On first completion, caches the protocol version and ALPN,
+    /// then validates the client certificate with the server's client
+    /// verifier before the server's last flight is sent, see
+    /// [`verify_client`](Self::verify_client), and caches the record sizes.
+    /// Later post-handshake exchanges preserve the original ALPN result and
+    /// are not validated again; the server allows only TLS 1.3 ones, see
     /// [`check_renegotiation`](Self::check_renegotiation), and a client fails
     /// a TLS 1.2 renegotiation that changes the server certificate, see
     /// [`check_server_cert`](Self::check_server_cert).
@@ -311,8 +312,10 @@ impl Context {
         // verifier's until the server certificate is checked
         let renegotiating =
             !self.is_server() && self.sizes.is_some() && self.version != Some(TlsVersion::Tls13);
-        let mut held_out =
-            (self.verifier.is_some() || renegotiating).then(ntex_bytes::BytePages::default);
+        // a server's flight is held until the client certificate is checked
+        let verifying_client = self.client_verifier.is_some() && self.sizes.is_none();
+        let mut held_out = (self.verifier.is_some() || renegotiating || verifying_client)
+            .then(ntex_bytes::BytePages::default);
         let in_desc = buffer_desc(&mut in_bufs);
         let (status, has_token) = match &mut held_out {
             Some(buf) => self.step(&raw const in_desc, buf),
@@ -364,14 +367,14 @@ impl Context {
             }
         }
 
+        if status == SEC_E_OK && self.sizes.is_none() {
+            self.established();
+        }
         if let Some(flight) = held_out {
             self.send_held(flight, renegotiating, status == SEC_E_OK, output)?;
         }
 
         if status == SEC_E_OK {
-            if self.sizes.is_none() {
-                self.established(output)?;
-            }
             self.query_stream_sizes()?;
             Ok(HandshakeState::Done)
         } else if consumed != 0 && (extra != 0 || held != 0) {
@@ -381,9 +384,11 @@ impl Context {
         }
     }
 
-    /// Sends a client flight held by `handshake_step` once the server
-    /// certificate is checked: by the custom-roots verifier, or in a TLS 1.2
-    /// `renegotiation` against the initial handshake's. A failure drops it.
+    /// Sends a flight held by `handshake_step` once the peer certificate is
+    /// checked. On a client by the custom-roots verifier, or in a TLS 1.2
+    /// `renegotiation` against the initial handshake's, a failure drops the
+    /// flight. On a server by the client verifier once the handshake is
+    /// `done`, see [`verify_client`](Self::verify_client).
     fn send_held(
         &mut self,
         mut flight: ntex_bytes::BytePages,
@@ -391,7 +396,11 @@ impl Context {
         done: bool,
         output: &mut ntex_bytes::BytePages,
     ) -> io::Result<()> {
-        if renegotiation {
+        if self.is_server() {
+            if done {
+                self.verify_client(&mut flight, output)?;
+            }
+        } else if renegotiation {
             self.check_server_cert(done, &flight, output)?;
         } else if self.verify_server(done, output)? {
             self.verifier = None;
@@ -401,12 +410,9 @@ impl Context {
         Ok(())
     }
 
-    /// Completes the initial handshake: validates the client certificate with
-    /// the server's client verifier (a failure sends a fatal alert), then
-    /// caches the protocol version, ALPN and, on a client, the server
-    /// certificate.
-    fn established(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
-        self.verify_client(output)?;
+    /// Caches the protocol version, ALPN and, on a client, the server
+    /// certificate of the completed initial handshake.
+    fn established(&mut self) {
         // Schannel does not report the protocol after a post-handshake
         // message, e.g. a TLS 1.3 session ticket
         self.negotiated_alpn = self.query_alpn_protocol();
@@ -414,7 +420,6 @@ impl Context {
         if !self.is_server() {
             self.server_cert = self.peer_cert();
         }
-        Ok(())
     }
 
     /// Fails a client's TLS 1.2 renegotiation that changes the server certificate.
@@ -482,8 +487,18 @@ impl Context {
 
     /// Validates the client certificate with the server's client verifier, if any.
     ///
-    /// On failure appends a fatal alert to `output`, best effort.
-    fn verify_client(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+    /// Runs once the initial handshake is complete, before the server's last
+    /// `flight` is sent. On failure appends a fatal alert to `output`: in
+    /// TLS 1.2 a plaintext one, in place of the server's `ChangeCipherSpec`
+    /// and `Finished`, so the client never sees its handshake complete.
+    /// Otherwise, e.g. in TLS 1.3 where the server's `Finished` was sent
+    /// earlier, the alert follows the flight, best effort. A client verifier
+    /// comes from a `TlsServerConfig`, which never enables TLS 1.0 or 1.1.
+    fn verify_client(
+        &mut self,
+        flight: &mut ntex_bytes::BytePages,
+        output: &mut ntex_bytes::BytePages,
+    ) -> io::Result<()> {
         let Some(verifier) = self.client_verifier.clone() else {
             return Ok(());
         };
@@ -510,7 +525,13 @@ impl Context {
             None => Ok(()),
         };
         if let Err((status, msg)) = result {
-            let _ = self.fatal_alert(status, output);
+            if self.version == Some(TlsVersion::Tls12) && !flight.is_empty() {
+                // the client has not received the server's `ChangeCipherSpec`
+                output.put_slice(&plaintext_fatal_alert(status));
+            } else {
+                flight.move_to(output);
+                let _ = self.fatal_alert(status, output);
+            }
             return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
         }
         Ok(())
@@ -1167,8 +1188,8 @@ fn alert_number(status: windows_sys::core::HRESULT) -> u32 {
     }
 }
 
-/// Plaintext fatal TLS alert record for a failed handshake before client keys
-/// are activated on the wire.
+/// Plaintext fatal TLS 1.2 alert record for a failed handshake before the
+/// peer expects encrypted records.
 fn plaintext_fatal_alert(status: windows_sys::core::HRESULT) -> [u8; 7] {
     [
         21,

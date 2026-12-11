@@ -44,13 +44,17 @@
 //! | [`min_version`](TlsServerConfig::min_version) | TLS 1.2 or 1.3; lower values keep TLS 1.2 | TLS 1.3 only, else TLS 1.2 and 1.3 | TLS 1.2 or 1.3 (Windows Server 2022, Windows 11 or newer); lower values keep TLS 1.2 |
 //! | [`cipher_suites`](TlsServerConfig::cipher_suites) | mapped to OpenSSL names (OpenSSL 1.1.1+) | filters the provider's suites | rejected |
 //! | [`groups`](TlsServerConfig::groups) | OpenSSL group list (OpenSSL 1.1.1+ or a fork) | filters the provider's groups | rejected |
-//! | [`ClientAuth::Optional`]/[`Required`](ClientAuth::Required) | verified during the handshake | verified during the handshake | verified after the handshake |
+//! | [`ClientAuth::Optional`]/[`Required`](ClientAuth::Required) | verified during the handshake | verified during the handshake | verified once Schannel completes the handshake, before the server's TLS 1.2 `Finished` is sent |
 //! | identity | key must be exportable, so not on Windows (keys stay in CNG) | key loaded with the provider (CNG key on Windows) | persisted key |
 //!
 //! With Schannel a rejected client certificate fails the handshake with
 //! [`io::ErrorKind::InvalidData`] after a fatal alert, once Schannel completes
-//! it. A Schannel server refuses TLS 1.2 renegotiation the same way, so a
-//! client can't replace its certificate after the check.
+//! it. In TLS 1.2 the server's `ChangeCipherSpec` and `Finished` are replaced
+//! by the alert, so the client's handshake fails, as with OpenSSL and rustls.
+//! In TLS 1.3 the client completes its handshake before any engine checks its
+//! certificate and receives the alert afterwards. A Schannel server refuses
+//! TLS 1.2 renegotiation the same way, so a client can't replace its
+//! certificate after the check.
 //!
 //! # Selecting an acceptor per connection
 //!

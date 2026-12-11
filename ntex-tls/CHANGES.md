@@ -32,6 +32,11 @@
   with verification turned off; before, the new certificate was not checked
   with custom roots, and `PeerCertDer` reported it
 
+* schannel: a `TlsServerConfig` server that rejects a TLS 1.2 client
+  certificate sends a plaintext fatal alert in place of its `ChangeCipherSpec`
+  and `Finished`, so the client's handshake fails; before, the alert followed
+  the server's `Finished` and the client saw its handshake complete
+
 * schannel: a `TlsServerConfig` server never enables TLS 1.0 or 1.1, also
   where Windows policy does, as with OpenSSL and rustls, and enforces a TLS 1.3
   `min_version` on Windows Server 2022, Windows 11 or newer; older Windows

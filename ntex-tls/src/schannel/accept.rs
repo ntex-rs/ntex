@@ -1640,14 +1640,24 @@ mod tests {
         }
 
         async fn handshake(&mut self) {
+            if let Err(err) = self.try_handshake().await {
+                panic!("{err}");
+            }
+        }
+
+        /// Completes the handshake, or returns its error, e.g. a received alert.
+        async fn try_handshake(&mut self) -> Result<(), String> {
             loop {
                 match self.ssl.do_handshake() {
-                    Ok(()) => break self.flush(),
+                    Ok(()) => {
+                        self.flush();
+                        return Ok(());
+                    }
                     Err(err) if Self::want_read(&err) => {
                         self.flush();
                         assert!(self.recv().await, "closed during the handshake");
                     }
-                    Err(err) => panic!("{err}"),
+                    Err(err) => return Err(err.to_string()),
                 }
             }
         }
@@ -2259,6 +2269,125 @@ mod tests {
                 err.to_string().contains("alert handshake failure"),
                 "{case}: {err}"
             );
+        }
+    }
+
+    /// STATEMENT: A server that rejects a client certificate fails a TLS 1.2 client's handshake with a fatal alert instead of its `Finished`, and alerts a TLS 1.3 client after its handshake.
+    ///
+    /// HOW:
+    /// - Accept OpenSSL TLS 1.2 and TLS 1.3 clients with a required verifier and no certificate, a required or optional verifier and a leaf of an untrusted chain, and a required verifier and a trusted leaf.
+    /// - Check the server fails with `InvalidData` for the rejected clients.
+    /// - Check a rejected TLS 1.2 client's handshake fails with a fatal alert, `handshake_failure` without a certificate and `unknown_ca` for an untrusted one, and a TLS 1.3 client receives that alert after its handshake.
+    /// - Check the trusted clients' data reaches the server, which reports the leaf.
+    #[cfg(feature = "openssl")]
+    #[ntex::test]
+    async fn test_accept_rejects_client_cert_before_finished() {
+        use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+
+        let [leaf, intermediate, _] = crate::openssl::tests::cert_chain();
+        let [untrusted, ..] = crate::openssl::tests::cert_chain();
+        let roots = || {
+            let ca = crate::x509::Certificate::from_der(intermediate.0.to_der().unwrap()).unwrap();
+            crate::x509::CaCerts::from_certs([ca])
+        };
+        let optional = ServerConfig::new(identity())
+            .unwrap()
+            .verify_client_cert(roots(), false);
+        let required = ServerConfig::new(identity())
+            .unwrap()
+            .verify_client_cert(roots(), true);
+        let cases = [
+            (
+                "required, no certificate",
+                &required,
+                None,
+                Some("alert handshake failure"),
+            ),
+            (
+                "required, untrusted",
+                &required,
+                Some(&untrusted),
+                Some("alert unknown ca"),
+            ),
+            (
+                "optional, untrusted",
+                &optional,
+                Some(&untrusted),
+                Some("alert unknown ca"),
+            ),
+            ("required, trusted", &required, Some(&leaf), None),
+        ];
+
+        for (name, version) in [
+            ("TLS 1.2", SslVersion::TLS1_2),
+            ("TLS 1.3", SslVersion::TLS1_3),
+        ] {
+            for (case, config, cert, alert) in cases {
+                let case = format!("{name}, {case}");
+                let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+                builder.set_verify(SslVerifyMode::NONE);
+                builder.set_min_proto_version(Some(version)).unwrap();
+                builder.set_max_proto_version(Some(version)).unwrap();
+                if let Some((cert, key)) = cert {
+                    builder.set_certificate(cert).unwrap();
+                    builder.set_private_key(key).unwrap();
+                }
+                let ssl = builder
+                    .build()
+                    .configure()
+                    .unwrap()
+                    .into_ssl("localhost")
+                    .unwrap();
+                let (cli, srv) = IoTest::create();
+                cli.remote_buffer_cap(1 << 20);
+                srv.remote_buffer_cap(1 << 20);
+                let mut peer = SslPeer::client(cli, ssl);
+                let (server, client) = timeout(
+                    Millis(5_000),
+                    join(
+                        accept_io(Io::new(srv, SharedCfg::new("SRV")), config),
+                        peer.try_handshake(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|()| panic!("{case}: handshake stalled"));
+
+                let Some(alert) = alert else {
+                    let server = server.unwrap();
+                    client.unwrap();
+                    assert_eq!(
+                        server.query::<PeerCertDer>().into_inner().map(|c| c.0),
+                        cert.map(|(cert, _)| Bytes::from(cert.to_der().unwrap())),
+                        "{case}"
+                    );
+                    peer.ssl.ssl_write(b"hello").unwrap();
+                    peer.flush();
+                    let received = timeout(Millis(5_000), server.recv(&BytesCodec))
+                        .await
+                        .unwrap_or_else(|()| panic!("{case}: no data"))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(&received[..], b"hello", "{case}");
+                    continue;
+                };
+
+                let Err(err) = server else {
+                    panic!("{case}: accepted");
+                };
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}: {err}");
+                let err = if version == SslVersion::TLS1_2 {
+                    client.unwrap_err()
+                } else {
+                    // the client completes its handshake before the server
+                    // checks its certificate
+                    client.unwrap();
+                    timeout(Millis(5_000), answer(&mut peer))
+                        .await
+                        .unwrap_or_else(|()| panic!("{case}: no alert"))
+                        .unwrap_or_else(|| panic!("{case}: closed without an alert"))
+                };
+                assert!(err.contains(alert), "{case}: {err}");
+            }
         }
     }
 
