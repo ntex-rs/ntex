@@ -568,7 +568,8 @@ pub struct PeerCert(
 ///
 /// Created by this module's handshake functions and services. Application
 /// writes wait during post-handshake negotiation. A server refuses TLS 1.2
-/// renegotiation: it would skip client certificate verification. Shutdown
+/// renegotiation: it would skip client certificate verification. A client
+/// fails a TLS 1.2 renegotiation that changes the server certificate. Shutdown
 /// sends `close_notify` after pending writes and waits for peer closure or
 /// transport EOF.
 pub struct SchannelFilter {
@@ -598,8 +599,8 @@ enum State {
     Streaming,
     /// `close_notify` has been queued
     Closed,
-    /// The handshake, or a refused renegotiation, failed and an alert has
-    /// been queued
+    /// The handshake failed and an alert has been queued, or a
+    /// post-handshake exchange failed
     Failed,
     /// Post-handshake exchange, writes wait until it completes
     Renegotiating,
@@ -712,9 +713,12 @@ impl Schannel {
                 // the context is shut down, but a post-handshake message still
                 // has to be processed before the next record can be decrypted
                 Decrypted::Renegotiate if self.state == State::Closed => {
-                    rb.with_write_buffers(|_, dst| {
+                    if let Err(err) = rb.with_write_buffers(|_, dst| {
                         rb.with_read_src(|src| self.ctx.handshake_step(src.as_mut(), dst))
-                    })?;
+                    }) {
+                        self.state = State::Failed;
+                        return Err(err);
+                    }
                 }
                 Decrypted::Renegotiate => self.state = State::Renegotiating,
                 Decrypted::Closed | Decrypted::Progress | Decrypted::Pending => return Ok(()),
@@ -726,7 +730,8 @@ impl Schannel {
     ///
     /// Initial failures that generated an alert are saved until the outer
     /// handshake driver can flush it. Post-handshake failures propagate
-    /// immediately. Completing renegotiation also resumes queued writes.
+    /// immediately and fail the connection, its peer certificate is no longer
+    /// reported. Completing renegotiation also resumes queued writes.
     fn handshake(&mut self, rb: &FilterBuf<'_>) -> io::Result<bool> {
         let renegotiating = self.state == State::Renegotiating;
         loop {
@@ -735,7 +740,10 @@ impl Schannel {
                 let len = dst.len();
                 rb.with_read_src(|src| self.ctx.handshake_step(src.as_mut(), dst))
                     .or_else(|err| {
-                        if renegotiating || dst.len() == len {
+                        if renegotiating {
+                            self.state = State::Failed;
+                            Err(err)
+                        } else if dst.len() == len {
                             Err(err)
                         } else {
                             // keep the io open until the handshake flushes the alert

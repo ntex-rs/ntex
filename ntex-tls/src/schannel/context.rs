@@ -97,6 +97,9 @@ pub(super) struct Context {
     /// Plaintext server handshake bytes buffered while a custom-roots client
     /// verifier waits for a TLS 1.2 `Certificate` message.
     server_handshake: ServerHandshake,
+    /// The server certificate of a client's initial handshake, a TLS 1.2
+    /// renegotiation must not change it
+    server_cert: Option<Vec<u8>>,
 }
 
 /// Plaintext server handshake stream buffered until a custom-roots client
@@ -227,6 +230,7 @@ impl Context {
             version: None,
             awaiting_peer: false,
             server_handshake: ServerHandshake::default(),
+            server_cert: None,
         }
     }
 
@@ -250,7 +254,9 @@ impl Context {
     /// the protocol version, ALPN and record sizes. Later post-handshake
     /// exchanges preserve the original ALPN result and are not validated
     /// again; the server allows only TLS 1.3 ones, see
-    /// [`check_renegotiation`](Self::check_renegotiation).
+    /// [`check_renegotiation`](Self::check_renegotiation), and a client fails
+    /// a TLS 1.2 renegotiation that changes the server certificate, see
+    /// [`check_server_cert`](Self::check_server_cert).
     pub(super) fn handshake_step(
         &mut self,
         mut input: Option<&mut BytesMut>,
@@ -301,7 +307,12 @@ impl Context {
                 alpn.as_ptr().cast_mut().cast(),
             );
         }
-        let mut held_out = self.verifier.is_some().then(ntex_bytes::BytePages::default);
+        // a client's TLS 1.2 renegotiation, its flight is held like a
+        // verifier's until the server certificate is checked
+        let renegotiating =
+            !self.is_server() && self.sizes.is_some() && self.version != Some(TlsVersion::Tls13);
+        let mut held_out =
+            (self.verifier.is_some() || renegotiating).then(ntex_bytes::BytePages::default);
         let in_desc = buffer_desc(&mut in_bufs);
         let (status, has_token) = match &mut held_out {
             Some(buf) => self.step(&raw const in_desc, buf),
@@ -353,21 +364,13 @@ impl Context {
             }
         }
 
-        if let Some(mut buf) = held_out {
-            if self.verify_server(status == SEC_E_OK, output)? {
-                self.verifier = None;
-                self.server_handshake = ServerHandshake::default();
-            }
-            buf.move_to(output);
+        if let Some(flight) = held_out {
+            self.send_held(flight, renegotiating, status == SEC_E_OK, output)?;
         }
 
         if status == SEC_E_OK {
             if self.sizes.is_none() {
-                self.verify_client(output)?;
-                // Schannel does not report the protocol after a post-handshake
-                // message, e.g. a TLS 1.3 session ticket
-                self.negotiated_alpn = self.query_alpn_protocol();
-                self.version = self.protocol_version();
+                self.established(output)?;
             }
             self.query_stream_sizes()?;
             Ok(HandshakeState::Done)
@@ -376,6 +379,71 @@ impl Context {
         } else {
             Ok(HandshakeState::NeedRead)
         }
+    }
+
+    /// Sends a client flight held by `handshake_step` once the server
+    /// certificate is checked: by the custom-roots verifier, or in a TLS 1.2
+    /// `renegotiation` against the initial handshake's. A failure drops it.
+    fn send_held(
+        &mut self,
+        mut flight: ntex_bytes::BytePages,
+        renegotiation: bool,
+        done: bool,
+        output: &mut ntex_bytes::BytePages,
+    ) -> io::Result<()> {
+        if renegotiation {
+            self.check_server_cert(done, &flight, output)?;
+        } else if self.verify_server(done, output)? {
+            self.verifier = None;
+            self.server_handshake = ServerHandshake::default();
+        }
+        flight.move_to(output);
+        Ok(())
+    }
+
+    /// Completes the initial handshake: validates the client certificate with
+    /// the server's client verifier (a failure sends a fatal alert), then
+    /// caches the protocol version, ALPN and, on a client, the server
+    /// certificate.
+    fn established(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+        self.verify_client(output)?;
+        // Schannel does not report the protocol after a post-handshake
+        // message, e.g. a TLS 1.3 session ticket
+        self.negotiated_alpn = self.query_alpn_protocol();
+        self.version = self.protocol_version();
+        if !self.is_server() {
+            self.server_cert = self.peer_cert();
+        }
+        Ok(())
+    }
+
+    /// Fails a client's TLS 1.2 renegotiation that changes the server certificate.
+    ///
+    /// Runs after every step, before the step's `flight` is sent, and fails
+    /// once SSPI reports a certificate other than the initial handshake's; it
+    /// must report one once the renegotiation is `done`. Schannel reports the
+    /// new certificate only then, after the client's flight, including a
+    /// requested client certificate, was sent, and a fatal alert is appended
+    /// to `output`. A certificate reported earlier drops the flight, without
+    /// an alert: the flight switched SSPI to write keys the peer doesn't have.
+    fn check_server_cert(
+        &mut self,
+        done: bool,
+        flight: &ntex_bytes::BytePages,
+        output: &mut ntex_bytes::BytePages,
+    ) -> io::Result<()> {
+        match self.peer_cert() {
+            None if !done => return Ok(()),
+            cert if cert == self.server_cert => return Ok(()),
+            _ => {}
+        }
+        if flight.is_empty() {
+            let _ = self.fatal_alert(SEC_E_CERT_UNKNOWN, output);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Server certificate changed during renegotiation",
+        ))
     }
 
     /// Validates the server certificate with the custom-roots verifier, if any.
