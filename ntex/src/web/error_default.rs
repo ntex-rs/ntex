@@ -55,6 +55,7 @@ impl<St> WebResponseError<St, DefaultError> for serde_json::Error {
 }
 
 /// `InternalServerError` for `sonic_rs::Error`.
+#[cfg(feature = "sonic-rs")]
 impl<St> WebResponseError<St, DefaultError> for sonic_rs::Error {
     fn error_response(&self, _: &St) -> HttpResponse {
         HttpResponse::render_with(StatusCode::INTERNAL_SERVER_ERROR, self)

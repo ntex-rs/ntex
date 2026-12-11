@@ -19,7 +19,7 @@ rust-version = "1.97"
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs_dep"]
-features = ["tokio", "openssl", "rustls", "compress", "cookie", "ws", "tracker", "ntex-tls/rustls-ring"]
+features = ["tokio", "openssl", "rustls", "compress", "cookie", "ws", "tracker", "sonic-rs", "ntex-tls/rustls-ring"]
 
 [lib]
 name = "ntex"
@@ -61,7 +61,10 @@ tracker = ["ntex-io/tracker", "ntex-net/tracker"]
 # websocket support
 ws = []
 
-# use serde_json instead of sonic-rs to encode and decode JSON bodies
+# encode and decode JSON bodies with sonic-rs instead of serde_json
+sonic-rs = ["dep:sonic-rs"]
+
+# no effect, JSON bodies use serde_json unless `sonic-rs` is enabled; kept for compatibility
 serde = []
 
 # disable [ntex::test] logging configuration
@@ -111,7 +114,7 @@ encoding_rs = { workspace = true }
 mime = { workspace = true }
 serde_json = { workspace = true }
 serde_urlencoded = { workspace = true }
-sonic-rs = { workspace = true }
+sonic-rs = { workspace = true, optional = true }
 urly = { workspace = true, features = ["http"] }
 coo-kie = { workspace = true, optional = true }
 

@@ -45,6 +45,7 @@ impl From<serde_json::Error> for JsonPayloadError {
     }
 }
 
+#[cfg(feature = "sonic-rs")]
 impl From<sonic_rs::Error> for JsonPayloadError {
     fn from(err: sonic_rs::Error) -> JsonPayloadError {
         JsonPayloadError::Deserialize(Some(err.into()))
