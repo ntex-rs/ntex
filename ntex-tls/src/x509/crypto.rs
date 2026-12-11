@@ -96,6 +96,13 @@ pub(crate) fn verify_signature(
         if parsed.signature_algorithm != parsed.tbs_certificate.signature {
             return Ok(false);
         }
+        // Keys and signatures are whole octets; webpki rejects a BIT STRING declaring
+        // unused bits.
+        if parsed.signature_value.unused_bits != 0
+            || issuer.public_key().subject_public_key.unused_bits != 0
+        {
+            return Ok(false);
+        }
         let data = |der| Any::from_der(der).map_err(|e| Error::InvalidDer(e.to_string()));
         let (_, outer) = data(cert.der())?;
         let (rest, _) = data(outer.data)?;
@@ -525,5 +532,70 @@ mod tests {
         let mut sha384 = tbs.to_vec();
         sha384[at + SHA256.len() - 1] = 3;
         assert!(!verify_signature(&resign(&sha384), &parent, &default_provider()).unwrap());
+    }
+
+    /// STATEMENT: A signature BIT STRING declaring unused bits does not verify, nor, with
+    /// rustls, an issuer key BIT STRING declaring them, even when the octets verify.
+    ///
+    /// HOW:
+    /// - Pick a P-256 CA key and a re-signed leaf signature whose last octets are even, so one
+    ///   unused bit is valid DER padding.
+    /// - Check the leaf verifies with 0 unused bits in its signature and not with 1.
+    /// - With rustls, mark one unused bit in the CA key of the parent and check the unmodified
+    ///   leaf no longer verifies against it; OpenSSL clears the padding and accepts the key.
+    #[test]
+    fn bit_string_unused_bits() {
+        crate::x509::test_provider();
+        let key = loop {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            if key.public_key_raw().last().unwrap().is_multiple_of(2) {
+                break key;
+            }
+        };
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(DnType::CommonName, "CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let parent_der = ca.self_signed(&key).unwrap().der().to_vec();
+        let parent = Certificate::from_der(parent_der.clone()).unwrap();
+        let leaf = CertificateParams::default()
+            .signed_by(
+                &KeyPair::generate().unwrap(),
+                &Issuer::from_params(&ca, &key),
+            )
+            .unwrap();
+        let (body, _) = element(leaf.der());
+        let (_, rest) = element(body);
+        let tbs = &body[..body.len() - rest.len()];
+        let (_, signature) = element(rest);
+        let algorithm = &rest[..rest.len() - signature.len()];
+        let signature = loop {
+            let signature = key.sign(tbs).unwrap();
+            if signature.last().unwrap() % 2 == 0 {
+                break signature;
+            }
+        };
+        let with_unused = |unused: u8| {
+            let bits = [&[unused][..], &signature].concat();
+            let body = [tbs, algorithm, &tlv(0x03, &bits)].concat();
+            Certificate::from_der(tlv(0x30, &body)).unwrap()
+        };
+        let provider = default_provider();
+        assert!(verify_signature(&with_unused(0), &parent, &provider).unwrap());
+        assert!(!verify_signature(&with_unused(1), &parent, &provider).unwrap());
+
+        #[cfg(feature = "rustls")]
+        {
+            let raw = key.public_key_raw();
+            let at = parent_der
+                .windows(raw.len())
+                .position(|w| w == raw)
+                .unwrap()
+                - 1;
+            assert_eq!(parent_der[at], 0);
+            let mut padded = parent_der;
+            padded[at] = 1;
+            let padded = Certificate::from_der(padded).unwrap();
+            assert!(!verify_signature(&with_unused(0), &padded, &provider).unwrap());
+        }
     }
 }

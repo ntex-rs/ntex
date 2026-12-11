@@ -19,22 +19,24 @@ impl PeerCerts {
     ///
     /// `chain` is expected leaf-first in the order sent by the peer. If its first element is
     /// the leaf itself (ntex-tls OpenSSL server side) it is removed, so [`Self::chain`]
-    /// never contains the leaf.
+    /// never contains the leaf. Trailing data after either copy is ignored, as in
+    /// [`Certificate::from_der`].
     ///
     /// # Errors
     /// [`Error::InvalidDer`] if the leaf or any chain certificate cannot be parsed.
     pub fn from_der(leaf: Bytes, chain: Vec<Bytes>) -> Result<Self, Error> {
+        let leaf = Certificate::from_der(leaf)?;
         let mut chain = chain.into_iter().peekable();
-        if chain.peek().is_some_and(|first| *first == leaf) {
+        if chain
+            .peek()
+            .is_some_and(|first| first.starts_with(leaf.der()))
+        {
             chain.next();
         }
         let chain = chain
             .map(Certificate::from_der)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(PeerCerts {
-            leaf: Certificate::from_der(leaf)?,
-            chain,
-        })
+        Ok(PeerCerts { leaf, chain })
     }
 
     /// Creates peer certificates from already parsed certificates.
@@ -88,5 +90,36 @@ mod tests {
         let p = PeerCerts::from_der(leaf_der.clone(), vec![]).unwrap();
         assert_eq!(p.chain(), []);
         assert!(PeerCerts::from_der(leaf_der, vec![Bytes::from_static(b"x")]).is_err());
+    }
+
+    /// STATEMENT: The repeated leaf is removed when either copy carries trailing data.
+    ///
+    /// HOW:
+    /// - Parse a leaf with trailing bytes and a chain starting with the plain leaf, then the
+    ///   reverse.
+    /// - Check the chain holds only the CA and the leaf DER has no trailing bytes.
+    #[test]
+    fn strips_leaf_with_trailing_data() {
+        let k = testgen::key();
+        let san = San::default();
+        let ca = testgen::cert("ca", true, None, &k, &san, (-1, 1));
+        let leaf = testgen::cert(
+            "leaf",
+            false,
+            Some((&ca, &k)),
+            &testgen::key(),
+            &san,
+            (-1, 1),
+        );
+        let padded = Bytes::from([leaf.der().as_ref(), b"\0\0"].concat());
+
+        for (leaf_der, first) in [
+            (padded.clone(), leaf.der().clone()),
+            (leaf.der().clone(), padded),
+        ] {
+            let p = PeerCerts::from_der(leaf_der, vec![first, ca.der().clone()]).unwrap();
+            assert_eq!(p.leaf().der(), leaf.der());
+            assert_eq!(p.chain(), std::slice::from_ref(&ca));
+        }
     }
 }

@@ -82,6 +82,15 @@
   doesn't contain `clientAuth`; before, only its validity was checked. This
   also covers Schannel `ClientAuth` roots
 
+* x509: `PeerCerts::from_der` drops the leaf repeated at the start of the
+  chain also when one copy is followed by trailing data, which
+  `Certificate::from_der` ignores; before, the chain kept that copy
+
+* rustls: ordering an `Identity` or `ClientIdentity` chain treats a
+  certificate as signed only if its signature and its issuer's key declare no
+  unused bits, as webpki requires; before, such a malformed certificate could
+  be placed in the presented chain
+
 * `TlsClientConnector::new(&cfg, backend)` takes the backend marker
   as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
   uses `DefaultBackend`
