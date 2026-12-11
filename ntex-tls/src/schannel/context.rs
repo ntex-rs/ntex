@@ -559,19 +559,21 @@ impl Context {
     }
 
     /// Reads the server name and ALPN protocols of the complete `ClientHello`
-    /// at the start of `src`, before Schannel creates the server context.
+    /// at the start of `src`, before Schannel creates the server context. Only
+    /// the `ClientHello` is read, not the handshake data after it; a
+    /// `ClientHello` that no record can hold has no server name.
     ///
     /// Without a common ALPN protocol, either disables ALPN for this
     /// connection or appends a fatal `no_application_protocol` alert to
     /// `output` and fails, Schannel fails without an alert.
     fn client_hello(&mut self, src: &[u8], output: &mut ntex_bytes::BytePages) -> io::Result<()> {
-        let Some(record) = client_hello_record(src) else {
+        let Some(msg) = first_handshake_message(src) else {
             self.servername = None;
             return Ok(());
         };
-        self.servername = record_servername(&record);
+        self.servername = hello_servername(src, &msg);
         let mismatch = self.alpn.as_deref().is_some_and(|alpn| {
-            client_hello_alpn(&record[5..]).is_some_and(|offered| {
+            client_hello_alpn(&msg).is_some_and(|offered| {
                 // the configured protocols follow the list headers
                 let configured = alpn.get(ALPN_BUFFER_HEADER..).unwrap_or_default();
                 !alpn_protocols(offered).any(|p| alpn_protocols(configured).any(|c| c == p))
@@ -1202,26 +1204,43 @@ fn plaintext_fatal_alert(status: windows_sys::core::HRESULT) -> [u8; 7] {
     ]
 }
 
-/// The `ClientHello` in the leading handshake records of `src`, as a single
-/// record.
-fn client_hello_record(src: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let mut records = records(src).take_while(|(ty, _)| *ty == CONTENT_HANDSHAKE);
-    let (_, payload) = records.next()?;
-    let mut record = Cow::Borrowed(&src[..5 + payload.len()]);
-    for (_, payload) in records {
-        record.to_mut().extend_from_slice(payload);
+/// The complete handshake message at the start of the leading handshake
+/// records of `src`, borrowed when the first record holds it.
+fn first_handshake_message(src: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let complete = |msg: &[u8]| match *msg {
+        [a, b, c, d, ..] => Some(message_size([a, b, c, d])).filter(|size| *size <= msg.len()),
+        _ => None,
+    };
+    let mut payloads = records(src)
+        .take_while(|(ty, _)| *ty == CONTENT_HANDSHAKE)
+        .map(|(_, payload)| payload);
+    let first = payloads.next()?;
+    if let Some(size) = complete(first) {
+        return Some(Cow::Borrowed(&first[..size]));
     }
-    if let Cow::Owned(record) = &mut record {
-        // Fragmented messages must be passed in a single record.
-        let len = u16::try_from(record.len() - 5).ok()?;
-        record[1..3].copy_from_slice(&[3, 1]);
-        record[3..5].copy_from_slice(&len.to_be_bytes());
+    let mut msg = first.to_vec();
+    loop {
+        msg.extend_from_slice(payloads.next()?);
+        if let Some(size) = complete(&msg) {
+            msg.truncate(size);
+            return Some(Cow::Owned(msg));
+        }
     }
-    Some(record)
 }
 
-/// Server name indication of the `ClientHello` record built by
-/// [`client_hello_record`].
+/// Server name indication of the `ClientHello` message `msg` read by
+/// [`first_handshake_message`] from `src`, `None` if no record can hold it.
+fn hello_servername(src: &[u8], msg: &[u8]) -> Option<String> {
+    let len = u16::try_from(msg.len()).ok()?.to_be_bytes();
+    // the first record is passed as is when it holds just `msg`
+    if src.get(3..5) == Some(&len[..]) {
+        return record_servername(&src[..5 + msg.len()]);
+    }
+    let record = [&[CONTENT_HANDSHAKE, 3, 1][..], &len[..], msg].concat();
+    record_servername(&record)
+}
+
+/// Server name indication of the single handshake `record`.
 fn record_servername(record: &[u8]) -> Option<String> {
     let mut name = ptr::null_mut();
     let mut len = 0u32;
@@ -1795,7 +1814,7 @@ mod tests {
     }
 
     fn client_hello_servername(src: &[u8]) -> Option<String> {
-        record_servername(&client_hello_record(src)?)
+        hello_servername(src, &first_handshake_message(src)?)
     }
 
     fn server_context() -> Context {
@@ -1856,6 +1875,23 @@ mod tests {
         let mut msg = vec![HANDSHAKE_CLIENT_HELLO];
         msg.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
         msg.extend(body);
+        msg
+    }
+
+    /// `msg`, built by [`client_hello_with`], grown to `size` bytes with a
+    /// trailing padding extension.
+    fn padded_client_hello(msg: &[u8], size: usize) -> Vec<u8> {
+        // type, length, version, random, session id, cipher suites, compression
+        const EXTENSIONS: usize = 4 + 2 + 32 + 1 + 4 + 2;
+        let grow = size - msg.len();
+        let mut msg = msg.to_vec();
+        msg.extend([0, 21]);
+        msg.extend_from_slice(&u16::try_from(grow - 4).unwrap().to_be_bytes());
+        msg.resize(size, 0);
+        msg[1..4].copy_from_slice(&u32::try_from(size - 4).unwrap().to_be_bytes()[1..]);
+        let ext = u16::from_be_bytes([msg[EXTENSIONS], msg[EXTENSIONS + 1]]);
+        let ext = ext + u16::try_from(grow).unwrap();
+        msg[EXTENSIONS..EXTENSIONS + 2].copy_from_slice(&ext.to_be_bytes());
         msg
     }
 
@@ -1961,12 +1997,76 @@ mod tests {
         }
     }
 
+    /// STATEMENT: The ALPN policy applies to a `ClientHello` that, alone or with the handshake data
+    /// after it, does not fit in one record, and the server name comes from the `ClientHello`
+    /// alone.
+    ///
+    /// HOW:
+    /// - Offer `foo` to a server configured with `h2` in a 65,536-byte `ClientHello` in 16 KiB
+    ///   records, in a small one followed by a 65,004-byte handshake record, and in a 40,000-byte
+    ///   one whose last record also holds a 30,004-byte message.
+    /// - Check each step fails with `InvalidData` before Schannel runs and writes exactly the
+    ///   plaintext alert record.
+    /// - Check the server name is read for the latter two, absent for the 65,536-byte one, which
+    ///   no record can hold, and read from a 65,535-byte one, which fits.
+    #[test]
+    fn test_client_hello_beyond_one_record() {
+        let foo = client_hello_with("example.com", Some(&alpn_ext(&[b"foo"])));
+        let largest = padded_client_hello(&foo, MAX_HELD_HANDSHAKE);
+        let large = padded_client_hello(&foo, 40_000);
+        let cases = [
+            (
+                fragments(&largest, &[MAX_RECORD, 2 * MAX_RECORD, 3 * MAX_RECORD]),
+                None,
+            ),
+            (
+                [
+                    record(CONTENT_HANDSHAKE, &foo),
+                    record(CONTENT_HANDSHAKE, &message(14, 65_000)),
+                ]
+                .concat(),
+                Some("example.com"),
+            ),
+            (
+                fragments(&[&large[..], &message(14, 30_000)].concat(), &[20_000]),
+                Some("example.com"),
+            ),
+        ];
+        for (case, (src, name)) in cases.into_iter().enumerate() {
+            let mut ctx = Context::server(&server_config().set_alpn_protocols(&["h2"]));
+            let mut src = BytesMut::copy_from_slice(&src);
+            let mut out = ntex_bytes::BytePages::default();
+            let err = ctx.handshake_step(Some(&mut src), &mut out).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "case {case}");
+            assert_eq!(
+                err.to_string(),
+                "TLS client offered no supported ALPN protocol",
+                "case {case}"
+            );
+            assert!(!ctx.have_ctxt, "case {case}");
+            assert_eq!(
+                &out.freeze()[..],
+                NO_APPLICATION_PROTOCOL_ALERT,
+                "case {case}"
+            );
+            assert_eq!(ctx.servername.as_deref(), name, "case {case}");
+        }
+
+        let fits = padded_client_hello(&foo, usize::from(u16::MAX));
+        let src = fragments(&fits, &[MAX_RECORD]);
+        assert_eq!(
+            client_hello_servername(&src).as_deref(),
+            Some("example.com")
+        );
+    }
+
     /// STATEMENT: SNI parsing accepts a complete leading `ClientHello`, including fragmented records.
     ///
     /// HOW:
     /// - Split a generated `ClientHello` at several boundaries and check both parsing and context SNI.
-    /// - Check incomplete, misplaced, wrong-type, oversized, and additional handshake messages are rejected.
-    /// - Check non-handshake or incomplete trailing records do not hide an otherwise valid server name.
+    /// - Check incomplete, misplaced, wrong-type and oversized messages are rejected.
+    /// - Check trailing records, including another handshake message, do not hide an otherwise valid
+    ///   server name.
     #[test]
     fn test_client_hello_servername() {
         let msg = client_hello_message("example.com");
@@ -2004,21 +2104,22 @@ mod tests {
             record(CONTENT_CHANGE_CIPHER_SPEC, &[1]),
             record(CONTENT_APPLICATION_DATA, b"data"),
             vec![CONTENT_HANDSHAKE, 3, 3, 0],
+            record(CONTENT_HANDSHAKE, &message(14, 0)),
         ] {
             assert_eq!(
                 client_hello_servername(&[&hello[..], &tail].concat()).as_deref(),
                 Some("example.com")
             );
         }
-        let extra = record(CONTENT_HANDSHAKE, &message(14, 0));
-        assert!(client_hello_servername(&[&hello[..], &extra].concat()).is_none());
     }
 
-    /// STATEMENT: Single-record handshakes avoid copying and allocate only an extracted server name.
+    /// STATEMENT: Single-record handshakes avoid copying and allocate only an extracted server name,
+    /// plus one record copy when the record holds more than the `ClientHello`.
     ///
     /// HOW:
     /// - Vary record versions, message counts, and trailing application data while counting allocations.
-    /// - Check coalescing leaves bytes unchanged with no allocations, and SNI parsing allocates only on success.
+    /// - Check coalescing leaves bytes unchanged with no allocations, and SNI parsing finds the name
+    ///   with one allocation, or two when another message follows in the record.
     #[test]
     fn test_single_record_handshake_allocations() {
         let msg = client_hello_message("example.com");
@@ -2036,12 +2137,12 @@ mod tests {
                     assert_eq!(count, 0, "single-record coalescing must borrow its input");
 
                     let (name, count) = allocations(|| client_hello_servername(&buf));
-                    let expected = (data.len() == msg.len()).then_some("example.com");
-                    assert_eq!(name.as_deref(), expected, "record minor {minor}");
+                    assert_eq!(name.as_deref(), Some("example.com"), "record minor {minor}");
+                    let copies = usize::from(data.len() != msg.len());
                     assert_eq!(
                         count,
-                        usize::from(expected.is_some()),
-                        "only the owned server name needs an allocation"
+                        1 + copies,
+                        "only the owned server name and a rebuilt record need allocations"
                     );
                 }
             }

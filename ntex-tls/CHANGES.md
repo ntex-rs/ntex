@@ -22,6 +22,12 @@
   none of them configured, with a fatal `no_application_protocol` alert and
   `InvalidData`; before, Schannel failed the handshake without an alert
 
+* schannel: a server reads the server name and ALPN protocols from the
+  `ClientHello` alone; before, a `ClientHello` that, with the handshake data
+  after it, did not fit in one record (from 64 KiB) skipped the ALPN check and
+  had no server name, and another handshake message after it hid the server
+  name. A `ClientHello` of 64 KiB still has no server name
+
 * schannel: a server refuses TLS 1.2 renegotiation with a fatal
   `handshake_failure` alert and fails the connection with `InvalidData`;
   before, a client could renegotiate and replace or drop a verified client
