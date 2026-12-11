@@ -527,7 +527,7 @@ mod imp {
 
     fn name(cn: &str) -> Vec<u8> {
         // quoted, so surrounding and repeated whitespace is preserved
-        let x500 = wide(&format!("CN=\"{}\"", cn.replace('"', "\"\"")));
+        let x500 = wide(&format!("CN=\"{}\"", cn.replace('"', "\"\"")), "name").unwrap();
         let flags = CERT_X500_NAME_STR | CERT_NAME_STR_FORCE_UTF8_DIR_STR_FLAG;
         // SAFETY: the name is NUL terminated.
         two_pass(|buf, len| unsafe {
@@ -600,7 +600,11 @@ mod imp {
             (ALT_RFC822, san.email),
         ]
         .into_iter()
-        .flat_map(|(choice, values)| values.iter().map(move |v| (choice, wide(v))))
+        .flat_map(|(choice, values)| {
+            values
+                .iter()
+                .map(move |v| (choice, wide(v, "subject alternative name").unwrap()))
+        })
         .collect();
         let ips: Vec<Vec<u8>> = san
             .ip
@@ -746,7 +750,7 @@ mod imp {
             )
         })
         .unwrap();
-        let pw = wide(pw);
+        let pw = wide(pw, "password").unwrap();
         let flags =
             EXPORT_PRIVATE_KEYS | REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY | REPORT_NO_PRIVATE_KEY;
         // SAFETY: the store is open, the password is NUL terminated and `buf` is writable

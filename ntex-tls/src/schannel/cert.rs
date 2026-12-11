@@ -122,8 +122,9 @@ impl Certificate {
     ///
     /// # Errors
     ///
-    /// Fails if the archive cannot be decoded with `password`, has no
-    /// certificate with a private key, or the key cannot be stored.
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `password` contains a NUL
+    /// character; fails if the archive cannot be decoded with `password`, has
+    /// no certificate with a private key, or the key cannot be stored.
     pub fn from_pkcs12(der: &[u8], password: &str) -> io::Result<Self> {
         // a key persisted by the import is named after the archive's friendly
         // name, imports of the same archive would share and delete it; the key
@@ -163,8 +164,9 @@ impl Certificate {
     ///
     /// # Errors
     ///
-    /// Fails if the store cannot be opened, the certificate is not found, or
-    /// it has no associated private key.
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `store` contains a NUL
+    /// character; fails if the store cannot be opened, the certificate is not
+    /// found, or it has no associated private key.
     pub fn from_store(
         location: CertStoreLocation,
         store: &str,
@@ -198,8 +200,9 @@ impl Certificate {
     ///
     /// # Errors
     ///
-    /// Fails if `subject` is empty, the store cannot be opened, or no matching
-    /// certificate is found.
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `subject` is empty, or
+    /// `store` or `subject` contains a NUL character; fails if the store cannot
+    /// be opened, or no matching certificate is found.
     pub fn from_store_by_subject(
         location: CertStoreLocation,
         store: &str,
@@ -222,7 +225,7 @@ impl Certificate {
             if found.as_ref().is_none_or(|(last, _)| not_after > *last) {
                 found = Some((not_after, cert.duplicate()));
             }
-        });
+        })?;
         found
             .map(|(_, cert)| Self(Arc::new(CertContext::new(cert))))
             .ok_or_else(|| {
@@ -385,7 +388,7 @@ fn persist_pkcs8(cert: &Cert, pkcs8: &[u8]) -> io::Result<()> {
         let _ = write!(name, "{b:02x}");
         name
     });
-    let name = wide(&name);
+    let name = wide(&name, "key name")?;
 
     let prov = NcryptHandle::software_provider().map_err(io::Error::from_raw_os_error)?;
     let mut name_buf = BCryptBuffer {
@@ -1096,6 +1099,28 @@ mod tests {
         let err = Certificate::from_store_by_subject(CertStoreLocation::CurrentUser, "MY", "")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// STATEMENT: Store lookups reject a store name or subject containing a NUL, not cut it at
+    /// the NUL.
+    ///
+    /// HOW:
+    /// - Look up a thumbprint in `MY\0x`, a subject in `MY\0x`, and the subject `ntex\0x` in
+    ///   `MY`.
+    /// - Check each fails with `InvalidInput` naming the NUL, not `NotFound` from a lookup with
+    ///   the cut string.
+    #[test]
+    fn test_store_lookup_rejects_nul() {
+        let location = CertStoreLocation::CurrentUser;
+        for result in [
+            Certificate::from_store(location, "MY\0x", &[0; 20]),
+            Certificate::from_store_by_subject(location, "MY\0x", "CN=ntex"),
+            Certificate::from_store_by_subject(location, "MY", "ntex\0x"),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert!(err.to_string().contains("NUL"), "{err}");
+        }
     }
 
     /// Removes certificates from both intermediate CA stores on drop.
