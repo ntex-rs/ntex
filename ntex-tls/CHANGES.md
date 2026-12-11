@@ -88,6 +88,12 @@
   outside `max_concurrent_ssl_accept` and the handshake timeout, and accepted
   a new client certificate
 
+* openssl: each `TlsServerAcceptor` sets a random session ID context, so its
+  sessions resume only on that acceptor; `openssl_hook` can set a shared one.
+  Before, every acceptor used the same context, so with ticket keys or a
+  session cache shared through the hook, a session resumed on an acceptor with
+  other client authentication and skipped its client certificate check
+
 * rustls and Windows: `CaCerts` rejects a pinned leaf whose Extended Key Usage
   doesn't contain `clientAuth`; before, only its validity was checked. This
   also covers Schannel `ClientAuth` roots

@@ -26,9 +26,13 @@ impl Backend for Openssl {
         // accept limits or replace its certificate; OpenSSL 3.0+ refuses by default.
         #[cfg(ntex_openssl_no_reneg)]
         builder.set_options(tls_openssl::ssl::SslOptions::NO_RENEGOTIATION);
-        // enables session resumption with client certificates
+        // Required to resume sessions with client certificates. Random, so sessions
+        // resume only on this acceptor, also when the hook shares ticket keys or a
+        // session cache: resumption doesn't check the client certificate again.
+        let mut sid_ctx = [0; 32];
+        tls_openssl::rand::rand_bytes(&mut sid_ctx).map_err(io::Error::other)?;
         builder
-            .set_session_id_context(b"ntex-tls")
+            .set_session_id_context(&sid_ctx)
             .map_err(io::Error::other)?;
         crate::openssl::set_identity(&mut builder, &cfg.identity)
             .map_err(|e| invalid(format!("openssl: {e}")))?;
