@@ -9,7 +9,7 @@ use ntex::codec::BytesCodec;
 use ntex::http::error::PayloadError;
 use ntex::http::header::{self, HeaderName, HeaderValue};
 use ntex::http::test::{self, server as test_server};
-use ntex::http::{HttpService, Method, Request, Response, StatusCode, Version, body, h1, openssl};
+use ntex::http::{HttpService, Method, Request, Response, StatusCode, Version, body, h1, secure};
 use ntex::service::cfg::SharedCfg;
 use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{Bytes, BytesMut, Either, select};
@@ -32,7 +32,7 @@ where
     Ok(body)
 }
 
-fn ssl_acceptor() -> SslAcceptor {
+fn ssl_acceptor() -> ntex::server::openssl::SslAcceptor {
     // load ssl keys
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
@@ -56,7 +56,7 @@ fn ssl_acceptor() -> SslAcceptor {
         .set_alpn_protos(b"\x08http/1.1\x02h2")
         .expect("Cannot contrust SslAcceptor");
 
-    builder.build()
+    ntex::server::openssl::SslAcceptor::new(builder.build())
 }
 
 /// STATEMENT: An HTTP/2-only service accepts secure GET requests through OpenSSL.
@@ -67,7 +67,7 @@ fn ssl_acceptor() -> SslAcceptor {
 #[ntex::test]
 async fn test_h2() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().build())),
         )
@@ -90,7 +90,7 @@ async fn test_h2_control() -> io::Result<()> {
 
     let srv = test_server(async move |_| {
         let num = num2.clone();
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::new(async |mut req: Request| {
                 let body = load_body(req.take_payload()).await.unwrap();
@@ -149,8 +149,8 @@ async fn test_h1() -> io::Result<()> {
             .set_certificate_chain_file("./tests/cert.pem")
             .unwrap();
 
-        openssl(
-            builder.build(),
+        secure(
+            ntex::server::openssl::SslAcceptor::new(builder.build()),
             HttpService::h1(async |_| Ok::<_, io::Error>(Response::Ok().build())),
         )
     });
@@ -168,7 +168,7 @@ async fn test_h1() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_request_headers_not_shared() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |req: Request| {
                 let mut hdrs: Vec<_> = req
@@ -216,7 +216,7 @@ async fn test_h2_request_headers_not_shared() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_origin_form_uri() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |req: Request| {
                 let head = req.head();
@@ -244,7 +244,7 @@ async fn test_h2_origin_form_uri() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_1() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::new(async |req: Request| {
                 assert!(req.peer_addr().is_some());
@@ -268,7 +268,7 @@ async fn test_h2_1() -> io::Result<()> {
 async fn test_h2_body() -> io::Result<()> {
     let data = "HELLOWORLD".to_owned().repeat(64 * 1024);
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async move |mut req: Request| {
                 let body = load_body(req.take_payload())
@@ -299,7 +299,7 @@ async fn test_h2_body() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_content_length() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async move |req: Request| {
                 let indx: usize = req.uri().path().as_str()[1..].parse().unwrap();
@@ -351,7 +351,7 @@ async fn test_h2_headers() {
 
     let srv = test_server(async move |_| {
         let data = data.clone();
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async move |_| {
                 let mut builder = Response::Ok();
@@ -416,7 +416,7 @@ const STR: &str = "Hello World Hello World Hello World Hello World Hello World \
 #[ntex::test]
 async fn test_h2_body2() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -438,7 +438,7 @@ async fn test_h2_body2() {
 #[ntex::test]
 async fn test_h2_head_empty() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::new(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -466,7 +466,7 @@ async fn test_h2_head_empty() {
 #[ntex::test]
 async fn test_h2_head_binary() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| {
                 Ok::<_, io::Error>(Response::Ok().content_length(STR.len() as u64).body(STR))
@@ -495,7 +495,7 @@ async fn test_h2_head_binary() {
 #[ntex::test]
 async fn test_h2_head_binary2() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -518,7 +518,7 @@ async fn test_h2_head_binary2() {
 #[ntex::test]
 async fn test_h2_body_length() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| {
                 let body = once(ready(Ok(Bytes::from_static(STR.as_ref()))));
@@ -545,7 +545,7 @@ async fn test_h2_body_length() {
 #[ntex::test]
 async fn test_h2_body_chunked_explicit() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| {
                 let body = once(ready(Ok::<_, io::Error>(Bytes::from_static(STR.as_ref()))));
@@ -577,7 +577,7 @@ async fn test_h2_body_chunked_explicit() {
 #[ntex::test]
 async fn test_h2_response_http_error_handling() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| {
                 let broken_header = Bytes::from_static(b"\0\0\0");
@@ -606,7 +606,7 @@ async fn test_h2_response_http_error_handling() {
 #[ntex::test]
 async fn test_h2_service_error() {
     let srv = test_server(async move |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async |_| {
                 Err::<Response, _>(InternalError::default("error", StatusCode::BAD_REQUEST))
@@ -649,7 +649,7 @@ async fn test_h2_client_drop() -> io::Result<()> {
         let tx = tx.clone();
         let count = count2.clone();
         let started = started2.clone();
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async move |req: Request| {
                 let st = SetOnDrop(count.clone(), tx.clone());
@@ -692,7 +692,7 @@ async fn test_ssl_handshake_timeout() {
 
     let srv = test::server_with_config(
         async move |_| {
-            openssl(
+            secure(
                 ssl_acceptor(),
                 HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().build())),
             )
@@ -714,7 +714,7 @@ async fn test_ssl_handshake_timeout() {
 #[ntex::test]
 async fn test_ws_transport() {
     let srv = test_server(async |_| {
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::new(async |_| Ok::<_, io::Error>(Response::NotFound())).h1_control(
                 async move |req: h1::Control<_, _>| {
@@ -780,7 +780,7 @@ async fn test_h2_graceful_shutdown() -> io::Result<()> {
     let srv = test_server(async move |_| {
         let tx = tx.clone();
         let count = count2.clone();
-        openssl(
+        secure(
             ssl_acceptor(),
             HttpService::h2(async move |_| {
                 let count = count.clone();

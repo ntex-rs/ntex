@@ -328,8 +328,6 @@ mod tls_server {
     use ntex::codec::BytesCodec;
     use ntex::http::{HttpService, Response, StatusCode, body, h1, header, test};
     use ntex::io::{Io, Layer, types::HttpProtocol};
-    use ntex::server::TlsError;
-    use ntex::service::Service;
     use ntex::tls::client::TlsClientConfig;
     use ntex::tls::server::{
         AlpnMismatch, Backend, ClientAuth, TlsServerAcceptor, TlsServerConfig,
@@ -402,10 +400,7 @@ mod tls_server {
                         }
                         Ok(ack)
                     });
-                acceptor
-                    .clone()
-                    .map_err(TlsError::Tls)
-                    .and_then(h1.map_err(TlsError::Service))
+                ntex::http::secure(acceptor.clone(), h1)
             }
         });
 

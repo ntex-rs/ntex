@@ -13,7 +13,7 @@ use ntex::tls::{ALPN_HTTP1, client::Openssl, client::TlsClientConfig};
 use ntex::web::{self, App, HttpResponse};
 use ntex::{SharedCfg, service, time::Seconds};
 
-fn ssl_acceptor() -> SslAcceptor {
+fn ssl_acceptor() -> ntex::server::openssl::SslAcceptor {
     // load ssl keys
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
@@ -31,11 +31,11 @@ fn ssl_acceptor() -> SslAcceptor {
         }
     });
     builder.set_alpn_protos(b"\x02h2").unwrap();
-    builder.build()
+    ntex::server::openssl::SslAcceptor::new(builder.build())
 }
 
 /// Acceptor that records each ALPN list a client offers and prefers `h2`.
-fn recording_acceptor(offered: Arc<Mutex<Vec<Vec<u8>>>>) -> SslAcceptor {
+fn recording_acceptor(offered: Arc<Mutex<Vec<Vec<u8>>>>) -> ntex::server::openssl::SslAcceptor {
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
         .set_private_key_file("./tests/key.pem", SslFiletype::PEM)
@@ -47,7 +47,7 @@ fn recording_acceptor(offered: Arc<Mutex<Vec<Vec<u8>>>>) -> SslAcceptor {
         offered.lock().unwrap().push(protos.to_vec());
         select_next_proto(b"\x02h2\x08http/1.1", protos).ok_or(AlpnError::NOACK)
     });
-    builder.build()
+    ntex::server::openssl::SslAcceptor::new(builder.build())
 }
 
 /// Client builder that skips certificate verification and offers HTTP/2 and HTTP/1.1.
@@ -76,7 +76,7 @@ async fn test_connection_reuse_h2() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(http::openssl(
+        .and_then(http::secure(
             ssl_acceptor(),
             HttpService::h2(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
@@ -122,7 +122,7 @@ async fn test_h2_stream_limit_waits_for_payload() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(http::openssl(
+        .and_then(http::secure(
             ssl_acceptor(),
             HttpService::h2(async |req: Request| {
                 let slow = req.path() == "/slow";
@@ -182,7 +182,7 @@ async fn test_h2_keepalive_waits_for_request_body() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(http::openssl(
+        .and_then(http::secure(
             ssl_acceptor(),
             HttpService::h2(async |mut req: Request| {
                 // drain the request body after the response is sent
@@ -235,7 +235,7 @@ async fn test_h2_unread_request_body_is_reset() {
     use ntex::util::Bytes;
 
     let srv = test_server(async |_| {
-        http::openssl(
+        http::secure(
             ssl_acceptor(),
             HttpService::h2(async |_: Request| Ok::<_, std::io::Error>(Response::Ok().body("ok"))),
         )
@@ -292,7 +292,7 @@ async fn test_h2_stalled_request_body_is_dropped_on_reset() {
     use ntex::util::Bytes;
 
     let srv = test_server(async |_| {
-        http::openssl(
+        http::secure(
             ssl_acceptor(),
             HttpService::h2(async |_: Request| Ok::<_, std::io::Error>(Response::Ok().body("ok"))),
         )
@@ -348,7 +348,7 @@ async fn test_h2_request_body_dropped_after_response_is_reset() {
     use ntex::util::{Bytes, stream_recv};
 
     let srv = test_server(async |_| {
-        http::openssl(
+        http::secure(
             ssl_acceptor(),
             HttpService::h2(async |mut req: Request| {
                 // the request body is dropped after the response is complete
@@ -399,7 +399,7 @@ async fn test_h2_request_body_dropped_after_response_is_reset() {
 
 fn verify_server() -> http::test::TestServer {
     test_server(async |_| {
-        http::openssl(
+        http::secure(
             ssl_acceptor(),
             HttpService::h2(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
@@ -518,7 +518,7 @@ async fn test_h2_empty_body_and_path() {
     use ntex::http::{Request, Response, body::Body, header};
 
     let srv = test_server(async |_| {
-        http::openssl(
+        http::secure(
             ssl_acceptor(),
             HttpService::h2(async |req: Request| {
                 let len = req
@@ -544,7 +544,7 @@ fn alpn_server() -> (http::test::TestServer, Arc<Mutex<Vec<Vec<u8>>>>) {
     let offered = Arc::new(Mutex::new(Vec::new()));
     let offered2 = offered.clone();
     let srv = test_server(async move |_| {
-        http::openssl(
+        http::secure(
             recording_acceptor(offered2.clone()),
             HttpService::new(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),

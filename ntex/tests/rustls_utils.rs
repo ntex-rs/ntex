@@ -21,6 +21,37 @@ pub(crate) fn insecure_client_config() -> ntex::tls::client::TlsClientConfig {
         .rustls_provider(Arc::new(provider))
 }
 
+/// Native rustls acceptor for the test certificate, offering `protos` over ALPN.
+#[cfg(feature = "rustls")]
+pub(crate) fn rustls_acceptor(protos: &[&str]) -> ntex::server::rustls::TlsAcceptor {
+    let mut config = tls_acceptor();
+    config.alpn_protocols = protos.iter().map(|p| p.as_bytes().to_vec()).collect();
+    ntex::server::rustls::TlsAcceptor::from(config)
+}
+
+/// Engine-neutral rustls acceptor for the test certificate, using ring and offering
+/// `protos` over ALPN.
+#[cfg(feature = "rustls")]
+pub(crate) fn tls_server_acceptor(
+    protos: &[&str],
+) -> ntex::tls::server::TlsServerAcceptor<ntex::tls::Rustls> {
+    use ntex::tls::{server::TlsServerAcceptor, server::TlsServerConfig, x509::Identity};
+
+    // deprecated for lacking post-quantum key exchange, which the tests do not need
+    #[allow(deprecated)]
+    let provider = Arc::new(tls_rustls::crypto::ring::default_provider());
+    let identity = Identity::from_pem_with_provider(
+        &std::fs::read("tests/cert.pem").unwrap(),
+        &std::fs::read("tests/key.pem").unwrap(),
+        provider.clone(),
+    )
+    .unwrap();
+    let config = TlsServerConfig::new(identity)
+        .alpn(protos)
+        .rustls_provider(provider);
+    TlsServerAcceptor::new(&config, ntex::tls::Rustls).unwrap()
+}
+
 pub(crate) fn tls_acceptor_arc() -> Arc<tls_rustls::ServerConfig> {
     Arc::new(tls_acceptor())
 }
