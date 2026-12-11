@@ -759,17 +759,18 @@ async fn ip_target<B: Backend>() {
     }
 }
 
-/// STATEMENT: A server certificate given as a custom root is trusted by itself, a
-/// CA-issued one only on backends that support it, and the host name is still checked.
+/// STATEMENT: A server certificate given as a custom root is trusted by itself on every
+/// backend, it can't issue other certificates, and the host name is still checked.
 ///
 /// HOW:
-/// - Trust only the server certificate, which the private CA issued. With
-///   `issued_trusted`, connecting to `localhost` succeeds whether the server sends only
-///   that certificate or the CA too; otherwise both are rejected.
+/// - Trust only the server certificate, which the private CA issued: connecting to
+///   `localhost` succeeds whether the server sends only that certificate or the CA too.
 /// - Trust only a self-signed `localhost` server certificate: connecting to `localhost`
-///   succeeds on every backend.
-/// - Connecting as `example.com` is rejected for each server.
-async fn pinned_leaf<B: Backend>(issued_trusted: bool) {
+///   succeeds.
+/// - A server whose `localhost` certificate the pinned self-signed certificate issued is
+///   rejected, whether or not it also sends the pinned certificate.
+/// - Connecting as `example.com` is rejected for each accepted server.
+async fn pinned_leaf<B: Backend>() {
     let pki = pki();
     let pinned = connector::<B>(&TlsClientConfig::new().roots([pki.server.clone()]));
     let with_ca = ServerOpts {
@@ -778,11 +779,7 @@ async fn pinned_leaf<B: Backend>(issued_trusted: bool) {
     };
     for server in [Server::plain(&pki), Server::new(&pki, &with_ca)] {
         let (client, srv) = handshake(&pinned, "localhost", &server).await;
-        if issued_trusted {
-            round_trip(&client.unwrap(), &srv.unwrap()).await;
-        } else {
-            assert!(client.is_err());
-        }
+        round_trip(&client.unwrap(), &srv.unwrap()).await;
         let (client, _) = handshake(&pinned, "example.com", &server).await;
         assert!(client.is_err());
     }
@@ -792,8 +789,23 @@ async fn pinned_leaf<B: Backend>(issued_trusted: bool) {
         dns: &["localhost"],
         ..San::default()
     };
+    let pin = testgen::cert("localhost", false, None, &key, &san, (-1, 1));
+    let forged_key = testgen::key();
+    let forged = Pki {
+        server: testgen::cert(
+            "forged",
+            false,
+            Some((&pin, &key)),
+            &forged_key,
+            &san,
+            (-1, 1),
+        ),
+        server_key: forged_key,
+        ca: pki.ca.clone(),
+        ca_key: testgen::key(),
+    };
     let self_signed = Pki {
-        server: testgen::cert("localhost", false, None, &key, &san, (-1, 1)),
+        server: pin,
         server_key: key,
         ..pki
     };
@@ -803,6 +815,15 @@ async fn pinned_leaf<B: Backend>(issued_trusted: bool) {
     round_trip(&client.unwrap(), &srv.unwrap()).await;
     let (client, _) = handshake(&pinned, "example.com", &server).await;
     assert!(client.is_err());
+
+    let with_pin = ServerOpts {
+        chain: vec![self_signed.server.clone()],
+        ..ServerOpts::default()
+    };
+    for server in [Server::plain(&forged), Server::new(&forged, &with_pin)] {
+        let (client, _) = handshake(&pinned, "localhost", &server).await;
+        assert!(client.is_err());
+    }
 }
 
 /// STATEMENT: An intermediate CA in the custom roots is a trust anchor, and it doesn't
@@ -1088,15 +1109,14 @@ mod openssl {
         super::client_identity::<B>().await;
     }
 
-    /// STATEMENT: OpenSSL trusts a CA-issued server certificate given as a custom root
-    /// by itself, and still checks the host name.
+    /// STATEMENT: OpenSSL trusts a server certificate given as a custom root by itself,
+    /// never as the issuer of another certificate, and still checks the host name.
     ///
     /// HOW:
-    /// - Run `pinned_leaf` with the OpenSSL backend, expecting the CA-issued server
-    ///   certificate to be trusted.
+    /// - Run `pinned_leaf` with the OpenSSL backend.
     #[ntex::test]
     async fn pinned_leaf() {
-        super::pinned_leaf::<B>(true).await;
+        super::pinned_leaf::<B>().await;
     }
 
     /// STATEMENT: The OpenSSL hook runs after the neutral settings and its errors fail `new`.
@@ -1166,15 +1186,14 @@ mod rustls {
         super::client_identity::<B>().await;
     }
 
-    /// STATEMENT: rustls trusts a server certificate given as a custom root by itself only
-    /// when it is self-signed, and still checks the host name.
+    /// STATEMENT: rustls trusts a server certificate given as a custom root by itself,
+    /// never as the issuer of another certificate, and still checks the host name.
     ///
     /// HOW:
-    /// - Run `pinned_leaf` with the rustls backend, expecting the CA-issued server
-    ///   certificate to be rejected.
+    /// - Run `pinned_leaf` with the rustls backend.
     #[ntex::test]
     async fn pinned_leaf() {
-        super::pinned_leaf::<B>(false).await;
+        super::pinned_leaf::<B>().await;
     }
 
     /// Ring provider without TLS 1.3 cipher suites.
@@ -1644,15 +1663,14 @@ mod schannel {
         }
     }
 
-    /// STATEMENT: Schannel trusts a CA-issued server certificate given as a custom root
-    /// by itself, and still checks the host name.
+    /// STATEMENT: Schannel trusts a server certificate given as a custom root by itself,
+    /// never as the issuer of another certificate, and still checks the host name.
     ///
     /// HOW:
-    /// - Run `pinned_leaf` with the Schannel backend, expecting the CA-issued server
-    ///   certificate to be trusted.
+    /// - Run `pinned_leaf` with the Schannel backend.
     #[ntex::test]
     async fn pinned_leaf() {
-        super::pinned_leaf::<B>(true).await;
+        super::pinned_leaf::<B>().await;
     }
 
     /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput`.

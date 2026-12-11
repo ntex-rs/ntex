@@ -742,10 +742,13 @@ impl Drop for Engine {
 /// Builds the chain with an exclusive-root [`Engine`] from the certificates sent by the server
 /// and the configured roots only (no AIA, no revocation), requires the server authentication
 /// usage, checks the validity of every certificate including the trust anchor, then runs the
-/// SSL server policy, which matches the server name.
+/// SSL server policy, which matches the server name. A root that is not a CA
+/// ([`crate::x509::crypto::is_ca`]) is trusted only as the leaf: the engine would let one
+/// without basic constraints issue.
 pub(crate) struct ServerVerifier {
     engine: Engine,
     roots: Vec<Certificate>,
+    pins: Vec<Certificate>,
 }
 
 impl fmt::Debug for ServerVerifier {
@@ -766,6 +769,11 @@ impl ServerVerifier {
         Ok(ServerVerifier {
             engine: Engine::new(store).map_err(io::Error::other)?,
             roots: roots.to_vec(),
+            pins: roots
+                .iter()
+                .filter(|root| !crate::x509::crypto::is_ca_der(root.der()))
+                .cloned()
+                .collect(),
         })
     }
 
@@ -870,8 +878,13 @@ impl ServerVerifier {
             return Err((hr, rejected(error_names(status))));
         }
 
-        for cert in chain.certificates() {
+        for (i, cert) in chain.certificates().into_iter().enumerate() {
             let der = cert.der();
+            if i > 0 && self.pins.iter().any(|p| p.der().as_ref() == der) {
+                return Err(untrusted(
+                    "issuer is a pinned certificate that is not a CA".to_string(),
+                ));
+            }
             if let Some(root) = self.roots.iter().find(|r| r.der().as_ref() == der) {
                 // the chain engine does not check the validity of trust anchors
                 if now < root.not_before() || now > root.not_after() {

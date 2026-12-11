@@ -10,12 +10,13 @@ use tls_rustls::pki_types::{CertificateDer, UnixTime};
 use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use tls_rustls::server::{Acceptor, WebPkiClientVerifier};
 use tls_rustls::{
-    DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
-    SupportedCipherSuite, SupportedProtocolVersion, sign::SingleCertAndKey, version,
+    DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme, SupportedCipherSuite,
+    SupportedProtocolVersion, sign::SingleCertAndKey, version,
 };
 
 use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
-use crate::{Engine, Rustls, TlsVersion, rustls::TlsServerFilter};
+use crate::rustls::{PinnedClient, Roots, TlsServerFilter};
+use crate::{Engine, Rustls, TlsVersion};
 
 /// rustls server configuration built by the [`Rustls`] backend.
 ///
@@ -73,18 +74,27 @@ impl Backend for Rustls {
                 builder.with_client_cert_verifier(Arc::new(AnyClientCert(provider.clone())))
             }
             ClientAuth::Optional(roots) | ClientAuth::Required(roots) => {
-                let mut store = RootCertStore::empty();
+                let mut store = Roots::new();
                 for root in client_roots(roots, Engine::Rustls)? {
-                    store
-                        .add(CertificateDer::from(root.der().to_vec()))
-                        .map_err(|e| err(&e))?;
+                    store.add(root.der()).map_err(|e| err(&e))?;
                 }
-                let mut verifier =
-                    WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider.clone());
-                if matches!(cfg.client_auth, ClientAuth::Optional(_)) {
-                    verifier = verifier.allow_unauthenticated();
-                }
-                builder.with_client_cert_verifier(verifier.build().map_err(|e| err(&e))?)
+                let optional = matches!(cfg.client_auth, ClientAuth::Optional(_));
+                let verifier: Arc<dyn ClientCertVerifier> = if store.pins.is_empty() {
+                    let mut verifier = WebPkiClientVerifier::builder_with_provider(
+                        Arc::new(store.anchors),
+                        provider.clone(),
+                    );
+                    if optional {
+                        verifier = verifier.allow_unauthenticated();
+                    }
+                    verifier.build().map_err(|e| err(&e))?
+                } else {
+                    Arc::new(
+                        PinnedClient::new(store, !optional, provider.clone())
+                            .map_err(|e| err(&e))?,
+                    )
+                };
+                builder.with_client_cert_verifier(verifier)
             }
         };
         // the app's `Arc`, so an identity loaded with it keeps its key
@@ -273,7 +283,7 @@ mod tests {
     use ntex_io::testing::IoTest;
     use ntex_service::cfg::SharedCfg;
     use tls_rustls::pki_types::ServerName;
-    use tls_rustls::{ClientConfig, ClientConnection};
+    use tls_rustls::{ClientConfig, ClientConnection, RootCertStore};
 
     use super::*;
 

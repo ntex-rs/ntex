@@ -2,9 +2,10 @@
 //!
 //! [`CaCerts::is_trusted`] semantics (all targets):
 //! - an empty store never trusts anything;
-//! - every registered certificate is a trust anchor, it does not have to be self-signed
-//!   (OpenSSL `X509_V_FLAG_PARTIAL_CHAIN`); in particular a registered leaf certificate
-//!   pins that leaf;
+//! - every registered CA certificate is a trust anchor, it does not have to be self-signed
+//!   (OpenSSL `X509_V_FLAG_PARTIAL_CHAIN`);
+//! - a registered certificate that is not a CA (OpenSSL's `X509_check_ca` rule) pins itself:
+//!   a peer presenting exactly that leaf is trusted, and no certificate it issued is;
 //! - certificates sent by the peer ([`PeerCerts::chain`]) are untrusted intermediates;
 //! - validity periods of all certificates on the verified path, including the anchor, are
 //!   checked against `now`;
@@ -24,12 +25,15 @@
 //! - a certificate with an extended key usage extension that does not contain
 //!   `clientAuth` is rejected (OpenSSL ignores EKU of intermediates);
 //! - weak signature algorithms (e.g. SHA-1) follow the Windows weak crypto policy;
-//! - basic constraints, X.509 v1 and critical extension handling follow Crypt32 rules;
+//! - basic constraints of certificates sent by the peer, X.509 v1 and critical extension
+//!   handling follow Crypt32 rules;
 //! - a pinned leaf (leaf DER equal to a registered certificate) is trusted after a validity
 //!   check only, without the chain engine, so its extended key usage is not checked;
 //! - error strings in [`TrustError`] differ.
 //!
 //! `WebPKI` also enforces client-authentication EKU and its own encoding/algorithm policy.
+//! It ignores the path length constraint and EKU of a registered CA. A pinned leaf is
+//! trusted after a validity check only, as with Crypt32.
 //! It does not support verification times before 1970. SHA-1 thumbprints remain supported
 //! even when the crypto provider rejects SHA-1 certificate signatures.
 use std::{fmt, time::SystemTime};
@@ -445,6 +449,39 @@ mod tests {
             store.is_trusted(&peer, now),
             Err(TrustError::Unauthenticated(_))
         ));
+    }
+
+    /// STATEMENT: A registered certificate that is not a CA pins itself but can't issue.
+    ///
+    /// HOW:
+    /// - Register a self-signed certificate without basic constraints and issue a child
+    ///   with its key.
+    /// - The registered certificate is trusted; the child is rejected whether or not the
+    ///   peer also sends the registered certificate.
+    #[test]
+    fn pinned_leaf_does_not_issue() {
+        let san = San::default();
+        let now = SystemTime::now();
+        let key = testgen::key();
+        let pin = testgen::cert("pin", false, None, &key, &san, (-1, 10));
+        let child = testgen::cert(
+            "child",
+            false,
+            Some((&pin, &key)),
+            &testgen::key(),
+            &san,
+            (-1, 10),
+        );
+        let store = CaCerts::from_certs([pin.clone()]);
+        let peer = PeerCerts::new(pin.clone(), vec![]);
+        assert_eq!(store.is_trusted(&peer, now).unwrap(), pin.not_after());
+        for chain in [vec![], vec![pin]] {
+            let peer = PeerCerts::new(child.clone(), chain);
+            assert!(matches!(
+                store.is_trusted(&peer, now),
+                Err(TrustError::Unauthenticated(_))
+            ));
+        }
     }
 
     /// STATEMENT: Rejected anchors invoke their callback and do not displace valid deduplicated anchors.

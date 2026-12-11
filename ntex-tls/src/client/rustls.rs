@@ -6,12 +6,13 @@ use tls_rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Se
 use tls_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use tls_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tls_rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedProtocolVersion,
+    ClientConfig, DigitallySignedStruct, SignatureScheme, SupportedProtocolVersion,
     sign::SingleCertAndKey, version,
 };
 
 use super::{Backend, TlsClientConfig, private};
-use crate::{Rustls, TlsVersion, rustls::TlsClientFilter};
+use crate::rustls::{PinnedServer, Roots, TlsClientFilter};
+use crate::{Rustls, TlsVersion};
 
 impl private::Sealed for Rustls {}
 
@@ -37,7 +38,17 @@ impl Backend for Rustls {
             .with_protocol_versions(versions)
             .map_err(|e| invalid(e.to_string()))?;
         let builder = if cfg.verify {
-            builder.with_root_certificates(roots(cfg)?)
+            let roots = roots(cfg)?;
+            if roots.pins.is_empty() {
+                builder.with_root_certificates(roots.anchors)
+            } else {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(PinnedServer::new(
+                        roots,
+                        provider.clone(),
+                    )))
+            }
         } else {
             builder
                 .dangerous()
@@ -66,13 +77,13 @@ impl Backend for Rustls {
     }
 }
 
-/// Custom roots, or the operating system trust store.
-fn roots(cfg: &TlsClientConfig) -> io::Result<RootCertStore> {
-    let mut store = RootCertStore::empty();
+/// Custom roots, or the operating system trust store, split into CA anchors and pins.
+fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
+    let mut store = Roots::new();
     if let Some(roots) = &cfg.roots {
         for root in roots {
             store
-                .add(CertificateDer::from(root.der().to_vec()))
+                .add(root.der())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         return Ok(store);
@@ -82,7 +93,11 @@ fn roots(cfg: &TlsClientConfig) -> io::Result<RootCertStore> {
     for err in &native.errors {
         log::warn!("Cannot load system trust roots: {err}");
     }
-    let (_, ignored) = store.add_parsable_certificates(native.certs);
+    let ignored = native
+        .certs
+        .iter()
+        .filter(|cert| store.add(cert).is_err())
+        .count();
     if ignored > 0 {
         log::debug!("Ignored {ignored} unparsable system trust roots");
     }

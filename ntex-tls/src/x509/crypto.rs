@@ -207,6 +207,42 @@ fn same_name(
     }
 }
 
+/// Whether a trusted certificate may issue others, by OpenSSL's `X509_check_ca` rule
+/// without Netscape certificate types.
+///
+/// A key usage extension must allow `keyCertSign`. Then basic constraints decide; without
+/// them, a certificate with key usage, or a self-issued X.509 v1 certificate, is a CA.
+/// A malformed extension makes it not a CA.
+#[cfg(any(feature = "rustls", windows))]
+pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
+    let Ok(key_usage) = cert.key_usage() else {
+        return false;
+    };
+    if key_usage
+        .as_ref()
+        .is_some_and(|ku| !ku.value.key_cert_sign())
+    {
+        return false;
+    }
+    match cert.basic_constraints() {
+        Ok(Some(bc)) => bc.value.ca,
+        Ok(None) => {
+            key_usage.is_some()
+                || (cert.version() == x509_parser::x509::X509Version::V1
+                    && cert.subject().as_raw() == cert.issuer().as_raw())
+        }
+        Err(_) => false,
+    }
+}
+
+/// [`is_ca`] for a DER certificate; a certificate that doesn't parse is not a CA.
+#[cfg(windows)]
+pub(crate) fn is_ca_der(der: &[u8]) -> bool {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    X509Certificate::from_der(der).is_ok_and(|(_, cert)| is_ca(&cert))
+}
+
 /// Self-issuance is only a root candidate until its self-signature verifies.
 pub(crate) fn is_self_signed(cert: &Certificate, provider: &Provider) -> Result<bool, Error> {
     #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
@@ -385,6 +421,53 @@ mod tests {
         assert!(is_issuer(&inter_cert, &root_cert, &default_provider()).unwrap());
         assert!(is_issuer(&leaf, &inter_cert, &default_provider()).unwrap());
         assert!(!is_issuer(&leaf, &root_cert, &default_provider()).unwrap());
+    }
+
+    /// STATEMENT: Only certificates that OpenSSL's `X509_check_ca` accepts are CAs.
+    ///
+    /// HOW:
+    /// - Generate certificates with each combination of basic constraints (CA, not CA,
+    ///   absent, duplicated) and key usage (`keyCertSign`, `digitalSignature`, absent).
+    /// - Check `is_ca` against the rule: key usage must allow `keyCertSign`, then basic
+    ///   constraints decide, and without them key usage must be present.
+    #[cfg(feature = "rustls")]
+    #[test]
+    fn ca_rule() {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        let key = KeyPair::generate().unwrap();
+        let sign = KeyUsagePurpose::KeyCertSign;
+        let digital = KeyUsagePurpose::DigitalSignature;
+        let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
+        for (basic, key_usages, duplicate, expected) in [
+            (ca(), vec![], false, true),
+            (ca(), vec![sign], false, true),
+            (ca(), vec![digital], false, false),
+            (ca(), vec![], true, false),
+            (IsCa::ExplicitNoCa, vec![sign], false, false),
+            (IsCa::NoCa, vec![sign], false, true),
+            (IsCa::NoCa, vec![digital], false, false),
+            (IsCa::NoCa, vec![], false, false),
+        ] {
+            let mut params = CertificateParams::default();
+            params.is_ca = basic;
+            params.key_usages = key_usages;
+            if duplicate {
+                params.custom_extensions = vec![CustomExtension::from_oid_content(
+                    &[2, 5, 29, 19],
+                    vec![0x30, 0],
+                )];
+            }
+            let cert = params.self_signed(&key).unwrap();
+            let (_, parsed) = X509Certificate::from_der(cert.der()).unwrap();
+            assert_eq!(
+                is_ca(&parsed),
+                expected,
+                "{:?} {:?} duplicate={duplicate}",
+                params.is_ca,
+                params.key_usages
+            );
+        }
     }
 
     /// STATEMENT: A certificate whose inner and outer signature algorithms differ is rejected

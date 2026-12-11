@@ -1,31 +1,48 @@
 //! `WebPKI` path verification using the application's rustls crypto provider.
+//!
+//! A `WebPKI` anchor keeps only the subject, key and name constraints of its certificate, so
+//! any anchor can issue. Only CA certificates ([`crypto::is_ca`]) become anchors; every
+//! registered certificate also pins itself.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::TrustError;
 use crate::x509::{Certificate, PeerCerts, crypto};
 
-pub(super) struct Builder(Vec<Certificate>);
+pub(super) struct Builder(Store);
 
 impl Builder {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self(Store {
+            certs: Vec::new(),
+            cas: Vec::new(),
+        })
     }
 
     pub(super) fn add(&mut self, cert: &Certificate) -> Result<(), String> {
         webpki::anchor_from_trusted_cert(&CertificateDer::from(cert.der().as_ref()))
             .map_err(|e| e.to_string())?;
-        self.0.push(cert.clone());
+        let (_, parsed) = X509Certificate::from_der(cert.der()).map_err(|e| e.to_string())?;
+        if crypto::is_ca(&parsed) {
+            self.0.cas.push(cert.clone());
+        }
+        self.0.certs.push(cert.clone());
         Ok(())
     }
 
     pub(super) fn build(self) -> Store {
-        Store(self.0)
+        self.0
     }
 }
 
-pub(super) struct Store(Vec<Certificate>);
+pub(super) struct Store {
+    /// Every registered certificate, each trusted as an exact pin.
+    certs: Vec<Certificate>,
+    /// Registered CA certificates, the `WebPKI` anchors.
+    cas: Vec<Certificate>,
+}
 
 impl Store {
     pub(super) fn verify(
@@ -37,7 +54,7 @@ impl Store {
         let time = now.duration_since(UNIX_EPOCH).map_err(|_| {
             TrustError::Internal("WebPKI cannot verify at times before 1970".into())
         })?;
-        if self.0.contains(peer.leaf()) {
+        if self.certs.contains(peer.leaf()) {
             return if peer.leaf().not_before() <= now && now <= peer.leaf().not_after() {
                 Ok(peer.leaf().not_after())
             } else {
@@ -50,7 +67,7 @@ impl Store {
             crypto::provider().map_err(|e| TrustError::Internal(e.to_string().into()))?;
         // WebPKI trust anchors omit dates. Only offer currently valid anchors to path building.
         let valid: Vec<_> = self
-            .0
+            .cas
             .iter()
             .filter(|cert| cert.not_before() <= now && now <= cert.not_after())
             .collect();

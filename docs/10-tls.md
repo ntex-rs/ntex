@@ -520,10 +520,12 @@ async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `TlsClientConfig` verifies the server's certificate and name. It trusts the
-operating system's roots unless you replace them with `roots`. It also sets
-the client identity (`identity`), the ALPN protocols (`alpn`) and the minimum
-protocol version (`min_version`). When it offers no ALPN protocols, `secure`
-offers `h2` and `http/1.1`. Two settings apply to one backend only:
+operating system's roots unless you replace them with `roots`. A CA
+certificate in `roots` is an anchor; any other certificate is trusted only as
+that exact server certificate. It also sets the client identity (`identity`),
+the ALPN protocols (`alpn`) and the minimum protocol version (`min_version`).
+When it offers no ALPN protocols, `secure` offers `h2` and `http/1.1`. Two
+settings apply to one backend only:
 `rustls_provider` selects the rustls crypto provider, and `openssl_hook`
 adjusts the OpenSSL connector builder. A setting the backend can't honor makes
 `secure` fail with `InvalidInput`.
@@ -1034,9 +1036,11 @@ separate steps. [`CaCerts`] handles client-certificate trust; it is not a
 hostname verifier for outbound HTTPS connections.
 
 Build the store from certificates your application explicitly trusts, called
-*trust anchors*. Never build it from the chain a client sends you. Every
-certificate you register becomes an anchor, even an intermediate or a pinned
-leaf. An empty store trusts nothing.
+*trust anchors*. Never build it from the chain a client sends you. Every CA
+certificate you register becomes an anchor, even an intermediate. A
+certificate that is not a CA, such as a client's own certificate, pins that
+leaf: the client must present exactly it, and nothing it issued is trusted.
+An empty store trusts nothing.
 
 First verify the peer's chain at the current time, then check the application
 identity. For example, this function accepts only the expected URI:
@@ -1112,11 +1116,12 @@ certificates differently.
 
 `CaCerts` does not check revocation.
 
-For example, Windows checks validity rather than performing ordinary chain
-validation for a pinned leaf. OpenSSL also handles EKU on intermediate
-certificates differently from Crypt32 and WebPKI. Check the
-[`CaCerts` documentation][CaCerts] when your policy needs to work consistently
-across platforms.
+For example, Windows and WebPKI check validity rather than performing
+ordinary chain validation for a pinned leaf. Every backend decides whether a
+registered certificate is a CA by OpenSSL's rule, so one that isn't never
+issues. OpenSSL also handles EKU on intermediate certificates differently from
+Crypt32 and WebPKI. Check the [`CaCerts` documentation][CaCerts] when your
+policy needs to work consistently across platforms.
 
 ## Operational guidance
 
