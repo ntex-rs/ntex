@@ -1,5 +1,5 @@
 //! OpenSSL server backend.
-use std::{future::Future, io};
+use std::{collections::HashSet, future::Future, io};
 
 use ntex_io::{Filter, Io, Layer};
 use tls_openssl::ssl::{
@@ -102,13 +102,13 @@ fn cipher_suites(
             continue;
         }
         // IANA names of suites before TLS 1.3 name the key exchange: `.._WITH_..`
-        let list = if name.contains("_WITH_") {
-            &mut tls12
-        } else {
-            &mut tls13
-        };
-        if !list.contains(&native) {
-            list.push(native);
+        // OpenSSL rejects a list if one suite is disabled or not compiled in
+        if name.contains("_WITH_") {
+            if !tls12.contains(&native) && builder.set_cipher_list(native).is_ok() {
+                tls12.push(native);
+            }
+        } else if !tls13.contains(&native) && builder.set_ciphersuites(native).is_ok() {
+            tls13.push(native);
         }
     }
     if tls12.is_empty() && tls13.is_empty() {
@@ -208,7 +208,12 @@ fn client_auth(builder: &mut SslAcceptorBuilder, auth: &ClientAuth) -> io::Resul
     store
         .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
         .map_err(io::Error::other)?;
-    for root in client_roots(roots, Engine::Openssl)? {
+    let roots = client_roots(roots, Engine::Openssl)?;
+    let mut seen = HashSet::with_capacity(roots.len());
+    for root in roots {
+        if !seen.insert(root.der().as_ref()) {
+            continue;
+        }
         let cert = X509::from_der(root.der()).map_err(err)?;
         builder.add_client_ca(&cert).map_err(err)?;
         store.add_cert(cert).map_err(err)?;

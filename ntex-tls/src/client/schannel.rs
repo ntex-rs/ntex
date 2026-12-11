@@ -28,6 +28,9 @@ impl Backend for Schannel {
         let mut config = ClientConfig::new()
             .danger_accept_invalid_certs(!cfg.verify)
             .set_alpn_protocols(&cfg.alpn);
+        if let Some(version) = cfg.min_version {
+            config = config.set_min_version(version);
+        }
         if let Some(identity) = &cfg.identity {
             let cert = identity.key().schannel_cert().ok_or_else(|| {
                 invalid(

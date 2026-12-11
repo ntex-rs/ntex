@@ -1,5 +1,5 @@
 //! OpenSSL client backend.
-use std::{future::Future, io};
+use std::{collections::HashSet, future::Future, io};
 
 use ntex_io::{Filter, Io, Layer};
 use tls_openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
@@ -29,7 +29,11 @@ impl Backend for Openssl {
             store
                 .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
                 .map_err(io::Error::other)?;
+            let mut seen = HashSet::with_capacity(roots.len());
             for root in roots {
+                if !seen.insert(root.der().as_ref()) {
+                    continue;
+                }
                 let cert = X509::from_der(root.der()).map_err(|e| invalid(e.to_string()))?;
                 store.add_cert(cert).map_err(|e| invalid(e.to_string()))?;
             }

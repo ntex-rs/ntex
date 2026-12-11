@@ -614,11 +614,20 @@ async fn client_auth_required<B: Backend>() {
     let cfg = TlsServerConfig::new(identity());
     let by_root = acceptor::<B>(
         &cfg.clone()
-            .client_auth(ClientAuth::Required(vec![root.clone()])),
+            .client_auth(ClientAuth::Required(vec![root.clone(), root.clone()])),
     );
 
-    let (_client, server) = handshake(&by_root, &connector(&client_cfg())).await;
+    let (client, server) = handshake(&by_root, &connector(&client_cfg())).await;
     assert!(server.is_err());
+    if let Ok(client) = client {
+        let err = client.recv(&BytesCodec).await.unwrap_err();
+        assert!(
+            !format!("{err:?}")
+                .to_ascii_lowercase()
+                .contains("unknownca"),
+            "{err:?}"
+        );
+    }
 
     let rogue = client_cfg().identity(rogue().1);
     let (_client, server) = handshake(&by_root, &connector(&rogue)).await;
@@ -887,6 +896,16 @@ async fn cipher_suites<B: Backend>() {
         round_trip(&client, &server).await;
     }
     let (_client, server) = handshake(&acceptor, &connector(&aes128_client())).await;
+    assert!(server.is_err());
+
+    let cfg = TlsServerConfig::new(identity())
+        .cipher_suites(["TLS_AES_256_GCM_SHA384", "TLS_RSA_WITH_RC4_128_SHA"]);
+    let tls13_only = self::acceptor::<B>(&cfg);
+    let (client, server) = handshake(&tls13_only, &connector(&client_cfg())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(cipher_name(&server), Some("TLS_AES_256_GCM_SHA384"));
+    round_trip(&client, &server).await;
+    let (_client, server) = handshake(&tls13_only, &connector(&tls12_client())).await;
     assert!(server.is_err());
 
     let cfg = TlsServerConfig::new(identity()).cipher_suites(["TLS_NO_SUCH_SUITE"]);

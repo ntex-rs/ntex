@@ -92,6 +92,45 @@ pub(super) struct Context {
     /// called without input, e.g. `DecryptMessage` fails after that during
     /// a TLS 1.2 renegotiation
     awaiting_peer: bool,
+    /// Plaintext server handshake bytes buffered while a custom-roots client
+    /// verifier waits for a TLS 1.2 `Certificate` message.
+    server_handshake: ServerHandshake,
+}
+
+/// Plaintext server handshake stream buffered until a custom-roots client
+/// verifier validates the TLS 1.2 `Certificate` message before Flight 3 leaves.
+#[derive(Default)]
+struct ServerHandshake {
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl ServerHandshake {
+    fn feed(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        for (content_type, payload) in records(data) {
+            if content_type == CONTENT_CHANGE_CIPHER_SPEC {
+                self.done = true;
+                break;
+            }
+            if content_type == CONTENT_HANDSHAKE {
+                if self.buf.len().saturating_add(payload.len()) > MAX_SERVER_HANDSHAKE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "server handshake message exceeds limit",
+                    ));
+                }
+                self.buf.extend_from_slice(payload);
+            }
+        }
+        Ok(())
+    }
+
+    fn certificates(&self) -> Option<Vec<&[u8]>> {
+        tls12_server_certificates(&self.buf)
+    }
 }
 
 /// Role-specific parameters retained across initial and post-handshake SSPI calls.
@@ -127,7 +166,20 @@ impl Context {
     /// Acquires shared client credentials and retains the encoded target name.
     ///
     /// No handshake traffic is generated until `handshake_step` is called.
+    /// Rejects empty, overly long (>255 bytes), or control/whitespace-containing
+    /// server names with [`io::ErrorKind::InvalidInput`].
     pub(super) fn client(domain: &str, config: &ClientConfig) -> io::Result<Self> {
+        if domain.is_empty()
+            || domain.len() > 255
+            || domain
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid server name {domain:?}"),
+            ));
+        }
         let target = domain.encode_utf16().chain(Some(0)).collect();
         let mut ctx = Self::new(
             config.credentials()?,
@@ -171,6 +223,7 @@ impl Context {
             servername: None,
             negotiated_alpn: None,
             awaiting_peer: false,
+            server_handshake: ServerHandshake::default(),
         }
     }
 
@@ -186,11 +239,13 @@ impl Context {
     /// Incomplete messages remain buffered. Fatal failures attempt to generate
     /// an alert even when SSPI did not return one.
     ///
-    /// On first completion, validates the server certificate against custom
-    /// roots or the client certificate with the server's client verifier (a
-    /// failure sends a fatal alert), then caches ALPN and record sizes.
-    /// Later post-handshake exchanges are not validated again and preserve the
-    /// original ALPN result.
+    /// Custom-roots server verification runs as soon as SSPI exposes the peer
+    /// certificate, holding the step's output token until verification passes
+    /// so a client certificate or `Finished` is never sent to an untrusted
+    /// server. On first completion, validates the client certificate with the
+    /// server's client verifier (a failure sends a fatal alert), then caches
+    /// ALPN and record sizes. Later post-handshake exchanges are not validated
+    /// again and preserve the original ALPN result.
     pub(super) fn handshake_step(
         &mut self,
         mut input: Option<&mut BytesMut>,
@@ -241,19 +296,32 @@ impl Context {
                 alpn.as_ptr().cast_mut().cast(),
             );
         }
+        let mut held_out = self.verifier.is_some().then(ntex_bytes::BytePages::default);
         let in_desc = buffer_desc(&mut in_bufs);
-        let (status, has_token) = self.step(&raw const in_desc, output);
+        let (status, has_token) = match &mut held_out {
+            Some(buf) => self.step(&raw const in_desc, buf),
+            None => self.step(&raw const in_desc, output),
+        };
         self.awaiting_peer = status == SEC_I_CONTINUE_NEEDED || status == SEC_E_INCOMPLETE_MESSAGE;
 
         if status == SEC_I_INCOMPLETE_CREDENTIALS && !mem::replace(&mut self.cert_requested, true) {
+            if let Some(mut buf) = held_out {
+                buf.move_to(output);
+            }
             // the server asks for a client certificate, the same input
             // continues the handshake without one
             return Ok(HandshakeState::Continue);
         }
         if status == SEC_E_INCOMPLETE_MESSAGE {
+            if let Some(mut buf) = held_out {
+                buf.move_to(output);
+            }
             return Ok(HandshakeState::NeedRead);
         }
         if status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED {
+            if let Some(mut buf) = held_out {
+                buf.move_to(output);
+            }
             if !has_token {
                 // e.g. certificate validation fails without an alert, best effort
                 let _ = self.fatal_alert(status, output);
@@ -267,6 +335,12 @@ impl Context {
             extra = extra_len(&in_bufs);
             consumed = len.saturating_sub(extra);
             if consumed != 0 {
+                if self.verifier.is_some()
+                    && let Err(err) = self.server_handshake.feed(&src[..consumed])
+                {
+                    output.put_slice(&plaintext_fatal_alert(SEC_E_UNTRUSTED_ROOT));
+                    return Err(err);
+                }
                 // the following handshake records of TLS 1.2 are encrypted
                 self.coalesce &= !records(&src[..consumed])
                     .any(|(content_type, _)| content_type == CONTENT_CHANGE_CIPHER_SPEC);
@@ -274,9 +348,16 @@ impl Context {
             }
         }
 
+        if let Some(mut buf) = held_out {
+            if self.verify_server(status == SEC_E_OK, output)? {
+                self.verifier = None;
+                self.server_handshake = ServerHandshake::default();
+            }
+            buf.move_to(output);
+        }
+
         if status == SEC_E_OK {
             if self.sizes.is_none() {
-                self.verify_server(output)?;
                 self.verify_client(output)?;
                 // Schannel does not report the protocol after a post-handshake
                 // message, e.g. a TLS 1.3 session ticket
@@ -293,26 +374,36 @@ impl Context {
 
     /// Validates the server certificate with the custom-roots verifier, if any.
     ///
-    /// On failure appends a fatal alert to `output`, best effort.
-    fn verify_server(&mut self, output: &mut ntex_bytes::BytePages) -> io::Result<()> {
+    /// Returns `Ok(true)` once verified, or `Ok(false)` when SSPI has not
+    /// exposed a server certificate yet and `require_cert` is `false`. On
+    /// failure writes a plaintext fatal alert to `output` (the client's held
+    /// flight was not sent, so the peer has not switched client keys).
+    fn verify_server(
+        &mut self,
+        require_cert: bool,
+        output: &mut ntex_bytes::BytePages,
+    ) -> io::Result<bool> {
         let (Some(verifier), Role::Client(target)) = (&self.verifier, &self.role) else {
-            return Ok(());
+            return Ok(false);
         };
-        let result = match self.remote_cert() {
-            Some(leaf) => verifier.verify(&leaf, target, SystemTime::now()),
-            None => Err((
-                SEC_E_UNTRUSTED_ROOT,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Server certificate was rejected: no certificate",
-                ),
-            )),
+        let res = if let Some(leaf) = self.remote_cert() {
+            verifier.verify(&leaf, target, SystemTime::now())
+        } else if let Some(certs) = self.server_handshake.certificates() {
+            verifier.verify_chain(&certs, target, SystemTime::now())
+        } else if !require_cert {
+            return Ok(false);
+        } else {
+            output.put_slice(&plaintext_fatal_alert(SEC_E_UNTRUSTED_ROOT));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Server certificate was rejected: no certificate",
+            ));
         };
-        if let Err((status, err)) = result {
-            let _ = self.fatal_alert(status, output);
+        if let Err((status, err)) = res {
+            output.put_slice(&plaintext_fatal_alert(status));
             return Err(err);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Validates the client certificate with the server's client verifier, if any.
@@ -329,19 +420,23 @@ impl Context {
                     Ok(peer) => match verifier.roots.is_trusted(&peer, SystemTime::now()) {
                         Ok(_) => Ok(()),
                         Err(TrustError::Unauthenticated(msg) | TrustError::Internal(msg)) => {
-                            Err(msg.to_string())
+                            Err((SEC_E_UNTRUSTED_ROOT, msg.to_string()))
                         }
                     },
-                    Err(e) => Err(format!("Client certificate was rejected: {e}")),
+                    Err(e) => Err((
+                        SEC_E_CERT_UNKNOWN,
+                        format!("Client certificate was rejected: {e}"),
+                    )),
                 }
             }
-            None if verifier.required => {
-                Err("Client certificate was rejected: no certificate".to_string())
-            }
+            None if verifier.required => Err((
+                SEC_I_INCOMPLETE_CREDENTIALS,
+                "Client certificate was rejected: no certificate".to_string(),
+            )),
             None => Ok(()),
         };
-        if let Err(msg) = result {
-            let _ = self.fatal_alert(SEC_E_UNTRUSTED_ROOT, output);
+        if let Err((status, msg)) = result {
+            let _ = self.fatal_alert(status, output);
             return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
         }
         Ok(())
@@ -891,10 +986,14 @@ const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
 const CONTENT_HANDSHAKE: u8 = 22;
 /// TLS `ClientHello` handshake message type.
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
+/// TLS `Certificate` handshake message type.
+const HANDSHAKE_CERTIFICATE: u8 = 11;
 /// The largest plaintext record payload
 const MAX_RECORD: usize = 16 * 1024;
 /// The largest handshake data held back until a message is complete
 const MAX_HELD_HANDSHAKE: usize = 64 * 1024;
+/// Maximum plaintext server handshake bytes buffered for TLS 1.2 custom-roots verification.
+const MAX_SERVER_HANDSHAKE: usize = 256 * 1024;
 /// Maximum record count scanned while reassembling one plaintext handshake message.
 const MAX_HELD_HANDSHAKE_RECORDS: usize = 1024;
 
@@ -971,6 +1070,20 @@ fn alert_number(status: windows_sys::core::HRESULT) -> u32 {
         SEC_E_WRONG_PRINCIPAL | SEC_E_CERT_UNKNOWN => TLS1_ALERT_BAD_CERTIFICATE,
         _ => TLS1_ALERT_HANDSHAKE_FAILURE,
     }
+}
+
+/// Plaintext fatal TLS alert record for a failed handshake before client keys
+/// are activated on the wire.
+fn plaintext_fatal_alert(status: windows_sys::core::HRESULT) -> [u8; 7] {
+    [
+        21,
+        3,
+        3,
+        0,
+        2,
+        2,
+        u8::try_from(alert_number(status)).unwrap_or(40),
+    ]
 }
 
 /// The `ClientHello` in the leading handshake records of `src`, as a single
@@ -1059,6 +1172,27 @@ fn client_hello_alpn(msg: &[u8]) -> Option<&[u8]> {
 /// Protocols of an ALPN wire list, up to the first malformed entry.
 fn alpn_protocols(mut wire: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || take_vec(&mut wire, 1))
+}
+
+/// Extracts the DER certificate chain from a server's plaintext TLS 1.2
+/// handshake stream once a complete `Certificate` message is present.
+fn tls12_server_certificates(mut stream: &[u8]) -> Option<Vec<&[u8]>> {
+    while let Some(header) = take(&mut stream, 1) {
+        let ty = header[0];
+        let mut body = take_vec(&mut stream, 3)?;
+        if ty == HANDSHAKE_CERTIFICATE {
+            let mut list = take_vec(&mut body, 3)?;
+            if !body.is_empty() {
+                return None;
+            }
+            let mut certs = Vec::new();
+            while !list.is_empty() {
+                certs.push(take_vec(&mut list, 3)?);
+            }
+            return Some(certs);
+        }
+    }
+    None
 }
 
 /// Splits `len` bytes off the front of `src`.

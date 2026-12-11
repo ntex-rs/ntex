@@ -580,7 +580,11 @@ async fn handshake<F: Filter>(
                     eof = io.read_notify().await?.is_none();
                 }
                 ssl::ErrorCode::WANT_WRITE => {}
-                _ => return Err(io::Error::other(e)),
+                _ => {
+                    // Flush any TLS alert queued by OpenSSL before closing.
+                    let _ = io.flush(true).await;
+                    return Err(io::Error::other(e));
+                }
             },
         }
     }
@@ -1167,6 +1171,34 @@ pub(crate) mod tests {
         )
         .await;
         assert!(res.is_err());
+
+        // a client handshake error flushes its TLS alert to the server
+        let (client, server) = pair();
+        let mut verifying = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
+        verifying.set_verify(SslVerifyMode::PEER);
+        let cli_ssl = verifying
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let srv_ssl = ssl::Ssl::new(acceptor(false).context()).unwrap();
+        let (cli_res, srv_res) = join(
+            connect(Io::new(client, SharedCfg::new("CLI")), cli_ssl),
+            handshake(Io::new(server, SharedCfg::new("SRV")), srv_ssl, true),
+        )
+        .await;
+        assert!(cli_res.is_err());
+        let srv_err = srv_res.unwrap_err();
+        assert_eq!(
+            srv_err.kind(),
+            io::ErrorKind::Other,
+            "expected TLS alert from client, got {srv_err:?}"
+        );
+        assert!(
+            srv_err.to_string().contains("alert"),
+            "expected TLS alert error, got {srv_err}"
+        );
     }
 
     /// STATEMENT: Acceptor readiness waits for handshake capacity and resumes when it is released.

@@ -33,7 +33,8 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_NO_DEFAULT_CREDS, SCH_CRED_NO_SERVERNAME_CHECK,
     SCH_CRED_NO_SYSTEM_MAPPER, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO,
     SCHANNEL_CRED, SCHANNEL_CRED_VERSION, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND,
-    SecApplicationProtocolNegotiationExt_ALPN, UNISP_NAME_W,
+    SP_PROT_SSL2_CLIENT, SP_PROT_SSL3_CLIENT, SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_1_CLIENT,
+    SP_PROT_TLS1_2_CLIENT, SecApplicationProtocolNegotiationExt_ALPN, TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -69,6 +70,8 @@ pub struct ClientConfig {
     verify: bool,
     /// Exclusive trust roots, validated by [`ServerVerifier`] instead of Schannel.
     roots: Option<Arc<[crate::x509::Certificate]>>,
+    /// Minimum TLS protocol version, `None` follows Windows policy.
+    min_version: Option<TlsVersion>,
     /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer, `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
@@ -95,6 +98,7 @@ impl ClientConfig {
         Self {
             verify: true,
             roots: None,
+            min_version: None,
             alpn: alpn_buffer(DEFAULT_ALPN),
             cert: None,
             cred: Arc::default(),
@@ -120,12 +124,21 @@ impl ClientConfig {
     /// Replaces the Windows trust store with `roots` for server validation.
     ///
     /// Schannel validation is disabled; [`ServerVerifier`] checks the server
-    /// certificate after the handshake. Ignored while verification is off.
+    /// certificate before the client's final handshake flight is sent. Ignored
+    /// while verification is off.
     pub(crate) fn set_roots(mut self, roots: &[crate::x509::Certificate]) -> Self {
         self.roots = Some(roots.into());
         // credentials depend on the validation mode
         self.cred = Arc::default();
         self.verifier = Arc::default();
+        self
+    }
+
+    /// Sets the minimum TLS protocol version enforced on the Schannel credentials.
+    pub(crate) fn set_min_version(mut self, version: TlsVersion) -> Self {
+        self.min_version = Some(version);
+        // credentials carry the protocol restrictions
+        self.cred = Arc::default();
         self
     }
 
@@ -175,6 +188,7 @@ impl ClientConfig {
         let new = Arc::new(Credentials::outbound(
             self.verify && self.roots.is_none(),
             self.cert.clone(),
+            self.min_version,
         )?);
         *cred = Some(new.clone());
         Ok(new)
@@ -315,7 +329,11 @@ impl Credentials {
     /// Acquires client credentials.
     ///
     /// Without `auto_validation` Schannel checks neither the certificate nor the name.
-    fn outbound(auto_validation: bool, cert: Option<Certificate>) -> io::Result<Self> {
+    fn outbound(
+        auto_validation: bool,
+        cert: Option<Certificate>,
+        min_version: Option<TlsVersion>,
+    ) -> io::Result<Self> {
         // never pick a client certificate from the user's store on its own
         let mut flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS;
         if auto_validation {
@@ -323,21 +341,26 @@ impl Credentials {
         } else {
             flags |= SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK;
         }
-        Self::acquire(SECPKG_CRED_OUTBOUND, flags, cert)
+        Self::acquire(SECPKG_CRED_OUTBOUND, flags, cert, min_version)
     }
 
     /// Acquires server credentials.
     fn inbound(cert: Certificate) -> io::Result<Self> {
         // do not map client certificates to Windows accounts
         let flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
-        Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert))
+        Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert), None)
     }
 
     /// Acquires inbound or outbound credentials using the OS-supported configuration structure.
     ///
     /// Retains the certificate alongside the handle. Failure is reported
     /// directly; a modern-credentials error does not trigger a legacy retry.
-    fn acquire(direction: u32, flags: u32, cert: Option<Certificate>) -> io::Result<Self> {
+    fn acquire(
+        direction: u32,
+        flags: u32,
+        cert: Option<Certificate>,
+        min_version: Option<TlsVersion>,
+    ) -> io::Result<Self> {
         if let Some(cert) = &cert {
             cert.publish_chain();
         }
@@ -348,6 +371,7 @@ impl Credentials {
             None => (0, ptr::null_mut()),
         };
 
+        let mut tls_params;
         let mut sch_cred;
         let mut schannel_cred;
         let auth_data = if supports_sch_credentials() {
@@ -359,6 +383,14 @@ impl Credentials {
                 paCred: certs_ptr,
                 ..Default::default()
             };
+            if let Some(version) = min_version {
+                tls_params = TLS_PARAMETERS {
+                    grbitDisabledProtocols: disabled_client_protocols(version),
+                    ..Default::default()
+                };
+                sch_cred.cTlsParameters = 1;
+                sch_cred.pTlsParameters = &raw mut tls_params;
+            }
             (&raw mut sch_cred).cast()
         } else {
             schannel_cred = SCHANNEL_CRED {
@@ -366,6 +398,7 @@ impl Credentials {
                 dwFlags: flags,
                 cCreds: num_certs,
                 paCred: certs_ptr,
+                grbitEnabledProtocols: min_version.map_or(0, enabled_client_protocols),
                 ..Default::default()
             };
             (&raw mut schannel_cred).cast()
@@ -374,7 +407,7 @@ impl Credentials {
         let mut handle = SecHandle::default();
         let mut expiry = 0i64;
         // SAFETY: `auth_data` points to an initialized credentials structure whose
-        // certificate array outlives the call, the out pointers are locals.
+        // certificate array and TLS parameters outlive the call; the out pointers are locals.
         let status = unsafe {
             AcquireCredentialsHandleW(
                 ptr::null(),
@@ -395,6 +428,34 @@ impl Credentials {
             handle,
             _cert: cert,
         })
+    }
+}
+
+/// Client protocols to disable in `TLS_PARAMETERS::grbitDisabledProtocols` for `min_version`.
+fn disabled_client_protocols(min_version: TlsVersion) -> u32 {
+    let mut disabled = SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT;
+    if matches!(
+        min_version,
+        TlsVersion::Tls11 | TlsVersion::Tls12 | TlsVersion::Tls13
+    ) {
+        disabled |= SP_PROT_TLS1_0_CLIENT;
+    }
+    if matches!(min_version, TlsVersion::Tls12 | TlsVersion::Tls13) {
+        disabled |= SP_PROT_TLS1_1_CLIENT;
+    }
+    if matches!(min_version, TlsVersion::Tls13) {
+        disabled |= SP_PROT_TLS1_2_CLIENT;
+    }
+    disabled
+}
+
+/// Client protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for `min_version`.
+fn enabled_client_protocols(min_version: TlsVersion) -> u32 {
+    match min_version {
+        TlsVersion::Tls10 => SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT,
+        TlsVersion::Tls11 => SP_PROT_TLS1_1_CLIENT | SP_PROT_TLS1_2_CLIENT,
+        TlsVersion::Tls12 => SP_PROT_TLS1_2_CLIENT,
+        TlsVersion::Tls13 => 0,
     }
 }
 
