@@ -64,6 +64,14 @@
   present, must allow `digitalSignature` or `keyAgreement`; before, no usage
   was checked
 
+* openssl: a `TlsServerConfig` server refuses a client's TLS 1.2
+  renegotiation with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+,
+  BoringSSL, aws-lc), as OpenSSL 3.0+ does by default and as rustls and
+  Schannel do; `openssl_hook` can clear `SslOptions::NO_RENEGOTIATION`.
+  Before, an OpenSSL 1.1.x server ran a full handshake for each request,
+  outside `max_concurrent_ssl_accept` and the handshake timeout, and accepted
+  a new client certificate
+
 * rustls and Windows: `CaCerts` rejects a pinned leaf whose Extended Key Usage
   doesn't contain `clientAuth`; before, only its validity was checked. This
   also covers Schannel `ClientAuth` roots
