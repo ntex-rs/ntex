@@ -195,14 +195,18 @@ pub enum ClientAuth {
     /// Verifies a certificate against the given roots if the client sends one;
     /// a client without a certificate is accepted.
     ///
-    /// Every root is a trust anchor, so it can be an intermediate CA. An empty
-    /// list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
+    /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
+    /// that is not a CA is trusted only as that exact client certificate and
+    /// never issues others. An empty list fails [`TlsServerAcceptor::new`] with
+    /// `InvalidInput`.
     Optional(Vec<Certificate>),
     /// Verifies a certificate against the given roots; a client without a
     /// certificate fails the handshake.
     ///
-    /// Every root is a trust anchor, so it can be an intermediate CA. An empty
-    /// list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
+    /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
+    /// that is not a CA is trusted only as that exact client certificate and
+    /// never issues others. An empty list fails [`TlsServerAcceptor::new`] with
+    /// `InvalidInput`.
     Required(Vec<Certificate>),
 }
 

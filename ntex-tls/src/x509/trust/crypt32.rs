@@ -12,6 +12,8 @@
 //!   checks;
 //! - the engine does not check the validity period of the trust anchor, the validity of every
 //!   certificate on the built chain is checked against `now` after chain building;
+//! - the engine lets a registered certificate without basic constraints issue; a built chain
+//!   whose issuer is a registered certificate that is not a CA ([`crypto::is_ca`]) is rejected;
 //! - the client authentication usage is requested, a certificate with an extended key usage
 //!   that does not contain `clientAuth` invalidates the chain.
 //!
@@ -26,11 +28,12 @@ use windows_sys::Win32::Security::Cryptography::{
 
 use super::TrustError;
 use crate::win::{CertStore, ChainContext, Engine, error_names, filetime, memory_store};
-use crate::x509::{Certificate, PeerCerts};
+use crate::x509::{Certificate, PeerCerts, crypto};
 
 pub(super) struct Builder {
     roots: Result<CertStore, String>,
     anchors: Vec<Certificate>,
+    pins: Vec<Certificate>,
 }
 
 impl Builder {
@@ -38,6 +41,7 @@ impl Builder {
         Builder {
             roots: memory_store(),
             anchors: Vec::new(),
+            pins: Vec::new(),
         }
     }
 
@@ -46,6 +50,9 @@ impl Builder {
         roots
             .add_encoded_only(cert.der())
             .map_err(|e| e.to_string())?;
+        if !crypto::is_ca_der(cert.der()) {
+            self.pins.push(cert.clone());
+        }
         self.anchors.push(cert.clone());
         Ok(())
     }
@@ -58,6 +65,7 @@ impl Builder {
         Store {
             engine,
             anchors: self.anchors,
+            pins: self.pins,
         }
     }
 }
@@ -65,6 +73,8 @@ impl Builder {
 pub(super) struct Store {
     engine: Result<Engine, String>,
     anchors: Vec<Certificate>,
+    /// Registered certificates that are not CAs; they never issue.
+    pins: Vec<Certificate>,
 }
 
 fn rejected(e: impl std::fmt::Display) -> TrustError {
@@ -133,6 +143,10 @@ impl Store {
         let mut expiry: Option<SystemTime> = None;
         for cert in chain.certificates() {
             let der = cert.der();
+            // The leaf is not pinned here, so a pin on the chain is an issuer.
+            if self.pins.iter().any(|p| p.der().as_ref() == der) {
+                return Err(rejected("issuer is a pinned certificate that is not a CA"));
+            }
             let cert = std::iter::once(leaf)
                 .chain(peer.chain())
                 .chain(&self.anchors)

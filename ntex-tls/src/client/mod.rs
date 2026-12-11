@@ -167,16 +167,17 @@ impl TlsClientConfig {
 
     /// Trusts only the given certificates.
     ///
-    /// Replaces the system trust roots. Every certificate is a trust anchor,
+    /// Replaces the system trust roots. Every CA certificate is a trust anchor,
     /// so it can be an intermediate CA: the server's chain has to reach one of
     /// them, not a self-signed root.
     ///
-    /// A server certificate given here is trusted by itself on OpenSSL and
-    /// Schannel; rustls trusts it only when it is self-signed. The host name is
-    /// checked either way.
+    /// A certificate given here that is not a CA, such as the server's own
+    /// certificate, is trusted only when the server presents exactly it; it
+    /// never issues other certificates. The host name is checked either way.
     ///
     /// OpenSSL and Schannel reject a certificate given here that is expired or
-    /// not yet valid; rustls ignores the validity period of these certificates.
+    /// not yet valid; rustls ignores the validity period of CA certificates
+    /// given here.
     #[must_use]
     pub fn roots(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
         self.roots = Some(roots.into_iter().collect());

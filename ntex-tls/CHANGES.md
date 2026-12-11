@@ -27,6 +27,17 @@
   before, a client could renegotiate and replace or drop a verified client
   certificate, the new one was not checked
 
+* rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
+  `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
+  any certificate signed with its key was trusted too (on Windows, if it had no
+  basic constraints). This covers `TlsClientConfig::roots`, `ClientAuth` roots,
+  `CaCerts` and, on rustls, the native root store. A CA certificate whose key
+  usage lacks `keyCertSign` no longer issues
+
+* rustls: `TlsClientConfig::roots` and `ClientAuth` roots trust a CA-issued
+  leaf given by itself, as OpenSSL and Schannel do; before, rustls trusted only
+  a self-signed one
+
 * `TlsClientConnector::new(&cfg, backend)` takes the backend marker
   as a value (`Openssl`, `Rustls`, `Schannel`); `TlsClientConnector::with_default(&cfg)`
   uses `DefaultBackend`

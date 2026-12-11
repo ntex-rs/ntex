@@ -683,6 +683,90 @@ async fn client_auth_optional<B: Backend>() {
     assert!(server.is_err());
 }
 
+/// STATEMENT: A client certificate given as a root is trusted by itself, never as the
+/// issuer of another certificate, and doesn't stop CA roots from issuing.
+///
+/// HOW:
+/// - `Required` with roots `[leaf]`, a leaf issued by the client intermediate: a client
+///   sending only the leaf succeeds and `PeerCertDer` is the leaf.
+/// - `Required` with roots `[pin, root]`, `pin` a self-signed client certificate: a client
+///   with `pin` succeeds, and so does a client with the leaf and intermediate; a client
+///   without a certificate fails on the server.
+/// - A client whose certificate `pin` issued fails on the server, whether or not it also
+///   sends `pin`.
+/// - `Optional` with roots `[pin]`: a client without a certificate succeeds, and the
+///   client whose certificate `pin` issued fails on the server.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn client_auth_pinned_leaf<B: Backend>() {
+    let ClientPki {
+        root,
+        inter,
+        leaf,
+        leaf_key,
+    } = &client_pki();
+    let cfg = TlsServerConfig::new(identity());
+    let by_leaf = acceptor::<B>(
+        &cfg.clone()
+            .client_auth(ClientAuth::Required(vec![leaf.clone()])),
+    );
+    let leaf_only = client_cfg().identity(testgen::client(leaf, leaf_key, &[]));
+    let (client, server) = handshake(&by_leaf, &connector(&leaf_only)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+
+    let client_cert = |name, issuer: Option<(&Certificate, &testgen::Key)>, key| {
+        testgen::cert_with_eku(
+            name,
+            false,
+            issuer,
+            key,
+            &San::default(),
+            (-1, 1),
+            &[testgen::ExtKeyUsage::ClientAuth],
+        )
+    };
+    let pin_key = testgen::key();
+    let pin = client_cert("pinned client", None, &pin_key);
+    let forged_key = testgen::key();
+    let forged = client_cert("forged client", Some((&pin, &pin_key)), &forged_key);
+    let forged_clients = [
+        testgen::client(&forged, &forged_key, &[]),
+        testgen::client(&forged, &forged_key, &[&pin]),
+    ];
+
+    let by_pin = acceptor::<B>(
+        &cfg.clone()
+            .client_auth(ClientAuth::Required(vec![pin.clone(), root.clone()])),
+    );
+    let pinned = client_cfg().identity(testgen::client(&pin, &pin_key, &[]));
+    let (client, server) = handshake(&by_pin, &connector(&pinned)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(pin.der()));
+    round_trip(&client, &server).await;
+    let chained = client_cfg().identity(testgen::client(leaf, leaf_key, &[inter]));
+    let (client, server) = handshake(&by_pin, &connector(&chained)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+    let (_client, server) = handshake(&by_pin, &connector(&client_cfg())).await;
+    assert!(server.is_err());
+    for identity in &forged_clients {
+        let forged = client_cfg().identity(identity.clone());
+        let (_client, server) = handshake(&by_pin, &connector(&forged)).await;
+        assert!(server.is_err());
+    }
+
+    let optional = acceptor::<B>(&cfg.client_auth(ClientAuth::Optional(vec![pin.clone()])));
+    let (client, server) = handshake(&optional, &connector(&client_cfg())).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server), None);
+    round_trip(&client, &server).await;
+    let forged = client_cfg().identity(forged_clients[0].clone());
+    let (_client, server) = handshake(&optional, &connector(&forged)).await;
+    assert!(server.is_err());
+}
+
 /// STATEMENT: `ClientAuth::RequestUnverified` accepts any client certificate, or none,
 /// and exposes the presented one.
 ///
@@ -1068,6 +1152,12 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn client_auth_optional() {
             super::client_auth_optional::<B>().await;
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn client_auth_pinned_leaf() {
+            super::client_auth_pinned_leaf::<B>().await;
         }
 
         #[cfg(any(feature = "rustls", not(windows)))]

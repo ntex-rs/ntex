@@ -24,6 +24,7 @@ mod connect;
 mod identity;
 mod server;
 mod stream;
+mod verify;
 
 pub use self::accept::TlsAcceptor;
 pub use self::client::TlsClientFilter;
@@ -35,6 +36,7 @@ pub use self::server::{TlsServerFilter, accept};
 
 use self::stream::Stream;
 pub(crate) use self::stream::cipher_name;
+pub(crate) use self::verify::{PinnedClient, PinnedServer, Roots};
 
 /// The peer's end-entity certificate as a rustls certificate value.
 ///
