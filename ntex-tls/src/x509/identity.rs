@@ -960,7 +960,8 @@ mod tests {
     ///
     /// HOW:
     /// - Load the checked-in RSA identity through both constructors and the client facade.
-    /// - Sign a message, reject an EC scheme, and verify via the available TLS backend.
+    /// - Sign a message, reject an EC scheme, and verify via the available TLS backend; on
+    ///   Windows without rustls, check the signature has the 2048-bit modulus length.
     /// - Check exportable keys on non-Windows and non-exportable native keys on Windows.
     #[test]
     fn pem_der_identities() {
@@ -1049,7 +1050,7 @@ mod tests {
             assert!(verifier.verify_oneshot(&signature, message).unwrap());
         }
         #[cfg(all(windows, not(feature = "rustls")))]
-        assert!(!signature.is_empty());
+        assert_eq!(signature.len(), 256);
     }
 
     /// STATEMENT: Identity loading rejects mismatched, absent and malformed key material.
