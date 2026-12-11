@@ -721,6 +721,40 @@ async fn custom_roots<B: Backend>() {
     assert!(client.is_err());
 }
 
+/// STATEMENT: A custom CA root is trusted only within its validity period, also when a
+/// valid root has the same name and key.
+///
+/// HOW:
+/// - Make two more self-signed roots with the private CA's name and key, one expired and
+///   one not yet valid; the server sends only its certificate.
+/// - Trust only the expired root, then only the future one: rejected.
+/// - Trust `[expired, future, ca]`: the handshake succeeds.
+async fn custom_root_validity<B: Backend>() {
+    let pki = pki();
+    let server = Server::plain(&pki);
+    let root = |days| {
+        testgen::cert(
+            "ntex client test ca",
+            true,
+            None,
+            &pki.ca_key,
+            &San::default(),
+            days,
+        )
+    };
+    let (expired, future) = (root((-30, -1)), root((1, 30)));
+
+    for root in [&expired, &future] {
+        let dated = connector::<B>(&TlsClientConfig::new().roots([root.clone()]));
+        let (client, _) = handshake(&dated, "localhost", &server).await;
+        assert!(client.is_err());
+    }
+
+    let all = connector::<B>(&TlsClientConfig::new().roots([expired, future, pki.ca.clone()]));
+    let (client, srv) = handshake(&all, "localhost", &server).await;
+    round_trip(&client.unwrap(), &srv.unwrap()).await;
+}
+
 /// STATEMENT: An IP address host is matched against the IP address entries of the
 /// server certificate.
 ///
@@ -1015,6 +1049,11 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn custom_roots() {
             super::custom_roots::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn custom_root_validity() {
+            super::custom_root_validity::<B>().await;
         }
 
         #[ntex::test]

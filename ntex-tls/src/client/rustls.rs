@@ -39,7 +39,7 @@ impl Backend for Rustls {
             .map_err(|e| invalid(e.to_string()))?;
         let builder = if cfg.verify {
             let roots = roots(cfg)?;
-            if roots.pins.is_empty() {
+            if cfg.roots.is_none() && roots.pins.is_empty() {
                 builder.with_root_certificates(roots.anchors)
             } else {
                 builder
@@ -78,9 +78,11 @@ impl Backend for Rustls {
 }
 
 /// Custom roots, or the operating system trust store, split into CA anchors and pins.
+///
+/// Custom CA roots are trusted only within their validity period.
 fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
-    let mut store = Roots::new();
     if let Some(roots) = &cfg.roots {
+        let mut store = Roots::new();
         for root in roots {
             store
                 .add(root.der())
@@ -89,6 +91,7 @@ fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
         return Ok(store);
     }
 
+    let mut store = Roots::system();
     let native = rustls_native_certs::load_native_certs();
     for err in &native.errors {
         log::warn!("Cannot load system trust roots: {err}");

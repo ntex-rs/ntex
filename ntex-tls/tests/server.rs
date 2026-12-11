@@ -852,6 +852,52 @@ async fn client_auth_pinned_leaf<B: Backend>() {
     assert!(server.is_err());
 }
 
+/// STATEMENT: A `ClientAuth` CA root is trusted only within its validity period, also when
+/// a valid root has the same name and key.
+///
+/// HOW:
+/// - Make three self-signed CA roots with one name and key: valid now, expired and not
+///   yet valid, and a client leaf issued by that key; the client sends only the leaf.
+/// - `Required` with roots `[expired]` and with `[future]`: the client fails on the
+///   server.
+/// - `Required` with roots `[expired, future, valid]`: the client succeeds and
+///   `PeerCertDer` is the leaf.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn client_auth_anchor_validity<B: Backend>() {
+    init();
+    let root_key = testgen::key();
+    let root = |days| testgen::cert("dated root", true, None, &root_key, &San::default(), days);
+    let (valid, expired, future) = (root((-1, 1)), root((-30, -1)), root((1, 30)));
+    let leaf_key = testgen::key();
+    let leaf = testgen::cert_with_eku(
+        "dated client",
+        false,
+        Some((&valid, &root_key)),
+        &leaf_key,
+        &San::default(),
+        (-1, 1),
+        &[testgen::ExtKeyUsage::ClientAuth],
+    );
+    let client = connector(&client_cfg().identity(testgen::client(&leaf, &leaf_key, &[])));
+    let cfg = TlsServerConfig::new(identity());
+
+    for root in [&expired, &future] {
+        let acceptor = acceptor::<B>(
+            &cfg.clone()
+                .client_auth(ClientAuth::Required(vec![root.clone()])),
+        );
+        let (_client, server) = handshake(&acceptor, &client).await;
+        assert!(server.is_err());
+    }
+
+    let roots = vec![expired, future, valid];
+    let acceptor = acceptor::<B>(&cfg.client_auth(ClientAuth::Required(roots)));
+    let (client, server) = handshake(&acceptor, &client).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+    round_trip(&client, &server).await;
+}
+
 /// STATEMENT: `ClientAuth::RequestUnverified` accepts any client certificate, or none,
 /// and exposes the presented one.
 ///
@@ -1282,6 +1328,12 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn client_auth_pinned_leaf() {
             super::client_auth_pinned_leaf::<B>().await;
+        }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn client_auth_anchor_validity() {
+            super::client_auth_anchor_validity::<B>().await;
         }
 
         #[cfg(any(feature = "rustls", not(windows)))]

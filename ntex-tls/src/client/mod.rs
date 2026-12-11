@@ -175,9 +175,7 @@ impl TlsClientConfig {
     /// certificate, is trusted only when the server presents exactly it; it
     /// never issues other certificates. The host name is checked either way.
     ///
-    /// OpenSSL and Schannel reject a certificate given here that is expired or
-    /// not yet valid; rustls ignores the validity period of CA certificates
-    /// given here.
+    /// A certificate given here is trusted only within its validity period.
     #[must_use]
     pub fn roots(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
         self.roots = Some(roots.into_iter().collect());

@@ -7,8 +7,8 @@ use tls_rustls::crypto::{
     CryptoProvider, SupportedKxGroup, verify_tls12_signature, verify_tls13_signature,
 };
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
+use tls_rustls::server::Acceptor;
 use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use tls_rustls::server::{Acceptor, WebPkiClientVerifier};
 use tls_rustls::{
     DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme, SupportedCipherSuite,
     SupportedProtocolVersion, sign::SingleCertAndKey, version,
@@ -78,23 +78,10 @@ impl Backend for Rustls {
                 for root in client_roots(roots, Engine::Rustls)? {
                     store.add(root.der()).map_err(|e| err(&e))?;
                 }
-                let optional = matches!(cfg.client_auth, ClientAuth::Optional(_));
-                let verifier: Arc<dyn ClientCertVerifier> = if store.pins.is_empty() {
-                    let mut verifier = WebPkiClientVerifier::builder_with_provider(
-                        Arc::new(store.anchors),
-                        provider.clone(),
-                    );
-                    if optional {
-                        verifier = verifier.allow_unauthenticated();
-                    }
-                    verifier.build().map_err(|e| err(&e))?
-                } else {
-                    Arc::new(
-                        PinnedClient::new(store, !optional, provider.clone())
-                            .map_err(|e| err(&e))?,
-                    )
-                };
-                builder.with_client_cert_verifier(verifier)
+                let mandatory = matches!(cfg.client_auth, ClientAuth::Required(_));
+                builder.with_client_cert_verifier(Arc::new(
+                    PinnedClient::new(store, mandatory, provider.clone()).map_err(|e| err(&e))?,
+                ))
             }
         };
         // the app's `Arc`, so an identity loaded with it keeps its key
