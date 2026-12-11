@@ -84,13 +84,21 @@ pub struct Rustls;
 ///   authentication;
 /// - the host name is matched by the Windows SSL policy;
 /// - revocation is not checked;
-/// - renegotiated or post-handshake certificates are not checked again.
+/// - a TLS 1.2 renegotiation can't change the certificate, see below.
 ///
 /// Because of this late check, a server that asks for a client certificate
 /// receives the client identity's certificate chain and handshake signature
 /// before its own certificate is checked. An impostor server learns which
 /// identity the client holds, but the signature covers only that handshake
 /// and cannot be reused to log in elsewhere.
+///
+/// The client follows a server's TLS 1.2 renegotiation, for example to send
+/// a requested client certificate, but a renegotiation that changes the
+/// server certificate fails the connection with
+/// [`std::io::ErrorKind::InvalidData`] and a fatal `bad_certificate` alert,
+/// also with verification turned off. As with the late check above, the
+/// change is detected only once the renegotiation completes, after a
+/// requested client certificate was sent.
 ///
 /// # Server
 ///

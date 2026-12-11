@@ -471,6 +471,11 @@ This client offers `h2` and `http/1.1` and sends no client certificate.
 To send one, call `set_client_cert` explicitly. Schannel does not choose an
 identity from the user's certificate stores for you.
 
+The client follows a server's TLS 1.2 renegotiation, for example when the
+server asks for a client certificate later. A renegotiation that changes the
+server certificate fails the connection with `InvalidData`, also with
+verification turned off.
+
 A server requires a native identity:
 
 ```rust,no_run

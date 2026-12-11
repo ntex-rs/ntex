@@ -1578,6 +1578,14 @@ mod tests {
     #[cfg(feature = "openssl")]
     impl SslPeer {
         fn new(io: IoTest) -> Self {
+            Self::server(io, |_| ())
+        }
+
+        /// A server, `configure` adjusts its context.
+        fn server(
+            io: IoTest,
+            configure: impl FnOnce(&mut tls_openssl::ssl::SslContextBuilder),
+        ) -> Self {
             use tls_openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVersion};
             use tls_openssl::{pkey::PKey, x509::X509};
 
@@ -1589,6 +1597,7 @@ mod tests {
             builder
                 .set_max_proto_version(Some(SslVersion::TLS1_2))
                 .unwrap();
+            configure(&mut builder);
             let mut ssl = Ssl::new(builder.build().context()).unwrap();
             ssl.set_accept_state();
             Self::with_ssl(io, ssl)
@@ -2250,6 +2259,155 @@ mod tests {
                 err.to_string().contains("alert handshake failure"),
                 "{case}: {err}"
             );
+        }
+    }
+
+    /// A self-signed replacement for the `SslPeer` certificate, for the same
+    /// name and key.
+    #[cfg(feature = "openssl")]
+    fn replacement_cert() -> (
+        tls_openssl::x509::X509,
+        tls_openssl::pkey::PKey<tls_openssl::pkey::Private>,
+    ) {
+        use tls_openssl::x509::{X509, X509Builder, extension::SubjectAlternativeName};
+        use tls_openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey};
+
+        let cert = X509::from_pem(include_bytes!("../../examples/cert.pem")).unwrap();
+        let key = PKey::private_key_from_pem(include_bytes!("../../examples/key.pem")).unwrap();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(cert.subject_name()).unwrap();
+        builder.set_issuer_name(cert.subject_name()).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("www.example.com")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        (builder.build(), key)
+    }
+
+    /// Answers the client until the connection fails: the peer's error, e.g.
+    /// a received alert, or `None` once the client closes the connection.
+    #[cfg(feature = "openssl")]
+    async fn answer(peer: &mut SslPeer) -> Option<String> {
+        let mut buf = [0; 1024];
+        loop {
+            match peer.ssl.ssl_read(&mut buf) {
+                Ok(n) => peer.data.extend_from_slice(&buf[..n]),
+                Err(err) if SslPeer::want_read(&err) => {
+                    peer.flush();
+                    if !peer.recv().await {
+                        return None;
+                    }
+                }
+                Err(err) => return Some(err.to_string()),
+            }
+        }
+    }
+
+    /// STATEMENT: A client fails a TLS 1.2 renegotiation that changes the server certificate, also to one it trusts, and completes one that keeps it.
+    ///
+    /// HOW:
+    /// - Connect clients that skip verification, and that pin both the initial certificate and a replacement for the same name and key, to an OpenSSL TLS 1.2 server that doesn't resume sessions on renegotiation.
+    /// - Send `hello`, keep the server certificate or switch to the replacement, and renegotiate.
+    /// - With the certificate kept, check data flows both ways after the renegotiation completes.
+    /// - With the replacement, check the client receives `hello`, then fails with `InvalidData` and no longer reports a peer certificate.
+    /// - Check the server receives a fatal `bad_certificate` alert.
+    #[cfg(feature = "openssl")]
+    #[ntex::test]
+    async fn test_connect_refuses_changed_server_cert() {
+        use ntex_util::future::{Either, select};
+        use tls_openssl::{ssl::SslOptions, x509::X509};
+
+        let initial = X509::from_pem(include_bytes!("../../examples/cert.pem")).unwrap();
+        let replacement = replacement_cert();
+        let pin = |cert: &X509| crate::x509::Certificate::from_der(cert.to_der().unwrap()).unwrap();
+        let pinned = ClientConfig::new().set_roots(&[pin(&initial), pin(&replacement.0)]);
+        let cases = [
+            ("no verification, kept", client_config(), false),
+            ("no verification, replaced", client_config(), true),
+            ("pinned, kept", pinned.clone(), false),
+            ("pinned, replaced", pinned, true),
+        ];
+
+        for (case, config, replace) in cases {
+            let (cli, srv) = IoTest::create();
+            cli.remote_buffer_cap(1 << 20);
+            srv.remote_buffer_cap(1 << 20);
+            let mut peer = SslPeer::server(srv, |builder| {
+                builder.set_options(SslOptions::NO_SESSION_RESUMPTION_ON_RENEGOTIATION);
+            });
+            let io = Io::new(cli, SharedCfg::new("CLI"));
+            let (io, ()) = timeout(
+                Millis(5_000),
+                join(connect(io, "www.example.com", config), peer.handshake()),
+            )
+            .await
+            .unwrap_or_else(|()| panic!("{case}: handshake stalled"));
+            let io = io.unwrap();
+            assert_eq!(
+                io.query::<PeerCertDer>()
+                    .as_ref()
+                    .map(|cert| cert.0.to_vec()),
+                Some(initial.to_der().unwrap()),
+                "{case}"
+            );
+
+            peer.ssl.ssl_write(b"hello").unwrap();
+            if replace {
+                peer.set_cert(Some(&replacement));
+            }
+            peer.renegotiate();
+            if !replace {
+                renegotiation_completes(&io, &mut peer, b"hello", case).await;
+                continue;
+            }
+
+            let received = timeout(Millis(5_000), io.recv(&BytesCodec))
+                .await
+                .unwrap_or_else(|()| panic!("{case}: no data"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&received[..], b"hello", "{case}");
+            let (res, outcome) = timeout(Millis(5_000), async {
+                match select(io.recv(&BytesCodec), answer(&mut peer)).await {
+                    Either::Left(res) => (res, None),
+                    Either::Right(outcome) => (io.recv(&BytesCodec).await, Some(outcome)),
+                }
+            })
+            .await
+            .unwrap_or_else(|()| panic!("{case}: renegotiation was not refused"));
+            let err = match res {
+                Err(Either::Right(err)) => err,
+                res => panic!("{case}: unexpected result: {res:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+            assert_eq!(
+                err.to_string(),
+                "Server certificate changed during renegotiation",
+                "{case}"
+            );
+            assert!(io.query::<PeerCertDer>().as_ref().is_none(), "{case}");
+
+            drop(io);
+            let outcome = match outcome {
+                Some(outcome) => outcome,
+                None => timeout(Millis(5_000), answer(&mut peer))
+                    .await
+                    .unwrap_or_else(|()| panic!("{case}: not closed")),
+            };
+            let alert = outcome.unwrap_or_else(|| panic!("{case}: closed without an alert"));
+            assert!(alert.contains("alert bad certificate"), "{case}: {alert}");
         }
     }
 }

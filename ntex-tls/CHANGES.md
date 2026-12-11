@@ -27,6 +27,11 @@
   before, a client could renegotiate and replace or drop a verified client
   certificate, the new one was not checked
 
+* schannel: a client fails a TLS 1.2 renegotiation that changes the server
+  certificate with a fatal `bad_certificate` alert and `InvalidData`, also
+  with verification turned off; before, the new certificate was not checked
+  with custom roots, and `PeerCertDer` reported it
+
 * schannel: a `TlsServerConfig` server never enables TLS 1.0 or 1.1, also
   where Windows policy does, as with OpenSSL and rustls, and enforces a TLS 1.3
   `min_version` on Windows Server 2022, Windows 11 or newer; older Windows
