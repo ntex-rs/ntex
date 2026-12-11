@@ -184,13 +184,16 @@ async fn offers_alpn<F: Filter>(io: &Io<F>, protocols: &[Vec<u8>]) -> io::Result
     loop {
         let hello = io.with_read_dst(|buf| {
             let mut rd = &buf[fed.min(buf.len())..];
-            fed = buf.len();
             while !rd.is_empty() {
-                if !matches!(acceptor.read_tls(&mut rd), Ok(n) if n > 0) {
-                    return Err(());
+                match acceptor.read_tls(&mut rd) {
+                    Ok(n) if n > 0 => fed += n,
+                    _ => return Err(()),
+                }
+                if let Some(accepted) = acceptor.accept().map_err(|_| ())? {
+                    return Ok(Some(accepted));
                 }
             }
-            acceptor.accept().map_err(|_| ())
+            Ok(None)
         });
         match hello {
             Ok(Some(accepted)) => {
@@ -262,5 +265,53 @@ impl ClientCertVerifier for AnyClientCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ntex_io::testing::IoTest;
+    use ntex_service::cfg::SharedCfg;
+    use tls_rustls::pki_types::ServerName;
+    use tls_rustls::{ClientConfig, ClientConnection};
+
+    use super::*;
+
+    /// STATEMENT: `offers_alpn` parses a `ClientHello` even when the read buffer
+    /// holds more trailing bytes than rustls's deframer buffer cap.
+    ///
+    /// HOW:
+    /// - Build a `ClientHello` offering `mqtt` and append 24 KiB of trailing bytes
+    ///   in a single write to an `IoTest` read buffer.
+    /// - Check `offers_alpn` returns `false` for `[h2]` and `true` for `[mqtt]`.
+    #[ntex::test]
+    async fn offers_alpn_with_large_buffered_input() {
+        #[allow(deprecated)]
+        let mut client_cfg = ClientConfig::builder_with_provider(Arc::new(
+            tls_rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"mqtt".to_vec()];
+        let mut conn = ClientConnection::new(
+            Arc::new(client_cfg),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        conn.write_tls(&mut hello).unwrap();
+        // Exceed rustls's 18 KiB deframer cap in one buffer
+        hello.resize(hello.len() + 24 * 1024, 0);
+
+        for (protos, expected) in [(&[b"h2".to_vec()][..], false), (&[b"mqtt".to_vec()], true)] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(64 * 1024);
+            server.remote_buffer_cap(64 * 1024);
+            client.write(&hello);
+            let io = Io::new(server, SharedCfg::new("SRV"));
+            assert_eq!(offers_alpn(&io, protos).await.unwrap(), expected);
+        }
     }
 }

@@ -1419,6 +1419,75 @@ mod tests {
         }
     }
 
+    /// STATEMENT: `ClientConfig::set_min_version` enforces protocol restrictions via
+    /// Schannel credentials.
+    ///
+    /// HOW:
+    /// - Connect to a TLS 1.2-only rustls server with `set_min_version(TlsVersion::Tls12)`:
+    ///   handshake succeeds and reports TLS 1.2.
+    /// - Connect to the same TLS 1.2-only server with `set_min_version(TlsVersion::Tls13)`:
+    ///   handshake fails because `TLS_PARAMETERS` disables TLS 1.2.
+    #[ntex::test]
+    async fn test_client_min_version_enforced() {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1 << 20);
+        srv.remote_buffer_cap(1 << 20);
+        let mut peer = Peer::new(srv, rustls_server(&tls_rustls::version::TLS12));
+        let cfg = client_config().set_min_version(TlsVersion::Tls12);
+        let (io, ()) = timeout(
+            Millis(5_000),
+            join(
+                connect(Io::new(cli, SharedCfg::new("CLI")), "localhost", cfg),
+                peer.handshake(),
+            ),
+        )
+        .await
+        .expect("tls12 handshake timed out");
+        let io = io.unwrap();
+        assert_eq!(io.query::<TlsVersion>().as_ref(), Some(&TlsVersion::Tls12));
+
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1 << 20);
+        srv.remote_buffer_cap(1 << 20);
+        let mut srv_conn = rustls_server(&tls_rustls::version::TLS12);
+        let cfg = client_config().set_min_version(TlsVersion::Tls13);
+        let (cli_res, srv_res) = timeout(
+            Millis(5_000),
+            join(
+                connect(Io::new(cli, SharedCfg::new("CLI")), "localhost", cfg),
+                async {
+                    let res = loop {
+                        if !srv_conn.is_handshaking() {
+                            break Ok(());
+                        }
+                        let data = srv.read().await.unwrap();
+                        if data.is_empty() {
+                            break Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        if let Err(err) = srv_conn.read_tls(&mut data.as_ref()) {
+                            break Err(err);
+                        }
+                        let pkt = srv_conn.process_new_packets().map_err(io::Error::other);
+                        let mut out = Vec::new();
+                        let _ = srv_conn.write_tls(&mut out);
+                        if !out.is_empty() {
+                            srv.write(out);
+                        }
+                        if let Err(err) = pkt {
+                            break Err(err);
+                        }
+                    };
+                    srv.close().await;
+                    res
+                },
+            ),
+        )
+        .await
+        .expect("tls13-min handshake timed out");
+        assert!(cli_res.is_err());
+        assert!(srv_res.is_err());
+    }
+
     /// STATEMENT: TLS 1.3 key updates before or during shutdown do not substitute for the peer's `close_notify`.
     ///
     /// HOW:

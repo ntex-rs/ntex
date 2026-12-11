@@ -780,7 +780,6 @@ impl ServerVerifier {
         server_name: &[u16],
         now: SystemTime,
     ) -> Result<(), (HRESULT, io::Error)> {
-        let untrusted = |msg: String| (SEC_E_UNTRUSTED_ROOT, rejected(msg));
         let internal = |e: io::Error| (SEC_E_UNTRUSTED_ROOT, e);
 
         let extra = memory_store().map_err(|e| internal(io::Error::other(e)))?;
@@ -795,6 +794,46 @@ impl ServerVerifier {
             }
         });
         added.map_err(internal)?;
+
+        self.verify_store(&extra, &leaf_ctx, &peer, server_name, now)
+    }
+
+    /// Validates a DER-encoded server certificate chain (leaf first) for `server_name` at `now`.
+    ///
+    /// Used during TLS 1.2 handshakes where Schannel does not expose
+    /// `SECPKG_ATTR_REMOTE_CERT_CONTEXT` until after the client's final flight.
+    pub(crate) fn verify_chain(
+        &self,
+        certs: &[&[u8]],
+        server_name: &[u16],
+        now: SystemTime,
+    ) -> Result<(), (HRESULT, io::Error)> {
+        let internal = |e: io::Error| (SEC_E_UNTRUSTED_ROOT, e);
+        let Some((&leaf, rest)) = certs.split_first() else {
+            return Err((SEC_E_UNTRUSTED_ROOT, rejected("no certificate")));
+        };
+        let extra = memory_store().map_err(|e| internal(io::Error::other(e)))?;
+        let leaf_ctx = extra.add_encoded(leaf).map_err(internal)?;
+        let mut peer = vec![leaf.to_vec()];
+        for &der in rest {
+            if der != leaf {
+                extra.add_encoded_only(der).map_err(internal)?;
+                peer.push(der.to_vec());
+            }
+        }
+        self.verify_store(&extra, &leaf_ctx, &peer, server_name, now)
+    }
+
+    fn verify_store(
+        &self,
+        extra: &CertStore,
+        leaf_ctx: &CertContext,
+        peer: &[Vec<u8>],
+        server_name: &[u16],
+        now: SystemTime,
+    ) -> Result<(), (HRESULT, io::Error)> {
+        let untrusted = |msg: String| (SEC_E_UNTRUSTED_ROOT, rejected(msg));
+        let internal = |e: io::Error| (SEC_E_UNTRUSTED_ROOT, e);
 
         let mut usage = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
         // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no optional parameters).
@@ -812,9 +851,9 @@ impl ServerVerifier {
         let chain = unsafe {
             ChainContext::build(
                 self.engine.handle(),
-                &leaf_ctx,
+                leaf_ctx,
                 Some(&time),
-                Some(&extra),
+                Some(extra),
                 &para,
                 CERT_CHAIN_DISABLE_AIA,
             )

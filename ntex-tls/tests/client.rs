@@ -705,7 +705,7 @@ async fn invalid_host<B: Backend>(extra: &[&str]) {
 async fn custom_roots<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
-    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
+    let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone(), pki.ca.clone()]));
 
     let (client, srv) = handshake(&trusting, "localhost", &server).await;
     let (client, srv) = (client.unwrap(), srv.unwrap());
@@ -1414,11 +1414,235 @@ mod schannel {
     use ntex_tls::{PeerCertDer, TlsVersion};
 
     use super::{
-        ClientPki, build_error, client_auth_server, client_pki, connector, handshake, pki,
-        round_trip,
+        ClientPki, Server, ServerOpts, build_error, client_auth_server, client_pki, connector,
+        handshake, pki, round_trip,
     };
 
     common_tests!(ntex_tls::client::Schannel);
+
+    /// STATEMENT: Schannel rejects a host it can't use as a server name with `InvalidInput`.
+    ///
+    /// HOW:
+    /// - Run `invalid_host` with the Schannel backend, including a host with a space.
+    #[ntex::test]
+    async fn invalid_host() {
+        super::invalid_host::<B>(&["a b"]).await;
+    }
+
+    /// STATEMENT: Minimum TLS 1.2 connects to TLS 1.2-only and default servers.
+    ///
+    /// HOW:
+    /// - Configure `min_version(TlsVersion::Tls12)` with custom roots.
+    /// - Connect to a TLS 1.2-only server (negotiates TLS 1.2) and a default server.
+    #[ntex::test]
+    async fn min_version_tls12() {
+        let pki = pki();
+        let tls12_server = Server::new(
+            &pki,
+            &ServerOpts {
+                tls12_only: true,
+                ..ServerOpts::default()
+            },
+        );
+        let cfg = TlsClientConfig::new()
+            .roots([pki.ca.clone()])
+            .min_version(TlsVersion::Tls12);
+        let conn = connector::<B>(&cfg);
+
+        let (client, srv) = handshake(&conn, "localhost", &tls12_server).await;
+        let (client, srv) = (client.unwrap(), srv.unwrap());
+        assert_eq!(
+            client.query::<TlsVersion>().as_ref(),
+            Some(&TlsVersion::Tls12)
+        );
+        round_trip(&client, &srv).await;
+
+        let (client, srv) = handshake(&conn, "localhost", &Server::plain(&pki)).await;
+        round_trip(&client.unwrap(), &srv.unwrap()).await;
+    }
+
+    /// STATEMENT: Custom-roots verification rejects an untrusted server before sending
+    /// the client's certificate or `Finished` in both TLS 1.3 and TLS 1.2.
+    ///
+    /// HOW:
+    /// - Configure a rustls server with a spy `ClientCertVerifier` that counts every
+    ///   client certificate presented, once with TLS 1.3 only and once with TLS 1.2 only.
+    /// - Connect with a persisted Schannel client identity and an unrelated custom root:
+    ///   both sides fail and the spy sees zero client certificates.
+    /// - Connect with the server's CA as custom root: both sides succeed and the spy sees
+    ///   one client certificate.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn custom_roots_reject_hides_client_cert() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ntex_io::Io;
+        use ntex_service::cfg::SharedCfg;
+        use ntex_util::future::join;
+        use ntex_util::time::{Millis, timeout};
+        use tls_rustls::crypto::ring;
+        use tls_rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+        use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+        use tls_rustls::{
+            DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
+            version,
+        };
+
+        #[derive(Debug)]
+        struct SpyVerifier {
+            inner: Arc<dyn ClientCertVerifier>,
+            seen: Arc<AtomicUsize>,
+        }
+
+        impl ClientCertVerifier for SpyVerifier {
+            fn root_hint_subjects(&self) -> &[DistinguishedName] {
+                self.inner.root_hint_subjects()
+            }
+
+            fn verify_client_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                intermediates: &[CertificateDer<'_>],
+                now: UnixTime,
+            ) -> Result<ClientCertVerified, tls_rustls::Error> {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<tls_rustls::client::danger::HandshakeSignatureValid, tls_rustls::Error>
+            {
+                self.inner.verify_tls12_signature(message, cert, dss)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<tls_rustls::client::danger::HandshakeSignatureValid, tls_rustls::Error>
+            {
+                self.inner.verify_tls13_signature(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.inner.supported_verify_schemes()
+            }
+        }
+
+        let pki = pki();
+        let other = self::pki();
+        let client_pki = client_pki();
+        let _unpublish = Unpublish(client_pki.inter.thumbprint(Algorithm::Sha1));
+        let ClientPki {
+            root: client_root,
+            inter,
+            leaf,
+            leaf_key,
+        } = &client_pki;
+        let identity =
+            Identity::from_der(&[&leaf.der()[..], &inter.der()[..]], &leaf_key.pkcs8_der())
+                .unwrap();
+        let client_id = ClientIdentity::from_identity(identity).unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let mut client_roots = RootCertStore::empty();
+        client_roots
+            .add(CertificateDer::from(client_root.der().to_vec()))
+            .unwrap();
+        let base_verifier = tls_rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let srv_cert = vec![CertificateDer::from(pki.server.der().to_vec())];
+        let srv_key_der = pki.server_key.pkcs8_der();
+
+        for proto in [&version::TLS13, &version::TLS12] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let srv_cfg = Arc::new(
+                ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[proto])
+                    .unwrap()
+                    .with_client_cert_verifier(Arc::new(SpyVerifier {
+                        inner: base_verifier.clone(),
+                        seen: seen.clone(),
+                    }))
+                    .with_single_cert(
+                        srv_cert.clone(),
+                        PrivateKeyDer::try_from(srv_key_der.clone()).unwrap(),
+                    )
+                    .unwrap(),
+            );
+
+            // Untrusted root: server must fail without ever receiving the client cert.
+            let untrusted = connector::<B>(
+                &TlsClientConfig::new()
+                    .roots([other.ca.clone()])
+                    .identity(client_id.clone()),
+            );
+            let (cli_io, srv_io) = super::pair();
+            let cli_cfg = SharedCfg::new("CLI").build();
+            let (cli_res, srv_res) = timeout(
+                Millis(5_000),
+                join(
+                    untrusted.connect(
+                        Io::new(cli_io, SharedCfg::new("CLI")),
+                        "localhost",
+                        &cli_cfg,
+                    ),
+                    ntex_tls::rustls::accept(
+                        Io::new(srv_io, SharedCfg::new("SRV")),
+                        srv_cfg.clone(),
+                    ),
+                ),
+            )
+            .await
+            .expect("handshake timed out");
+            assert!(cli_res.is_err(), "{proto:?}: client should reject");
+            assert!(srv_res.is_err(), "{proto:?}: server should fail");
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                0,
+                "{proto:?}: client certificate leaked to untrusted server"
+            );
+
+            // Trusted root: sanity check that the client cert is sent when trusted.
+            let trusted = connector::<B>(
+                &TlsClientConfig::new()
+                    .roots([pki.ca.clone()])
+                    .identity(client_id.clone()),
+            );
+            let (cli_io, srv_io) = super::pair();
+            let (cli_res, srv_res) = timeout(
+                Millis(5_000),
+                join(
+                    trusted.connect(
+                        Io::new(cli_io, SharedCfg::new("CLI")),
+                        "localhost",
+                        &cli_cfg,
+                    ),
+                    ntex_tls::rustls::accept(Io::new(srv_io, SharedCfg::new("SRV")), srv_cfg),
+                ),
+            )
+            .await
+            .expect("handshake timed out");
+            round_trip(&cli_res.unwrap(), &srv_res.unwrap()).await;
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "{proto:?}: expected client cert"
+            );
+        }
+    }
 
     /// STATEMENT: Schannel trusts a CA-issued server certificate given as a custom root
     /// by itself, and still checks the host name.
