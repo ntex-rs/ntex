@@ -345,7 +345,24 @@ impl FilterLayer for SslFilter {
                         Ok(v) => unsafe { dst.advance_mut(v) },
                         Err(e) => {
                             return match e.code() {
-                                ssl::ErrorCode::WANT_READ | ssl::ErrorCode::WANT_WRITE => Ok(()),
+                                ssl::ErrorCode::WANT_READ => {
+                                    // Transport EOF without `close_notify` on an active
+                                    // post-handshake connection is a TLS truncation.
+                                    if rb.io().is_read_eof()
+                                        && rb.io().is_active()
+                                        && stream.ssl().is_init_finished()
+                                        && !stream
+                                            .get_shutdown()
+                                            .contains(ssl::ShutdownState::RECEIVED)
+                                    {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::UnexpectedEof,
+                                            "peer closed connection without TLS close_notify",
+                                        ));
+                                    }
+                                    Ok(())
+                                }
+                                ssl::ErrorCode::WANT_WRITE => Ok(()),
                                 ssl::ErrorCode::ZERO_RETURN => {
                                     peer_closed = true;
                                     Ok(())
@@ -576,8 +593,21 @@ async fn handshake<F: Filter>(
                     }
                     // The read that reports eof may also carry the peer's last
                     // handshake flight, so the handshake is stepped once more
-                    // before the eof is treated as a failure.
-                    eof = io.read_notify().await?.is_none();
+                    // before the eof is treated as a failure. If `process_read_buf`
+                    // completed the handshake and then reported an unauthenticated
+                    // transport EOF, the handshake itself succeeded and the error
+                    // surfaces to subsequent reads.
+                    match io.read_notify().await {
+                        Ok(Some(())) => {}
+                        Ok(None) => eof = true,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::UnexpectedEof
+                                && io.filter().inner.borrow().ssl().is_init_finished() =>
+                        {
+                            return Ok(io);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 ssl::ErrorCode::WANT_WRITE => {}
                 _ => {
@@ -1038,17 +1068,73 @@ pub(crate) mod tests {
         assert!(server.query::<Servername>().as_ref().is_none());
     }
 
-    /// STATEMENT: Shutdown succeeds after a peer disconnects without sending `close_notify`.
+    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes transport without
+    /// replying with `close_notify`.
     ///
     /// HOW:
-    /// - Complete a handshake, drop the server, and check the client receives EOF.
-    /// - Await client shutdown and assert it succeeds.
+    /// - Complete a handshake, start client shutdown, then drop the server without `close_notify`.
+    /// - Check client shutdown completes without error.
     #[ntex::test]
     async fn shutdown_after_peer_disconnect() {
         let (client, server) = handshake_pair().await;
-        // the peer goes away without close_notify
+        client.close();
+        // the peer goes away without sending its own close_notify
         drop(server);
-        assert!(client.recv(&BytesCodec).await.unwrap().is_none());
+        client.shutdown().await.unwrap();
+    }
+
+    /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails reads with
+    /// `UnexpectedEof` (both on a record boundary and mid-record), whereas a peer `close_notify`
+    /// produces a clean EOF.
+    ///
+    /// HOW:
+    /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
+    /// - Check the client receives the decrypted bytes first and then `UnexpectedEof`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
+    /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
+    #[ntex::test]
+    async fn unexpected_eof_without_close_notify() {
+        // Record-boundary truncation after plaintext delivery.
+        let (client, server) = handshake_pair().await;
+        server
+            .send(Bytes::from_static(b"hello"), &BytesCodec)
+            .await
+            .unwrap();
+        drop(server);
+        assert_eq!(
+            client.recv(&BytesCodec).await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Mid-record truncation (incomplete TLS record + transport EOF).
+        let (c, s) = pair();
+        let raw_server = s.clone();
+        let (client, server) = join(
+            connect(
+                Io::new(c, SharedCfg::new("CLI")),
+                ssl::Ssl::new(connector(false).context()).unwrap(),
+            ),
+            handshake(
+                Io::new(s, SharedCfg::new("SRV")),
+                ssl::Ssl::new(acceptor(false).context()).unwrap(),
+                true,
+            ),
+        )
+        .await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        // Incomplete TLS 1.2 application_data record header claiming 16 bytes, only 4 sent.
+        raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
+        drop(server);
+        drop(raw_server);
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Clean shutdown with `close_notify` yields clean EOF.
+        let (client, server) = handshake_pair().await;
+        let (recv_res, _) = join(client.recv(&BytesCodec), server.shutdown()).await;
+        assert!(recv_res.unwrap().is_none());
         client.shutdown().await.unwrap();
     }
 
