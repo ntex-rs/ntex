@@ -67,6 +67,10 @@
   `ClientIdentity` does, and log it; before, a renewed certificate without
   access to its key was selected and loading failed
 
+* x509: `IdentitySource::Pkcs12File` zeroizes the archive it read once the
+  identity is loaded, as `PemFiles` does with the key file; an archive without
+  a password holds its private key in plaintext
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no
