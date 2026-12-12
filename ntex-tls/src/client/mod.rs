@@ -176,6 +176,10 @@ impl TlsClientConfig {
     /// never issues other certificates. The host name is checked either way.
     ///
     /// A certificate given here is trusted only within its validity period.
+    ///
+    /// With OpenSSL, a server certificate, pinned or not, whose key usage
+    /// extension allows none of `digitalSignature`, `keyEncipherment` and
+    /// `keyAgreement` is rejected; rustls and Schannel don't check key usage.
     #[must_use]
     pub fn roots(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
         self.roots = Some(roots.into_iter().collect());
