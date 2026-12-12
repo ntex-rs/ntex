@@ -106,6 +106,11 @@ pub struct PeerCertChain(
 pub struct SslFilter {
     /// Stream accessed only within non-reentrant, single-threaded filter operations.
     inner: RefCell<SslStream<IoInner>>,
+    /// Set once the initial handshake completes. OpenSSL reports a handshake in
+    /// progress again while it receives a post-handshake message, such as a
+    /// session ticket, so its live state can't tell a truncation inside one
+    /// from an incomplete handshake.
+    established: Cell<bool>,
 }
 
 /// In-memory transport adapter used by OpenSSL's BIO callbacks.
@@ -153,6 +158,7 @@ impl SslFilter {
     fn new(stream: SslStream<IoInner>) -> Self {
         Self {
             inner: RefCell::new(stream),
+            established: Cell::new(false),
         }
     }
 
@@ -346,11 +352,16 @@ impl FilterLayer for SslFilter {
                         Err(e) => {
                             return match e.code() {
                                 ssl::ErrorCode::WANT_READ => {
+                                    // reading can complete the handshake
+                                    if stream.ssl().is_init_finished() {
+                                        self.established.set(true);
+                                    }
                                     // Transport EOF without `close_notify` on an active
-                                    // post-handshake connection is a TLS truncation.
+                                    // post-handshake connection is a TLS truncation,
+                                    // also inside a post-handshake message.
                                     if rb.io().is_read_eof()
                                         && rb.io().is_active()
-                                        && stream.ssl().is_init_finished()
+                                        && self.established.get()
                                         && !stream
                                             .get_shutdown()
                                             .contains(ssl::ShutdownState::RECEIVED)
@@ -585,7 +596,10 @@ async fn handshake<F: Filter>(
     loop {
         let result = io.with_buf(|buf| io.filter().with_buffers(buf, |s, _| s.do_handshake()))?;
         match result {
-            Ok(()) => return Ok(io),
+            Ok(()) => {
+                io.filter().established.set(true);
+                return Ok(io);
+            }
             Err(e) => match e.code() {
                 ssl::ErrorCode::WANT_READ => {
                     if eof {
@@ -602,7 +616,7 @@ async fn handshake<F: Filter>(
                         Ok(None) => eof = true,
                         Err(err)
                             if err.kind() == io::ErrorKind::UnexpectedEof
-                                && io.filter().inner.borrow().ssl().is_init_finished() =>
+                                && io.filter().established.get() =>
                         {
                             return Ok(io);
                         }
@@ -709,6 +723,22 @@ pub(crate) mod tests {
         crate::TlsConfig {
             handshake_timeout: timeout,
             ..crate::TlsConfig::default()
+        }
+    }
+
+    /// Runs a raw server against the peer of `io` until its handshake completes.
+    ///
+    /// Returns the output of the final handshake step without sending it.
+    async fn raw_accept(io: &IoTest, server: &mut SslStream<IoInner>) -> Bytes {
+        loop {
+            let data = io.read().await.unwrap();
+            let src = server.get_mut().source.get_or_insert_with(BytesMut::new);
+            src.extend_from_slice(&data);
+            match server.do_handshake() {
+                Ok(()) => return server.get_mut().destination.freeze(),
+                Err(e) => assert_eq!(e.code(), ssl::ErrorCode::WANT_READ),
+            }
+            io.write(server.get_mut().destination.freeze());
         }
     }
 
@@ -1084,14 +1114,17 @@ pub(crate) mod tests {
     }
 
     /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails reads with
-    /// `UnexpectedEof` (both on a record boundary and mid-record), whereas a peer `close_notify`
-    /// produces a clean EOF.
+    /// `UnexpectedEof` (on a record boundary, mid-record, and in the read that completes the
+    /// handshake), whereas a peer `close_notify` produces a clean EOF.
     ///
     /// HOW:
     /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
     /// - Check the client receives the decrypted bytes first and then `UnexpectedEof`.
     /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
-    /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
+    /// - Close the transport right after the server's final handshake flight and check the
+    ///   handshake succeeds and the first read returns `UnexpectedEof`.
+    /// - Complete a handshake and check graceful `server.shutdown()` (`close_notify`) gives a
+    ///   clean `Ok(None)`.
     #[ntex::test]
     async fn unexpected_eof_without_close_notify() {
         // Record-boundary truncation after plaintext delivery.
@@ -1131,11 +1164,103 @@ pub(crate) mod tests {
         let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
+        // Truncation in the read that completes the client handshake.
+        let (c, s) = pair();
+        let mut ssl = ssl::Ssl::new(acceptor(false).context()).unwrap();
+        ssl.set_accept_state();
+        let mut server = raw_stream(ssl);
+        let (client, ()) = join(
+            connect(
+                Io::new(c, SharedCfg::new("CLI")),
+                ssl::Ssl::new(connector(false).context()).unwrap(),
+            ),
+            async {
+                let last = raw_accept(&s, &mut server).await;
+                s.write(last);
+                drop(s);
+            },
+        )
+        .await;
+        let err = client.unwrap().recv(&BytesCodec).await.unwrap_err();
+        assert_eq!(err.into_inner().kind(), io::ErrorKind::UnexpectedEof);
+
         // Clean shutdown with `close_notify` yields clean EOF.
         let (client, server) = handshake_pair().await;
         let (recv_res, _) = join(client.recv(&BytesCodec), server.shutdown()).await;
         assert!(recv_res.unwrap().is_none());
         client.shutdown().await.unwrap();
+    }
+
+    /// STATEMENT: Transport EOF inside a post-handshake message fails reads with
+    /// `UnexpectedEof`, although the message puts OpenSSL back into its handshake state.
+    ///
+    /// HOW:
+    /// - Complete a TLS 1.3 handshake between a client that presents a certificate and a
+    ///   raw OpenSSL server with 512-byte records, so the session tickets the server sends
+    ///   after the handshake carry the certificate and span several records.
+    /// - Forward only the first record of the tickets, then close the transport.
+    /// - Check the client read fails with `UnexpectedEof` instead of a clean `Ok(None)`,
+    ///   while OpenSSL reports the handshake as unfinished.
+    #[ntex::test]
+    async fn unexpected_eof_inside_post_handshake_message() {
+        const SSL_CTRL_SET_MAX_SEND_FRAGMENT: libc::c_int = 52;
+
+        let mut connector = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector
+            .set_certificate(&X509::from_pem(CERT).unwrap())
+            .unwrap();
+        connector
+            .set_private_key(&PKey::private_key_from_pem(KEY).unwrap())
+            .unwrap();
+        // `mozilla_intermediate` turns TLS 1.3 off
+        let mut acceptor = ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(CERT).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(KEY).unwrap())
+            .unwrap();
+        acceptor.set_verify_callback(
+            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+            |_, _| true,
+        );
+        // OpenSSL issues no tickets when it verifies clients without a session ID context
+        acceptor.set_session_id_context(b"ntex").unwrap();
+        let mut ssl = ssl::Ssl::new(acceptor.build().context()).unwrap();
+        // SAFETY: `ssl` owns a live `SSL`, this control takes no pointer argument.
+        let ret = unsafe {
+            ffi::SSL_ctrl(
+                ssl.as_ptr(),
+                SSL_CTRL_SET_MAX_SEND_FRAGMENT,
+                512,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, 1);
+        ssl.set_accept_state();
+        let mut server = raw_stream(ssl);
+
+        let (c, s) = pair();
+        let (client, tickets) = join(
+            connect(
+                Io::new(c, SharedCfg::new("CLI")),
+                ssl::Ssl::new(connector.build().context()).unwrap(),
+            ),
+            // the server queues its session tickets on completion
+            raw_accept(&s, &mut server),
+        )
+        .await;
+        let client = client.unwrap();
+        let records = records(&tickets);
+        // each ticket carries the client certificate and spans several records
+        assert!(records.len() > 2, "{records:?}");
+
+        s.write(&tickets[..5 + records[0]]);
+        drop(s);
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!client.filter().inner.borrow().ssl().is_init_finished());
     }
 
     /// STATEMENT: Invalid TLS records are rejected after a successful handshake.
