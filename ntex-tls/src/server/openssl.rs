@@ -332,6 +332,7 @@ mod tests {
             to.get_mut().rd.extend_from_slice(&data);
         }
 
+        crate::x509::test_provider();
         let [(cert, key), (ca, _), _] = crate::openssl::tests::cert_chain();
         let identity = crate::x509::Identity::from_der(
             &[&cert.to_der().unwrap()],

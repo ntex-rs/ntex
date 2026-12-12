@@ -805,7 +805,8 @@ async fn test_session_resumption() {
 ///
 /// HOW:
 /// - Repeat 20 connections to an OpenSSL server that half-closes its write side after negotiation.
-/// - Assert every connection succeeds and its first application receive is `Ok(None)`, then stop and join the server.
+/// - Assert every connection succeeds and its first application receive reports `UnexpectedEof`
+///   for the missing `close_notify`, then stop and join the server.
 #[ntex::test]
 async fn test_handshake_then_eof() {
     use ntex::{connect::Connect, service::Pipeline};
@@ -835,7 +836,12 @@ async fn test_handshake_then_eof() {
             .call(Connect::new("localhost").set_addr(Some(addr)))
             .await
             .expect("handshake followed by eof must succeed");
-        assert!(matches!(io.recv(&ntex::codec::BytesCodec).await, Ok(None)));
+        let err = io
+            .recv(&ntex::codec::BytesCodec)
+            .await
+            .unwrap_err()
+            .into_inner();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
     done_tx.send(()).unwrap();
     // unblock accept
