@@ -98,7 +98,12 @@
 * rustls: a CA certificate in `TlsClientConfig::roots` or `ClientAuth` roots
   is trusted only within its validity period, as with OpenSSL and Schannel;
   before, rustls trusted it before and after, so certificates issued by an
-  expired CA were accepted. The system trust store is unchanged
+  expired CA were accepted
+
+* client, rustls: a system trust root that is not valid when the connector is
+  built is ignored, as `rustls-native-certs` already does on Windows; before,
+  an expired system CA was still trusted on Linux and macOS. A root that
+  expires later stays trusted until a new connector is built
 
 * openssl without rustls: `CaCerts` checks the client authentication purpose,
   as an OpenSSL TLS server does: the leaf, intermediates and anchor must not

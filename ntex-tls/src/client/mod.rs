@@ -119,6 +119,11 @@ type OpensslHook = std::sync::Arc<
 /// Defaults: peer verification on, system trust roots, no ALPN, backend default
 /// minimum protocol version, no client identity, no backend hooks.
 ///
+/// With rustls, a system trust root that is not valid when
+/// [`TlsClientConnector::new`] runs is ignored; one that expires later stays
+/// trusted until a new connector is built. OpenSSL and Schannel check the
+/// validity of system roots at every handshake.
+///
 /// A backend that can't honor a setting fails [`TlsClientConnector::new`]
 /// instead of ignoring it.
 #[derive(Clone)]
