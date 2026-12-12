@@ -197,8 +197,10 @@ impl IdentitySource {
     fn load_with(&self, provider: Option<Provider>) -> Result<Identity, Error> {
         match self {
             IdentitySource::Pkcs12File(path) => {
-                let der =
-                    std::fs::read(path).map_err(|e| Error::NotFound(format!("{path}: {e}")))?;
+                // an archive without a password keeps its key in plaintext
+                let der = zeroize::Zeroizing::new(
+                    std::fs::read(path).map_err(|e| Error::NotFound(format!("{path}: {e}")))?,
+                );
                 Identity::pkcs12(&der, "", provider)
             }
             IdentitySource::PemFiles {
@@ -677,8 +679,9 @@ impl ClientIdentity {
             let _ = provider;
             let (chain, key) = match source {
                 IdentitySource::Pkcs12File(path) => {
-                    let der =
-                        std::fs::read(path).map_err(|e| Error::NotFound(format!("{path}: {e}")))?;
+                    let der = zeroize::Zeroizing::new(
+                        std::fs::read(path).map_err(|e| Error::NotFound(format!("{path}: {e}")))?,
+                    );
                     return Self::from_pkcs12(&der, "");
                 }
                 IdentitySource::PemFiles {
