@@ -2,7 +2,7 @@ use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::{cell::Cell, cell::RefCell, ffi::c_void, io, mem, net, ptr, rc::Rc, task::Poll};
 
 use ntex_io::Io;
-use ntex_rt::{Arbiter, syscall};
+use ntex_rt::syscall;
 use ntex_service::cfg::SharedCfg;
 use slab::Slab;
 use socket2::{Domain, SockAddr, Socket};
@@ -86,24 +86,27 @@ impl ConnectOpsInner {
 }
 
 impl ConnectOps {
+    /// Get the `ConnectOps` of the `reactor`, registered on first use
     pub(crate) fn get(reactor: &Reactor) -> Self {
-        let streams = StreamOps::get(reactor);
-
-        Arbiter::get_value(move || {
-            let mut inner = None;
-            reactor.register(|api| {
-                let ops = Rc::new(ConnectOpsInner {
-                    api,
-                    streams,
-                    ops: RefCell::new(Slab::new()),
-                    cancelled: Queue::new(),
-                    connect_ex: Default::default(),
+        reactor
+            .connect_ops
+            .get_or_init(|| {
+                let streams = StreamOps::get(reactor);
+                let mut inner = None;
+                reactor.register(|api| {
+                    let ops = Rc::new(ConnectOpsInner {
+                        api,
+                        streams,
+                        ops: RefCell::new(Slab::new()),
+                        cancelled: Queue::new(),
+                        connect_ex: Default::default(),
+                    });
+                    inner = Some(ops.clone());
+                    Box::new(ConnectOpsHandler { inner: ops })
                 });
-                inner = Some(ops.clone());
-                Box::new(ConnectOpsHandler { inner: ops })
-            });
-            ConnectOps(inner.unwrap())
-        })
+                ConnectOps(inner.unwrap())
+            })
+            .clone()
     }
 
     pub(crate) fn connect(&self, sock: Socket, addr: SockAddr, cfg: SharedCfg) -> Receiver<Io> {
@@ -668,6 +671,52 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(WinSock::WSAENOBUFS));
+    }
+
+    /// STATEMENT: A connect and its stream complete on the reactor that started them, also
+    /// when another reactor on the same thread registered its handlers first.
+    ///
+    /// HOW:
+    /// - Register the connect and stream handlers of another reactor.
+    /// - Connect to a live listener, dispatching only the connecting reactor; expect the
+    ///   connect to complete.
+    /// - Send data from the peer, dispatching only the connecting reactor; expect the stream
+    ///   to read it.
+    #[ntex::test]
+    async fn connect_completes_on_its_own_reactor() {
+        /// Runs the runtime and dispatches `reactor` until `fut` completes.
+        async fn dispatch_until<F: Future>(reactor: &Reactor, fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                reactor.dispatch(10);
+                if let Ok(res) = ntex::time::timeout(ntex::time::Millis(1), fut.as_mut()).await {
+                    return res;
+                }
+                assert!(Instant::now() < deadline, "the operation did not complete");
+            }
+        }
+
+        let other = Reactor::new().unwrap();
+        ConnectOps::get(&other);
+
+        let reactor = Reactor::new().unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rx = crate::Reactor::tcp_connect(
+            &reactor,
+            listener.local_addr().unwrap(),
+            SharedCfg::default(),
+        );
+        let io = dispatch_until(&reactor, rx).await.unwrap();
+
+        let (mut peer, _) = listener.accept().unwrap();
+        std::io::Write::write_all(&mut peer, b"hello").unwrap();
+        let data = dispatch_until(&reactor, io.recv(&ntex::codec::BytesCodec))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data[..], b"hello");
+        drop(io);
     }
 
     thread_local! {

@@ -20,6 +20,13 @@
   then. A connect never completed, and a stream could start a send that the
   kernel still owned when its memory was freed
 
+* iocp: Keep the stream and connect handlers per reactor instead of per
+  thread. With several IOCP reactors on one thread, for example outside a
+  `System`, a reactor used the handlers of another: its connects never
+  completed, and its stream completions reached a handler of the wrong type.
+  Ignore packets that other code posts to the reactor's port without an
+  `OVERLAPPED` instead of crashing
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections
