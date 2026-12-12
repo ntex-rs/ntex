@@ -203,6 +203,9 @@ pub enum ClientAuth {
     /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
     /// that is not a CA is trusted only as that exact client certificate and
     /// never issues others. A root is trusted only within its validity period.
+    /// With OpenSSL, a client certificate, pinned or not, whose key usage
+    /// extension allows neither `digitalSignature` nor `keyAgreement` is
+    /// rejected; rustls and Schannel don't check key usage.
     /// With OpenSSL and rustls, the certificate request lists the subjects of
     /// the CA roots as acceptable issuers, never those of the other roots.
     /// An empty list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
@@ -213,6 +216,9 @@ pub enum ClientAuth {
     /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
     /// that is not a CA is trusted only as that exact client certificate and
     /// never issues others. A root is trusted only within its validity period.
+    /// With OpenSSL, a client certificate, pinned or not, whose key usage
+    /// extension allows neither `digitalSignature` nor `keyAgreement` is
+    /// rejected; rustls and Schannel don't check key usage.
     /// With OpenSSL and rustls, the certificate request lists the subjects of
     /// the CA roots as acceptable issuers, never those of the other roots.
     /// An empty list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
