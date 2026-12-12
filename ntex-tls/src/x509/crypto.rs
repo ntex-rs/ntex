@@ -226,6 +226,8 @@ fn same_name(
 /// A malformed extension makes it not a CA.
 #[cfg(any(feature = "rustls", windows))]
 pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
+    use x509_parser::{extensions::ParsedExtension, oid_registry::OID_X509_EXT_BASIC_CONSTRAINTS};
+
     let Ok(key_usage) = cert.key_usage() else {
         return false;
     };
@@ -235,8 +237,11 @@ pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
     {
         return false;
     }
-    match cert.basic_constraints() {
-        Ok(Some(bc)) => bc.value.ca,
+    // `basic_constraints()` reports an extension that doesn't parse as absent.
+    match cert.get_extension_unique(&OID_X509_EXT_BASIC_CONSTRAINTS) {
+        Ok(Some(ext)) => {
+            matches!(ext.parsed_extension(), ParsedExtension::BasicConstraints(bc) if bc.ca)
+        }
         Ok(None) => {
             key_usage.is_some()
                 || (cert.version() == x509_parser::x509::X509Version::V1
@@ -451,35 +456,44 @@ mod tests {
     ///
     /// HOW:
     /// - Generate certificates with each combination of basic constraints (CA, not CA,
-    ///   absent, duplicated) and key usage (`keyCertSign`, `digitalSignature`, absent).
+    ///   absent, duplicated, malformed) and key usage (`keyCertSign`, `digitalSignature`,
+    ///   absent). The malformed extension has a path length above `u32::MAX`, which
+    ///   x509-parser can't decode.
     /// - Check `is_ca` against the rule: key usage must allow `keyCertSign`, then basic
-    ///   constraints decide, and without them key usage must be present.
+    ///   constraints decide, and without them key usage must be present. Duplicated or
+    ///   malformed basic constraints are not a CA.
     #[cfg(feature = "rustls")]
     #[test]
     fn ca_rule() {
         use x509_parser::prelude::{FromDer, X509Certificate};
 
+        // BasicConstraints ::= SEQUENCE {}, next to the one rcgen adds for `IsCa::Ca`
+        const DUPLICATE: &[u8] = &[0x30, 0];
+        // BasicConstraints ::= SEQUENCE { pathLenConstraint 2^32 }
+        const MALFORMED: &[u8] = &[0x30, 0x07, 0x02, 0x05, 0x01, 0, 0, 0, 0];
+
         let key = KeyPair::generate().unwrap();
         let sign = KeyUsagePurpose::KeyCertSign;
         let digital = KeyUsagePurpose::DigitalSignature;
         let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
-        for (basic, key_usages, duplicate, expected) in [
-            (ca(), vec![], false, true),
-            (ca(), vec![sign], false, true),
-            (ca(), vec![digital], false, false),
-            (ca(), vec![], true, false),
-            (IsCa::ExplicitNoCa, vec![sign], false, false),
-            (IsCa::NoCa, vec![sign], false, true),
-            (IsCa::NoCa, vec![digital], false, false),
-            (IsCa::NoCa, vec![], false, false),
+        for (basic, key_usages, extra, expected) in [
+            (ca(), vec![], None, true),
+            (ca(), vec![sign], None, true),
+            (ca(), vec![digital], None, false),
+            (ca(), vec![], Some(DUPLICATE), false),
+            (IsCa::ExplicitNoCa, vec![sign], None, false),
+            (IsCa::NoCa, vec![sign], None, true),
+            (IsCa::NoCa, vec![sign], Some(MALFORMED), false),
+            (IsCa::NoCa, vec![digital], None, false),
+            (IsCa::NoCa, vec![], None, false),
         ] {
             let mut params = CertificateParams::default();
             params.is_ca = basic;
             params.key_usages = key_usages;
-            if duplicate {
+            if let Some(content) = extra {
                 params.custom_extensions = vec![CustomExtension::from_oid_content(
                     &[2, 5, 29, 19],
-                    vec![0x30, 0],
+                    content.to_vec(),
                 )];
             }
             let cert = params.self_signed(&key).unwrap();
@@ -487,7 +501,7 @@ mod tests {
             assert_eq!(
                 is_ca(&parsed),
                 expected,
-                "{:?} {:?} duplicate={duplicate}",
+                "{:?} {:?} extra={extra:?}",
                 params.is_ca,
                 params.key_usages
             );

@@ -180,7 +180,10 @@ mod tests {
     /// Fixed-date fixtures (P-256, SHA-256) so the tests run on every backend:
     /// - `root` 2020..2120 -> `inter` (CA) 2021..2110 -> `leaf` 2022..2100;
     /// - `other` 2020..2120, unrelated self-signed CA;
-    /// - `shortroot` 2020..2060 -> `shortleaf` 2022..2100.
+    /// - `shortroot` 2020..2060 -> `shortleaf` 2022..2100;
+    /// - `badbc` 2020..2120 -> `badbcleaf` 2022..2100: `badbc` has key usage
+    ///   `digitalSignature, keyCertSign` and basic constraints with a path length of 2^32
+    ///   (shown as `CA:FALSE`), which x509-parser can't decode.
     fn c(name: &str) -> Certificate {
         crate::x509::test_provider();
         let pem: &[u8] = match name {
@@ -190,6 +193,8 @@ mod tests {
             "other" => include_bytes!("../../../tests/testdata/other.pem"),
             "shortroot" => include_bytes!("../../../tests/testdata/shortroot.pem"),
             "shortleaf" => include_bytes!("../../../tests/testdata/shortleaf.pem"),
+            "badbc" => include_bytes!("../../../tests/testdata/badbc.pem"),
+            "badbcleaf" => include_bytes!("../../../tests/testdata/badbcleaf.pem"),
             _ => unreachable!(),
         };
         Certificate::from_pem(pem).unwrap()
@@ -492,6 +497,31 @@ mod tests {
         assert_eq!(store.is_trusted(&peer, now).unwrap(), pin.not_after());
         for chain in [vec![], vec![pin]] {
             let peer = PeerCerts::new(child.clone(), chain);
+            assert!(matches!(
+                store.is_trusted(&peer, now),
+                Err(TrustError::Unauthenticated(_))
+            ));
+        }
+    }
+
+    /// STATEMENT: A registered certificate with malformed basic constraints is not a CA on
+    /// any backend: it pins itself but can't issue, even with key usage `keyCertSign`.
+    ///
+    /// HOW:
+    /// - Register the `badbc` fixture, whose basic constraints OpenSSL shows as `CA:FALSE`
+    ///   but x509-parser can't decode, and check the store keeps it.
+    /// - `badbc` itself is trusted; `badbcleaf`, signed with its key, is rejected whether or
+    ///   not the peer also sends `badbc`.
+    #[test]
+    fn malformed_basic_constraints_do_not_issue() {
+        let now = year(NOW);
+        let pin = c("badbc");
+        let store = CaCerts::from_certs([pin.clone()]);
+        assert_eq!(store.certs(), std::slice::from_ref(&pin));
+        let peer = PeerCerts::new(pin.clone(), vec![]);
+        assert_eq!(store.is_trusted(&peer, now).unwrap(), pin.not_after());
+        for chain in [vec![], vec![pin]] {
+            let peer = PeerCerts::new(c("badbcleaf"), chain);
             assert!(matches!(
                 store.is_trusted(&peer, now),
                 Err(TrustError::Unauthenticated(_))
