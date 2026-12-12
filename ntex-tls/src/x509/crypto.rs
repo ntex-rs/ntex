@@ -224,7 +224,6 @@ fn same_name(
 /// A key usage extension must allow `keyCertSign`. Then basic constraints decide; without
 /// them, a certificate with key usage, or a self-issued X.509 v1 certificate, is a CA.
 /// A malformed extension makes it not a CA.
-#[cfg(any(feature = "rustls", windows))]
 pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
     use x509_parser::{extensions::ParsedExtension, oid_registry::OID_X509_EXT_BASIC_CONSTRAINTS};
 
@@ -265,7 +264,7 @@ pub(crate) fn eku_allows(
 }
 
 /// [`is_ca`] for a DER certificate; a certificate that doesn't parse is not a CA.
-#[cfg(windows)]
+#[cfg(any(windows, feature = "openssl"))]
 pub(crate) fn is_ca_der(der: &[u8]) -> bool {
     use x509_parser::prelude::{FromDer, X509Certificate};
 

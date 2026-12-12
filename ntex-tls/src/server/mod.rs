@@ -203,6 +203,8 @@ pub enum ClientAuth {
     /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
     /// that is not a CA is trusted only as that exact client certificate and
     /// never issues others. A root is trusted only within its validity period.
+    /// With OpenSSL and rustls, the certificate request lists the subjects of
+    /// the CA roots as acceptable issuers, never those of the other roots.
     /// An empty list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
     Optional(Vec<Certificate>),
     /// Verifies a certificate against the given roots; a client without a
@@ -211,6 +213,8 @@ pub enum ClientAuth {
     /// Every CA root is a trust anchor, so it can be an intermediate CA. A root
     /// that is not a CA is trusted only as that exact client certificate and
     /// never issues others. A root is trusted only within its validity period.
+    /// With OpenSSL and rustls, the certificate request lists the subjects of
+    /// the CA roots as acceptable issuers, never those of the other roots.
     /// An empty list fails [`TlsServerAcceptor::new`] with `InvalidInput`.
     Required(Vec<Certificate>),
 }

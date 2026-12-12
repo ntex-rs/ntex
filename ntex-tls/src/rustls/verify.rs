@@ -34,9 +34,6 @@ pub(crate) struct Roots {
     /// Whether anchors are trusted only within their validity period.
     dated: bool,
     pub(crate) pins: Vec<Pin>,
-    /// Subjects of every certificate in the order added, encoded like
-    /// `RootCertStore::subjects`.
-    pub(crate) subjects: Vec<DistinguishedName>,
 }
 
 impl Roots {
@@ -47,7 +44,6 @@ impl Roots {
             validity: Vec::new(),
             dated: true,
             pins: Vec::new(),
-            subjects: Vec::new(),
         }
     }
 
@@ -67,12 +63,8 @@ impl Roots {
     pub(crate) fn add(&mut self, der: &[u8]) -> Result<(), Error> {
         let bad = || Error::InvalidCertificate(CertificateError::BadEncoding);
         let (_, cert) = X509Certificate::from_der(der).map_err(|_| bad())?;
-        let subject = DistinguishedName::in_sequence(
-            webpki::anchor_from_trusted_cert(&CertificateDer::from(der))
-                .map_err(|_| bad())?
-                .subject
-                .as_ref(),
-        );
+        // A pin must parse as an anchor too.
+        webpki::anchor_from_trusted_cert(&CertificateDer::from(der)).map_err(|_| bad())?;
         if is_ca(&cert) {
             self.anchors.add(CertificateDer::from(der.to_vec()))?;
             self.validity.push(if self.dated {
@@ -92,7 +84,6 @@ impl Roots {
                 client_auth: eku_allows(&cert, |eku| eku.client_auth),
             });
         }
-        self.subjects.push(subject);
         Ok(())
     }
 
@@ -298,18 +289,19 @@ pub(crate) struct PinnedClient {
 }
 
 impl PinnedClient {
-    /// Hints the subjects of every registered certificate, pins included.
+    /// Hints the subjects of the CA anchors only, so the names of pins are not disclosed.
     pub(crate) fn new(
         roots: Roots,
         mandatory: bool,
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, VerifierBuilderError> {
         let anchors = roots.anchors.roots.clone();
+        let hints = roots.anchors.subjects();
         let all = webpki_client(roots.anchors, &provider)?;
         Ok(Self {
             pins: roots.pins,
             inner: DatedAnchors::new(anchors, roots.validity, all),
-            hints: roots.subjects,
+            hints,
             mandatory,
             provider,
         })

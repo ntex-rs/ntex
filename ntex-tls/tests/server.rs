@@ -926,6 +926,93 @@ async fn request_unverified<B: Backend>() {
     round_trip(&client, &server).await;
 }
 
+/// Records the acceptable issuers of a certificate request and sends no certificate.
+#[cfg(feature = "rustls")]
+#[derive(Debug, Default)]
+struct IssuerHints(std::sync::Mutex<Option<Vec<Vec<u8>>>>);
+
+#[cfg(feature = "rustls")]
+impl tls_rustls::client::ResolvesClientCert for IssuerHints {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        _: &[tls_rustls::SignatureScheme],
+    ) -> Option<std::sync::Arc<tls_rustls::sign::CertifiedKey>> {
+        let hints = root_hint_subjects
+            .iter()
+            .map(|name| name.to_vec())
+            .collect();
+        *self.0.lock().unwrap() = Some(hints);
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// STATEMENT: A certificate request lists the subjects of the CA roots as acceptable
+/// issuers, never that of a pinned client certificate.
+///
+/// HOW:
+/// - `Optional` with roots `[pin, root]`, `pin` a self-signed client certificate and
+///   `root` a CA, and with roots `[pin]`.
+/// - A rustls client records the issuer names of the certificate request and sends no
+///   certificate; the handshake succeeds.
+/// - OpenSSL and rustls list the subject of `root` with `[pin, root]` and nothing with
+///   `[pin]`; Schannel never lists `pin`.
+#[cfg(feature = "rustls")]
+async fn client_auth_issuer_hints<B: Backend>() {
+    use client::Rustls;
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    let subject = |cert: &Certificate| {
+        let (_, cert) = X509Certificate::from_der(cert.der()).unwrap();
+        cert.subject().as_raw().to_vec()
+    };
+    let root = client_pki().root;
+    let (pin, _) = rogue();
+    let cfg = TlsServerConfig::new(identity());
+    for (roots, expected) in [
+        (vec![pin.clone(), root.clone()], vec![subject(&root)]),
+        (vec![pin.clone()], vec![]),
+    ] {
+        let acceptor = acceptor::<B>(&cfg.clone().client_auth(ClientAuth::Optional(roots)));
+        let hints = std::sync::Arc::new(IssuerHints::default());
+        let built = <Rustls as client::Backend>::build(&client_cfg()).unwrap();
+        let mut client_config = (*built).clone();
+        client_config.client_auth_cert_resolver = hints.clone();
+        let client_config = std::sync::Arc::new(client_config);
+        let (client, server) = pair();
+        let (client, server) = timeout(
+            Millis(5_000),
+            join(
+                <Rustls as client::Backend>::connect(
+                    &client_config,
+                    Io::new(client, SharedCfg::new("CLI")),
+                    "localhost",
+                ),
+                acceptor.accept(Io::new(server, SharedCfg::new("SRV"))),
+            ),
+        )
+        .await
+        .expect("handshake stalled");
+        let (client, server) = (client.unwrap(), server.unwrap());
+        round_trip(&client, &server).await;
+        let hints = hints
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("no certificate request");
+        if B::ENGINE == Engine::Schannel {
+            assert!(!hints.contains(&subject(&pin)), "{hints:?}");
+        } else {
+            assert_eq!(hints, expected);
+        }
+    }
+}
+
 /// STATEMENT: Client certificate verification without roots fails `new` with
 /// `InvalidInput`.
 ///
@@ -1343,6 +1430,12 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn request_unverified() {
             super::request_unverified::<B>().await;
+        }
+
+        #[cfg(feature = "rustls")]
+        #[ntex::test]
+        async fn client_auth_issuer_hints() {
+            super::client_auth_issuer_hints::<B>().await;
         }
 
         #[test]
