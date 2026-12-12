@@ -1,7 +1,7 @@
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::{Arc, OnceLock, atomic::AtomicU8, atomic::Ordering};
 use std::time::{Duration, Instant};
-use std::{cell::Cell, fmt, io, mem, net, ptr};
+use std::{cell::Cell, cell::OnceCell, fmt, io, mem, net, ptr};
 
 use windows_sys::Win32::{
     Foundation::{
@@ -108,6 +108,12 @@ pub struct Reactor {
     handlers: Cell<Option<Box<Vec<Box<dyn Handler>>>>>,
     /// The reactor has shut down, see [`Reactor::check_running()`]
     stopped: Cell<bool>,
+    /// Registered on first use, see [`StreamOps::get()`]. The ops belong to
+    /// the reactor, not the thread: a socket attached to this port must
+    /// complete with this reactor's handler IDs.
+    pub(super) stream_ops: OnceCell<StreamOps>,
+    /// Registered on first use, see [`connect::ConnectOps::get()`]
+    pub(super) connect_ops: OnceCell<connect::ConnectOps>,
 }
 
 impl Reactor {
@@ -118,6 +124,8 @@ impl Reactor {
             reactor: Arc::new(ReactorInner::new()?),
             handlers: Cell::new(Some(Box::new(vec![Box::new(Dummy)]))),
             stopped: Cell::new(false),
+            stream_ops: OnceCell::new(),
+            connect_ops: OnceCell::new(),
         })
     }
 
@@ -422,9 +430,14 @@ impl Reactor {
                 continue;
             }
             let overlapped_ptr: *mut Overlapped = entry.lpOverlapped.cast();
+            // The port handle is public, so other code may post a packet
+            // without an `OVERLAPPED`, e.g. to wake the thread.
+            if overlapped_ptr.is_null() {
+                continue;
+            }
             // Copy completion data without borrowing the header: the handler
             // may resubmit the same op and let the kernel write it again.
-            // SAFETY: Non-notification packets reference a retained operation or the live notify header.
+            // SAFETY: Non-null, non-notification packets reference a retained operation or the live notify header.
             let hnd = unsafe { (*overlapped_ptr).hnd };
             if hnd == 0 {
                 continue;
@@ -451,7 +464,9 @@ impl Reactor {
                     _ => Err(io::Error::from_raw_os_error(wsa_error(error))),
                 }
             };
-            handlers[hnd as usize].completed(udata, result, overlapped_ptr);
+            if let Some(h) = handlers.get_mut(hnd as usize) {
+                h.completed(udata, result, overlapped_ptr);
+            }
         }
         for hnd in handlers.iter_mut() {
             hnd.tick();
@@ -1276,6 +1291,33 @@ mod tests {
         let start = Instant::now();
         reactor.shutdown(Duration::from_secs(10));
         assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
+    }
+
+    /// STATEMENT: The IOCP reactor ignores packets that other code posts to its port without
+    /// an `OVERLAPPED` or for a handler it does not have, and keeps dispatching.
+    ///
+    /// HOW:
+    /// - Post a packet without an `OVERLAPPED`, and one whose header names an unknown
+    ///   handler; dispatch and expect no crash or panic.
+    /// - Register a handler whose `cancel()` posts its completion and shut down; expect
+    ///   the completion delivered before the cleanup.
+    #[test]
+    fn foreign_completion_packets_are_ignored() {
+        let reactor = Reactor::new().unwrap();
+        let mut foreign = Box::new(Overlapped::new(7, 0));
+        for ov in [ptr::null_mut(), &raw mut foreign.base] {
+            syscall!(
+                BOOL,
+                PostQueuedCompletionStatus(reactor.as_raw_handle().cast(), 0, 0, ov)
+            )
+            .unwrap();
+        }
+        reactor.dispatch(0);
+
+        let events = Events::default();
+        Cancellable::register(&reactor, false, &events);
+        reactor.shutdown(Duration::from_secs(5));
         assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
     }
 

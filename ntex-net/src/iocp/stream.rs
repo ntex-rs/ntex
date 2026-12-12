@@ -2,7 +2,7 @@ use std::os::windows::io::AsRawSocket;
 use std::{cell::Cell, io, mem, net, pin::pin, rc::Rc};
 
 use ntex_io::IoContext;
-use ntex_rt::{Arbiter, syscall};
+use ntex_rt::syscall;
 use ntex_util::future::{Either, select};
 use ntex_util::{channel::pool, time::sleep};
 use slab::Slab;
@@ -274,26 +274,29 @@ struct StreamOpsStorage {
 }
 
 impl StreamOps {
-    /// Get `StreamOps` instance from the current runtime, or create new one
+    /// Get the `StreamOps` of the `reactor`, registered on first use
     pub(crate) fn get(reactor: &Reactor) -> Self {
-        Arbiter::get_value(|| {
-            let mut inner = None;
-            reactor.register(|api| {
-                let ops = Rc::new(StreamOpsInner {
-                    api,
-                    pool: pool::new(),
-                    storage: Cell::new(Some(Box::new(StreamOpsStorage {
-                        streams: Slab::new(),
-                    }))),
-                    delayed_feed: Queue::new(),
-                    stopped: Cell::new(false),
+        reactor
+            .stream_ops
+            .get_or_init(|| {
+                let mut inner = None;
+                reactor.register(|api| {
+                    let ops = Rc::new(StreamOpsInner {
+                        api,
+                        pool: pool::new(),
+                        storage: Cell::new(Some(Box::new(StreamOpsStorage {
+                            streams: Slab::new(),
+                        }))),
+                        delayed_feed: Queue::new(),
+                        stopped: Cell::new(false),
+                    });
+                    inner = Some(ops.clone());
+                    Box::new(StreamOpsHandler { inner: ops })
                 });
-                inner = Some(ops.clone());
-                Box::new(StreamOpsHandler { inner: ops })
-            });
 
-            StreamOps(inner.unwrap())
-        })
+                StreamOps(inner.unwrap())
+            })
+            .clone()
     }
 
     /// Registers a stream.
