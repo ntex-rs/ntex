@@ -9,6 +9,7 @@ use slab::Slab;
 use socket2::Socket;
 use windows_sys::Win32::Networking::WinSock;
 
+use super::reactor::{RESUME_READ, RESUME_WRITE};
 use super::{Handler, OpPairBox, Overlapped, Reactor, ReactorApi, ops};
 use crate::helpers::Queue;
 
@@ -346,7 +347,9 @@ impl StreamOps {
                         false
                     }
                 };
-            let mut rd_op = ops::ReadOperation::new(id, sock, ctx.clone(), nonblocking);
+            let resumer = self.0.api.resumer(id);
+            let mut rd_op =
+                ops::ReadOperation::new(id, sock, ctx.clone(), nonblocking, resumer.clone());
             // edge-triggered notifications need a non-blocking socket, it is
             // read until drained. Such a read never waits with an overlapped
             // recv, so it needs no kernel header.
@@ -362,7 +365,7 @@ impl StreamOps {
                 rd_overlapped,
                 rd_op,
                 self.0.api.overlapped(ops::WR_OP),
-                ops::WriteOperation::new(id, sock, ctx),
+                ops::WriteOperation::new(id, sock, ctx, resumer),
             );
 
             entry.insert(StreamItem {
@@ -446,20 +449,41 @@ impl Handler for StreamOpsHandler {
         }
     }
 
-    fn notified(&mut self, id: usize, _events: u32) {
-        // Every event reads: input and hangup are subscribed, errors are always
-        // reported, and the removal event is never seen, `closesocket` drops
-        // the registration without posting one.
+    fn notified(&mut self, id: usize, events: u32) {
+        // Every socket state event reads: input and hangup are subscribed,
+        // errors are always reported, and the removal event is never seen,
+        // `closesocket` drops the registration without posting one. The
+        // `RESUME_*` events are posted by an op that stopped at its budget,
+        // see `reactor::Resumer`.
         //
-        // A notification queued before the socket was closed can arrive after
-        // the slot is reused. It then acts as a spurious `read()`, which is
-        // harmless: a non-blocking socket is found drained, a blocking one is
-        // not read before the kernel reports input, and a paused stream is
-        // not read at all.
+        // A packet queued before the socket was closed can arrive after the
+        // slot is reused. It then acts as a spurious `read()` or `write()`,
+        // which is harmless: a non-blocking socket is found drained, a
+        // blocking one is not read before the kernel reports input, a paused
+        // stream is not read at all, and a write sends only buffered output.
         //
         // A new stream is not paused, input that arrives before its io task
         // first reads is read once notified, as the polling backend does.
         if self.inner.stopped.get() {
+            return;
+        }
+        if events & RESUME_WRITE != 0 {
+            self.inner.with(|st| {
+                if let Some(item) = st.streams.get(id)
+                    && !item.is_closing()
+                {
+                    // SAFETY: as in `StreamCtl::write()`
+                    unsafe {
+                        ops::WriteOperation::resumed(
+                            item.ops.write_ptr(),
+                            item.ops.write_overlapped(),
+                        );
+                    }
+                }
+            });
+        }
+        let read = events & !RESUME_WRITE;
+        if read == 0 {
             return;
         }
         let op = self.inner.with(|st| {
@@ -471,7 +495,13 @@ impl Handler for StreamOpsHandler {
         if let Some((op, overlapped)) = op {
             // SAFETY: as in `StreamCtl::read()`. The item is not closing, so
             // its `StreamCtl` is alive, see `StreamOpsStorage::drop_stream()`.
-            unsafe { ops::ReadOperation::notified(op, overlapped) };
+            unsafe {
+                if read & RESUME_READ != 0 {
+                    ops::ReadOperation::resumed(op, overlapped);
+                } else {
+                    ops::ReadOperation::notified(op, overlapped);
+                }
+            }
         }
     }
 
@@ -944,6 +974,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ntex_bytes::BytesMut;
+    use ntex_service::cfg::SharedCfg;
     use socket2::{Domain, Protocol, Type};
     use windows_sys::Win32::System::IO::{GetQueuedCompletionStatusEx, OVERLAPPED_ENTRY};
 
@@ -1180,6 +1211,22 @@ mod tests {
         WinSock::SOCKET,
         std::net::TcpStream,
     ) {
+        registered_cfg(reactor, notify, prepared, SharedCfg::default())
+    }
+
+    /// Like `registered_with()`, with the io configuration in `cfg`.
+    fn registered_cfg(
+        reactor: &Reactor,
+        notify: bool,
+        prepared: bool,
+        cfg: SharedCfg,
+    ) -> (
+        ntex_io::Io,
+        StreamCtl,
+        StreamOps,
+        WinSock::SOCKET,
+        std::net::TcpStream,
+    ) {
         let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
         let (peer, _) = lst.accept().unwrap();
@@ -1201,7 +1248,7 @@ mod tests {
                 notify,
                 prepared,
             },
-            ntex_service::cfg::SharedCfg::default(),
+            cfg,
         );
         (io, ctl.take().unwrap(), ops, raw, peer)
     }
@@ -2546,6 +2593,241 @@ mod tests {
             (peer, buf)
         });
         ctl.write();
+        drive_sends(&reactor, &ops, id, || reader.is_finished()).await;
+        let (mut peer, received) = reader.join().unwrap();
+        assert!(received == data, "output reordered");
+        assert_eq!(ops.0.with(|st| st.streams[id].ops.write().unsent()), 0);
+
+        cleanup(&ops);
+        assert_closed(raw, &mut peer);
+        drop(ctl);
+        drop(io);
+    }
+
+    /// Byte `pos` of the patterned input or output of a budget test.
+    fn pattern_at(pos: usize) -> u8 {
+        u8::try_from(pos % 251).unwrap()
+    }
+
+    /// The socket of a registered stream, left open when dropped.
+    fn sock_ref(raw: WinSock::SOCKET) -> mem::ManuallyDrop<Socket> {
+        use std::os::windows::io::FromRawSocket;
+        // SAFETY: the stream owns `raw` and keeps it open while the test uses
+        // it, and the socket is never dropped, so it is not closed here
+        mem::ManuallyDrop::new(unsafe { Socket::from_raw_socket(raw as _) })
+    }
+
+    /// Fills the receive queue of the stream's socket with patterned input
+    /// from `peer`, up to `max` bytes as far as the sockets take them.
+    /// Returns the bytes sent.
+    fn fill(raw: WinSock::SOCKET, peer: &mut std::net::TcpStream, max: usize) -> usize {
+        sock_ref(raw).set_recv_buffer_size(max).unwrap();
+        socket2::SockRef::from(&*peer)
+            .set_send_buffer_size(max)
+            .unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let data: Vec<u8> = (0..max).map(pattern_at).collect();
+        let mut sent = 0;
+        while sent < max {
+            let end = (sent + 64 * 1024).min(max);
+            match std::io::Write::write(peer, &data[sent..end]) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        peer.set_nonblocking(false).unwrap();
+        // loopback input reaches the stream's socket shortly
+        std::thread::sleep(Duration::from_millis(100));
+        sent
+    }
+
+    /// Takes the packets queued in the port, without dispatching them.
+    fn take_packets(reactor: &Reactor) -> Vec<OVERLAPPED_ENTRY> {
+        let mut entries = [OVERLAPPED_ENTRY::default(); 64];
+        let mut count = 0;
+        // SAFETY: `entries` and `count` outlive the call, and the port handle is valid.
+        let res = unsafe {
+            GetQueuedCompletionStatusEx(
+                reactor.as_raw_handle().cast(),
+                entries.as_mut_ptr(),
+                64,
+                &raw mut count,
+                0,
+                0,
+            )
+        };
+        if res == 0 {
+            Vec::new()
+        } else {
+            entries[..count as usize].to_vec()
+        }
+    }
+
+    /// Reads a stream whose socket holds more than twice `READ_BUDGET` of
+    /// input, waiting for it with notifications if `notify`.
+    fn read_stops_at_budget(notify: bool) {
+        // A recv fills the spare capacity of the read buffer. It grows by up
+        // to half a page, to a 256 KiB page at most, and then in 64 KiB steps.
+        const MAX_RECV: usize = 128 * 1024;
+
+        let page = ntex_bytes::BytePageSize::Size16;
+        let cfg = SharedCfg::new("BUDGET")
+            .add(
+                ntex_io::IoConfig::new()
+                    .set_read_size(page, page)
+                    .set_read_backpressure(8 * ops::READ_BUDGET),
+            )
+            .build();
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, mut peer) = registered_cfg(&reactor, notify, false, cfg);
+        if notify && !ops.0.with(|st| st.streams[ctl.id].ops.read().is_notified()) {
+            eprintln!("socket state notifications are not available, skipped");
+            cleanup(&ops);
+            return;
+        }
+        let sent = fill(raw, &mut peer, 4 * ops::READ_BUDGET);
+        assert!(
+            sent > 2 * (ops::READ_BUDGET + MAX_RECV),
+            "socket too small: {sent}"
+        );
+        let received = || io.with_read_dst(|buf| buf.len());
+
+        // a read stops at the budget, and does not wait for input with a recv
+        ctl.read();
+        let first = received();
+        assert!(
+            first >= ops::READ_BUDGET,
+            "stopped before the budget: {first}"
+        );
+        // the last recv may start just below the budget
+        assert!(
+            first < ops::READ_BUDGET + MAX_RECV,
+            "budget exceeded: {first}"
+        );
+        assert!(
+            !ops.0.with(|st| st.streams[ctl.id].ops.read().is_pending()),
+            "the read stopped at a recv, not at the budget"
+        );
+
+        // a read before the packet arrives stops at the budget as well, and
+        // queues no other packet
+        ctl.read();
+        let second = received() - first;
+        assert!(
+            (ops::READ_BUDGET..ops::READ_BUDGET + MAX_RECV).contains(&second),
+            "second read not at the budget: {second}"
+        );
+        let packets = take_packets(&reactor);
+        let resumes = packets
+            .iter()
+            .filter(|entry| entry.dwNumberOfBytesTransferred & RESUME_READ != 0)
+            .count();
+        assert_eq!(resumes, 1, "packets: {}", packets.len());
+
+        // the packet reads on in a later turn, until all input is read
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+        for entry in packets {
+            let (_, id) = super::super::reactor::decode_notify_key(entry.lpCompletionKey)
+                .expect("not a stream packet");
+            handler.notified(id, entry.dwNumberOfBytesTransferred);
+        }
+        for _ in 0..100 {
+            if received() >= sent {
+                break;
+            }
+            reactor.dispatch(100);
+        }
+        let input = io.with_read_dst(|buf| buf.split_to(buf.len()));
+        assert_eq!(input.len(), sent, "input not read");
+        assert!(
+            input.iter().enumerate().all(|(i, b)| *b == pattern_at(i)),
+            "input reordered"
+        );
+
+        cleanup(&ops);
+        assert_closed(raw, &mut peer);
+        drop(ctl);
+        drop(io);
+    }
+
+    /// STATEMENT: A read stops once `READ_BUDGET` is read, and the packet it queues reads the
+    /// rest of the input in a later turn.
+    ///
+    /// HOW:
+    /// - Fill the socket of a stream that waits for input with zero-byte recvs, with more
+    ///   than twice the budget of patterned input.
+    /// - Read twice; expect the budget read each time, no recv in flight and one packet queued.
+    /// - Deliver the packet and dispatch the reactor; expect all input read in order.
+    #[ntex::test]
+    async fn read_stops_at_budget_with_recv() {
+        read_stops_at_budget(false);
+    }
+
+    /// STATEMENT: With socket notifications, a read also stops at `READ_BUDGET`, and the
+    /// packet it queues reads the rest of the input in a later turn.
+    ///
+    /// HOW:
+    /// - Skip when notifications are not supported.
+    /// - Same steps as `read_stops_at_budget_with_recv`.
+    #[ntex::test]
+    async fn read_stops_at_budget_with_notifications() {
+        read_stops_at_budget(true);
+    }
+
+    /// STATEMENT: A write stops once `WRITE_BUDGET` is sent, and the packet it queues sends
+    /// the rest of the output in a later turn.
+    ///
+    /// HOW:
+    /// - Queue 100 pages of 5000 patterned bytes, on a socket whose send buffer takes them
+    ///   all, so every send completes at once.
+    /// - Start a write; expect no send in flight, at least the budget sent, and less than
+    ///   one more send.
+    /// - Dispatch the reactor while the peer reads; expect all output in order.
+    #[ntex::test]
+    async fn write_stops_at_budget() {
+        const PAGE: usize = 5000;
+        const PAGES: usize = 100;
+        // a send takes 32 pages at most
+        const SEND: usize = 32 * PAGE;
+
+        let reactor = Reactor::new().unwrap();
+        let (io, ctl, ops, raw, peer) = registered(&reactor);
+        let id = ctl.id;
+        let total = PAGE * PAGES;
+        sock_ref(raw).set_send_buffer_size(2 * total).unwrap();
+        socket2::SockRef::from(&peer)
+            .set_recv_buffer_size(2 * total)
+            .unwrap();
+        let data: Vec<u8> = (0..total).map(pattern_at).collect();
+        // output over 4 KiB is added as a separate page
+        for chunk in data.chunks(PAGE) {
+            io.encode_bytes(ntex::util::Bytes::copy_from_slice(chunk))
+                .unwrap();
+        }
+
+        ctl.write();
+        assert!(
+            !ops.0.with(|st| st.streams[id].ops.write().is_pending()),
+            "a send waits for the kernel"
+        );
+        let unsent = ops.0.with(|st| st.streams[id].ops.write().unsent())
+            + io.with_write_dst(|buf| buf.len());
+        let sent = total - unsent;
+        assert!(
+            sent >= ops::WRITE_BUDGET,
+            "stopped before the budget: {sent}"
+        );
+        assert!(sent < ops::WRITE_BUDGET + SEND, "budget exceeded: {sent}");
+
+        let reader = std::thread::spawn(move || {
+            let mut peer = peer;
+            let mut buf = vec![0; PAGE * PAGES];
+            std::io::Read::read_exact(&mut peer, &mut buf).unwrap();
+            (peer, buf)
+        });
         drive_sends(&reactor, &ops, id, || reader.is_finished()).await;
         let (mut peer, received) = reader.join().unwrap();
         assert!(received == data, "output reordered");
