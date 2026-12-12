@@ -36,6 +36,11 @@
   same worker while it processes output. That write panicked, it is now left
   to the write task of the other connection
 
+* iocp: Read and write at most 256 KiB per connection in one reactor turn, and
+  go on in a later turn. A peer that sent faster than a filter dropped its
+  input, so that the read buffer never filled up, held up the timers and the
+  other connections of the worker
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections

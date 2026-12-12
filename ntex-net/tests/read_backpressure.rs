@@ -7,7 +7,8 @@
 //! pause cancels an in-flight `WSARecv` and every resume submits a new one.
 //!
 //! The invariant under test is that none of that churn may lose, duplicate or
-//! reorder a single byte.
+//! reorder a single byte. And input that never reaches the read buffer, as it
+//! is dropped by a filter, must not hold up the worker.
 
 use std::{io::Write, net, thread, time::Duration};
 
@@ -223,4 +224,93 @@ async fn unconsumed_buffer_merge_preserves_order() {
 
     assert_eq!(seen, TOTAL, "expected {TOTAL} bytes, observed {seen}");
     assert!(merges > 0, "no transport read was merged into a remainder");
+}
+
+// The tokio and compio streams read on while input is available
+#[cfg(not(any(feature = "tokio", feature = "compio")))]
+mod flood {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{io, io::Write, net, sync::Arc, thread, time::Duration, time::Instant};
+
+    use ntex_bytes::BytePageSize;
+    use ntex_io::{FilterBuf, FilterLayer};
+
+    use super::cfg;
+
+    /// A filter that drops all input, and spends a while on each read, like a
+    /// codec that decodes frames which carry nothing for the application.
+    #[derive(Debug)]
+    struct Discard(Arc<AtomicUsize>);
+
+    impl FilterLayer for Discard {
+        fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_read_buffers(|src, _| {
+                if let Some(src) = src.take() {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_micros(100) {
+                        std::hint::spin_loop();
+                    }
+                    self.0.fetch_add(src.len(), Ordering::Relaxed);
+                }
+            });
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_write_buffers(ntex_bytes::BytePages::move_to);
+            Ok(())
+        }
+    }
+
+    /// STATEMENT: A peer that sends faster than a filter drops its input does not hold up
+    /// the timers of the worker, although the read buffer never fills up.
+    ///
+    /// HOW:
+    /// - Connect through a filter that drops input and spends 100 µs on each read.
+    /// - Let the peer send as fast as it can for one second, while a timer ticks every 1 ms.
+    /// - Expect input dropped, and no tick later than 250 ms after the previous one.
+    #[ntex::test]
+    async fn dropped_input_does_not_stall_timers() {
+        const FLOOD: Duration = Duration::from_secs(1);
+
+        let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lst.local_addr().unwrap();
+        let (go, start) = std::sync::mpsc::channel::<()>();
+        let peer = thread::spawn(move || {
+            let (mut sock, _) = lst.accept().unwrap();
+            start.recv().unwrap();
+            let data = vec![0u8; 64 * 1024];
+            let started = Instant::now();
+            while started.elapsed() < FLOOD {
+                if sock.write_all(&data).is_err() {
+                    break;
+                }
+            }
+        });
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let io = ntex_net::tcp_connect(addr, cfg(BytePageSize::Size16))
+            .await
+            .unwrap()
+            .add_filter(Discard(dropped.clone()));
+
+        go.send(()).unwrap();
+        let started = Instant::now();
+        let mut last = started;
+        let mut max_gap = Duration::ZERO;
+        while started.elapsed() < FLOOD + Duration::from_millis(200) {
+            ntex::time::sleep(Duration::from_millis(1)).await;
+            let now = Instant::now();
+            max_gap = max_gap.max(now - last);
+            last = now;
+        }
+        peer.join().unwrap();
+        drop(io);
+
+        let dropped = dropped.load(Ordering::Relaxed);
+        assert!(dropped > 1024 * 1024, "too little input: {dropped}");
+        assert!(
+            max_gap < Duration::from_millis(250),
+            "timers stalled for {max_gap:?}, {dropped} bytes dropped"
+        );
+    }
 }

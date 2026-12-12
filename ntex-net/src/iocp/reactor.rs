@@ -38,7 +38,8 @@ pub(crate) trait Handler {
     fn completed(&mut self, udata: u32, result: io::Result<usize>, optr: *mut Overlapped);
 
     /// Socket state notification for the stream `id`, see
-    /// [`ReactorApi::register_notify()`].
+    /// [`ReactorApi::register_notify()`], or a packet posted by its
+    /// [`Resumer`], which reports [`RESUME_READ`] or [`RESUME_WRITE`].
     fn notified(&mut self, _id: usize, _events: u32) {}
 
     /// Reactor turn is completed
@@ -133,6 +134,15 @@ impl ReactorApi {
         notify_key(self.hnd as usize, id).is_some_and(|key| self.reactor.register_notify(sock, key))
     }
 
+    /// Returns the [`Resumer`] of the stream `id`, `None` if `id` does not
+    /// fit into a completion key.
+    pub(crate) fn resumer(&self, id: usize) -> Option<Resumer> {
+        notify_key(self.hnd as usize, id).map(|key| Resumer {
+            reactor: self.reactor.clone(),
+            key,
+        })
+    }
+
     /// Get overlapped.
     pub(crate) fn overlapped(&self, id: u32) -> Overlapped {
         Overlapped::new(self.hnd, id)
@@ -140,6 +150,47 @@ impl ReactorApi {
 
     pub(crate) fn notify(&self) -> io::Result<()> {
         self.reactor.notify()
+    }
+}
+
+/// Events of a packet that resumes reading, see [`Resumer`]. Socket state
+/// notifications report `SOCK_NOTIFY_EVENT_*` bits, all in the low byte.
+pub(crate) const RESUME_READ: u32 = 1 << 30;
+/// Events of a packet that resumes writing, see [`Resumer`].
+pub(crate) const RESUME_WRITE: u32 = 1 << 31;
+
+/// Resumes the reads or writes of a stream in a later reactor turn.
+///
+/// The packet is queued behind the completions in the port already, so the
+/// other streams, tasks and timers run before it is delivered to
+/// [`Handler::notified()`] with the stream's id.
+#[derive(Clone)]
+pub(crate) struct Resumer {
+    reactor: Arc<ReactorInner>,
+    /// The stream's notification key, see `notify_key()`
+    key: usize,
+}
+
+impl Resumer {
+    /// Posts a packet with `events`, returns `false` if it could not be posted.
+    pub(crate) fn post(&self, events: u32) -> bool {
+        syscall!(
+            BOOL,
+            PostQueuedCompletionStatus(
+                self.reactor.port.as_raw_handle().cast(),
+                events,
+                self.key,
+                // a notification key marks the packet, it has no `OVERLAPPED`
+                ptr::null_mut()
+            )
+        )
+        .is_ok()
+    }
+}
+
+impl fmt::Debug for Resumer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Resumer").field("key", &self.key).finish()
     }
 }
 
@@ -304,11 +355,7 @@ impl ntex_rt::Driver for Reactor {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             loop {
                 let timeout = match crate::helpers::poll(rt, &writes) {
-                    PollResult::Pending(Some(timeout)) => {
-                        // round up, a shorter wait would poll before the timers are due
-                        let ms = timeout.as_nanos().div_ceil(1_000_000);
-                        u32::try_from(ms).unwrap_or(INFINITE - 1).min(INFINITE - 1)
-                    }
+                    PollResult::Pending(Some(timeout)) => wait_ms(timeout),
                     PollResult::Pending(None) => INFINITE,
                     PollResult::PollAgain => 0,
                     PollResult::Ready => break Ok(()),
@@ -356,6 +403,15 @@ impl ntex_rt::Driver for Reactor {
             inner: self.reactor.clone(),
         })
     }
+}
+
+/// Converts a timeout to the milliseconds `GetQueuedCompletionStatusEx` waits.
+///
+/// Rounds up, a shorter wait would return before the timeout, and stays below
+/// `INFINITE`, which would wait without a timeout.
+fn wait_ms(timeout: Duration) -> u32 {
+    let ms = timeout.as_nanos().div_ceil(1_000_000);
+    u32::try_from(ms).unwrap_or(INFINITE - 1).min(INFINITE - 1)
 }
 
 /// Maps a Win32 error of a socket completion to its `WinSock` error.
@@ -427,7 +483,7 @@ impl Reactor {
                 );
                 break;
             }
-            let wait = u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(INFINITE - 1);
+            let wait = wait_ms(left);
             let mut count = 0;
             let result = syscall!(
                 BOOL,
@@ -474,7 +530,8 @@ impl Reactor {
     fn poll_completions(&self, events: &[OVERLAPPED_ENTRY]) {
         let mut handlers = self.taken();
         for entry in events {
-            // socket state notification, `lpOverlapped` is not a pointer
+            // socket state notification or a packet posted by a `Resumer`,
+            // `lpOverlapped` is not a pointer
             if let Some((hnd, id)) = decode_notify_key(entry.lpCompletionKey) {
                 if let Some(h) = handlers.get_mut(hnd) {
                     h.notified(id, entry.dwNumberOfBytesTransferred);
@@ -1395,6 +1452,25 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(100));
         assert_eq!(*stuck.borrow(), ["cancel", "cleanup-pending"]);
         assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
+    }
+
+    /// STATEMENT: Reactor waits round up to whole milliseconds and never reach
+    /// `INFINITE`, which would wait without a timeout.
+    ///
+    /// HOW:
+    /// - Convert zero, 1 ns, 1 ms and 1 ms + 1 ns; expect 0, 1, 1 and 2.
+    /// - Convert `INFINITE - 1` ms, `INFINITE` ms and the longest `Duration`;
+    ///   expect `INFINITE - 1` for all three.
+    #[test]
+    fn wait_ms_rounds_up_below_infinite() {
+        assert_eq!(wait_ms(Duration::ZERO), 0);
+        assert_eq!(wait_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(wait_ms(Duration::from_millis(1)), 1);
+        assert_eq!(wait_ms(Duration::from_nanos(1_000_001)), 2);
+        let ms = |n: u32| Duration::from_millis(u64::from(n));
+        assert_eq!(wait_ms(ms(INFINITE - 1)), INFINITE - 1);
+        assert_eq!(wait_ms(ms(INFINITE)), INFINITE - 1);
+        assert_eq!(wait_ms(Duration::MAX), INFINITE - 1);
     }
 
     struct PanicOnCompletion;

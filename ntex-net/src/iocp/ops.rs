@@ -19,6 +19,7 @@ use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
 use ntex_rt::syscall;
 
+use super::reactor::{RESUME_READ, RESUME_WRITE, Resumer};
 use super::{Op, Overlapped};
 
 pub(crate) const RD_OP: u32 = 1;
@@ -26,6 +27,12 @@ pub(crate) const WR_OP: u32 = 2;
 const MAX_WRITE_BUFS: usize = 32;
 /// Bytes sent at once, the kernel locks the pages of a send in memory.
 const MAX_WRITE_SIZE: usize = 256 * 1024;
+/// Bytes read per reactor turn at most. Reading continues in a later turn, so
+/// a peer that keeps the socket filled does not hold up the other streams,
+/// tasks and timers, see [`Resumer`].
+pub(crate) const READ_BUDGET: usize = 256 * 1024;
+/// Bytes sent per reactor turn at most, see [`READ_BUDGET`].
+pub(crate) const WRITE_BUDGET: usize = 256 * 1024;
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Debug)]
@@ -46,7 +53,25 @@ bitflags::bitflags! {
         const EOF         = 0b0010_0000;
         /// A read failed because the connection is gone, see `is_reset()`.
         const RESET       = 0b0100_0000;
+        /// The operation stopped at its budget, and a packet that resumes it
+        /// is queued, see `resume_later()`.
+        const RESUMING    = 0b1000_0000;
     }
+}
+
+/// Stops an operation at its budget: queues a packet with `events` that
+/// resumes it in a later reactor turn, unless one is queued already.
+///
+/// Returns `false` if no packet could be queued, the operation then goes on.
+fn resume_later(flags: &mut Flags, resumer: Option<&Resumer>, events: u32) -> bool {
+    if flags.contains(Flags::RESUMING) {
+        return true;
+    }
+    let queued = resumer.is_some_and(|r| r.post(events));
+    if queued {
+        flags.insert(Flags::RESUMING);
+    }
+    queued
 }
 
 /// Flags of a read that failed with `err`: `EOF | RESET` if the connection is
@@ -69,6 +94,8 @@ pub(crate) struct ReadOperation {
     io: RawSocket,
     ctx: IoContext,
     flags: Flags,
+    /// Resumes reading after the budget, `None` reads without one
+    resumer: Option<Resumer>,
 }
 
 impl ReadOperation {
@@ -76,7 +103,14 @@ impl ReadOperation {
     ///
     /// `nonblocking` tells whether the socket is in non-blocking mode, which
     /// lets it be read without waiting for the kernel to report it readable.
-    pub(crate) fn new(id: usize, io: RawSocket, ctx: IoContext, nonblocking: bool) -> Self {
+    /// Without a `resumer`, a read goes on until the socket is drained.
+    pub(crate) fn new(
+        id: usize,
+        io: RawSocket,
+        ctx: IoContext,
+        nonblocking: bool,
+        resumer: Option<Resumer>,
+    ) -> Self {
         Self {
             id,
             io,
@@ -86,6 +120,7 @@ impl ReadOperation {
             } else {
                 Flags::BLOCKING
             },
+            resumer,
         }
     }
 
@@ -160,6 +195,20 @@ impl ReadOperation {
             // SAFETY: guaranteed by the caller
             unsafe { Self::read(this, overlapped) };
         }
+    }
+
+    /// The packet queued when reading stopped at its budget arrived, reads on
+    /// unless reading is paused or closing.
+    ///
+    /// # Safety
+    ///
+    /// Same as for [`read`](Self::read).
+    pub(crate) unsafe fn resumed(this: *mut Self, overlapped: *mut OVERLAPPED) {
+        // SAFETY: the caller guarantees `this` is live and not borrowed, the
+        // borrow ends before the read
+        unsafe { (*this).flags.remove(Flags::RESUMING) };
+        // SAFETY: guaranteed by the caller
+        unsafe { Self::notified(this, overlapped) };
     }
 
     /// Pauses reading until the next `read()`.
@@ -243,6 +292,9 @@ impl ReadOperation {
     /// input that arrives while earlier input is still unconsumed is appended
     /// to it instead of going into a buffer of its own.
     ///
+    /// Once `READ_BUDGET` is read, reading stops and continues in a later
+    /// reactor turn, see [`Resumer`].
+    ///
     /// `overlapped` is the read op's kernel header, null for a socket read
     /// through notifications, which never waits with a recv.
     ///
@@ -276,8 +328,20 @@ impl ReadOperation {
 
         // A blocking socket is only read once it has been reported readable
         let mut readable = !blocking;
+        // bytes read by this call, see `READ_BUDGET`
+        let mut total = 0;
         loop {
             if readable {
+                if total >= READ_BUDGET {
+                    // SAFETY: the op is live, and no other borrow of it is held
+                    let rd = unsafe { &mut *this };
+                    if resume_later(&mut rd.flags, rd.resumer.as_ref(), RESUME_READ) {
+                        #[cfg(feature = "trace")]
+                        log::trace!("{}: RcvBudget({})", rd.ctx.tag(), rd.io);
+                        break;
+                    }
+                    total = 0;
+                }
                 // a read that fills the buffer is likely to leave more input
                 // behind, a shorter one most likely drained the socket
                 let mut drained = false;
@@ -304,6 +368,7 @@ impl ReadOperation {
                         // a queued FIN raises no edge after a short read, so a
                         // notified socket is read until it would block
                         drained = res < len && !notify;
+                        total += size;
                         // SAFETY: winsock tells us how many bytes it read
                         unsafe { buf.advance_mut(size) };
                         Poll::Ready(Ok(size))
@@ -436,16 +501,21 @@ pub(crate) struct WriteOperation {
     /// from these pages while a send is in flight, so they are not modified
     /// until it completes.
     pages: BytePages,
+    /// Resumes sending after the budget, `None` sends without one
+    resumer: Option<Resumer>,
 }
 
 impl WriteOperation {
-    pub(crate) fn new(id: usize, io: RawSocket, ctx: IoContext) -> Self {
+    /// Creates the write operation of a socket. Without a `resumer`, a write
+    /// goes on until the output is sent or a send waits for the kernel.
+    pub(crate) fn new(id: usize, io: RawSocket, ctx: IoContext, resumer: Option<Resumer>) -> Self {
         Self {
             id,
             io,
             ctx,
             flags: Flags::empty(),
             pages: BytePages::default(),
+            resumer,
         }
     }
 
@@ -516,7 +586,28 @@ impl WriteOperation {
         unsafe { Self::write_with(this, &ctx, overlapped) };
     }
 
-    /// Sends output until a send waits for the kernel or nothing is left.
+    /// The packet queued when sending stopped at its budget arrived, sends
+    /// the rest unless the send was cancelled for a close.
+    ///
+    /// # Safety
+    ///
+    /// Same as for [`write`](Self::write).
+    pub(crate) unsafe fn resumed(this: *mut Self, overlapped: *mut OVERLAPPED) {
+        let closing = {
+            // SAFETY: the caller guarantees `this` is live and not borrowed,
+            // the borrow ends before the write
+            let wr = unsafe { &mut *this };
+            wr.flags.remove(Flags::RESUMING);
+            wr.flags.contains(Flags::CLOSING)
+        };
+        if !closing {
+            // SAFETY: guaranteed by the caller
+            unsafe { Self::write(this, overlapped) };
+        }
+    }
+
+    /// Sends output until a send waits for the kernel, nothing is left, or
+    /// `WRITE_BUDGET` is spent.
     ///
     /// `IoContext` calls run filters, io callbacks and wakers, and these can
     /// write to the same stream through its `Handle`. So the op is never
@@ -527,11 +618,23 @@ impl WriteOperation {
     ///
     /// Same as for [`write`](Self::write).
     unsafe fn write_with(this: *mut Self, ctx: &IoContext, overlapped: *mut OVERLAPPED) {
+        // bytes sent by this call, see `WRITE_BUDGET`
+        let mut total = 0;
         loop {
             // SAFETY: `this` is live, nothing else borrows it while the
             // temporary shared borrow exists
             if unsafe { (*this).is_pending() } {
                 return;
+            }
+            if total >= WRITE_BUDGET {
+                // SAFETY: `this` is live, and no other borrow of it is held
+                let wr = unsafe { &mut *this };
+                if resume_later(&mut wr.flags, wr.resumer.as_ref(), RESUME_WRITE) {
+                    #[cfg(feature = "trace")]
+                    log::trace!("{}: WrtBudget({})", ctx.tag(), wr.io);
+                    return;
+                }
+                total = 0;
             }
             let st = ctx.with_write_dst(|wrt| {
                 // SAFETY: `this` is live, and the closure calls no code that
@@ -561,6 +664,9 @@ impl WriteOperation {
             let Some(st) = st else {
                 return;
             };
+            if let Ok(size) = &st {
+                total += size;
+            }
 
             let status = ctx.update_write_status(st);
             // SAFETY: see the check at the top of the loop
@@ -780,7 +886,7 @@ mod tests {
         let (io, ctx) = connect(TestHandle);
         let op = OpBox::new(
             Overlapped::new(0, WR_OP),
-            WriteOperation::new(0, 0, ctx.clone()),
+            WriteOperation::new(0, 0, ctx.clone(), None),
         );
         (io, ctx, op)
     }
@@ -943,7 +1049,7 @@ mod tests {
         let (_io, ctx) = connect(InspectOnDrop(Rc::clone(&seen)));
         let op = OpBox::new(
             Overlapped::new(0, RD_OP),
-            ReadOperation::new(0, 0, ctx, true),
+            ReadOperation::new(0, 0, ctx, true, None),
         );
         seen.set(op.as_ptr().cast_const());
         fail_next_recv(WSAECONNRESET);

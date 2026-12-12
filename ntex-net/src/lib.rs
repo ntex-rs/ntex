@@ -283,6 +283,15 @@ where
 /// Streams accepted from a listener with `TCP_NODELAY` enabled inherit the
 /// option on Linux and macOS, so they do not need the extra call.
 ///
+/// # Linger timeout
+///
+/// A non-zero `SO_LINGER` timeout set on the stream makes closing its socket
+/// wait, up to the timeout, until the peer receives the unsent output. Where
+/// that close blocks, such as on Linux and Windows, it runs in the blocking
+/// thread pool so that it does not hold up the runtime, and a peer that stops
+/// reading can occupy a pool thread for the whole timeout, per stream. Without
+/// the option, the default, closing the stream does not wait.
+///
 /// # Panics
 ///
 /// Panics if called outside an ntex runtime, for example from a plain thread
