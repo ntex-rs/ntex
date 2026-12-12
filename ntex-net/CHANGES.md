@@ -32,6 +32,10 @@
   Ignore packets that other code posts to the reactor's port without an
   `OVERLAPPED` instead of crashing
 
+* iocp: Fix a process abort when a filter writes to another connection of the
+  same worker while it processes output. That write panicked, it is now left
+  to the write task of the other connection
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections

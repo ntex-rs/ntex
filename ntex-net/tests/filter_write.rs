@@ -8,11 +8,15 @@
 //!
 //! Output a filter produced before it failed is delivered before the
 //! connection closes.
+//!
+//! A filter may also write to another connection while it processes output.
+//! On the IOCP backend that write panicked and aborted the process: the send
+//! that ran the filter held the storage shared by all streams of the worker.
 
-use std::{io::Read, io::Write, net, thread, time::Duration};
+use std::{cell::Cell, io::Read, io::Write, net, thread, time::Duration};
 
 use ntex::codec::BytesCodec;
-use ntex_io::{FilterBuf, FilterLayer, IoConfig};
+use ntex_io::{FilterBuf, FilterLayer, IoConfig, IoRef};
 use ntex_service::cfg::SharedCfg;
 
 const REPLY: usize = 16 * 1024;
@@ -165,5 +169,81 @@ async fn failed_filter_output_is_delivered() {
         );
         assert!(res.iter().all(|b| *b == 9));
         drop(io);
+    }
+}
+
+/// Passes output through. The first time it moves output, it also writes
+/// `REPLY` bytes to another connection.
+#[derive(Debug)]
+struct Forward(IoRef, Cell<bool>);
+
+impl FilterLayer for Forward {
+    fn process_read_buf(&self, _: &FilterBuf<'_>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn process_write_buf(&self, buf: &FilterBuf<'_>) -> std::io::Result<()> {
+        let moved = buf.with_write_buffers(|src, dst| {
+            let mut moved = false;
+            while let Some(p) = src.take() {
+                dst.append(p);
+                moved = true;
+            }
+            moved
+        });
+        if moved && !self.1.replace(true) {
+            self.0.encode_slice(&[8u8; REPLY])?;
+        }
+        Ok(())
+    }
+}
+
+/// Returns a connected server and peer socket.
+fn tcp_pair() -> (net::TcpStream, net::TcpStream) {
+    let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+    let (srv, _) = lst.accept().unwrap();
+    (srv, peer)
+}
+
+/// Reads `REPLY` bytes from `peer` on a thread.
+fn read_reply(mut peer: net::TcpStream) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = vec![0u8; REPLY];
+        peer.read_exact(&mut buf).map(|()| buf)
+    })
+}
+
+/// STATEMENT: A filter can write to another connection of the same worker
+/// while it processes output.
+///
+/// HOW:
+/// - Open two connections; the `Forward` filter on the first one writes more
+///   than the write buffer threshold to the second one, the first time it
+///   moves output.
+/// - Queue more than the threshold on the first connection, so its filter
+///   runs from within the send that `encode_slice` starts right away.
+/// - Expect both peers to read all their data.
+#[ntex::test]
+async fn filter_writes_to_other_connection_while_processing_output() {
+    let (srv, peer) = tcp_pair();
+    let other = ntex_net::from_tcp_stream(srv, SharedCfg::default()).unwrap();
+    let other_reader = read_reply(peer);
+
+    let (srv, peer) = tcp_pair();
+    let io = ntex_net::from_tcp_stream(srv, SharedCfg::default())
+        .unwrap()
+        .add_filter(Forward(other.get_ref(), Cell::new(false)));
+    let reader = read_reply(peer);
+
+    io.encode_slice(&[7u8; REPLY]).unwrap();
+
+    for (reader, byte) in [(reader, 7), (other_reader, 8)] {
+        let res = ntex::rt::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap()
+            .expect("output not delivered");
+        assert!(res.iter().all(|b| *b == byte));
     }
 }
