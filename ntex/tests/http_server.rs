@@ -240,7 +240,8 @@ async fn test_h1_request_target_normalization() {
 /// a Host with bytes outside a host and port is always rejected.
 ///
 /// HOW:
-/// - Send malformed escapes, fragments, authorities and asterisk forms over raw TCP.
+/// - Send malformed escapes, fragments, authorities and asterisk forms over raw TCP,
+///   each request in a single write.
 /// - Require successful fallback responses by default and `400` with validation-only
 ///   or normalization enabled; `GET *` is always rejected with `400`.
 /// - Check rejected requests never enter application middleware.
@@ -288,11 +289,11 @@ async fn test_h1_request_target_validation() {
             let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
             stream.set_read_timeout(Some(TEN_SECONDS)).unwrap();
             stream.set_write_timeout(Some(TEN_SECONDS)).unwrap();
-            write!(
-                stream,
-                "GET {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
-            )
-            .unwrap();
+            // a single write: the server rejects a bad request line before the
+            // headers arrive and closes the connection, so a later write fails
+            let request =
+                format!("GET {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
             let mut response = String::new();
             // a rejected request is closed with its headers unread, so the
             // peer may reset the connection after sending the response
