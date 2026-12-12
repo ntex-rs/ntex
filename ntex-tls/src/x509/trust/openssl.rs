@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foreign_types_shared::ForeignTypeRef;
 use tls_openssl::asn1::{Asn1Time, Asn1TimeRef};
+use tls_openssl::error::ErrorStack;
 use tls_openssl::stack::Stack;
 use tls_openssl::x509::store::{X509Store, X509StoreBuilder};
 use tls_openssl::x509::{
@@ -71,7 +72,12 @@ impl Store {
         let verification = ctx
             .init(&self.0, &leaf, &chain, |ctx| {
                 set_time(ctx, now);
-                ctx.verify_cert().map(|ok| ok.then(|| min_not_after(ctx)))
+                let verified = ctx.verify_cert();
+                // A rejection, e.g. a bad signature, can leave errors on the thread's queue;
+                // OpenSSL 3.x and older report them as a failure of the next TLS operation
+                // on this thread, on any connection.
+                drop(ErrorStack::get());
+                verified.map(|ok| ok.then(|| min_not_after(ctx)))
             })
             .map_err(|e| internal(&e))?;
 

@@ -82,7 +82,11 @@ pub(crate) fn verify_signature(
         let cert = X509::from_der(cert.der()).map_err(invalid)?;
         let issuer = X509::from_der(issuer.der()).map_err(invalid)?;
         let key = issuer.public_key().map_err(invalid)?;
-        Ok(cert.verify(&key).unwrap_or(false))
+        let verified = cert.verify(&key).unwrap_or(false);
+        // A bad signature leaves an error on the thread's queue; OpenSSL 3.x and older
+        // report it as a failure of the next TLS operation on this thread.
+        drop(tls_openssl::error::ErrorStack::get());
+        Ok(verified)
     }
     #[cfg(all(not(windows), feature = "rustls"))]
     {
@@ -532,6 +536,34 @@ mod tests {
         let mut sha384 = tbs.to_vec();
         sha384[at + SHA256.len() - 1] = 3;
         assert!(!verify_signature(&resign(&sha384), &parent, &default_provider()).unwrap());
+    }
+
+    /// STATEMENT: With OpenSSL, a signature that doesn't verify leaves no error on the
+    /// thread's error queue.
+    ///
+    /// HOW:
+    /// - Sign a leaf with a key other than its issuer's.
+    /// - Check `verify_signature` rejects it against the issuer and the queue is then empty.
+    #[cfg(all(not(feature = "rustls"), feature = "openssl"))]
+    #[test]
+    fn rejected_signature_clears_openssl_errors() {
+        use tls_openssl::error::ErrorStack;
+        crate::x509::test_provider();
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(DnType::CommonName, "CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let parent = ca.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        let parent = Certificate::from_der(parent.der().to_vec()).unwrap();
+        let leaf = CertificateParams::default()
+            .signed_by(
+                &KeyPair::generate().unwrap(),
+                &Issuer::from_params(&ca, &KeyPair::generate().unwrap()),
+            )
+            .unwrap();
+        let leaf = Certificate::from_der(leaf.der().to_vec()).unwrap();
+        drop(ErrorStack::get());
+        assert!(!verify_signature(&leaf, &parent, &default_provider()).unwrap());
+        assert!(ErrorStack::get().errors().is_empty());
     }
 
     /// STATEMENT: A signature BIT STRING declaring unused bits does not verify, nor, with
