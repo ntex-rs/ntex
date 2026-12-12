@@ -41,6 +41,12 @@
   input, so that the read buffer never filled up, held up the timers and the
   other connections of the worker
 
+* iocp: Release the io state of connections whose operations are still in
+  flight at the end of the reactor shutdown. Only the memory the kernel can
+  still complete into stays allocated; the buffers and filters of such
+  connections, and the reactor's completion port, were kept for the life of
+  the process
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections

@@ -264,6 +264,14 @@ impl<R, W> OpPairBox<R, W> {
         // SAFETY: the write payload is exclusively borrowed, not either header
         unsafe { &mut *self.write_ptr() }
     }
+
+    /// Leaks the allocation, which the kernel may still complete into, and
+    /// returns the read and write payloads. Neither payload is dropped.
+    pub(crate) fn leak(self) -> (*mut R, *mut W) {
+        let payloads = (self.read_ptr(), self.write_ptr());
+        mem::forget(self);
+        payloads
+    }
 }
 
 impl<R, W> Drop for OpPairBox<R, W> {

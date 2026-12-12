@@ -549,39 +549,41 @@ impl Handler for StreamOpsHandler {
         // dispatched, unless they did not arrive in time.
         self.inner.try_with(|storage| {
             for item in storage.streams.drain() {
-                if item.flags.contains(Flags::CLOSED) {
-                    // a close job owns the socket, a forced close may have left
-                    // operations in flight, and a close a recv, see below
-                    if item.ops.read().is_pending() || item.ops.write().is_pending() {
-                        mem::forget(item);
-                    } else {
-                        mem::forget(item.io);
+                // a close job owns the socket of a closed item, a forced close
+                // may have left operations in flight, and a close a recv, see
+                // below
+                if !item.flags.contains(Flags::CLOSED) {
+                    let io = item.io.as_raw_socket() as _;
+                    let tag = item.ops.read().tag();
+                    log::trace!("{tag}: Unclosed socket ({io:?}) {:?}", item.addr);
+                    // the reactor has stopped, waiting here blocks nothing, while
+                    // the blocking pool may never run a close handed to it
+                    let res = close_socket(
+                        io,
+                        item.flags.contains(Flags::TERMINATE),
+                        item.socket_state(),
+                    )
+                    .finish();
+                    if let Err(err) = res {
+                        log::error!("{tag}: Cannot close socket ({io:?}), {err:?}");
                     }
-                    continue;
                 }
-                let io = item.io.as_raw_socket() as _;
-                let tag = item.ops.read().tag();
-                log::trace!("{tag}: Unclosed socket ({io:?}) {:?}", item.addr);
-                // the reactor has stopped, waiting here blocks nothing, while
-                // the blocking pool may never run a close handed to it
-                let res = close_socket(
-                    io,
-                    item.flags.contains(Flags::TERMINATE),
-                    item.socket_state(),
-                )
-                .finish();
-                if let Err(err) = res {
-                    log::error!("{tag}: Cannot close socket ({io:?}), {err:?}");
-                }
-                if item.ops.read().is_pending() || item.ops.write().is_pending() {
+                let StreamItem { io, ops: pair, .. } = item;
+                mem::forget(io);
+                if pair.read().is_pending() || pair.write().is_pending() {
                     // Closing the socket cancels the pending operations, but
                     // the kernel still writes their completion into the
-                    // `OVERLAPPED` and buffers inside the item, and nothing
-                    // dequeues it anymore. Leak the item so that memory stays
-                    // valid.
-                    mem::forget(item);
-                } else {
-                    mem::forget(item.io);
+                    // `OVERLAPPED`s, and reads the pages of a send, while
+                    // nothing dequeues it anymore. Leak that memory so it
+                    // stays valid, and release the rest, the io state and the
+                    // reactor handle included.
+                    let (rd, wr) = pair.leak();
+                    // SAFETY: both operations are live in the leaked
+                    // allocation, nothing uses them afterwards
+                    unsafe {
+                        ops::ReadOperation::release_leaked(rd);
+                        ops::WriteOperation::release_leaked(wr);
+                    }
                 }
             }
         });
@@ -1484,6 +1486,58 @@ mod tests {
         drop(io);
     }
 
+    /// STATEMENT: Reactor cleanup releases the io state of a stream with an operation still
+    /// in flight, only the operations stay allocated for the kernel.
+    ///
+    /// HOW:
+    /// - Fake a recv in flight, then a send, so the kernel never completes them, and close a
+    ///   stream with a recv whose completion is never dequeued.
+    /// - Drop the handles; expect the item kept.
+    /// - Run cleanup; expect the io state dropped, counted as a closed connection.
+    #[ntex::test]
+    async fn cleanup_releases_io_state_of_stuck_operations() {
+        let reactor = Reactor::new().unwrap();
+        for case in ["recv", "send", "closed"] {
+            let (io, ctl, ops, _raw, _peer) = registered(&reactor);
+            let id = ctl.id;
+            match case {
+                "recv" => ops
+                    .0
+                    .with(|st| st.streams[id].ops.read_mut().fake_pending()),
+                "send" => ops.0.with(|st| {
+                    st.streams[id].ops.write_mut().fake_pending_with(&[b"data"]);
+                }),
+                _ => {
+                    ctl.read();
+                    std::future::poll_fn(|cx| {
+                        let mut fut = pin!(ctl.shutdown(false));
+                        assert!(fut.as_mut().poll(cx).is_ready());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    assert!(ops.0.with(|st| {
+                        let item = &st.streams[id];
+                        item.flags.contains(Flags::CLOSED) && item.ops.read().is_pending()
+                    }));
+                }
+            }
+            let metrics = io.get_ref().cfg().metrics();
+            let closed = metrics.snapshot().closed.total;
+
+            drop(ctl);
+            drop(io);
+            assert!(
+                ops.0.with(|st| st.streams.contains(id)),
+                "{case}: item freed with an operation in flight"
+            );
+            cleanup(&ops);
+            assert_eq!(
+                metrics.snapshot().closed.total,
+                closed + 1,
+                "{case}: io state leaked"
+            );
+        }
+    }
     /// STATEMENT: On shutdown, `cancel()` cancels a pending recv, and its
     /// completion is dispatched without releasing the item, which
     /// `cleanup()` then frees with its socket closed.
