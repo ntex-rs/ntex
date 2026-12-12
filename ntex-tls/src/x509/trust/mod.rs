@@ -496,6 +496,36 @@ mod tests {
         }
     }
 
+    /// STATEMENT: With OpenSSL, a rejected peer certificate leaves no error on the thread's
+    /// error queue.
+    ///
+    /// HOW:
+    /// - Register a CA and forge a leaf that names it as issuer but is signed by another key.
+    /// - Check `is_trusted` rejects the leaf for its signature and the queue is then empty.
+    #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
+    #[test]
+    fn rejection_clears_openssl_errors() {
+        use tls_openssl::error::ErrorStack;
+        let san = San::default();
+        let ca = testgen::cert("ca", true, None, &testgen::key(), &san, (-1, 10));
+        let forged = testgen::cert(
+            "leaf",
+            false,
+            Some((&ca, &testgen::key())),
+            &testgen::key(),
+            &san,
+            (-1, 10),
+        );
+        let store = CaCerts::from_certs([ca]);
+        let peer = PeerCerts::new(forged, vec![]);
+        drop(ErrorStack::get());
+        match store.is_trusted(&peer, SystemTime::now()) {
+            Err(TrustError::Unauthenticated(e)) => assert!(e.contains("signature"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(ErrorStack::get().errors().is_empty());
+    }
+
     /// STATEMENT: Rejected anchors invoke their callback and do not displace valid deduplicated anchors.
     ///
     /// HOW:

@@ -94,6 +94,12 @@
   session cache shared through the hook, a session resumed on an acceptor with
   other client authentication and skipped its client certificate check
 
+* openssl without rustls: `CaCerts::is_trusted` and chain ordering of an
+  `Identity` or `ClientIdentity` leave no error on the thread's OpenSSL error
+  queue when a signature doesn't verify; before, with OpenSSL 3.x or older, the
+  next TLS operation on that thread failed with it, so a client certificate
+  with a bad signature could close another client's connection
+
 * rustls and Windows: `CaCerts` rejects a pinned leaf whose Extended Key Usage
   doesn't contain `clientAuth`; before, only its validity was checked. This
   also covers Schannel `ClientAuth` roots
