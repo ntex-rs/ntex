@@ -8,6 +8,9 @@
 //! Decisions:
 //! - Name comparison is case-insensitive (Unicode lowercase of both sides).
 //! - Subject matching uses the **first** CN attribute only.
+//! - Name constraints of the CAs that issued the certificate bound its SAN entries, not its
+//!   CN, so behind a name-constrained CA match a SAN kind instead of [`NameField::Subject`]
+//!   (see [`crate::x509::trust`]).
 //! - SAN matching succeeds if **any** entry of the kind matches.
 //! - IP matching compares parsed addresses (`::0:1` equals `::1`); SAN IP entries that are
 //!   not 4 or 16 octets are ignored when matching, but rejected by [`field`].
@@ -22,6 +25,8 @@ use crate::x509::{Certificate, digest::Algorithm};
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum NameField {
     /// First subject common name.
+    ///
+    /// Not bounded by the name constraints of the issuing CAs.
     Subject,
     /// SAN `dNSName`.
     Dns,

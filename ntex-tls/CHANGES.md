@@ -100,6 +100,18 @@
   next TLS operation on that thread failed with it, so a client certificate
   with a bad signature could close another client's connection
 
+* x509: documented that name constraints bound the SAN entries of a trusted
+  certificate, not its subject CN, on every backend (OpenSSL before 4.0 also
+  checks a CN with a dot when there is no DNS SAN): match a SAN kind, not
+  `auth::NameField::Subject`, behind a name-constrained CA
+
+* windows: certificate chain errors of `CaCerts::is_trusted`, and so of
+  Schannel `ClientAuth`, and of the Schannel client's server certificate check
+  with custom roots name the Crypt32 name constraint failures
+  (`NameNotPermitted`, `NameExcluded` and others) instead of `Other`
+
+* testgen: `constrained_ca` generates a CA with permitted DNS name constraints
+
 * rustls and Windows: `CaCerts` rejects a pinned leaf whose Extended Key Usage
   doesn't contain `clientAuth`; before, only its validity was checked. This
   also covers Schannel `ClientAuth` roots

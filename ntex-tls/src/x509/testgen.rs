@@ -22,7 +22,8 @@
 //! example in OpenSSL, can take a self-issued certificate with the issuer name and serial
 //! number of another for that certificate itself). They also have a critical CA basic constraint
 //! for CAs, SANs in `dns`, `uri`, `email`, `ip` order, an optional non-critical extended key
-//! usage and SHA-256 signatures. The issuer name
+//! usage, a critical name constraints extension on CAs from [`constrained_ca`] and SHA-256
+//! signatures. The issuer name
 //! is taken from the issuer certificate: its raw subject bytes on OpenSSL and Windows, its CN
 //! on `rcgen` (encoded the same way as subjects). `rcgen` adds a subject key identifier but no
 //! authority key identifier, so issuer selection is still by name and signature.
@@ -112,6 +113,50 @@ pub fn cert_with_eku(
     days: (i64, i64),
     eku: &[ExtKeyUsage],
 ) -> Certificate {
+    let ext = Ext {
+        eku,
+        permitted_dns: &[],
+    };
+    generate(cn, ca, issuer, key, san, days, &ext)
+}
+
+/// Generates a CA certificate with a critical name constraints extension that permits only
+/// the `permitted_dns` `dNSName` subtrees, valid from/to `days` relative to now.
+///
+/// `issuer` None means self-signed.
+#[must_use]
+pub fn constrained_ca(
+    cn: &str,
+    issuer: Option<(&Certificate, &Key)>,
+    key: &Key,
+    permitted_dns: &[&str],
+    days: (i64, i64),
+) -> Certificate {
+    assert!(!permitted_dns.is_empty(), "no permitted subtree");
+    let ext = Ext {
+        eku: &[],
+        permitted_dns,
+    };
+    generate(cn, true, issuer, key, &San::default(), days, &ext)
+}
+
+/// Extensions besides basic constraints and SANs.
+struct Ext<'a> {
+    /// Non-critical extended key usage, omitted if empty.
+    eku: &'a [ExtKeyUsage],
+    /// Permitted `dNSName` subtrees of a critical name constraints extension, omitted if empty.
+    permitted_dns: &'a [&'a str],
+}
+
+fn generate(
+    cn: &str,
+    ca: bool,
+    issuer: Option<(&Certificate, &Key)>,
+    key: &Key,
+    san: &San<'_>,
+    days: (i64, i64),
+    ext: &Ext<'_>,
+) -> Certificate {
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -120,7 +165,35 @@ pub fn cert_with_eku(
     )
     .unwrap();
     let validity = (now + days.0 * 86400, now + days.1 * 86400);
-    Certificate::from_der(imp::cert(cn, ca, issuer, key, san, validity, eku)).unwrap()
+    Certificate::from_der(imp::cert(cn, ca, issuer, key, san, validity, ext)).unwrap()
+}
+
+/// DER `NameConstraints` (RFC 5280 4.2.1.10) with only `dns` as permitted `dNSName` subtrees.
+fn name_constraints_der(dns: &[&str]) -> Vec<u8> {
+    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match u8::try_from(value.len()) {
+            Ok(len) if len < 0x80 => out.push(len),
+            _ => {
+                let len = value.len().to_be_bytes();
+                let skip = len.iter().take_while(|b| **b == 0).count();
+                out.push(0x80 | u8::try_from(len.len() - skip).unwrap());
+                out.extend_from_slice(&len[skip..]);
+            }
+        }
+        out.extend_from_slice(value);
+        out
+    }
+    let subtrees: Vec<u8> = dns
+        .iter()
+        .flat_map(|name| {
+            assert!(name.is_ascii(), "dNSName is an IA5String");
+            // GeneralSubtree { base: dNSName [2] }
+            tlv(0x30, &tlv(0x82, name.as_bytes()))
+        })
+        .collect();
+    // NameConstraints { permittedSubtrees [0] }
+    tlv(0x30, &tlv(0xa0, &subtrees))
 }
 
 /// Returns the next big-endian serial number: `0x0a0b` followed by a per-process counter.
@@ -147,7 +220,7 @@ pub fn pkcs12(leaf: &Certificate, key: &Key, extras: &[&Certificate], pw: &str) 
 
 #[cfg(all(unix, feature = "openssl"))]
 mod imp {
-    use tls_openssl::asn1::Asn1Time;
+    use tls_openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
     use tls_openssl::bn::BigNum;
     use tls_openssl::ec::{EcGroup, EcKey};
     use tls_openssl::hash::MessageDigest;
@@ -159,9 +232,9 @@ mod imp {
     use tls_openssl::x509::extension::{
         BasicConstraints, ExtendedKeyUsage, SubjectAlternativeName,
     };
-    use tls_openssl::x509::{X509, X509NameBuilder};
+    use tls_openssl::x509::{X509, X509Extension, X509NameBuilder};
 
-    use super::{ExtKeyUsage, San};
+    use super::{Ext, ExtKeyUsage, San};
     use crate::x509::Certificate;
 
     /// Generated private key for the platform backend.
@@ -196,7 +269,7 @@ mod imp {
         key: &Key,
         san: &San<'_>,
         (not_before, not_after): (i64, i64),
-        eku: &[ExtKeyUsage],
+        ext: &Ext<'_>,
     ) -> Vec<u8> {
         let issuer = issuer.map(|(c, k)| (x509(c), k));
         let mut name = X509NameBuilder::new().unwrap();
@@ -221,25 +294,32 @@ mod imp {
         }
         let empty = [san.dns, san.uri, san.email].iter().all(|v| v.is_empty());
         if !empty || !san.ip.is_empty() {
-            let mut ext = SubjectAlternativeName::new();
-            san.dns.iter().for_each(|v| _ = ext.dns(v));
-            san.uri.iter().for_each(|v| _ = ext.uri(v));
-            san.email.iter().for_each(|v| _ = ext.email(v));
-            san.ip.iter().for_each(|v| _ = ext.ip(&v.to_string()));
-            let ext = ext
+            let mut alt = SubjectAlternativeName::new();
+            san.dns.iter().for_each(|v| _ = alt.dns(v));
+            san.uri.iter().for_each(|v| _ = alt.uri(v));
+            san.email.iter().for_each(|v| _ = alt.email(v));
+            san.ip.iter().for_each(|v| _ = alt.ip(&v.to_string()));
+            let alt = alt
                 .build(&b.x509v3_context(issuer.as_ref().map(|(c, _)| c.as_ref()), None))
                 .unwrap();
-            b.append_extension(ext).unwrap();
+            b.append_extension(alt).unwrap();
         }
-        if !eku.is_empty() {
-            let mut ext = ExtendedKeyUsage::new();
-            for usage in eku {
+        if !ext.eku.is_empty() {
+            let mut eku = ExtendedKeyUsage::new();
+            for usage in ext.eku {
                 match usage {
-                    ExtKeyUsage::ServerAuth => _ = ext.server_auth(),
-                    ExtKeyUsage::ClientAuth => _ = ext.client_auth(),
+                    ExtKeyUsage::ServerAuth => _ = eku.server_auth(),
+                    ExtKeyUsage::ClientAuth => _ = eku.client_auth(),
                 }
             }
-            b.append_extension(ext.build().unwrap()).unwrap();
+            b.append_extension(eku.build().unwrap()).unwrap();
+        }
+        if !ext.permitted_dns.is_empty() {
+            let oid = Asn1Object::from_str("2.5.29.30").unwrap();
+            let der = super::name_constraints_der(ext.permitted_dns);
+            let der = Asn1OctetString::new_from_bytes(&der).unwrap();
+            b.append_extension(X509Extension::new_from_der(&oid, true, &der).unwrap())
+                .unwrap();
         }
         b.sign(
             issuer.as_ref().map_or(&key.0, |(_, k)| &k.0),
@@ -273,11 +353,11 @@ mod imp {
 #[cfg(not(any(windows, all(unix, feature = "openssl"))))]
 mod imp {
     use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-        IsCa, Issuer, KeyPair, SanType, SerialNumber,
+        BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
+        ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType, SerialNumber,
     };
 
-    use super::{ExtKeyUsage, San};
+    use super::{Ext, ExtKeyUsage, San};
     use crate::x509::Certificate;
 
     /// Generated private key for the platform backend.
@@ -317,7 +397,7 @@ mod imp {
         key: &Key,
         san: &San<'_>,
         (not_before, not_after): (i64, i64),
-        eku: &[ExtKeyUsage],
+        ext: &Ext<'_>,
     ) -> Vec<u8> {
         let time = |unix: i64| {
             rcgen::date_time_ymd(1970, 1, 1)
@@ -337,13 +417,20 @@ mod imp {
             .chain(san.email.iter().map(|v| SanType::Rfc822Name(ia5(v))))
             .chain(san.ip.iter().map(|v| SanType::IpAddress(*v)))
             .collect();
-        p.extended_key_usages = eku
+        p.extended_key_usages = ext
+            .eku
             .iter()
             .map(|usage| match usage {
                 ExtKeyUsage::ServerAuth => ExtendedKeyUsagePurpose::ServerAuth,
                 ExtKeyUsage::ClientAuth => ExtendedKeyUsagePurpose::ClientAuth,
             })
             .collect();
+        if !ext.permitted_dns.is_empty() {
+            let der = super::name_constraints_der(ext.permitted_dns);
+            let mut nc = CustomExtension::from_oid_content(&[2, 5, 29, 30], der);
+            nc.set_criticality(true);
+            p.custom_extensions.push(nc);
+        }
         p.not_before = time(not_before);
         p.not_after = time(not_after);
         let cert = match issuer {
@@ -378,12 +465,12 @@ mod imp {
         REPORT_NO_PRIVATE_KEY, REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY, X509_ALTERNATE_NAME,
         X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, X509_CERT_TO_BE_SIGNED,
         X509_ENHANCED_KEY_USAGE, szOID_BASIC_CONSTRAINTS2, szOID_ECDSA_SHA256,
-        szOID_ENHANCED_KEY_USAGE, szOID_PKIX_KP_CLIENT_AUTH, szOID_PKIX_KP_SERVER_AUTH,
-        szOID_RSA_SHA256RSA, szOID_SUBJECT_ALT_NAME2,
+        szOID_ENHANCED_KEY_USAGE, szOID_NAME_CONSTRAINTS, szOID_PKIX_KP_CLIENT_AUTH,
+        szOID_PKIX_KP_SERVER_AUTH, szOID_RSA_SHA256RSA, szOID_SUBJECT_ALT_NAME2,
     };
     use windows_sys::core::PCSTR;
 
-    use super::{ExtKeyUsage, San};
+    use super::{Ext, ExtKeyUsage, San};
     use crate::win::{CertContext, CertStore, wide};
     use crate::x509::Certificate;
     use crate::x509::cng::{status, win32};
@@ -559,7 +646,7 @@ mod imp {
         key: &Key,
         san: &San<'_>,
         (not_before, not_after): (i64, i64),
-        eku: &[ExtKeyUsage],
+        ext: &Ext<'_>,
     ) -> Vec<u8> {
         let subject = name(cn);
         let issuer_ctx = issuer.map(|(c, _)| CertContext::from_der(c.der()).unwrap());
@@ -649,8 +736,9 @@ mod imp {
             let value = encode(X509_ALTERNATE_NAME, (&raw const info).cast());
             ext_values.push((szOID_SUBJECT_ALT_NAME2, false, value));
         }
-        if !eku.is_empty() {
-            let mut oids: Vec<_> = eku
+        if !ext.eku.is_empty() {
+            let mut oids: Vec<_> = ext
+                .eku
                 .iter()
                 .map(|usage| {
                     match usage {
@@ -666,6 +754,10 @@ mod imp {
             };
             let value = encode(X509_ENHANCED_KEY_USAGE, (&raw const usage).cast());
             ext_values.push((szOID_ENHANCED_KEY_USAGE, false, value));
+        }
+        if !ext.permitted_dns.is_empty() {
+            let value = super::name_constraints_der(ext.permitted_dns);
+            ext_values.push((szOID_NAME_CONSTRAINTS, true, value));
         }
         let mut extensions: Vec<_> = ext_values
             .iter()
