@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.0] - 2026-12-11
+## [4.12.0] - 2026-12-12
 
 * new `server` module (openssl, rustls or Windows): engine-neutral server TLS
   settings (`TlsServerConfig`: identity, ALPN with an `AlpnMismatch` policy,
