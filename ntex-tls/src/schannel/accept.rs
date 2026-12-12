@@ -291,6 +291,68 @@ mod tests {
         assert_eq!(protocol(&server), Some(HttpProtocol::Http2));
     }
 
+    /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails Schannel reads with
+    /// `UnexpectedEof` (both on a record boundary and mid-record), while locally initiated shutdown
+    /// and clean `close_notify` still succeed.
+    ///
+    /// HOW:
+    /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
+    /// - Check the client receives `hello` first and then `UnexpectedEof`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
+    /// - Start local client shutdown before dropping the server and check `shutdown()` succeeds.
+    /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
+    #[ntex::test]
+    async fn test_unexpected_eof_without_close_notify() {
+        let config = ServerConfig::new(identity()).unwrap();
+
+        // Record-boundary truncation after plaintext delivery.
+        let (client, server) = connected(&config, client_config(), "localhost").await;
+        server
+            .send(Bytes::from_static(b"hello"), &BytesCodec)
+            .await
+            .unwrap();
+        drop(server);
+        assert_eq!(
+            client.recv(&BytesCodec).await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Mid-record truncation (incomplete TLS record + transport EOF).
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1 << 20);
+        srv.remote_buffer_cap(1 << 20);
+        let raw_server = srv.clone();
+        let (client, server) = join(
+            connect(
+                Io::new(cli, SharedCfg::new("CLI")),
+                "localhost",
+                client_config(),
+            ),
+            accept_io(Io::new(srv, SharedCfg::new("SRV")), &config),
+        )
+        .await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
+        drop(server);
+        drop(raw_server);
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Locally initiated shutdown succeeds even if peer drops without close_notify.
+        let (client, server) = connected(&config, client_config(), "localhost").await;
+        client.close();
+        drop(server);
+        client.shutdown().await.unwrap();
+
+        // Clean shutdown with `close_notify` yields clean EOF.
+        let (client, server) = connected(&config, client_config(), "localhost").await;
+        let (recv_res, _) = join(client.recv(&BytesCodec), server.shutdown()).await;
+        assert!(recv_res.unwrap().is_none());
+        client.shutdown().await.unwrap();
+    }
+
     /// STATEMENT: Requested client certificates are optional and are not sent when unrequested.
     ///
     /// HOW:

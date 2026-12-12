@@ -482,17 +482,74 @@ mod tests {
         assert!(server.query::<Servername>().as_ref().is_none());
     }
 
-    /// STATEMENT: Shutdown succeeds after a peer disconnects without sending `close_notify`.
+    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes transport without
+    /// replying with `close_notify`.
     ///
     /// HOW:
-    /// - Complete a handshake, drop the server, and check the client receives EOF.
+    /// - Complete a handshake, start client shutdown, then drop the server without `close_notify`.
     /// - Await client shutdown and assert it succeeds.
     #[ntex::test]
     async fn shutdown_after_peer_disconnect() {
         let (client, server) = handshake_pair(false, "localhost").await;
-        // the peer goes away without close_notify
+        client.close();
+        // the peer goes away without sending its own close_notify
         drop(server);
-        assert!(client.recv(&BytesCodec).await.unwrap().is_none());
+        client.shutdown().await.unwrap();
+    }
+
+    /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails reads with
+    /// `UnexpectedEof` (both on a record boundary and mid-record), whereas a peer `close_notify`
+    /// produces a clean EOF.
+    ///
+    /// HOW:
+    /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
+    /// - Check the client receives the decrypted bytes first and then `UnexpectedEof`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
+    /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
+    #[ntex::test]
+    async fn unexpected_eof_without_close_notify() {
+        // Record-boundary truncation after plaintext delivery.
+        let (client, server) = handshake_pair(false, "localhost").await;
+        server
+            .send(Bytes::from_static(b"hello"), &BytesCodec)
+            .await
+            .unwrap();
+        drop(server);
+        assert_eq!(
+            client.recv(&BytesCodec).await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Mid-record truncation (incomplete TLS record + transport EOF).
+        let (c, s) = pair();
+        let raw_server = s.clone();
+        let (client, server) = join(
+            TlsClientFilter::create(
+                Io::new(c, SharedCfg::new("CLI")),
+                client_config(false),
+                ServerName::try_from("localhost".to_string()).unwrap(),
+            ),
+            TlsServerFilter::create(
+                Io::new(s, SharedCfg::new("SRV")),
+                server_config(false),
+                Millis(5_000),
+            ),
+        )
+        .await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        // Incomplete TLS 1.2 application_data record header claiming 16 bytes, only 4 sent.
+        raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
+        drop(server);
+        drop(raw_server);
+        let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Clean shutdown with `close_notify` yields clean EOF.
+        let (client, server) = handshake_pair(false, "localhost").await;
+        let (recv_res, _) = join(client.recv(&BytesCodec), server.shutdown()).await;
+        assert!(recv_res.unwrap().is_none());
         client.shutdown().await.unwrap();
     }
 

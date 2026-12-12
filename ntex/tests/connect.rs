@@ -108,11 +108,11 @@ async fn test_openssl_string() {
     }
 }
 
-/// STATEMENT: OpenSSL delivers buffered application bytes before reporting the peer's closure.
+/// STATEMENT: OpenSSL delivers buffered application bytes before reporting an unclean peer disconnect.
 ///
 /// HOW:
-/// - Have a TLS server send `test` and return after a delay; read and assert that payload through an `Rc<BytesCodec>`.
-/// - Send another payload and assert the next receive yields EOF.
+/// - Have a TLS server send `test` and drop without `close_notify`; read and assert that payload through an `Rc<BytesCodec>`.
+/// - Send another payload and assert the next receive fails with `UnexpectedEof`.
 #[cfg(feature = "openssl")]
 #[ntex::test]
 async fn test_openssl_read_before_error() {
@@ -145,7 +145,8 @@ async fn test_openssl_read_before_error() {
     io.send(Bytes::from_static(b"test"), &BytesCodec)
         .await
         .unwrap();
-    assert!(io.recv(&BytesCodec).await.unwrap().is_none());
+    let err = io.recv(&BytesCodec).await.unwrap_err().into_inner();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 /// STATEMENT: OpenSSL I/O shutdown delivers TLS `close_notify` to its peer.
@@ -308,7 +309,8 @@ async fn test_openssl_accept_zero_handshake_timeout() {
 ///
 /// HOW:
 /// - Repeat 20 TLS connections and half-close the client TCP write side immediately after negotiation.
-/// - Assert each server accept succeeds and its first application receive returns EOF, even if EOF and handshake bytes arrive together.
+/// - Assert each server accept succeeds and its first application receive reports `UnexpectedEof`
+///   for the missing `close_notify`, even if EOF and handshake bytes arrive together.
 #[cfg(feature = "openssl")]
 #[ntex::test]
 async fn test_openssl_accept_handshake_then_eof() {
@@ -341,7 +343,9 @@ async fn test_openssl_accept_handshake_then_eof() {
                 .and_then(move |io: Io<_>| {
                     let tx = tx.clone();
                     async move {
-                        let _ = tx.send(Ok(io.recv(&BytesCodec).await.is_ok_and(|v| v.is_none())));
+                        let _ = tx.send(Ok(io.recv(&BytesCodec).await.is_err_and(|e| {
+                            e.into_inner().kind() == io::ErrorKind::UnexpectedEof
+                        })));
                         Ok::<_, io::Error>(())
                     }
                 })
@@ -410,7 +414,8 @@ async fn test_rustls_accept_zero_handshake_timeout() {
 ///
 /// HOW:
 /// - Repeat 20 OpenSSL client connections and immediately half-close each TCP write side after negotiation.
-/// - Assert the server reports successful acceptance followed by application EOF, including coalesced handshake and EOF delivery.
+/// - Assert the server reports successful acceptance followed by `UnexpectedEof` for the missing `close_notify`,
+///   including coalesced handshake and EOF delivery.
 #[cfg(all(feature = "rustls", feature = "openssl"))]
 #[ntex::test]
 async fn test_rustls_accept_handshake_then_eof() {
@@ -432,7 +437,9 @@ async fn test_rustls_accept_handshake_then_eof() {
                 .and_then(move |io: Io<_>| {
                     let tx = tx.clone();
                     async move {
-                        let _ = tx.send(Ok(io.recv(&BytesCodec).await.is_ok_and(|v| v.is_none())));
+                        let _ = tx.send(Ok(io.recv(&BytesCodec).await.is_err_and(|e| {
+                            e.into_inner().kind() == io::ErrorKind::UnexpectedEof
+                        })));
                         Ok::<_, io::Error>(())
                     }
                 })
@@ -526,6 +533,7 @@ async fn test_rustls_string() {
                     .await
                     .unwrap();
                 assert_eq!(io.recv(&BytesCodec).await.unwrap().unwrap(), "test");
+                io.shutdown().await.unwrap();
                 Ok::<_, io::Error>(())
             })
     });

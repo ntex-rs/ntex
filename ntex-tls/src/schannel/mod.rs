@@ -703,6 +703,16 @@ impl Schannel {
                 State::Failed => return Ok(()),
                 State::Handshaking | State::Renegotiating => {
                     if !self.handshake(rb)? {
+                        if self.state == State::Renegotiating
+                            && !self.peer_closed
+                            && rb.io().is_read_eof()
+                            && rb.io().is_active()
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "peer closed connection without TLS close_notify",
+                            ));
+                        }
                         return Ok(());
                     }
                 }
@@ -721,7 +731,21 @@ impl Schannel {
                     }
                 }
                 Decrypted::Renegotiate => self.state = State::Renegotiating,
-                Decrypted::Closed | Decrypted::Progress | Decrypted::Pending => return Ok(()),
+                Decrypted::Closed => return Ok(()),
+                Decrypted::Progress | Decrypted::Pending => {
+                    // Transport EOF without `close_notify` on an active post-handshake
+                    // connection is a TLS truncation.
+                    if self.state == State::Streaming
+                        && rb.io().is_read_eof()
+                        && rb.io().is_active()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without TLS close_notify",
+                        ));
+                    }
+                    return Ok(());
+                }
             }
         }
     }

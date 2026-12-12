@@ -131,7 +131,19 @@ pub(crate) async fn handshake<F>(
 ) -> io::Result<()> {
     let mut eof = false;
     loop {
-        io.flush(false).await?;
+        if let Err(err) = io.flush(false).await {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                match state() {
+                    Ok(false) => return Ok(()),
+                    Err(hs_err) => {
+                        let _ = io.flush(true).await;
+                        return Err(hs_err);
+                    }
+                    Ok(true) => {}
+                }
+            }
+            return Err(err);
+        }
         match state() {
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -146,8 +158,22 @@ pub(crate) async fn handshake<F>(
         }
         // The read that reports eof may also carry the peer's last handshake
         // flight, so the handshake state is checked once more before the eof
-        // is treated as a failure.
-        eof = io.read_notify().await?.is_none();
+        // is treated as a failure. If `process_read_buf` completed the handshake
+        // and then reported an unauthenticated transport EOF, the handshake
+        // itself succeeded and the error surfaces to subsequent reads.
+        match io.read_notify().await {
+            Ok(Some(())) => {}
+            Ok(None) => eof = true,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => match state() {
+                Ok(false) => return Ok(()),
+                Err(hs_err) => {
+                    let _ = io.flush(true).await;
+                    return Err(hs_err);
+                }
+                Ok(true) => return Err(err),
+            },
+            Err(err) => return Err(err),
+        }
     }
 }
 

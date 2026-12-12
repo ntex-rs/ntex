@@ -82,7 +82,7 @@ where
         buf: &FilterBuf<'_>,
         peer_closed: &mut bool,
     ) -> io::Result<()> {
-        let result = self.read_plaintext(buf, peer_closed);
+        let mut result = self.read_plaintext(buf, peer_closed);
 
         // flush tls records generated while processing incoming data
         // (e.g. KeyUpdate responses), original error takes priority;
@@ -95,8 +95,18 @@ where
 
             if self.session.wants_write() {
                 let flushed = self.write_tls_records(buf);
-                result?;
-                return flushed;
+                if result.is_ok() {
+                    result = flushed;
+                }
+            }
+
+            // Transport EOF without `close_notify` on an active post-handshake
+            // connection is a TLS truncation.
+            if result.is_ok() && !*peer_closed && buf.io().is_read_eof() && buf.io().is_active() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed connection without TLS close_notify",
+                ));
             }
         }
         result
