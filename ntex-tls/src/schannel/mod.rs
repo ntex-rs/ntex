@@ -72,8 +72,8 @@ pub struct ClientConfig {
     verify: bool,
     /// Exclusive trust roots, validated by [`ServerVerifier`] instead of Schannel.
     roots: Option<Arc<[crate::x509::Certificate]>>,
-    /// Minimum TLS protocol version, `None` follows Windows policy.
-    min_version: Option<TlsVersion>,
+    /// Minimum TLS protocol version, defaults to TLS 1.2.
+    min_version: TlsVersion,
     /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer, `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
@@ -93,14 +93,15 @@ impl Default for ClientConfig {
 impl ClientConfig {
     /// Constructs a configuration with server verification enabled and no client identity.
     ///
-    /// ALPN offers `h2` and `http/1.1`, in that order. Schannel does not
-    /// automatically choose a client certificate from a Windows store.
+    /// ALPN offers `h2` and `http/1.1`, in that order. The minimum protocol
+    /// version defaults to TLS 1.2. Schannel does not automatically choose a
+    /// client certificate from a Windows store.
     #[must_use]
     pub fn new() -> Self {
         Self {
             verify: true,
             roots: None,
-            min_version: None,
+            min_version: TlsVersion::Tls12,
             alpn: alpn_buffer(DEFAULT_ALPN),
             cert: None,
             cred: Arc::default(),
@@ -138,10 +139,15 @@ impl ClientConfig {
 
     /// Sets the minimum TLS protocol version enforced on the Schannel credentials.
     pub(crate) fn set_min_version(mut self, version: TlsVersion) -> Self {
-        self.min_version = Some(version);
+        self.min_version = version;
         // credentials carry the protocol restrictions
         self.cred = Arc::default();
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn min_version(&self) -> TlsVersion {
+        self.min_version
     }
 
     /// Set ALPN protocols offered to the server, in preference order.
@@ -346,7 +352,7 @@ impl Credentials {
     fn outbound(
         auto_validation: bool,
         cert: Option<Certificate>,
-        min_version: Option<TlsVersion>,
+        min_version: TlsVersion,
     ) -> io::Result<Self> {
         // never pick a client certificate from the user's store on its own
         let mut flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS;
@@ -355,7 +361,7 @@ impl Credentials {
         } else {
             flags |= SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK;
         }
-        Self::acquire(SECPKG_CRED_OUTBOUND, flags, cert, min_version)
+        Self::acquire(SECPKG_CRED_OUTBOUND, flags, cert, Some(min_version))
     }
 
     /// Acquires server credentials.
@@ -1123,5 +1129,31 @@ mod tests {
     #[should_panic(expected = "ALPN protocol must be 1..=255 bytes")]
     fn test_alpn_empty_protocol() {
         let _ = ClientConfig::new().set_alpn_protocols(&[b"".as_slice()]);
+    }
+
+    /// STATEMENT: Default client configuration enforces a TLS 1.2 minimum so Windows
+    /// policy cannot downgrade connections to SSL or TLS 1.0/1.1.
+    ///
+    /// HOW:
+    /// - Check `ClientConfig::new()` defaults `min_version` to `TlsVersion::Tls12`.
+    /// - Check outbound protocol masks for `TlsVersion::Tls12` disable SSL 2.0/3.0
+    ///   and TLS 1.0/1.1 while leaving TLS 1.2 enabled.
+    /// - Verify credentials can be acquired with the default TLS 1.2 minimum.
+    #[test]
+    fn test_client_default_min_version_tls12() {
+        let cfg = ClientConfig::new();
+        assert_eq!(cfg.min_version(), TlsVersion::Tls12);
+
+        let disabled = disabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version());
+        assert_ne!(disabled & SP_PROT_SSL2_CLIENT, 0);
+        assert_ne!(disabled & SP_PROT_SSL3_CLIENT, 0);
+        assert_ne!(disabled & SP_PROT_TLS1_0_CLIENT, 0);
+        assert_ne!(disabled & SP_PROT_TLS1_1_CLIENT, 0);
+        assert_eq!(disabled & SP_PROT_TLS1_2_CLIENT, 0);
+        assert_eq!(
+            enabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version()),
+            Some(SP_PROT_TLS1_2_CLIENT)
+        );
+        assert!(cfg.credentials().is_ok());
     }
 }
