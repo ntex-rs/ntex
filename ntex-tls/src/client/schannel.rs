@@ -27,10 +27,8 @@ impl Backend for Schannel {
 
         let mut config = ClientConfig::new()
             .danger_accept_invalid_certs(!cfg.verify)
-            .set_alpn_protocols(&cfg.alpn);
-        if let Some(version) = cfg.min_version {
-            config = config.set_min_version(version);
-        }
+            .set_alpn_protocols(&cfg.alpn)
+            .set_min_version(cfg.min_version.unwrap_or(TlsVersion::Tls12));
         if let Some(identity) = &cfg.identity {
             let cert = identity.key().schannel_cert().ok_or_else(|| {
                 invalid(
@@ -56,5 +54,33 @@ impl Backend for Schannel {
         host: &str,
     ) -> impl Future<Output = io::Result<Io<Layer<SchannelFilter, F>>>> {
         crate::schannel::connect(io, host, cfg.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// STATEMENT: The Schannel client backend defaults its minimum protocol version
+    /// to TLS 1.2 while allowing explicit TLS 1.0/1.1 opt-in and rejecting TLS 1.3.
+    ///
+    /// HOW:
+    /// - Build a default `TlsClientConfig` and assert `min_version` is `TlsVersion::Tls12`.
+    /// - Build configs with explicit `TlsVersion::Tls10` and `TlsVersion::Tls11` and
+    ///   assert the requested minimum version is preserved.
+    /// - Build a config with `TlsVersion::Tls13` and assert `InvalidInput`.
+    #[test]
+    fn default_and_explicit_min_version() {
+        let default = Schannel::build(&TlsClientConfig::new()).unwrap();
+        assert_eq!(default.min_version(), TlsVersion::Tls12);
+
+        for version in [TlsVersion::Tls10, TlsVersion::Tls11, TlsVersion::Tls12] {
+            let cfg = Schannel::build(&TlsClientConfig::new().min_version(version)).unwrap();
+            assert_eq!(cfg.min_version(), version);
+        }
+
+        let err =
+            Schannel::build(&TlsClientConfig::new().min_version(TlsVersion::Tls13)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
