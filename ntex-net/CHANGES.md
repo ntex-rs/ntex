@@ -1,5 +1,11 @@
 # Changes
 
+## [4.14.2] - 2026-12-12
+
+* iocp: Report socket operations that fail with a pipe or end-of-file status
+  as errors instead of zero-byte transfers or successful connects, and a send
+  to a shut down socket as `BrokenPipe`
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections
