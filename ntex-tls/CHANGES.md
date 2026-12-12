@@ -78,6 +78,12 @@
   names doesn't see the pinned ones, and with only pinned roots the list is
   empty, which most clients read as any issuer
 
+* x509: `PrivateKey::sign` and `CngKey::sign` with `SignScheme::Ecdsa` accept
+  only the hash of the key's curve (SHA-256 for P-256, SHA-384 for P-384,
+  SHA-512 for P-521) and fail other pairs with `Error::Unsupported`, as rustls
+  on Unix already did; before, OpenSSL and Windows signed with any hash on any
+  curve
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no
