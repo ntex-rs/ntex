@@ -17,8 +17,11 @@
 //! - by thumbprint (40 hex chars, SHA-1 of DER): validity dates are ignored;
 //! - by subject: case-insensitive substring of the subject attribute values joined by `", "`
 //!   (attribute names such as `CN=` do not match), an empty subject is rejected; only
-//!   currently valid certificates with a private key are considered and the one that expires
-//!   last wins;
+//!   currently valid certificates whose private key the process can open are considered. As
+//!   with Kestrel, a certificate whose simple name (its CN, or another name attribute without
+//!   one) equals the subject, case-insensitively, wins over one that only contains it, then
+//!   the one that expires last wins; a better match skipped because its key can't be opened
+//!   is logged as a warning;
 //! - no chain trust validation is performed, the private key must be accessible to the
 //!   service account.
 //!
@@ -81,7 +84,7 @@ pub enum StoreLocation {
 pub enum StoreSelector {
     /// SHA-1 thumbprint of the DER certificate.
     Thumbprint([u8; 20]),
-    /// Subject attribute value substring, see the module docs.
+    /// Subject simple name, or attribute value substring, see the module docs.
     Subject(String),
 }
 
@@ -1400,8 +1403,15 @@ mod tests {
         /// Imports identities with their keys and certificates without keys.
         fn install(identities: &[(&Certificate, &testgen::Key)], certs: &[&Certificate]) -> Self {
             use std::fmt::Write;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let dir = std::env::temp_dir().join(format!("ntex-tls-{}-store", std::process::id()));
+            // tests run in parallel, each install gets its own directory
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ntex-tls-{}-store-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let mut installed = UserCerts {
                 thumbprints: Vec::new(),
@@ -1563,6 +1573,90 @@ mod tests {
         for cert in [&older, &newer, &future, &keyless] {
             assert!(store.find_sha1(cert.sha1()).is_none());
         }
+    }
+
+    /// STATEMENT: Selection by subject prefers a certificate whose simple name equals the
+    /// subject to one that only contains it, even if that one expires later, and skips a better
+    /// match whose private key can't be opened, for both identity facades.
+    ///
+    /// HOW:
+    /// - Import into `Cert:\CurrentUser\My` a certificate named after the subject, one whose name
+    ///   contains it and expires later, and one named after it that expires last, then delete
+    ///   the key of the last one, its key provider info stays.
+    /// - Load both facades by the subject in upper case and check the first certificate is
+    ///   selected; by a prefix of the subject, which no name equals, and check the second one is.
+    #[cfg(windows)]
+    #[test]
+    fn store_source_subject_preference() {
+        let san = San::default();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let subject = format!("ntex-tls prefer {}-{nanos}", std::process::id());
+        let generate = |cn: &str, days| {
+            let key = testgen::key();
+            (testgen::cert(cn, false, None, &key, &san, days), key)
+        };
+        let (exact, exact_key) = generate(&subject, (-1, 10));
+        let (longer, longer_key) = generate(&format!("{subject} longer"), (-1, 20));
+        let (no_key, no_key_key) = generate(&subject, (-1, 30));
+        let mut installed = UserCerts::install(
+            &[
+                (&exact, &exact_key),
+                (&longer, &longer_key),
+                (&no_key, &no_key_key),
+            ],
+            &[],
+        );
+        delete_user_key(&no_key);
+        // the key is gone, only the certificate is removed
+        installed.thumbprints[2].1 = false;
+
+        let prefix = &subject[..subject.len() - 1];
+        for (select, expected) in [
+            (subject.to_uppercase(), &exact),
+            (prefix.to_owned(), &longer),
+        ] {
+            let source = format!("cert:CurrentUser\\My\\subject={select}")
+                .parse::<IdentitySource>()
+                .unwrap();
+            assert_eq!(source.load().unwrap().cert(), expected, "{select}");
+            assert_eq!(
+                ClientIdentity::load(&source).unwrap().chain(),
+                std::slice::from_ref(expected),
+                "{select}"
+            );
+        }
+    }
+
+    /// Deletes the private key of a certificate imported by [`UserCerts`], its key provider info
+    /// stays on the certificate.
+    #[cfg(windows)]
+    fn delete_user_key(cert: &Certificate) {
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_SYSTEM_STORE_CURRENT_USER, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG,
+            CRYPT_ACQUIRE_SILENT_FLAG, CryptAcquireCertificatePrivateKey, NCryptDeleteKey,
+        };
+
+        let store =
+            crate::win::CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "My").unwrap();
+        let ctx = store.find_sha1(cert.sha1()).unwrap();
+        let (mut key, mut spec, mut free) = (0, 0, 0);
+        // SAFETY: the context is live and the out pointers are valid.
+        let ok = unsafe {
+            CryptAcquireCertificatePrivateKey(
+                ctx.as_ptr(),
+                CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+                std::ptr::null(),
+                &raw mut key,
+                &raw mut spec,
+                &raw mut free,
+            )
+        };
+        assert!(ok != 0 && free != 0);
+        // SAFETY: the caller owns the key handle, deleting the key frees it.
+        assert_eq!(unsafe { NCryptDeleteKey(key, 0) }, 0);
     }
 
     /// STATEMENT: A store name or subject containing a NUL is rejected, not cut at the NUL.

@@ -58,6 +58,15 @@
   an empty subject with `Error::InvalidIdentity`, as `Identity` does; before,
   the empty subject matched any certificate in the store
 
+* schannel and x509: on Windows, selecting a store certificate by subject
+  prefers, as Kestrel does, one whose simple name (its CN) equals the subject,
+  case-insensitively, to one that only contains it; before, the substring match
+  that expired last won, so `subject=example.com` could select
+  `staging.example.com`. `schannel::Certificate::from_store_by_subject` and so
+  `Identity` skip a certificate whose private key the process can't open, as
+  `ClientIdentity` does, and log it; before, a renewed certificate without
+  access to its key was selected and loading failed
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no
