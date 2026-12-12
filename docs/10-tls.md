@@ -20,8 +20,11 @@ check trust. ntex uses the appropriate platform or backend functionality
 underneath.
 
 If you are new to TLS, start with the
-[HTTPS server](#quick-start-an-https-server), then read the
-[certificate primer](#certificates-in-a-nutshell). If you already have a TLS
+[HTTPS server](#quick-start-an-https-server) and the
+[certificate primer](#certificates-in-a-nutshell). The sections on
+[engine-neutral TLS clients](#engine-neutral-tls-clients) and
+[servers](#engine-neutral-tls-servers) then show how to configure connections
+that work with every TLS backend. If you already have a native TLS
 configuration, skip to [connecting it to ntex](#configuring-ntex-components).
 
 For services that identify clients by certificate, the
@@ -53,7 +56,7 @@ For an OpenSSL application, start with:
 
 ```toml
 [dependencies]
-ntex = { version = "4", features = ["tokio", "openssl"] }
+ntex = { version = "4.13", features = ["tokio", "openssl"] }
 openssl = "0.10"
 ```
 
@@ -62,8 +65,8 @@ algorithms. The examples in this chapter use ring:
 
 ```toml
 [dependencies]
-ntex = { version = "4", features = ["tokio", "rustls"] }
-ntex-tls = { version = "4.7", features = ["rustls-ring"] }
+ntex = { version = "4.13", features = ["tokio", "rustls"] }
+ntex-tls = { version = "4.12", features = ["rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 ```
@@ -161,10 +164,10 @@ The application, routes, and handler stay the same as for a plain HTTP server.
 The setup code loads an identity into a `TlsServerConfig` and calls
 `bind_secure` instead of `bind`. The `Rustls` marker selects the TLS engine:
 pass `ntex::tls::Openssl`, or `ntex::tls::Schannel` on Windows, to switch
-engines without other changes. The
-[engine-neutral server acceptor](#engine-neutral-server-acceptor) lists the
-settings and how each engine applies them. The [rustls example][rustls-example]
-builds the rustls `ServerConfig` itself.
+engines without other changes.
+[Engine-neutral TLS servers](#engine-neutral-tls-servers) lists the settings
+and how each engine applies them. The [rustls example][rustls-example] builds
+the rustls `ServerConfig` itself.
 
 ## TLS as an I/O filter
 
@@ -269,7 +272,744 @@ issuer, an expired certificate, or a name mismatch can each prevent a
 connection. Use these checks to interpret error messages, then fix the
 configuration rather than disabling verification.
 
+## Engine-neutral TLS clients
+
+`ntex::tls::client` sets up client TLS without naming an engine. Describe the
+connection's security once in a `TlsClientConfig`, then build a
+`TlsClientConnector` for one engine: `Openssl`, `Rustls`, or `Schannel` on
+Windows. Every engine applies the same settings, so switching engines changes
+only the backend marker.
+
+The module is available when at least one engine is compiled: with the
+`openssl` or `rustls` feature, or on Windows. The HTTP and WebSocket clients
+take the same configuration; see the [HTTP client](#http-client) and
+[WebSocket client](#websocket-client) sections. This section covers the
+settings and the connector itself, which you use directly for custom
+protocols.
+
+### Opening a connection
+
+This client connects to a server that speaks a custom `echo/1` protocol, sends
+one message, and prints the reply:
+
+```rust,no_run
+use ntex::tls::client::{Rustls, TlsClientConfig, TlsClientConnector};
+use ntex::tls::x509::Certificate;
+use ntex::util::{Bytes, Either};
+use ntex::{Pipeline, SharedCfg, codec::BytesCodec, connect::Connect};
+
+async fn echo() -> Result<(), Box<dyn std::error::Error>> {
+    // Trust the example CA instead of the system roots.
+    let ca = Certificate::from_pem(&std::fs::read("certs/ca.pem")?)?;
+    let cfg = TlsClientConfig::new().roots([ca]).alpn(["echo/1"]);
+
+    // Building may block; build once and clone.
+    let connector = TlsClientConnector::new(&cfg, Rustls)?;
+    let client = Pipeline::new(SharedCfg::new("ECHO-CLIENT").build(), connector);
+
+    // Connects to port 9443 and verifies the name `localhost`.
+    let io = client.call(Connect::new("localhost:9443")).await?;
+    io.send(Bytes::from_static(b"hello"), &BytesCodec)
+        .await
+        .map_err(Either::into_inner)?;
+    let reply = io.recv(&BytesCodec).await.map_err(Either::into_inner)?;
+    println!("{reply:?}");
+    io.shutdown().await?;
+    Ok(())
+}
+```
+
+`TlsClientConnector` is a service that takes `Connect` requests. For each
+request it resolves the host, opens a TCP connection with ntex's `Connector`,
+and runs the TLS handshake over it. The pipeline's `SharedCfg` supplies the
+handshake timeout; see
+[shared handshake configuration](#shared-handshake-configuration). The timeout
+covers only the handshake, not DNS lookup or the TCP connection.
+
+`TlsClientConnector::new` builds the engine's native configuration. That can
+block, for example while rustls loads the system trust roots. Build the
+connector once at startup and clone it where you need it.
+`TlsClientConnector::with_default(&cfg)` uses `DefaultBackend`, which is
+Schannel on Windows, then rustls, then OpenSSL. Name the backend explicitly
+when the choice matters: enabling another TLS feature anywhere in the
+dependency graph can change the default.
+
+The connection is an `Io<Layer<B::Filter, F>>`: the engine's TLS filter on top
+of the transport's filters. Pass it to code that is generic over `F: Filter`,
+or call `seal()` or `boxed()` to hide the type, as in
+[TLS as an I/O filter](#tls-as-an-io-filter).
+
+Failures are `ntex::Error<ConnectError>`, tagged with the service name from
+`SharedCfg`. A handshake that runs out of time fails with `ConnectError::Io`
+of kind `TimedOut`.
+
+### Client settings
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `roots(certs)` | System trust roots | Trusts only these certificates; see [verifying the server](#verifying-the-server) |
+| `danger_accept_invalid_certs(true)` | Off | Accepts any server certificate and name; for tests only |
+| `alpn(protocols)` | None offered | Protocols offered, in preference order; each 1 to 255 bytes |
+| `min_version(version)` | TLS 1.2 | Lowest protocol version the client accepts |
+| `identity(identity)` | None | Client certificate chain and key, sent when the server asks for one |
+| `openssl_hook(f)` | None | OpenSSL only: adjusts the `SslConnectorBuilder` after all other settings |
+| `rustls_provider(provider)` | Process-wide default, or ring with `ntex-tls/rustls-ring` | rustls only: the crypto provider |
+
+`TlsClientConfig` is `Clone`, so one configuration can build connectors for
+several engines. `alpn_protocols()` returns the protocols it offers.
+
+Engines never ignore a setting they can't apply. `TlsClientConnector::new`
+fails with `InvalidInput` instead, so switching engines can't weaken your
+policy unnoticed. The engines differ in the protocol versions they accept:
+
+- OpenSSL allows TLS 1.0 and 1.1 only when you set them as the minimum. With
+  a TLS 1.2 or higher minimum, it also restricts TLS 1.2 to forward-secret
+  AEAD cipher suites from Mozilla's intermediate profile. A TLS 1.3 minimum
+  needs OpenSSL 1.1.1 or newer.
+- rustls supports only TLS 1.2 and 1.3. A lower minimum still uses TLS 1.2.
+- Schannel allows TLS 1.0 and 1.1 only when you set them as the minimum, and
+  where Windows allows them. It rejects a TLS 1.3 minimum.
+
+The two engine-specific settings run against the native configuration.
+`openssl_hook` runs last and can override any other setting, for example the
+cipher list. `rustls_provider` selects ring, aws-lc-rs, SymCrypt, or your own
+provider:
+
+```rust,no_run
+use std::sync::Arc;
+
+use ntex::tls::client::TlsClientConfig;
+
+fn cfg(provider: Arc<rustls::crypto::CryptoProvider>) -> TlsClientConfig {
+    TlsClientConfig::new()
+        .rustls_provider(provider)
+        .openssl_hook(|builder| builder.set_cipher_list("ECDHE+AESGCM"))
+}
+```
+
+### Verifying the server
+
+By default, the connector verifies the server's certificate chain against the
+system trust roots. It also checks that the certificate names the host you
+connect to. Each engine finds the system roots differently:
+
+- OpenSSL uses its default verify paths.
+- rustls loads the operating system's roots with `rustls-native-certs` when you
+  build the connector. Roots outside their validity period at that moment are
+  skipped, and a root that expires later stays trusted until you build a new
+  connector. If no usable root is found, `new` fails with `NotFound`.
+- Schannel uses Windows trust policy.
+
+OpenSSL and Schannel check each root's validity at every handshake.
+
+`roots` replaces the system roots for every engine:
+
+- Each CA certificate becomes a trust anchor. It can be an intermediate CA:
+  the server's chain must reach it, not necessarily a self-signed root.
+- A certificate that is not a CA, such as the server's own certificate, pins
+  that exact certificate. It never issues other certificates, and the host
+  name is still checked.
+- Each certificate is trusted only within its validity period.
+- With OpenSSL, a server certificate whose key usage extension allows none of
+  `digitalSignature`, `keyEncipherment`, and `keyAgreement` is rejected.
+  rustls and Schannel don't check key usage.
+
+With Schannel, `roots` replaces Windows validation with ntex's own check
+against your certificates. The check runs before the client sends its next
+handshake flight, so a rejected server never receives your client
+certificate. It doesn't download missing intermediates or check revocation,
+and it requires the server-authentication extended key usage. Schannel's
+native `ClientConfig` has no equivalent; use `TlsClientConfig` for private
+roots on Windows.
+
+The connector checks the host from the request, not the address it connects
+to. A certificate for `localhost` does not cover `127.0.0.1` unless it lists
+that IP address. To connect to a known address but verify a name, set the
+address on the request:
+
+```rust,no_run
+use ntex::connect::Connect;
+
+fn request() -> Connect<&'static str> {
+    let addr = "10.0.0.5:443".parse().unwrap();
+    // Connects to 10.0.0.5 and verifies the name `api.internal`.
+    Connect::new("api.internal:443").set_addr(Some(addr))
+}
+```
+
+The connector strips the port, and the brackets of an IPv6 address, from the
+host before using it for SNI and verification. For an IP address, the
+certificate must list that address.
+
+`danger_accept_invalid_certs(true)` turns off certificate and name checks.
+Anyone on the network path can then impersonate the server. rustls still
+checks the handshake signatures, which only proves the server holds the key of
+the certificate it sent. Use it only in tests.
+
+### Client certificates
+
+Set `identity` when the server requires mutual TLS. Load a `ClientIdentity`
+from PEM, DER, or PKCS#12, or convert an `Identity` you already have:
+
+```rust,no_run
+use ntex::tls::client::TlsClientConfig;
+use ntex::tls::x509::{Certificate, ClientIdentity};
+
+fn mtls() -> Result<TlsClientConfig, Box<dyn std::error::Error>> {
+    let ca = Certificate::from_pem(&std::fs::read("certs/ca.pem")?)?;
+    let identity = ClientIdentity::from_pem(
+        &std::fs::read("certs/client.pem")?,
+        &std::fs::read("certs/client.key")?,
+    )?;
+    Ok(TlsClientConfig::new().roots([ca]).identity(identity))
+}
+```
+
+The client sends its certificate only when the server asks for one. Keep the
+roots: a client certificate does not replace verifying the server.
+
+Each engine has its own requirements for the private key:
+
+- OpenSSL needs an exportable PKCS#8 key, so it can't use Windows native keys.
+- rustls signs with the configured provider. Outside Windows, ntex loads the
+  key again with `rustls_provider` unless you loaded the identity with the
+  same `Arc`, for example with `ClientIdentity::from_der_with_provider`. A key
+  the provider can't load fails `new` with `InvalidInput`.
+- Schannel needs a persisted key. Load the identity from a certificate store
+  or with the `Identity` loaders, then convert it with
+  `ClientIdentity::from_identity`. A `ClientIdentity` loaded directly from
+  PEM, DER, or PKCS#12 holds an ephemeral key and fails `new` with
+  `InvalidInput`.
+
+### Custom transports and existing connections
+
+`connector(service)` replaces the TCP connector but keeps the TLS settings.
+The service receives the original `Connect` request and must return
+`Io<F>` with an `ntex::Error<ConnectError>`. Filters it installs, such as a
+proxy tunnel, stay below TLS.
+
+To upgrade a connection you already have, call `connect(io, host, &cfg)`. It
+doesn't open a transport, which suits protocols that switch to TLS mid-stream,
+such as STARTTLS:
+
+```rust,no_run
+use ntex::connect::{Connect, Connector};
+use ntex::tls::client::{Rustls, TlsClientConfig, TlsClientConnector};
+use ntex::{Pipeline, SharedCfg};
+
+async fn starttls() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = SharedCfg::new("SMTP").build();
+    let tls =
+        TlsClientConnector::<_, Connector<&'static str>>::new(&TlsClientConfig::new(), Rustls)?;
+
+    let tcp = Pipeline::new(cfg.clone(), Connector::default());
+    let io = tcp.call(Connect::new("mail.example.com:587")).await?;
+    // ... plaintext commands that switch the connection to TLS ...
+    let io = tls.connect(io, "mail.example.com", &cfg).await?;
+    Ok(())
+}
+```
+
+`host` is the name to verify: a DNS name or IP address without a port or
+brackets. `cfg` supplies the handshake timeout. Filters already on the
+connection stay below TLS.
+
+### HTTP and WebSocket clients
+
+`ClientBuilder::secure(cfg, backend)` and `WsClient::secure(cfg, backend)`
+build a connector from the same configuration:
+
+- When `cfg` offers no ALPN protocols, the HTTP client offers `h2` and
+  `http/1.1`, and the WebSocket client offers `http/1.1`.
+- An ALPN list you set is used as given.
+
+To share a connector or change its transport, build it yourself and pass it to
+`ClientBuilder::secure_connector`:
+
+```rust,no_run
+use ntex::tls::client::{Rustls, TlsClientConfig, TlsClientConnector};
+
+fn client() -> std::io::Result<ntex::client::Client> {
+    let cfg = TlsClientConfig::new().alpn(ntex::http::ALPN_PROTOS);
+    Ok(ntex::client::Client::builder()
+        .secure_connector(TlsClientConnector::new(&cfg, Rustls)?)
+        .build(ntex::SharedCfg::new("HTTPS")))
+}
+```
+
+A client built without `secure` or `secure_connector` uses its own defaults
+rather than `TlsClientConfig`'s. With the `openssl` feature it uses OpenSSL's
+default trust store; with only rustls, it uses the bundled `webpki-roots`
+instead of the operating system's roots. See [HTTP client](#http-client).
+
+### Client engine differences
+
+| | OpenSSL | rustls | Schannel |
+| --- | --- | --- | --- |
+| System roots | OpenSSL's default verify paths | Operating system roots, loaded when the connector is built | Windows trust policy |
+| Root validity | Checked at every handshake | System roots checked once, at build time; `roots` at every handshake | Checked at every handshake |
+| `roots` | Verified during the handshake | Verified during the handshake | Checked by ntex before the client's next flight; no intermediate download or revocation check |
+| `min_version` | Any version from TLS 1.0 to 1.3 | TLS 1.2 or 1.3; a lower minimum keeps TLS 1.2 | TLS 1.0, 1.1, or 1.2; a TLS 1.3 minimum is rejected |
+| Server certificate key usage | Checked | Not checked | Not checked |
+| Session resumption | No; every connection runs a full handshake | Yes | Yes |
+| Server-initiated TLS 1.2 renegotiation | Refused | Refused | Followed; a changed server certificate fails the connection |
+| Identity | Exportable key, so not Windows native keys | Any key the provider can load, or the CNG key on Windows | Persisted key |
+
+## Engine-neutral TLS servers
+
+`ntex::tls::server` is the server counterpart. A `TlsServerConfig` holds the
+server's identity and TLS policy. `TlsServerAcceptor::new(&cfg, backend)`
+builds an acceptor for one engine, using the same `Openssl`, `Rustls`, and
+`Schannel` markers as the client. The acceptor is a service that upgrades
+accepted connections to TLS. Like the client module, this module is available
+with the `openssl` or `rustls` feature, or on Windows.
+
+For a `web` application you usually don't build the acceptor yourself.
+`HttpServer::bind_secure` takes the configuration and a backend marker, as in
+the [quick start](#quick-start-an-https-server). Build an acceptor when you
+serve a custom protocol, compose your own service chain, or choose TLS
+settings per connection.
+
+### Server settings
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `TlsServerConfig::new(identity)` | Required | Server certificate, its chain, and private key |
+| `alpn(protocols)` | None | Protocols accepted, in the server's preference order |
+| `alpn_mismatch(mode)` | `AlpnMismatch::Reject` | What happens when a client offers ALPN but none of these protocols |
+| `min_version(version)` | TLS 1.2 | Lowest protocol version; versions below TLS 1.2 are never enabled |
+| `client_auth(policy)` | `ClientAuth::None` | Whether client certificates are requested and how they are verified |
+| `cipher_suites(names)` | Engine defaults | IANA cipher suite names to allow |
+| `groups(names)` | Engine defaults | IANA key exchange group names to allow |
+| `openssl_hook(f)` | None | OpenSSL only: adjusts the `SslAcceptorBuilder` after all other settings |
+| `rustls_provider(provider)` | Process-wide default, or ring with `ntex-tls/rustls-ring` | rustls only: the crypto provider |
+| `rustls_hook(f)` | None | rustls only: adjusts the `rustls::ServerConfig` after all other settings |
+
+Each engine starts from a hardened base. OpenSSL uses Mozilla's intermediate
+profile (version 5) and refuses client-initiated renegotiation. rustls uses
+its provider's defaults, and Schannel uses Windows policy. The portable
+settings then restrict that base. As with the client, an engine that can't
+honor a setting makes `TlsServerAcceptor::new` fail with `InvalidInput`.
+
+### Server identity
+
+Load the identity with the [`x509`] loaders from PEM, DER, PKCS#12, or a
+Windows certificate store. See
+[X.509 certificates and identity loading](#x509-certificates-and-identity-loading).
+The acceptor sends the chain ordered from the leaf's issuer upwards, so the
+order of certificates in the file doesn't matter. Include every intermediate
+that clients need: they can't verify a chain with a missing link.
+
+Each engine needs a key it can use: an exportable key for OpenSSL, a key the
+provider can load for rustls, and a persisted key for Schannel. The
+[engine differences](#server-engine-differences) table has the details.
+
+A `TlsServerConfig` holds one identity. To serve several names, use a
+certificate that lists all of them, or choose an acceptor
+[per connection](#choosing-settings-per-connection). You can also install an
+SNI callback or certificate resolver through the engine's hook.
+
+### ALPN
+
+`alpn` lists the protocols the server accepts. The server selects the first
+protocol in its own list that the client also offers.
+
+When the client offers ALPN and none of the protocols match, `alpn_mismatch`
+decides what happens:
+
+- `AlpnMismatch::Reject`, the default, fails the handshake with a fatal
+  `no_application_protocol` alert, as RFC 7301 requires.
+- `AlpnMismatch::Ignore` completes the handshake without ALPN. Your service
+  then has to choose a default protocol.
+
+A client that offers no ALPN protocols is accepted without ALPN in either
+case, and so is every client when the configuration has no protocols. For
+HTTP, `ntex::http::ALPN_PROTOS` offers `h2` and `http/1.1`; `HttpService`
+reads the negotiated protocol from the connection.
+
+### Protocol versions, cipher suites, and groups
+
+The defaults suit most services. To enforce your own policy, list IANA names:
+
+```rust,no_run
+use ntex::tls::server::TlsServerConfig;
+use ntex::tls::x509::Identity;
+
+fn policy(identity: Identity) -> TlsServerConfig {
+    TlsServerConfig::new(identity)
+        .cipher_suites([
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        ])
+        .groups(["x25519", "secp256r1"])
+}
+```
+
+These rules apply to both lists:
+
+- Names the engine doesn't support are skipped. If none remains, `new` fails
+  with `InvalidInput`.
+- Listing no TLS 1.3 suite disables TLS 1.3, and listing no TLS 1.2 suite
+  disables TLS 1.2.
+- OpenSSL and rustls follow the client's order unless a hook enables server
+  preference, as shown in [engine-specific tuning](#engine-specific-tuning).
+- rustls filters its provider's suites and groups by these names, matching
+  group names case-insensitively. Configure the provider itself for anything
+  it doesn't offer.
+- Schannel follows Windows policy and rejects both settings.
+
+`min_version(TlsVersion::Tls13)` disables TLS 1.2. Versions below TLS 1.2 are
+never enabled, even with a lower minimum or where Windows policy allows them;
+only `openssl_hook` can enable them. With Schannel, TLS 1.3 needs Windows
+Server 2022, Windows 11, or newer.
+
+### Requiring client certificates
+
+`client_auth` sets the client certificate policy:
+
+| Policy | Client without a certificate | Client with a certificate |
+| --- | --- | --- |
+| `ClientAuth::None` (default) | Accepted | Not requested |
+| `RequestUnverified` | Accepted | Accepted after it proves it holds the key; the chain is not verified |
+| `Optional(roots)` | Accepted | Verified against `roots`; an untrusted certificate fails the handshake |
+| `Required(roots)` | Handshake fails | Verified against `roots` |
+
+For example, this configuration requires clients to present a certificate
+issued by the example CA:
+
+```rust,no_run
+use ntex::tls::server::{ClientAuth, TlsServerConfig};
+use ntex::tls::x509::{Certificate, Identity};
+
+fn mtls() -> Result<TlsServerConfig, Box<dyn std::error::Error>> {
+    let identity = Identity::from_pem(
+        &std::fs::read("certs/server.pem")?,
+        &std::fs::read("certs/server.key")?,
+    )?;
+    let client_ca = Certificate::from_pem(&std::fs::read("certs/ca.pem")?)?;
+    Ok(TlsServerConfig::new(identity).client_auth(ClientAuth::Required(vec![client_ca])))
+}
+```
+
+The roots work like the client's `roots`:
+
+- Each CA certificate is a trust anchor and can be an intermediate CA.
+- A certificate that is not a CA is trusted only as that exact client
+  certificate.
+- Each certificate is trusted only within its validity period.
+- An empty list fails `new` with `InvalidInput`.
+- OpenSSL and rustls list the subjects of the CA roots as acceptable issuers
+  in the certificate request, which helps clients pick an identity. They never
+  list pinned certificates.
+- OpenSSL rejects a client certificate whose key usage extension allows
+  neither `digitalSignature` nor `keyAgreement`. rustls and Schannel don't
+  check key usage.
+
+TLS verification only proves that the client holds a certificate from an
+issuer you trust. Your application still decides which identities may use the
+service; see [reading peer certificates](#reading-peer-certificates) and
+[trust and application authorization](#trust-and-application-authorization).
+With `RequestUnverified`, your application must also verify the chain itself,
+for example with `CaCerts`.
+
+A resumed session skips the client certificate check. Share session caches
+and ticket keys only between configurations with the same client
+authentication; see the hooks below.
+
+### Engine-specific tuning
+
+Three settings apply to one engine only, and the others ignore them:
+
+- `openssl_hook` adjusts the OpenSSL acceptor builder after the portable
+  settings, and may replace them. Each acceptor sets a random session ID
+  context, so its sessions resume only on that acceptor, even with ticket keys
+  or a session cache shared through the hook. To resume across servers, set the
+  same context in the hook, and only where the client authentication is the
+  same: a resumed session skips the client certificate check.
+- `rustls_provider` selects the rustls crypto provider: ring, aws-lc-rs,
+  SymCrypt, or your own. Configure its cipher suites and groups on the provider
+  itself; the portable lists then filter them further. Without it, the
+  process-wide default provider is used, or ring with `ntex-tls/rustls-ring`.
+  Outside Windows, ntex loads the identity's key again with this provider
+  unless you loaded it with the same `Arc`.
+- `rustls_hook` adjusts the rustls `ServerConfig` last, for example to add a
+  session ticketer. rustls resumes any session from its `session_storage` or
+  `ticketer` without checking the client certificate again, so share them only
+  between configurations with the same client authentication.
+
+For example, to prefer the server's cipher order on both OpenSSL and rustls:
+
+```rust,no_run
+use ntex::tls::server::TlsServerConfig;
+
+fn server_order(cfg: TlsServerConfig) -> TlsServerConfig {
+    cfg.openssl_hook(|builder| {
+        builder.set_options(openssl::ssl::SslOptions::CIPHER_SERVER_PREFERENCE);
+        Ok(())
+    })
+    .rustls_hook(|config| {
+        config.ignore_client_order = true;
+        Ok(())
+    })
+}
+```
+
+With `AlpnMismatch::Ignore`, rustls uses a copy of the adjusted configuration
+without ALPN for clients that offer no matching protocol.
+
+### Building and sharing the acceptor
+
+`TlsServerAcceptor::new` validates the settings and builds the engine's native
+configuration. Invalid settings, and settings the engine can't honor, fail
+with `InvalidInput`; engine failures return other error kinds. Building may
+block, so do it once at startup, or off the worker threads when you reload
+certificates. `TlsServerAcceptor::with_default(&cfg)` uses `DefaultBackend`:
+Schannel on Windows, then rustls, then OpenSSL.
+
+The acceptor is `Clone`, `Send`, and `Sync`. Clones share the native
+configuration, so a client can resume its session on any worker. `config()`
+returns that configuration: an OpenSSL `SslContext`, a `RustlsConfig`, or a
+Schannel `ServerConfig`.
+
+### Serving connections
+
+For an HTTP service without `web`, join the acceptor and `HttpService` with
+`ntex::http::secure`. This function is generic over the engine; switching
+engines changes only the marker you pass:
+
+```rust,no_run
+use ntex::http::{self, HttpService, Response};
+use ntex::tls::server::{Backend, TlsServerAcceptor, TlsServerConfig};
+use ntex::tls::{ALPN_H2, ALPN_HTTP1, x509::Identity};
+
+async fn serve<B: Backend>(backend: B) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = Identity::from_pem(
+        &std::fs::read("certs/server.pem")?,
+        &std::fs::read("certs/server.key")?,
+    )?;
+    let cfg = TlsServerConfig::new(identity).alpn([ALPN_H2, ALPN_HTTP1]);
+    let acceptor = TlsServerAcceptor::new(&cfg, backend)?;
+
+    ntex::server::build()
+        .bind(
+            "https",
+            "127.0.0.1:8443",
+            ntex::SharedCfg::new("HTTPS"),
+            async move |_| {
+                let service = HttpService::new(async |_| {
+                    Ok::<_, std::io::Error>(Response::Ok().body("Hello over TLS!"))
+                });
+                http::secure(acceptor.clone(), service)
+            },
+        )?
+        .run()
+        .await?;
+    Ok(())
+}
+
+// serve(ntex::tls::Rustls), serve(ntex::tls::Openssl) or serve(ntex::tls::Schannel)
+```
+
+`http::secure` maps handshake failures to `TlsError::Tls` and service failures
+to `TlsError::Service`. It adds no ALPN of its own, so set the protocols on the
+configuration: without them, `HttpService::new` serves only HTTP/1.1.
+
+For a custom protocol, chain your service after the acceptor. This server
+answers the [client example](#opening-a-connection) above:
+
+```rust,no_run
+use ntex::tls::server::{Backend, TlsServerAcceptor, TlsServerConfig};
+use ntex::tls::x509::Identity;
+use ntex::{SharedCfg, codec::BytesCodec, io::Io, service, util::Either};
+
+async fn run<B: Backend>(identity: Identity, backend: B) -> std::io::Result<()> {
+    let cfg = TlsServerConfig::new(identity).alpn(["echo/1"]);
+    let acceptor = TlsServerAcceptor::new(&cfg, backend)?;
+
+    ntex::server::build()
+        .bind(
+            "echo",
+            "127.0.0.1:9443",
+            SharedCfg::new("ECHO"),
+            async move |_| {
+                service(acceptor.clone()).and_then(async |io: Io<_>| {
+                    while let Some(msg) = io.recv(&BytesCodec).await.map_err(Either::into_inner)? {
+                        io.send(msg, &BytesCodec)
+                            .await
+                            .map_err(Either::into_inner)?;
+                    }
+                    Ok(())
+                })
+            },
+        )?
+        .run()
+        .await
+}
+```
+
+The acceptor produces `Io<Layer<B::Filter, F>>`, keeping the engine's filter
+type. Stack further layers, such as a WebSocket transport, on that typed I/O
+and box only after the last one. Layers added on top of sealed or boxed I/O
+cost a dynamic call per filter callback. `io.query::<ntex::tls::Engine>()`
+reports the engine through any layers and boxed I/O, as do `TlsVersion`,
+`PeerCertDer`, and the other connection metadata.
+
+A failed handshake returns an `io::Error`: `TimedOut` when the handshake
+timeout expires, `UnexpectedEof` when the client closes the connection early,
+and other kinds for negotiation and transport errors.
+
+To test a `web` application over TLS, pass an acceptor to
+`web::test::config().secure`. The acceptor's ALPN is used as given, so set
+`h2` for a test server in `.h2()` mode:
+
+```rust,no_run
+use ntex::tls::server::{TlsServerAcceptor, TlsServerConfig};
+use ntex::tls::{ALPN_H2, Rustls, x509::Identity};
+use ntex::web::{self, App, HttpResponse, test};
+
+fn start(identity: Identity) -> std::io::Result<test::TestServer> {
+    let tls = TlsServerConfig::new(identity).alpn([ALPN_H2]);
+    let acceptor = TlsServerAcceptor::new(&tls, Rustls)?;
+    Ok(test::server_with(
+        test::config().h2().secure(acceptor),
+        async |_| App::new().service(web::resource("/").to(|| async { HttpResponse::Ok() })),
+    ))
+}
+```
+
+The test server's request helpers then use `https://` URLs. Its built-in
+client skips certificate verification only when the `openssl` feature is
+enabled.
+
+### Handshake timeout and limits
+
+The acceptor reads [`TlsConfig`] from each connection's configuration: the
+`SharedCfg` you pass to `bind`, `listen`, or `bind_secure`. The timeout covers
+both the wait for a handshake slot and the handshake itself. The default is
+five seconds.
+
+Handshakes on a worker share the limit set by `max_concurrent_ssl_accept`.
+The acceptor's readiness waits while the limit is reached, so the worker stops
+admitting new connections. See [handshake limits](#handshake-limits).
+
+### Choosing settings per connection
+
+`TlsServerConfig` holds one identity and one policy. To choose between several,
+build one acceptor for each up front and call `accept` yourself. This server
+uses a separate configuration for loopback clients:
+
+```rust,no_run
+use std::io;
+
+use ntex::io::{Io, types::PeerAddr};
+use ntex::tls::TlsHandshakeReady;
+use ntex::tls::server::{Backend, TlsServerAcceptor};
+use ntex::{SharedCfg, service};
+
+async fn run<B: Backend>(
+    public: TlsServerAcceptor<B>,
+    internal: TlsServerAcceptor<B>,
+) -> io::Result<()> {
+    ntex::server::build()
+        .bind(
+            "tls",
+            "0.0.0.0:8443",
+            SharedCfg::new("TLS"),
+            async move |_| {
+                let (public, internal) = (public.clone(), internal.clone());
+                service(TlsHandshakeReady::new()).and_then(async move |io: Io| {
+                    let peer = io.query::<PeerAddr>().get();
+                    let loopback = peer.is_some_and(|addr| addr.0.ip().is_loopback());
+                    let acceptor = if loopback { &internal } else { &public };
+                    let io = acceptor.accept(io).await?;
+                    // serve `io`
+                    Ok::<_, io::Error>(())
+                })
+            },
+        )?
+        .run()
+        .await
+}
+```
+
+`accept` takes a handshake slot and applies the connection's handshake
+timeout. Because your closure, not the acceptor, is the service here, add
+`TlsHandshakeReady` in front of it so readiness still waits while the
+handshake limit is reached. Create it inside the factory closure: it uses the
+handshake counter of the worker thread that creates it.
+
+### Reloading certificates
+
+An acceptor's configuration is fixed once built. To rotate certificates
+without a restart, build a new acceptor and swap it into shared state. New
+handshakes use the new acceptor; established connections are unaffected:
+
+```rust,no_run
+use std::sync::{Arc, RwLock};
+
+use ntex::io::Io;
+use ntex::tls::TlsHandshakeReady;
+use ntex::tls::server::{Backend, TlsServerAcceptor, TlsServerConfig};
+use ntex::{SharedCfg, service};
+
+type Current<B> = Arc<RwLock<TlsServerAcceptor<B>>>;
+
+async fn run<B: Backend>(current: Current<B>) -> std::io::Result<()> {
+    ntex::server::build()
+        .bind(
+            "tls",
+            "0.0.0.0:8443",
+            SharedCfg::new("TLS"),
+            async move |_| {
+                let current = current.clone();
+                service(TlsHandshakeReady::new()).and_then(async move |io: Io| {
+                    // New connections use the latest acceptor.
+                    let acceptor = current.read().unwrap().clone();
+                    let io = acceptor.accept(io).await?;
+                    // serve `io`
+                    Ok::<_, std::io::Error>(())
+                })
+            },
+        )?
+        .run()
+        .await
+}
+
+async fn reload<B: Backend>(current: &Current<B>, cfg: TlsServerConfig) -> std::io::Result<()> {
+    // Building may block, so run it off the worker threads.
+    let acceptor = ntex::rt::spawn_blocking(move || TlsServerAcceptor::new(&cfg, B::default()))
+        .await
+        .map_err(std::io::Error::other)??;
+    *current.write().unwrap() = acceptor;
+    Ok(())
+}
+```
+
+If the new configuration is invalid, `reload` returns the error and the
+current acceptor stays in place.
+
+### Server engine differences
+
+The engines do not silently ignore a portable setting. If the engine can't
+honor one, `new` fails with `InvalidInput`, so switching engines can't weaken
+your policy unnoticed:
+
+| Setting | OpenSSL | rustls | Schannel |
+| --- | --- | --- | --- |
+| Base configuration | Mozilla intermediate profile (version 5) | Provider defaults | Windows policy |
+| `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3 (TLS 1.3 needs Windows Server 2022, Windows 11 or newer); lower versions keep TLS 1.2, even where Windows policy enables TLS 1.0 or 1.1 |
+| `cipher_suites`, `groups` | Supported | Filter the provider's suites and groups | Rejected; Windows policy applies |
+| `Optional`, `Required` | Verified during the handshake | Verified during the handshake | Verified once Schannel completes the handshake; a rejected certificate fails with `InvalidData` after a fatal alert, which in TLS 1.2 replaces the server's `Finished`, so the client's handshake fails as with OpenSSL and rustls. TLS 1.2 renegotiation is refused the same way, so the certificate can't be replaced later |
+| Client's TLS 1.2 renegotiation | Refused with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+, BoringSSL, aws-lc; LibreSSL and older OpenSSL keep the library's default) | Refused with a `no_renegotiation` warning alert; a second request fails the connection | Refused with a fatal alert; the connection fails with `InvalidData` |
+| Identity | Needs an exportable key, so not on Windows | Any key the provider can load, or the CNG key on Windows | Persisted key |
+
 ## Configuring a backend
+
+`TlsClientConfig` and `TlsServerConfig` cover most applications. This section
+configures each engine natively, for settings they don't cover or to reuse an
+existing configuration.
 
 Your TLS configuration defines how peers identify and verify each other. It
 also controls which application protocols they can negotiate.
@@ -364,6 +1104,14 @@ To configure rustls, choose a crypto provider and the certificates you trust.
 The [rustls example][rustls-example] selects ring explicitly for TLS. It also
 enables `rustls-ring` for the portable identity and trust helpers.
 
+rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider()` because
+ring has no post-quantum key exchange, so the examples below allow that
+warning. For post-quantum key exchange, use
+`rustls::crypto::aws_lc_rs::default_provider()` from rustls's `aws_lc_rs`
+feature. ntex-tls has no aws-lc-rs fallback for its identity and trust
+helpers: install that provider as the process-wide default, or pass it to the
+`*_with_provider` constructors.
+
 Loading or converting an identity does not install a process-wide crypto
 provider. A client needs both a provider and a root store:
 
@@ -376,12 +1124,13 @@ fn client_config() -> Result<ClientConfig, Box<dyn std::error::Error>> {
     for cert in rustls_pemfile::certs(&mut BufReader::new(File::open("../certs/ca.pem")?)) {
         roots.add(cert?)?;
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // rustls deprecates ring for lacking post-quantum key exchange
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -404,12 +1153,13 @@ fn server_config() -> Result<ServerConfig, Box<dyn std::error::Error>> {
         &std::fs::read("../certs/server.key")?,
     )?;
     let key = certified_key(&identity)?;
-    let mut config = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
+    // rustls deprecates ring for lacking post-quantum key exchange
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -436,6 +1186,8 @@ use ntex::tls::{rustls::certified_key, x509::Identity};
 use rustls::{ServerConfig, sign::SingleCertAndKey};
 
 fn server_config() -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    // rustls deprecates ring for lacking post-quantum key exchange
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let identity = Identity::from_pem_with_provider(
         &std::fs::read("../certs/server.pem")?,
@@ -524,16 +1276,12 @@ async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`TlsClientConfig` verifies the server's certificate and name. It trusts the
-operating system's roots unless you replace them with `roots`. A CA
-certificate in `roots` is an anchor; any other certificate is trusted only as
-that exact server certificate. It also sets the client identity (`identity`),
-the ALPN protocols (`alpn`) and the minimum protocol version (`min_version`).
-When it offers no ALPN protocols, `secure` offers `h2` and `http/1.1`. Two
-settings apply to one backend only:
-`rustls_provider` selects the rustls crypto provider, and `openssl_hook`
-adjusts the OpenSSL connector builder. A setting the backend can't honor makes
-`secure` fail with `InvalidInput`.
+`TlsClientConfig` verifies the server's certificate and name against the
+operating system's roots, or against the ones you set with `roots`. When it
+offers no ALPN protocols, `secure` offers `h2` and `http/1.1`. A setting the
+backend can't honor makes `secure` fail with `InvalidInput`.
+[Engine-neutral TLS clients](#engine-neutral-tls-clients) describes every
+setting, how each engine verifies the server, and client identities.
 
 `ClientBuilder::openssl(config)` and `ClientBuilder::rustls(config)`, which take
 a native configuration, are deprecated since 4.13.0.
@@ -632,7 +1380,7 @@ For web applications, `HttpServer` serves HTTPS with any backend:
 | `listen_secure` | existing listener, `&TlsServerConfig`, backend, shared configuration |
 
 They perform the TLS handshake with a
-[`TlsServerAcceptor`](#engine-neutral-server-acceptor) before serving HTTP.
+[`TlsServerAcceptor`](#engine-neutral-tls-servers) before serving HTTP.
 Keep your existing routes, middleware, and handlers.
 
 - If the configuration sets no ALPN protocols, the server offers `h2` and
@@ -687,96 +1435,6 @@ service. It maps handshake failures to `TlsError::Tls` and service failures to
 show this service chain. Their HTTP service does not depend on the concrete
 TLS filter. They use a shared boxed error type to preserve errors from the
 handshake, authentication, and HTTP layers.
-
-### Engine-neutral server acceptor
-
-`ntex::tls::server` configures a server without naming a TLS engine.
-`TlsServerConfig` holds the identity, ALPN protocols, minimum protocol version,
-client authentication, cipher suites and key exchange groups.
-`TlsServerAcceptor::new(&cfg, backend)` builds an acceptor for one engine. The
-backend is the marker the HTTP client uses: `Openssl`, `Rustls`, or `Schannel`.
-Switching engines changes only that marker:
-
-```rust,no_run
-use ntex::http::{self, HttpService, Response};
-use ntex::tls::server::{Backend, TlsServerAcceptor, TlsServerConfig};
-use ntex::tls::{ALPN_H2, ALPN_HTTP1, x509::Identity};
-
-async fn serve<B: Backend>(backend: B) -> Result<(), Box<dyn std::error::Error>> {
-    let identity = Identity::from_pem(
-        &std::fs::read("certs/server.pem")?,
-        &std::fs::read("certs/server.key")?,
-    )?;
-    let cfg = TlsServerConfig::new(identity).alpn([ALPN_H2, ALPN_HTTP1]);
-    let acceptor = TlsServerAcceptor::new(&cfg, backend)?;
-
-    ntex::server::build()
-        .bind("https", "127.0.0.1:8443", ntex::SharedCfg::new("HTTPS"), async move |_| {
-            let service = HttpService::new(async |_| {
-                Ok::<_, std::io::Error>(Response::Ok().body("Hello over TLS!"))
-            });
-            http::secure(acceptor.clone(), service)
-        })?
-        .run()
-        .await?;
-    Ok(())
-}
-
-// serve(ntex::tls::Rustls), serve(ntex::tls::Openssl) or serve(ntex::tls::Schannel)
-```
-
-For `web` applications, `HttpServer::bind_secure` and `listen_secure` build
-this acceptor for you. See [HTTP and WebSocket servers](#http-and-websocket-servers).
-
-`TlsServerAcceptor::with_default(&cfg)` uses `DefaultBackend`: Schannel on
-Windows, then rustls, then OpenSSL. Building the acceptor may block, so build it
-once before starting the server and clone it into the workers. It applies the
-`TlsConfig` handshake timeout and the
-[handshake limit](#handshake-limits), like the backend-specific acceptors.
-
-| Setting | Behavior |
-| --- | --- |
-| `alpn` | Protocols in the server's preference order |
-| `alpn_mismatch` | When the client offers ALPN but none of the server's protocols: `Reject` (the default) fails with a `no_application_protocol` alert, `Ignore` continues without ALPN |
-| `min_version` | Minimum protocol version |
-| `client_auth` | `None` (the default); `RequestUnverified` asks for a certificate and accepts any, for the application to check; `Optional(roots)` verifies a certificate if one is sent; `Required(roots)` also rejects clients without one |
-| `cipher_suites`, `groups` | IANA names in preference order; unknown names are skipped, and a list with no usable name fails |
-
-Three settings apply to one engine only, and the others ignore them:
-
-- `openssl_hook` adjusts the OpenSSL acceptor builder after the portable
-  settings, and may replace them. Each acceptor sets a random session ID
-  context, so its sessions resume only on that acceptor, even with ticket keys
-  or a session cache shared through the hook. To resume across servers, set the
-  same context in the hook, and only where the client authentication is the
-  same: a resumed session skips the client certificate check.
-- `rustls_provider` selects the rustls crypto provider: ring, aws-lc-rs,
-  SymCrypt, or your own. Configure its cipher suites and groups on the provider
-  itself; the portable lists then filter them further. Without it, the
-  process-wide default provider is used, or ring with `ntex-tls/rustls-ring`.
-- `rustls_hook` adjusts the rustls `ServerConfig` last, for example to add a
-  session ticketer. rustls resumes any session from its `session_storage` or
-  `ticketer` without checking the client certificate again, so share them only
-  between configurations with the same client authentication.
-
-The engines do not silently ignore a portable setting. If the engine can't
-honor one, `new` fails with `InvalidInput`, so switching engines can't weaken
-your policy unnoticed:
-
-| Setting | OpenSSL | rustls | Schannel |
-| --- | --- | --- | --- |
-| `min_version` | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3; lower versions keep TLS 1.2 | TLS 1.2 or 1.3 (TLS 1.3 needs Windows Server 2022, Windows 11 or newer); lower versions keep TLS 1.2, even where Windows policy enables TLS 1.0 or 1.1 |
-| `cipher_suites`, `groups` | Supported | Filter the provider's suites and groups | Rejected; Windows policy applies |
-| `Optional`, `Required` | Verified during the handshake | Verified during the handshake | Verified once Schannel completes the handshake; a rejected certificate fails with `InvalidData` after a fatal alert, which in TLS 1.2 replaces the server's `Finished`, so the client's handshake fails as with OpenSSL and rustls. TLS 1.2 renegotiation is refused the same way, so the certificate can't be replaced later |
-| Client's TLS 1.2 renegotiation | Refused with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+, BoringSSL, aws-lc; LibreSSL and older OpenSSL keep the library's default) | Refused with a `no_renegotiation` warning alert; a second request fails the connection | Refused with a fatal alert; the connection fails with `InvalidData` |
-| Identity | Needs an exportable key, so not on Windows | Any key the provider can load, or the CNG key on Windows | Persisted key |
-
-The acceptor returns `Io<Layer<B::Filter, F>>`, which keeps the engine's
-filter type. Stack further layers, such as a WebSocket transport, on that typed
-I/O and box only after the last one. Layers added on top of sealed or boxed
-I/O cost a dynamic call per filter callback. `io.query::<ntex::tls::Engine>()`
-reports the engine through any layers and boxed I/O, as do `TlsVersion`,
-`PeerCertDer`, and the other connection metadata.
 
 ### Shared handshake configuration
 
@@ -874,9 +1532,18 @@ cert:LocalMachine\MY\subject=<name>
 ```
 
 A thumbprint selector does not check whether the certificate is currently
-valid. A subject selector picks a currently valid match with an accessible
-private key. If several match, it chooses the one with the latest expiry.
-Neither selector verifies trust, and both work only on Windows.
+valid. A subject selector considers only currently valid certificates whose
+subject attribute values contain `<name>`, ignoring case. This is a substring
+match: `subject=example.com` also matches `CN=api.example.com`. Certificates
+whose display name equals `<name>` (ignoring case) are tried first. The display
+name is the CN, or another name attribute if there is none. Within each group,
+the certificate that expires last is tried first. The selector uses the first
+candidate with a usable private key. It logs a warning for each candidate it
+skips because that candidate's private key is not usable.
+
+To avoid selecting an unrelated certificate, use a thumbprint or a subject
+name that is unique in the store. Neither selector verifies trust, and both
+work only on Windows.
 
 Windows keys may be non-exportable. A backend can use such a key to sign
 without reading its bytes.
@@ -1154,19 +1821,29 @@ connections.
 ### Handshake limits
 
 TLS handshakes cost work before your application handles any requests. Use
-`max_concurrent_ssl_accept` to limit concurrent handshakes per worker.
-Acceptors on the same thread share the limit, which defaults to 256. Set it
-before starting workers. Later changes do not update counters that other
-threads have already initialized.
+`ntex::tls::max_concurrent_ssl_accept` to limit concurrent server handshakes
+per worker. All acceptors and direct server handshakes on the same thread
+share the limit, which defaults to 256. Set it before starting workers. Later
+changes do not update counters that other threads have already initialized.
 
-This is a **soft** limit. Readiness slows acceptance without reserving a slot,
-so independently ready pipelines can exceed it. Setting the limit to zero
-keeps acceptor readiness pending. Zero does **not** mean unlimited.
+Every server handshake takes a slot before it starts and holds it until the
+handshake completes, fails, times out, or is cancelled:
 
-Low-level handshake functions and filter constructors do not use this acceptor
-limit. They have their own timeout behavior. OpenSSL's free `accept` and
-`connect` functions apply neither the service timeout nor its concurrency
-limit. Use the services when you need those controls.
+- **Acceptor services** such as `TlsServerAcceptor`, `SslAcceptor`, and
+  `TlsAcceptor` also apply backpressure. Their readiness waits while the limit
+  is reached, so the worker stops admitting connections. Readiness doesn't
+  reserve a slot, so another pipeline can take the last one first. The
+  handshake then waits for a slot within the acceptor's handshake timeout.
+- **Direct handshake functions** (`openssl::accept`, `rustls::accept`, and
+  `schannel::accept`) wait for a slot too, but apply no timeout or readiness
+  backpressure. The wait counts toward any timeout you apply. Put
+  `TlsHandshakeReady` in front of such pipelines, as in
+  [choosing settings per connection](#choosing-settings-per-connection).
+
+Filter constructors and client handshakes don't take slots. Lowering the limit
+doesn't affect handshakes that already hold one. A limit of zero keeps
+acceptor readiness pending and direct handshakes waiting. Zero does **not**
+mean unlimited.
 
 ### Shutdown
 

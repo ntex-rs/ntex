@@ -1,6 +1,6 @@
 # Changes
 
-## [4.13.0] - 2026-12-11
+## [4.13.0] - 2026-12-12
 
 * client: `ClientBuilder::secure(cfg, backend)` configures HTTPS with a
   backend-neutral `ntex::tls::client::TlsClientConfig` and a backend
