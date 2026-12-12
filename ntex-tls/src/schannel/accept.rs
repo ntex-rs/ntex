@@ -1569,6 +1569,44 @@ mod tests {
         }
     }
 
+    /// STATEMENT: A TLS 1.3 key update arriving in `State::Closed` returns to `State::Closed`
+    /// without reopening writes, while still decrypting trailing peer data before `close_notify`.
+    ///
+    /// HOW:
+    /// - In both Schannel roles, initiate shutdown and wait until the peer receives `close_notify`.
+    /// - Send a TLS 1.3 key update, `after`, and `close_notify` from the peer while Schannel is closed.
+    /// - Check Schannel delivers `after`, completes shutdown cleanly, and emits no bytes after `close_notify`.
+    #[ntex::test]
+    async fn test_closed_key_update_with_trailing_data() {
+        for server in [true, false] {
+            let case = format!("server {server}");
+            let (io, mut peer) = rustls_pair(server, &tls_rustls::version::TLS13).await;
+            io.encode(Bytes::from_static(b"bye"), &BytesCodec).unwrap();
+
+            let (shutdown_res, received) = timeout(
+                Millis(5_000),
+                join(io.shutdown(), async {
+                    peer.wait_close_notify().await;
+                    assert_eq!(peer.closed_at, Some(3), "{case}");
+                    assert_eq!(peer.data, b"bye", "{case}");
+
+                    // Peer sends KeyUpdate + application data + close_notify while Schannel is in State::Closed.
+                    peer.key_update();
+                    peer.send(b"after");
+                    peer.close_notify();
+
+                    io.recv(&BytesCodec).await.unwrap().unwrap()
+                }),
+            )
+            .await
+            .unwrap_or_else(|()| panic!("{case}: shutdown does not complete"));
+            assert!(shutdown_res.is_ok(), "{case}: {shutdown_res:?}");
+            assert_eq!(received, "after", "{case}");
+            // No TLS records were sent after close_notify.
+            assert!(!peer.pump().await, "{case}");
+        }
+    }
+
     /// STATEMENT: A peer key update followed by shutdown preserves plaintext and the close-alert exchange.
     ///
     /// HOW:
@@ -1856,6 +1894,75 @@ mod tests {
         .await
         .expect("shutdown does not complete");
         assert_eq!(done.take(), Some(Ok(())));
+    }
+
+    /// STATEMENT: A Schannel client that has already sent `close_notify` rejects a
+    /// server-initiated TLS 1.2 renegotiation without emitting a `ClientHello`.
+    ///
+    /// HOW:
+    /// - Complete a TLS 1.2 handshake between a Schannel client and an OpenSSL server.
+    /// - Initiate client shutdown and wait until the server receives `close_notify`.
+    /// - Send a TLS 1.2 `HelloRequest` from the server and verify no bytes follow
+    ///   `close_notify` on the wire and the client closes with `InvalidData`.
+    #[cfg(feature = "openssl")]
+    #[ntex::test]
+    async fn test_closed_rejects_tls12_renegotiation() {
+        let (cli, srv) = IoTest::create();
+        cli.remote_buffer_cap(1 << 20);
+        srv.remote_buffer_cap(1 << 20);
+        let mut peer = SslPeer::new(srv);
+        let io = Io::new(cli, SharedCfg::new("SCHANNEL"));
+        let (io, ()) = timeout(
+            Millis(5_000),
+            join(connect(io, "localhost", client_config()), peer.handshake()),
+        )
+        .await
+        .unwrap();
+        let io = io.unwrap();
+
+        io.encode(Bytes::from_static(b"bye"), &BytesCodec).unwrap();
+        let done = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let done2 = done.clone();
+        let io2 = io.get_ref();
+        ntex::rt::spawn(async move {
+            let res = io.shutdown().await;
+            done2.replace(Some(res.map_err(|e| e.kind())));
+        });
+
+        timeout(Millis(5_000), async {
+            loop {
+                peer.process();
+                if peer.closed_at.is_some() {
+                    break;
+                }
+                assert!(peer.recv().await, "closed without close_notify");
+            }
+        })
+        .await
+        .expect("no close_notify");
+        assert_eq!(peer.closed_at, Some(3));
+        assert_eq!(peer.data, b"bye");
+        assert_eq!(peer.ssl.get_ref().rd, b"");
+
+        // Server sends HelloRequest after the client has already sent close_notify.
+        peer.renegotiate();
+        // No ClientHello or alert may be sent after close_notify; transport closes.
+        assert!(!peer.recv().await, "unexpected record after close_notify");
+        assert_eq!(peer.ssl.get_ref().rd, b"");
+
+        timeout(Millis(5_000), async {
+            while done.borrow().is_none() {
+                sleep(Millis(5)).await;
+            }
+        })
+        .await
+        .expect("shutdown does not finish");
+        assert!(io2.is_closed());
+        assert_eq!(
+            done.take(),
+            Some(Err(io::ErrorKind::InvalidData)),
+            "expected InvalidData on TLS 1.2 renegotiation after close_notify"
+        );
     }
 
     /// Deterministic pseudo-random sizes.

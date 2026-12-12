@@ -610,6 +610,8 @@ enum State {
     Failed,
     /// Post-handshake exchange, writes wait until it completes
     Renegotiating,
+    /// Post-handshake exchange after `close_notify` was queued; completes back to `Closed`
+    ClosedRenegotiating,
 }
 
 impl FilterLayer for SchannelFilter {
@@ -656,8 +658,10 @@ impl FilterLayer for SchannelFilter {
         // to complete, writes are held back until then and close_notify is
         // sent once streaming resumes, unless the peer already closed
         // the connection and it is never going to arrive
-        if matches!(inner.state, State::Closed | State::Renegotiating)
-            && !inner.peer_closed
+        if matches!(
+            inner.state,
+            State::Closed | State::Renegotiating | State::ClosedRenegotiating
+        ) && !inner.peer_closed
             && !buf.io().is_read_eof()
         {
             Ok(Poll::Pending)
@@ -707,7 +711,7 @@ impl Schannel {
         loop {
             match self.state {
                 State::Failed => return Ok(()),
-                State::Handshaking | State::Renegotiating => {
+                State::Handshaking | State::Renegotiating | State::ClosedRenegotiating => {
                     if !self.handshake(rb)? {
                         if self.state == State::Renegotiating
                             && !self.peer_closed
@@ -726,15 +730,10 @@ impl Schannel {
             }
 
             match self.decrypt(rb)? {
-                // the context is shut down, but a post-handshake message still
-                // has to be processed before the next record can be decrypted
+                // the context is shut down, but a TLS 1.3 post-handshake message
+                // still has to be processed before the next record can be decrypted
                 Decrypted::Renegotiate if self.state == State::Closed => {
-                    if let Err(err) = rb.with_write_buffers(|_, dst| {
-                        rb.with_read_src(|src| self.ctx.handshake_step(src.as_mut(), dst))
-                    }) {
-                        self.state = State::Failed;
-                        return Err(err);
-                    }
+                    self.state = State::ClosedRenegotiating;
                 }
                 Decrypted::Renegotiate => self.state = State::Renegotiating,
                 Decrypted::Closed => return Ok(()),
@@ -761,19 +760,24 @@ impl Schannel {
     /// Initial failures that generated an alert are saved until the outer
     /// handshake driver can flush it. Post-handshake failures propagate
     /// immediately and fail the connection, its peer certificate is no longer
-    /// reported. Completing renegotiation also resumes queued writes.
+    /// reported. Completing renegotiation also resumes queued writes unless
+    /// `close_notify` has already been queued.
     fn handshake(&mut self, rb: &FilterBuf<'_>) -> io::Result<bool> {
-        let renegotiating = self.state == State::Renegotiating;
+        let closed = self.state == State::ClosedRenegotiating;
+        let renegotiating = closed || self.state == State::Renegotiating;
         loop {
             let input = Self::input_len(rb);
             let state = rb.with_write_buffers(|_, dst| {
-                let len = dst.len();
-                rb.with_read_src(|src| self.ctx.handshake_step(src.as_mut(), dst))
+                // never emit records after close_notify
+                let mut discard = ntex_bytes::BytePages::default();
+                let out = if closed { &mut discard } else { dst };
+                let len = out.len();
+                rb.with_read_src(|src| self.ctx.handshake_step(src.as_mut(), out))
                     .or_else(|err| {
                         if renegotiating {
                             self.state = State::Failed;
                             Err(err)
-                        } else if dst.len() == len {
+                        } else if out.len() == len {
                             Err(err)
                         } else {
                             // keep the io open until the handshake flushes the alert
@@ -799,10 +803,14 @@ impl Schannel {
                 HandshakeState::Continue => {}
             }
         }
-        self.state = State::Streaming;
-        if renegotiating {
-            // writes were held back during the exchange
-            self.encrypt_writes(rb)?;
+        if closed {
+            self.state = State::Closed;
+        } else {
+            self.state = State::Streaming;
+            if renegotiating {
+                // writes were held back during the exchange
+                self.encrypt_writes(rb)?;
+            }
         }
         Ok(true)
     }
@@ -812,9 +820,14 @@ impl Schannel {
     ///
     /// During a TLS 1.2 renegotiation Schannel decrypts records only after
     /// the `ClientHello` has been generated. A server refuses a TLS 1.2
-    /// renegotiation, it fails the connection after a fatal alert.
+    /// renegotiation, it fails the connection after a fatal alert. Either
+    /// role refuses TLS 1.2 renegotiation after `close_notify`.
     fn decrypt(&mut self, rb: &FilterBuf<'_>) -> io::Result<Decrypted> {
-        let renegotiating = self.state == State::Renegotiating;
+        let closed = matches!(self.state, State::Closed | State::ClosedRenegotiating);
+        let renegotiating = matches!(
+            self.state,
+            State::Renegotiating | State::ClosedRenegotiating
+        );
         let res = rb.with_read_buffers(|src, dst| -> io::Result<Decrypted> {
             let Some(src) = src else {
                 return Ok(Decrypted::Pending);
@@ -831,7 +844,8 @@ impl Schannel {
         match res {
             Decrypted::Closed => self.peer_closed = true,
             Decrypted::Renegotiate => {
-                if let Err(err) = rb.with_write_buffers(|_, dst| self.ctx.check_renegotiation(dst))
+                if let Err(err) =
+                    rb.with_write_buffers(|_, dst| self.ctx.check_renegotiation(closed, dst))
                 {
                     // no application data follows the alert
                     self.state = State::Failed;
@@ -1062,7 +1076,7 @@ mod tests {
         drop(store);
         let cert = Certificate::from_context(cert);
 
-        let err = Credentials::outbound(false, Some(cert), None).unwrap_err();
+        let err = Credentials::outbound(false, Some(cert), TlsVersion::Tls12).unwrap_err();
         let err = err.get_ref().unwrap().downcast_ref::<SspiError>().unwrap();
         assert_eq!(
             err.status,
