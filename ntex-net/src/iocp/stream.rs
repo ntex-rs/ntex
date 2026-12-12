@@ -243,8 +243,9 @@ struct StreamItem {
     addr: Option<net::SocketAddr>,
     // Boxed so that a reference to the item does not cover them: a recv that
     // completes immediately runs the read filters inside `ReadOperation::read()`,
-    // and a write they issue borrows the item while that `&mut` is live. This
-    // also keeps their addresses stable while the slab grows and moves items.
+    // and a write they issue borrows the item while the read is in progress.
+    // This also keeps their addresses stable while the slab grows and moves
+    // items.
     ops: OpPairBox<ops::ReadOperation, ops::WriteOperation>,
     close: Option<pool::Sender<io::Result<()>>>,
 }
@@ -459,7 +460,7 @@ impl Handler for StreamOpsHandler {
         });
         if let Some((op, overlapped)) = op {
             // SAFETY: see `StreamCtl::read()`
-            unsafe { (*op).notified(overlapped) };
+            unsafe { ops::ReadOperation::notified(op, overlapped) };
         }
     }
 
@@ -676,9 +677,11 @@ impl StreamCtl {
             // stable. It is only freed once this handle is dropped or the
             // reactor stops. A close only starts from `shutdown()`, never from
             // within the read.
-            // A write issued from within the read borrows the item, which does
-            // not overlap the boxed payload. Neither borrow covers the header.
-            unsafe { (*op).read(overlapped) };
+            // No borrow of the op is taken here, and the read holds none while
+            // it runs filters, wakes tasks or terminates the connection, so the
+            // stream's handle and a write issued from within the read can
+            // access the item.
+            unsafe { ops::ReadOperation::read(op, overlapped) };
         }
     }
 

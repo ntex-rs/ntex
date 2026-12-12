@@ -5,10 +5,15 @@ use windows_sys::Win32::{
     Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, GetLastError},
     Networking::WinSock::{
         SOCKET_ERROR, WSABUF, WSAECONNABORTED, WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT,
-        WSAEWOULDBLOCK, WSARecv, WSASend, recv,
+        WSAEWOULDBLOCK, WSARecv, WSASend,
     },
     System::IO::{CancelIoEx, OVERLAPPED},
 };
+
+#[cfg(test)]
+use tests::recv;
+#[cfg(not(test))]
+use windows_sys::Win32::Networking::WinSock::recv;
 
 use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
@@ -141,16 +146,19 @@ impl ReadOperation {
     }
 
     /// Input is available, reads it unless reading is paused or closing.
-    pub(crate) fn notified(&mut self, overlapped: *mut OVERLAPPED) {
+    ///
+    /// # Safety
+    ///
+    /// Same as for [`read`](Self::read).
+    pub(crate) unsafe fn notified(this: *mut Self, overlapped: *mut OVERLAPPED) {
+        // SAFETY: the caller guarantees `this` is live and not borrowed, the
+        // borrow ends before the read
+        let rd = unsafe { &*this };
         #[cfg(feature = "trace")]
-        log::trace!(
-            "{}: RcvNotify({}) {:?}",
-            self.ctx.tag(),
-            self.io,
-            self.flags
-        );
-        if !self.flags.intersects(Flags::PAUSED | Flags::CLOSING) {
-            self.read(overlapped);
+        log::trace!("{}: RcvNotify({}) {:?}", rd.ctx.tag(), rd.io, rd.flags);
+        if !rd.flags.intersects(Flags::PAUSED | Flags::CLOSING) {
+            // SAFETY: guaranteed by the caller
+            unsafe { Self::read(this, overlapped) };
         }
     }
 
@@ -237,28 +245,48 @@ impl ReadOperation {
     ///
     /// `overlapped` is the read op's kernel header, null for a socket read
     /// through notifications, which never waits with a recv.
-    pub(crate) fn read(&mut self, overlapped: *mut OVERLAPPED) {
-        self.flags.remove(Flags::PAUSED);
-        if self.flags.contains(Flags::WAITING) {
-            return;
-        }
+    ///
+    /// `IoContext` calls run filters and wake tasks, and can terminate the
+    /// connection, which drops its handle. These can access the op, so it is
+    /// never borrowed across them, as for [`WriteOperation::write_with`].
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a live read op that is not borrowed for the
+    /// duration of the call, and `overlapped` must be its kernel header, or
+    /// null if it has none.
+    pub(crate) unsafe fn read(this: *mut Self, overlapped: *mut OVERLAPPED) {
+        let (io, ctx, blocking, notify) = {
+            // SAFETY: the caller guarantees `this` is live and not borrowed,
+            // the borrow ends before anything else runs
+            let rd = unsafe { &mut *this };
+            rd.flags.remove(Flags::PAUSED);
+            if rd.flags.contains(Flags::WAITING) {
+                return;
+            }
 
-        #[cfg(feature = "trace")]
-        log::trace!("{}: Rcv({})", self.ctx.tag(), self.io);
+            #[cfg(feature = "trace")]
+            log::trace!("{}: Rcv({})", rd.ctx.tag(), rd.io);
+
+            // both are fixed once the stream is registered
+            let blocking = rd.flags.contains(Flags::BLOCKING);
+            let notify = rd.flags.contains(Flags::NOTIFY);
+            (rd.io, rd.ctx.clone(), blocking, notify)
+        };
 
         // A blocking socket is only read once it has been reported readable
-        let mut readable = !self.flags.contains(Flags::BLOCKING);
+        let mut readable = !blocking;
         loop {
             if readable {
                 // a read that fills the buffer is likely to leave more input
                 // behind, a shorter one most likely drained the socket
                 let mut drained = false;
                 let mut ended = Flags::empty();
-                let st = self.ctx.with_read_buf(|buf| {
+                let st = ctx.with_read_buf(|buf| {
                     let chunk = buf.chunk_mut();
                     let len = i32::try_from(chunk.len()).unwrap_or(i32::MAX);
                     // SAFETY: The live socket writes at most `len` bytes into this borrowed spare chunk.
-                    let res = unsafe { recv(self.io as _, chunk.as_mut_ptr(), len, 0) };
+                    let res = unsafe { recv(io as _, chunk.as_mut_ptr(), len, 0) };
                     if res == SOCKET_ERROR {
                         let err = io::Error::last_os_error();
                         if err.raw_os_error() == Some(WSAEWOULDBLOCK) {
@@ -275,27 +303,29 @@ impl ReadOperation {
                         let size = usize::try_from(res).unwrap_or_default();
                         // a queued FIN raises no edge after a short read, so a
                         // notified socket is read until it would block
-                        drained = res < len && !self.flags.contains(Flags::NOTIFY);
+                        drained = res < len && !notify;
                         // SAFETY: winsock tells us how many bytes it read
                         unsafe { buf.advance_mut(size) };
                         Poll::Ready(Ok(size))
                     }
                 });
-                self.flags.insert(ended);
+                // SAFETY: the op is live, and no other borrow of it is held
+                let rd = unsafe { &mut *this };
+                rd.flags.insert(ended);
                 if st != IoTaskStatus::Io {
                     // Reading resumes only through `read()`, once the io
                     // layer reports read readiness again. A notification
                     // meanwhile must not read past the back-pressure.
-                    self.flags.insert(Flags::PAUSED);
+                    rd.flags.insert(Flags::PAUSED);
                     break;
                 }
-                if !drained && !self.flags.contains(Flags::BLOCKING) {
+                if !drained && !blocking {
                     continue;
                 }
             }
 
             // a notification reports more input, the socket is drained
-            if self.flags.contains(Flags::NOTIFY) {
+            if notify {
                 break;
             }
 
@@ -311,7 +341,7 @@ impl ReadOperation {
             // until completion, and the stack outputs are used only during this call.
             let result = unsafe {
                 WSARecv(
-                    self.io as _,
+                    io as _,
                     ptr::from_ref(&lpbufs[0]),
                     1,
                     &raw mut size,
@@ -325,12 +355,15 @@ impl ReadOperation {
                 // input is available already, completions are skipped on success
                 Poll::Ready(Ok(())) => readable = true,
                 Poll::Ready(Err(err)) => {
-                    self.flags.insert(ended_by(&err));
-                    self.ctx.with_read_buf(|_| Poll::Ready(Err(err)));
+                    // SAFETY: the op is live, the borrow ends before the
+                    // `IoContext` call
+                    unsafe { (*this).flags.insert(ended_by(&err)) };
+                    ctx.with_read_buf(|_| Poll::Ready(Err(err)));
                     break;
                 }
                 Poll::Pending => {
-                    self.flags.insert(Flags::WAITING);
+                    // SAFETY: the op is live, and no other borrow of it is held
+                    unsafe { (*this).flags.insert(Flags::WAITING) };
                     break;
                 }
             }
@@ -338,36 +371,48 @@ impl ReadOperation {
     }
 
     pub(crate) fn completed(res: io::Result<usize>, optr: *mut Overlapped) -> Option<usize> {
-        // SAFETY: RD_OP identifies a live read op; only its payload is borrowed
-        let rd = unsafe { &mut *Op::<Self>::data_from_overlapped(optr) };
+        // SAFETY: RD_OP identifies a live read op
+        let this = unsafe { Op::<Self>::data_from_overlapped(optr) };
 
-        #[cfg(feature = "trace")]
-        log::trace!(
-            "{}: RcvDone({}) {res:?} {:?}",
-            rd.ctx.tag(),
-            rd.io,
-            rd.flags
-        );
+        let failed = {
+            // SAFETY: only the payload is borrowed, and the borrow ends before
+            // the `IoContext` calls below, which can access the op
+            let rd = unsafe { &mut *this };
 
-        rd.flags.remove(Flags::WAITING);
+            #[cfg(feature = "trace")]
+            log::trace!(
+                "{}: RcvDone({}) {res:?} {:?}",
+                rd.ctx.tag(),
+                rd.io,
+                rd.flags
+            );
 
-        // The recv is zero-byte, it only reports that input is available. The
-        // input stays in the socket, and a close discards it.
-        if rd.flags.contains(Flags::CLOSING) {
-            return Some(rd.id);
-        }
-        match res {
-            Err(err) if err.raw_os_error() != Some(ERROR_OPERATION_ABORTED as _) => {
-                rd.flags.insert(ended_by(&err));
-                rd.ctx.with_read_buf(|_| Poll::Ready(Err(err)));
+            rd.flags.remove(Flags::WAITING);
+
+            // The recv is zero-byte, it only reports that input is available.
+            // The input stays in the socket, and a close discards it.
+            if rd.flags.contains(Flags::CLOSING) {
+                return Some(rd.id);
             }
-            // input is available, or the recv was cancelled. A paused read
-            // resumes through `read()`, which then finds no recv in flight.
-            _ => {
-                if !rd.flags.contains(Flags::PAUSED) {
-                    rd.read(optr.cast());
+            match res {
+                Err(err) if err.raw_os_error() != Some(ERROR_OPERATION_ABORTED as _) => {
+                    rd.flags.insert(ended_by(&err));
+                    Some((rd.ctx.clone(), err))
                 }
+                // input is available, or the recv was cancelled. A paused read
+                // resumes through `read()`, which then finds no recv in flight.
+                _ if rd.flags.contains(Flags::PAUSED) => return None,
+                _ => None,
             }
+        };
+
+        if let Some((ctx, err)) = failed {
+            ctx.with_read_buf(|_| Poll::Ready(Err(err)));
+        } else {
+            // SAFETY: the op stays live, its item is freed only once
+            // `StreamCtl` is dropped, and `optr` is its kernel header. No
+            // borrow of the op is held.
+            unsafe { Self::read(this, optr.cast()) };
         }
         None
     }
@@ -665,32 +710,66 @@ fn winsock_result(res: i32) -> Poll<io::Result<()>> {
 mod tests {
     use std::sync::{Arc, atomic::AtomicPtr, atomic::Ordering};
     use std::task::{Context, Wake, Waker};
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::Cell, cell::RefCell, rc::Rc};
 
     use ntex_io::{Handle, Io, IoCallbacks, IoContext, IoRef, IoStream};
     use ntex_service::cfg::SharedCfg;
+    use windows_sys::Win32::{Foundation::SetLastError, Networking::WinSock};
 
     use super::*;
     use crate::iocp::OpBox;
 
-    struct TestStream(Rc<RefCell<Option<IoContext>>>);
+    thread_local! {
+        static RECV_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// Fails the next `recv` of this thread with `code`. The failure is
+    /// simulated, Miri cannot call Winsock.
+    fn fail_next_recv(code: i32) {
+        RECV_ERROR.set(Some(code));
+    }
+
+    /// `recv`, unless a test set its failure with `fail_next_recv()`.
+    pub(super) unsafe fn recv(
+        s: WinSock::SOCKET,
+        buf: *mut u8,
+        len: i32,
+        flags: WinSock::SEND_RECV_FLAGS,
+    ) -> i32 {
+        if let Some(code) = RECV_ERROR.take() {
+            // SAFETY: sets only the calling thread's error state
+            unsafe { SetLastError(code.cast_unsigned()) };
+            return SOCKET_ERROR;
+        }
+        // SAFETY: the caller upholds the contract of `recv`
+        unsafe { WinSock::recv(s, buf, len, flags) }
+    }
+
+    struct TestStream<H>(Rc<RefCell<Option<IoContext>>>, H);
 
     struct TestHandle;
 
     impl Handle for TestHandle {}
 
-    impl IoStream for TestStream {
+    impl<H: Handle + 'static> IoStream for TestStream<H> {
         fn start(self, ctx: IoContext) -> Box<dyn Handle> {
             *self.0.borrow_mut() = Some(ctx);
-            Box::new(TestHandle)
+            Box::new(self.1)
         }
+    }
+
+    /// Returns a connection with `handle` as its transport handle, and its
+    /// transport context.
+    fn connect(handle: impl Handle + 'static) -> (Io, IoContext) {
+        let slot = Rc::new(RefCell::new(None));
+        let io = Io::new(TestStream(Rc::clone(&slot), handle), SharedCfg::default());
+        let ctx = slot.borrow_mut().take().unwrap();
+        (io, ctx)
     }
 
     /// Returns a connection, its transport context, and a write op for it.
     fn write_op() -> (Io, IoContext, OpBox<WriteOperation>) {
-        let slot = Rc::new(RefCell::new(None));
-        let io = Io::new(TestStream(Rc::clone(&slot)), SharedCfg::default());
-        let ctx = slot.borrow_mut().take().unwrap();
+        let (io, ctx) = connect(TestHandle);
         let op = OpBox::new(
             Overlapped::new(0, WR_OP),
             WriteOperation::new(0, 0, ctx.clone()),
@@ -819,5 +898,52 @@ mod tests {
 
         assert!(op.is_pending());
         assert_eq!(op.unsent(), b"nested".len());
+    }
+
+    /// A connection handle that reads the state of a read op once dropped, as
+    /// the stream's handle does when a read terminates the connection.
+    struct InspectOnDrop(Rc<Cell<*const ReadOperation>>);
+
+    impl Handle for InspectOnDrop {}
+
+    impl Drop for InspectOnDrop {
+        fn drop(&mut self) {
+            let op = self.0.replace(ptr::null());
+            if !op.is_null() {
+                // SAFETY: the test keeps the op alive, and the code under test
+                // holds no borrow of it while it calls into the io layer
+                let rd = unsafe { &*op };
+                assert!(!rd.is_pending(), "{}: recv in flight", rd.tag());
+            }
+        }
+    }
+
+    /// STATEMENT: A read that finds the connection reset holds no borrow of
+    /// the op while the io layer terminates the connection, which drops its
+    /// handle, and the handle may read the op.
+    ///
+    /// HOW:
+    /// - Register a handle that reads the op once dropped, and fail the next
+    ///   recv with `WSAECONNRESET`.
+    /// - Call `ReadOperation::read`, and check that the handle was dropped
+    ///   and the op recorded the reset with no recv in flight.
+    /// - Under Miri this checks that the handle does not alias a borrow of
+    ///   the op.
+    #[test]
+    fn miri_read_reset_handle_drop_does_not_alias() {
+        let seen = Rc::new(Cell::new(ptr::null()));
+        let (_io, ctx) = connect(InspectOnDrop(Rc::clone(&seen)));
+        let op = OpBox::new(
+            Overlapped::new(0, RD_OP),
+            ReadOperation::new(0, 0, ctx, true),
+        );
+        seen.set(op.as_ptr().cast_const());
+        fail_next_recv(WSAECONNRESET);
+
+        // SAFETY: the op is live and not borrowed
+        unsafe { ReadOperation::read(op.as_ptr(), op.as_overlapped()) };
+
+        assert!(seen.get().is_null(), "handle not dropped");
+        assert!(op.is_reset() && op.is_eof() && !op.is_pending());
     }
 }
