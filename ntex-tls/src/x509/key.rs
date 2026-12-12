@@ -27,8 +27,22 @@ pub enum SignScheme {
     RsaPkcs1(HashAlg),
     /// RSASSA-PSS, matching MGF1 hash and digest-length salt.
     RsaPss(HashAlg),
-    /// ECDSA with DER-encoded `(r, s)`.
+    /// ECDSA with DER-encoded `(r, s)`. The hash must match the curve: SHA-256 for P-256,
+    /// SHA-384 for P-384 and SHA-512 for P-521.
     Ecdsa(HashAlg),
+}
+
+impl SignScheme {
+    /// Hash to sign with for a `key` of this type, `None` if the scheme doesn't apply to it.
+    pub(crate) fn hash_for(self, key: KeyType) -> Option<HashAlg> {
+        match (self, key) {
+            (Self::RsaPkcs1(hash) | Self::RsaPss(hash), KeyType::Rsa)
+            | (Self::Ecdsa(hash @ HashAlg::Sha256), KeyType::EcP256)
+            | (Self::Ecdsa(hash @ HashAlg::Sha384), KeyType::EcP384)
+            | (Self::Ecdsa(hash @ HashAlg::Sha512), KeyType::EcP521) => Some(hash),
+            _ => None,
+        }
+    }
 }
 
 /// A matching certificate/private-key pair; clones share the underlying key.
@@ -145,8 +159,9 @@ impl PrivateKey {
     /// Hashes and signs a message using `scheme`.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] for an incompatible scheme, or [`Error::Backend`] when signing
-    /// fails. Supported algorithms depend on the selected provider.
+    /// [`Error::Unsupported`] for a scheme that doesn't match the key type or, for ECDSA, its
+    /// curve, or [`Error::Backend`] when signing fails. Supported algorithms depend on the
+    /// selected provider.
     pub fn sign(&self, scheme: SignScheme, message: &[u8]) -> Result<Vec<u8>, Error> {
         #[cfg(windows)]
         {
@@ -154,9 +169,14 @@ impl PrivateKey {
         }
         #[cfg(all(not(windows), feature = "rustls"))]
         {
+            let unsupported = || Error::Unsupported(format!("signature scheme {scheme:?}"));
+            // the provider's key may accept more pairs; apply the same rule on every build
+            self.key_type()
+                .and_then(|key| scheme.hash_for(key))
+                .ok_or_else(unsupported)?;
             self.signing_key
                 .choose_scheme(&[scheme.rustls()])
-                .ok_or_else(|| Error::Unsupported(format!("signature scheme {scheme:?}")))?
+                .ok_or_else(unsupported)?
                 .sign(message)
                 .map_err(|e| Error::Backend(e.to_string()))
         }
@@ -166,19 +186,10 @@ impl PrivateKey {
             use tls_openssl::rsa::Padding;
             use tls_openssl::sign::{RsaPssSaltlen, Signer};
 
-            let rsa = self.key_type() == Some(KeyType::Rsa);
-            let hash = match scheme {
-                SignScheme::RsaPkcs1(h) | SignScheme::RsaPss(h) if rsa => h,
-                SignScheme::Ecdsa(h)
-                    if matches!(
-                        self.key_type(),
-                        Some(KeyType::EcP256 | KeyType::EcP384 | KeyType::EcP521)
-                    ) =>
-                {
-                    h
-                }
-                _ => return Err(Error::Unsupported(format!("signature scheme {scheme:?}"))),
-            };
+            let hash = self
+                .key_type()
+                .and_then(|key| scheme.hash_for(key))
+                .ok_or_else(|| Error::Unsupported(format!("signature scheme {scheme:?}")))?;
             let digest = match hash {
                 HashAlg::Sha256 => MessageDigest::sha256(),
                 HashAlg::Sha384 => MessageDigest::sha384(),
@@ -286,11 +297,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: EC identities require the matching key and produce interoperable DER signatures.
+    /// STATEMENT: EC identities require the matching key and produce interoperable DER signatures,
+    /// only with the hash of their curve.
     ///
     /// HOW:
     /// - Generate P-256 and P-384 identities, rejecting a different key on the same curve.
-    /// - Verify each signature and reject RSA schemes for EC keys.
+    /// - Verify each signature and reject RSA schemes and the other hashes for EC keys.
     /// - Export/reload the key, then exercise its rustls adapter when available.
     #[cfg(not(windows))]
     #[test]
@@ -331,6 +343,12 @@ mod tests {
                 key.sign(SignScheme::RsaPss(hash), b"message"),
                 Err(Error::Unsupported(_))
             ));
+            for other in [HashAlg::Sha256, HashAlg::Sha384, HashAlg::Sha512] {
+                if other != hash {
+                    let result = key.sign(SignScheme::Ecdsa(other), b"message");
+                    assert!(matches!(result, Err(Error::Unsupported(_))), "{other:?}");
+                }
+            }
             #[cfg(feature = "rustls")]
             {
                 let certified = crate::rustls::certified_key(&identity).unwrap();
@@ -344,6 +362,39 @@ mod tests {
                     &signer.sign(b"message").unwrap()
                 ));
             }
+        }
+    }
+
+    /// STATEMENT: CNG EC keys sign ECDSA only with the hash of their curve.
+    ///
+    /// HOW:
+    /// - Import a generated P-256 identity into CNG and verify a SHA-256 signature.
+    /// - Reject SHA-384 and SHA-512 through `PrivateKey` and the client's `CngKey`.
+    #[cfg(windows)]
+    #[test]
+    fn cng_ecdsa_curve_hash() {
+        use crate::x509::testgen;
+        let key = testgen::key();
+        let san = testgen::San::default();
+        let cert = testgen::cert("ecdsa hash", false, None, &key, &san, (-1, 10));
+        let identity = Identity::from_der(&[cert.der()], &key.pkcs8_der()).unwrap();
+        let client = testgen::client(&cert, &key, &[]);
+        let signature = identity
+            .private_key()
+            .sign(SignScheme::Ecdsa(HashAlg::Sha256), b"message")
+            .unwrap();
+        assert!(verify(
+            identity.cert(),
+            S::ECDSA_NISTP256_SHA256,
+            b"message",
+            &signature
+        ));
+        for hash in [HashAlg::Sha384, HashAlg::Sha512] {
+            let scheme = SignScheme::Ecdsa(hash);
+            let result = identity.private_key().sign(scheme, b"message");
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{hash:?}");
+            let result = client.key().sign(scheme, b"message");
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{hash:?}");
         }
     }
 }

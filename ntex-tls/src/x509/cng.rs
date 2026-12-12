@@ -77,20 +77,14 @@ impl CngKey {
     /// Hashes `msg` and signs the digest with the CNG key.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] if `scheme` does not match the key type, [`Error::Backend`] if
-    /// CNG fails to sign (e.g. the key is not accessible or the provider rejects the padding).
+    /// [`Error::Unsupported`] if `scheme` does not match the key type or, for ECDSA, its curve,
+    /// [`Error::Backend`] if CNG fails to sign (e.g. the key is not accessible or the provider
+    /// rejects the padding).
     pub fn sign(&self, scheme: SignScheme, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let rsa = self.0.key_type == KeyType::Rsa;
-        let hash = match scheme {
-            SignScheme::RsaPkcs1(h) | SignScheme::RsaPss(h) if rsa => h,
-            SignScheme::Ecdsa(h) if !rsa => h,
-            _ => {
-                return Err(Error::Unsupported(format!(
-                    "{scheme:?} for {:?} key",
-                    self.0.key_type
-                )));
-            }
-        };
+        let hash = scheme.hash_for(self.0.key_type).ok_or_else(|| {
+            Error::Unsupported(format!("{scheme:?} for {:?} key", self.0.key_type))
+        })?;
         let (digest, alg) = match hash {
             HashAlg::Sha256 => (
                 digest::hash::<32>(digest::BCRYPT_SHA256_ALG_HANDLE, msg).to_vec(),
