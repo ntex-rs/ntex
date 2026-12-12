@@ -20,6 +20,11 @@
   then. A connect never completed, and a stream could start a send that the
   kernel still owned when its memory was freed
 
+* iocp: Run the reactor shutdown when a task or a completion handler panics.
+  The runtime catches the panic, and the reactor was dropped with operations
+  in flight, so the kernel could complete them into freed memory. A panicking
+  handler factory also left the reactor without handlers
+
 * iocp: Keep the stream and connect handlers per reactor instead of per
   thread. With several IOCP reactors on one thread, for example outside a
   `System`, a reactor used the handlers of another: its connects never

@@ -1,4 +1,6 @@
+use std::ops::{Deref, DerefMut};
 use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, RawHandle};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock, atomic::AtomicU8, atomic::Ordering};
 use std::time::{Duration, Instant};
 use std::{cell::Cell, cell::OnceCell, fmt, io, mem, net, ptr};
@@ -61,6 +63,48 @@ pub(crate) trait Handler {
     fn cleanup(&mut self) {}
 }
 
+#[allow(clippy::box_collection)]
+type Handlers = Box<Vec<Box<dyn Handler>>>;
+
+/// Handlers taken out of the reactor, put back when dropped.
+///
+/// Handlers own the memory of their in-flight operations. Put back while
+/// unwinding, they are released by the reactor shutdown once the kernel is
+/// done with it, instead of being dropped with the panic.
+struct TakenHandlers<'a> {
+    slot: &'a Cell<Option<Handlers>>,
+    handlers: Option<Handlers>,
+}
+
+impl<'a> TakenHandlers<'a> {
+    /// Returns `None` if the handlers are taken already, by a registration
+    /// or a dispatch that is in progress.
+    fn new(slot: &'a Cell<Option<Handlers>>) -> Option<Self> {
+        let handlers = Some(slot.take()?);
+        Some(Self { slot, handlers })
+    }
+}
+
+impl Deref for TakenHandlers<'_> {
+    type Target = Vec<Box<dyn Handler>>;
+
+    fn deref(&self) -> &Self::Target {
+        self.handlers.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for TakenHandlers<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.handlers.as_mut().unwrap()
+    }
+}
+
+impl Drop for TakenHandlers<'_> {
+    fn drop(&mut self) {
+        self.slot.set(self.handlers.take());
+    }
+}
+
 /// IOCP reactor api.
 pub(crate) struct ReactorApi {
     hnd: u32,
@@ -104,8 +148,7 @@ pub struct Reactor {
     hid: Cell<u32>,
     #[allow(clippy::struct_field_names)]
     reactor: Arc<ReactorInner>,
-    #[allow(clippy::box_collection, clippy::type_complexity)]
-    handlers: Cell<Option<Box<Vec<Box<dyn Handler>>>>>,
+    handlers: Cell<Option<Handlers>>,
     /// The reactor has shut down, see [`Reactor::check_running()`]
     stopped: Cell<bool>,
     /// Registered on first use, see [`StreamOps::get()`]. The ops belong to
@@ -144,16 +187,14 @@ impl Reactor {
     where
         F: FnOnce(ReactorApi) -> Box<dyn Handler>,
     {
-        let mut handlers = self
-            .handlers
-            .take()
+        let mut handlers = TakenHandlers::new(&self.handlers)
             .expect("Cannot register an IOCP handler during registration or dispatch");
         let hnd = self.hid.get() + 1;
         handlers.push(f(ReactorApi {
             hnd,
             reactor: self.reactor.clone(),
         }));
-        self.handlers.set(Some(handlers));
+        drop(handlers);
         self.hid.set(hnd);
     }
 }
@@ -258,48 +299,55 @@ impl ntex_rt::Driver for Reactor {
         // the reactor sends scheduled writes after running tasks
         let writes = ntex_io::DriverWrites::enable();
 
-        let result = loop {
-            let timeout = match crate::helpers::poll(rt, &writes) {
-                PollResult::Pending(Some(timeout)) => {
-                    // round up, a shorter wait would poll before the timers are due
-                    let ms = timeout.as_nanos().div_ceil(1_000_000);
-                    u32::try_from(ms).unwrap_or(INFINITE - 1).min(INFINITE - 1)
-                }
-                PollResult::Pending(None) => INFINITE,
-                PollResult::PollAgain => 0,
-                PollResult::Ready => break Ok(()),
-            };
+        // A panic of a task or a handler must not skip the shutdown, which
+        // releases handlers only after the kernel is done with their memory.
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let timeout = match crate::helpers::poll(rt, &writes) {
+                    PollResult::Pending(Some(timeout)) => {
+                        // round up, a shorter wait would poll before the timers are due
+                        let ms = timeout.as_nanos().div_ceil(1_000_000);
+                        u32::try_from(ms).unwrap_or(INFINITE - 1).min(INFINITE - 1)
+                    }
+                    PollResult::Pending(None) => INFINITE,
+                    PollResult::PollAgain => 0,
+                    PollResult::Ready => break Ok(()),
+                };
 
-            let result = syscall!(
-                BOOL,
-                GetQueuedCompletionStatusEx(
-                    self.reactor.port.as_raw_handle().cast(),
-                    events.as_mut_ptr().cast(),
-                    512,
-                    &raw mut recv_count,
-                    timeout,
-                    0
-                )
-            );
-            // tasks woken until the runtime is polled do not need to notify
-            rt.awake();
+                let result = syscall!(
+                    BOOL,
+                    GetQueuedCompletionStatusEx(
+                        self.reactor.port.as_raw_handle().cast(),
+                        events.as_mut_ptr().cast(),
+                        512,
+                        &raw mut recv_count,
+                        timeout,
+                        0
+                    )
+                );
+                // tasks woken until the runtime is polled do not need to notify
+                rt.awake();
 
-            if let Err(err) = result {
-                if err.raw_os_error() != Some(WAIT_TIMEOUT.cast_signed()) {
-                    break Err(err);
+                if let Err(err) = result {
+                    if err.raw_os_error() != Some(WAIT_TIMEOUT.cast_signed()) {
+                        break Err(err);
+                    }
+                } else {
+                    self.poll_completions(&events[..recv_count as usize]);
+                    // Run the woken tasks and send their writes in this turn,
+                    // the poll that ends the turn has to run the runtime
+                    // again for writes scheduled in it.
+                    rt.run_ready();
+                    writes.flush();
                 }
-            } else {
-                self.poll_completions(&events[..recv_count as usize]);
-                // Run the woken tasks and send their writes in this turn,
-                // the poll that ends the turn has to run the runtime
-                // again for writes scheduled in it.
-                rt.run_ready();
-                writes.flush();
             }
-        };
+        }));
 
+        // unwinding out of the shutdown would drop handlers with operations in flight
+        let guard = ntex_rt::AbortOnUnwind("IOCP reactor shutdown panicked");
         self.shutdown(Self::SHUTDOWN_TIMEOUT);
-        result
+        guard.disarm();
+        result.unwrap_or_else(|payload| panic::resume_unwind(payload))
     }
 
     /// Get notification handle
@@ -361,11 +409,9 @@ impl Reactor {
     /// that the runtime drops afterwards still run with this reactor current.
     fn shutdown(&self, timeout: Duration) {
         self.stopped.set(true);
-        let mut handlers = self.handlers.take().unwrap();
-        for h in handlers.iter_mut() {
+        for h in self.taken().iter_mut() {
             h.cancel();
         }
-        self.handlers.set(Some(handlers));
 
         let deadline = Instant::now() + timeout;
         let mut events = [OVERLAPPED_ENTRY::default(); 64];
@@ -412,15 +458,21 @@ impl Reactor {
     }
 
     fn in_flight(&self) -> usize {
-        let handlers = self.handlers.take().unwrap();
-        let n = handlers.iter().map(|h| h.in_flight()).sum();
-        self.handlers.set(Some(handlers));
-        n
+        self.taken().iter().map(|h| h.in_flight()).sum()
+    }
+
+    /// Takes the handlers for a dispatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from a handler factory or a dispatch.
+    fn taken(&self) -> TakenHandlers<'_> {
+        TakenHandlers::new(&self.handlers).expect("IOCP handlers are in use, re-entrant dispatch")
     }
 
     /// Handle ring completions, forward changes to specific handler
     fn poll_completions(&self, events: &[OVERLAPPED_ENTRY]) {
-        let mut handlers = self.handlers.take().unwrap();
+        let mut handlers = self.taken();
         for entry in events {
             // socket state notification, `lpOverlapped` is not a pointer
             if let Some((hnd, id)) = decode_notify_key(entry.lpCompletionKey) {
@@ -471,7 +523,6 @@ impl Reactor {
         for hnd in handlers.iter_mut() {
             hnd.tick();
         }
-        self.handlers.set(Some(handlers));
     }
 }
 
@@ -1344,5 +1395,105 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(100));
         assert_eq!(*stuck.borrow(), ["cancel", "cleanup-pending"]);
         assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
+    }
+
+    struct PanicOnCompletion;
+
+    impl Handler for PanicOnCompletion {
+        fn completed(&mut self, _: u32, _: io::Result<usize>, _: *mut Overlapped) {
+            panic!("handler panicked");
+        }
+    }
+
+    /// Runs `fut` on the reactor, expects a panic and returns its message.
+    fn run_until_panic<F: Future<Output = ()>>(reactor: &Reactor, fut: F) -> &'static str {
+        use ntex_rt::Driver;
+
+        let rt = Runtime::new(reactor.handle());
+        let payload = catch_unwind(AssertUnwindSafe(|| rt.block_on(fut, reactor))).unwrap_err();
+        *payload.downcast::<&'static str>().unwrap()
+    }
+
+    /// STATEMENT: A panic of a task does not skip the reactor shutdown, the
+    /// cancelled operations complete before their handlers are cleaned up.
+    ///
+    /// HOW:
+    /// - Register a handler whose `cancel()` posts the completion of its
+    ///   in-flight operation.
+    /// - Run a future that panics; expect its panic to reach the caller of
+    ///   `block_on`, and the handler to see `cancel`, `completed`, then
+    ///   `cleanup`.
+    #[test]
+    fn task_panic_runs_shutdown() {
+        let reactor = Reactor::new().unwrap();
+        let events = Events::default();
+        Cancellable::register(&reactor, false, &events);
+
+        let msg = run_until_panic(&reactor, async { panic!("task panicked") });
+        assert_eq!(msg, "task panicked");
+        assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
+    }
+
+    /// STATEMENT: A panic of a completion handler does not drop the handlers
+    /// or skip the reactor shutdown.
+    ///
+    /// HOW:
+    /// - Register a handler whose `cancel()` posts the completion of its
+    ///   in-flight operation, and one whose `completed()` panics.
+    /// - Post a completion for the panicking handler and run a future that
+    ///   never completes; expect the handler's panic to reach the caller of
+    ///   `block_on`, and the first handler to see `cancel`, `completed`, then
+    ///   `cleanup`.
+    #[test]
+    fn handler_panic_runs_shutdown() {
+        let reactor = Reactor::new().unwrap();
+        let events = Events::default();
+        Cancellable::register(&reactor, false, &events);
+        reactor.register(|api| {
+            assert_eq!(api.hnd, 2);
+            Box::new(PanicOnCompletion)
+        });
+
+        let mut ov = Box::new(Overlapped::new(2, 0));
+        syscall!(
+            BOOL,
+            PostQueuedCompletionStatus(
+                reactor.as_raw_handle().cast(),
+                0,
+                0,
+                (&raw mut ov.base).cast()
+            )
+        )
+        .unwrap();
+
+        let msg = run_until_panic(&reactor, std::future::pending());
+        assert_eq!(msg, "handler panicked");
+        assert_eq!(*events.borrow(), ["cancel", "completed", "cleanup"]);
+    }
+
+    /// STATEMENT: A panic of a handler factory leaves the reactor's handlers
+    /// in place, and the next registration succeeds.
+    ///
+    /// HOW:
+    /// - Register a handler, then one whose factory panics, and catch the
+    ///   panic.
+    /// - Register another handler; expect id 2 and the first two handlers
+    ///   stored.
+    #[test]
+    fn register_survives_factory_panic() {
+        let reactor = Reactor::new().unwrap();
+        reactor.register(|_| Box::new(Dummy));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            reactor.register(|_| panic!("factory panicked"));
+        }));
+        assert!(result.is_err());
+
+        reactor.register(|api| {
+            assert_eq!(api.hnd, 2);
+            Box::new(Dummy)
+        });
+        let handlers = reactor.handlers.take().unwrap();
+        assert_eq!(handlers.len(), 3);
+        reactor.handlers.set(Some(handlers));
     }
 }
