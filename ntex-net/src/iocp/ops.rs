@@ -2,11 +2,7 @@
 use std::{cmp, io, mem, os::windows::io::RawSocket, ptr, task::Poll};
 
 use windows_sys::Win32::{
-    Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-        ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GetLastError,
-    },
+    Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, GetLastError},
     Networking::WinSock::{
         SOCKET_ERROR, WSABUF, WSAECONNABORTED, WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT,
         WSAEWOULDBLOCK, WSARecv, WSASend, recv,
@@ -636,19 +632,16 @@ fn sent(pages: &mut BytePages, res: io::Result<usize>) -> io::Result<usize> {
     }
 }
 
+/// Result of a failed socket call: pending if the operation was queued,
+/// otherwise its error. A pipe or end-of-file error of a socket is an error,
+/// not a zero-byte transfer.
 pub(crate) fn winapi_result() -> Poll<io::Result<()>> {
     // SAFETY: `GetLastError` reads only the calling thread's error state.
     let error = unsafe { GetLastError() };
-    match error {
-        ERROR_IO_PENDING => Poll::Pending,
-        ERROR_IO_INCOMPLETE
-        | ERROR_HANDLE_EOF
-        | ERROR_BROKEN_PIPE
-        | ERROR_PIPE_CONNECTED
-        | ERROR_PIPE_NOT_CONNECTED
-        | ERROR_NO_DATA
-        | ERROR_MORE_DATA => Poll::Ready(Ok(())),
-        _ => Poll::Ready(Err(io::Error::from_raw_os_error(error.cast_signed()))),
+    if error == ERROR_IO_PENDING {
+        Poll::Pending
+    } else {
+        Poll::Ready(Err(io::Error::from_raw_os_error(error.cast_signed())))
     }
 }
 
@@ -766,6 +759,37 @@ mod tests {
         assert!(op.is_pending());
         assert_eq!(op.unsent(), b"nested".len());
         assert_eq!(ctx.with_write_dst(|buf| buf.len()), b"first".len());
+    }
+
+    /// STATEMENT: A failed socket call reports its error, also a pipe, end-of-file or
+    /// more-data error, and only `ERROR_IO_PENDING` means the operation was queued.
+    ///
+    /// HOW:
+    /// - Set each error as the thread's last error before a failed `win32_result` and
+    ///   `winsock_result` call.
+    /// - Expect the call to report that error, and to be pending for `ERROR_IO_PENDING`.
+    #[test]
+    fn failed_socket_call_reports_error() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, SetLastError,
+        };
+
+        let failed: [fn() -> Poll<io::Result<()>>; 2] =
+            [|| win32_result(0), || winsock_result(SOCKET_ERROR)];
+        for call in failed {
+            for code in [ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_MORE_DATA] {
+                // SAFETY: sets only the calling thread's error state
+                unsafe { SetLastError(code) };
+                let res = call();
+                assert!(
+                    matches!(&res, Poll::Ready(Err(e)) if e.raw_os_error() == Some(code.cast_signed())),
+                    "{code}: {res:?}"
+                );
+            }
+            // SAFETY: sets only the calling thread's error state
+            unsafe { SetLastError(ERROR_IO_PENDING) };
+            assert!(call().is_pending());
+        }
     }
 
     /// STATEMENT: A send completion holds no borrow of the op while waking

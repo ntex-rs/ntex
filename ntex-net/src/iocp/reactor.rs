@@ -5,11 +5,10 @@ use std::{cell::Cell, fmt, io, mem, net, ptr};
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_CONNECTION_ABORTED, ERROR_CONNECTION_REFUSED, ERROR_HANDLE_EOF,
-        ERROR_HOST_UNREACHABLE, ERROR_IO_INCOMPLETE, ERROR_MORE_DATA, ERROR_NETNAME_DELETED,
-        ERROR_NETWORK_UNREACHABLE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-        ERROR_PORT_UNREACHABLE, ERROR_SEM_TIMEOUT, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-        RtlNtStatusToDosError, WAIT_TIMEOUT,
+        ERROR_CONNECTION_ABORTED, ERROR_CONNECTION_REFUSED, ERROR_HOST_UNREACHABLE,
+        ERROR_MORE_DATA, ERROR_NETNAME_DELETED, ERROR_NETWORK_UNREACHABLE,
+        ERROR_PIPE_NOT_CONNECTED, ERROR_PORT_UNREACHABLE, ERROR_SEM_TIMEOUT, HANDLE,
+        INVALID_HANDLE_VALUE, NTSTATUS, RtlNtStatusToDosError, WAIT_TIMEOUT,
     },
     Networking::WinSock,
     Storage::FileSystem::SetFileCompletionNotificationModes,
@@ -294,6 +293,8 @@ fn wsa_error(error: u32) -> i32 {
         ERROR_NETWORK_UNREACHABLE => WinSock::WSAENETUNREACH,
         ERROR_HOST_UNREACHABLE => WinSock::WSAEHOSTUNREACH,
         ERROR_SEM_TIMEOUT => WinSock::WSAETIMEDOUT,
+        // `STATUS_PIPE_DISCONNECTED`, the status of a shut down socket
+        ERROR_PIPE_NOT_CONNECTED => WinSock::WSAESHUTDOWN,
         _ => error.cast_signed(),
     }
 }
@@ -418,12 +419,6 @@ impl Reactor {
                 // SAFETY: Status translation accepts any `NTSTATUS` and accesses no caller memory.
                 let error = unsafe { RtlNtStatusToDosError(status) };
                 match error {
-                    ERROR_IO_INCOMPLETE
-                    | ERROR_HANDLE_EOF
-                    | ERROR_BROKEN_PIPE
-                    | ERROR_PIPE_CONNECTED
-                    | ERROR_PIPE_NOT_CONNECTED
-                    | ERROR_NO_DATA => Ok(0),
                     // Partial transfer: data was delivered and more remains, so
                     // reporting 0 here would be read as a clean eof / write-zero.
                     ERROR_MORE_DATA => Ok(size),
@@ -865,6 +860,7 @@ mod tests {
             ),
             (f::STATUS_HOST_UNREACHABLE, io::ErrorKind::HostUnreachable),
             (f::STATUS_IO_TIMEOUT, io::ErrorKind::TimedOut),
+            (f::STATUS_PIPE_DISCONNECTED, io::ErrorKind::BrokenPipe),
         ] {
             // SAFETY: `RtlNtStatusToDosError` takes an integer and has no other preconditions.
             let error = unsafe { RtlNtStatusToDosError(status) };
@@ -898,8 +894,8 @@ mod tests {
     /// HOW:
     /// - Deliver completions for success, pipe end, end of file, partial transfer, refused and
     ///   cancelled statuses, plus a notification packet.
-    /// - Expect pipe end and end of file to report 0 bytes, a partial transfer its count, and
-    ///   errors for refused and cancelled.
+    /// - Expect pipe end and end of file to report errors instead of 0 bytes, a partial transfer
+    ///   its count, and errors for refused and cancelled.
     /// - Expect no result for the notification packet and one tick for the batch.
     #[test]
     fn poll_completions_translates_status() {
@@ -943,8 +939,11 @@ mod tests {
             *done.borrow(),
             [
                 (0, Ok(7)),
-                (1, Ok(0)),
-                (2, Ok(0)),
+                (1, Err(io::ErrorKind::BrokenPipe)),
+                (
+                    2,
+                    Err(io::Error::from_raw_os_error(f::ERROR_HANDLE_EOF.cast_signed()).kind())
+                ),
                 (3, Ok(5)),
                 (4, Err(io::ErrorKind::ConnectionRefused)),
                 (
