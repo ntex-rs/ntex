@@ -16,20 +16,22 @@ use windows_sys::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS,
     CERT_STORE_ADD_NEW, CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG,
     CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
-    CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT, CERT_TRUST_HAS_WEAK_SIGNATURE,
-    CERT_TRUST_INVALID_BASIC_CONSTRAINTS, CERT_TRUST_IS_CYCLIC, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
-    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_IS_PARTIAL_CHAIN,
-    CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB,
-    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE,
-    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateChainEngine,
-    CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
-    CertFindCertificateInStore, CertFreeCertificateChain, CertFreeCertificateChainEngine,
-    CertFreeCertificateContext, CertGetCertificateChain, CertOpenStore,
-    CertVerifyCertificateChainPolicy, CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx,
-    HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0,
-    MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCryptFreeObject, NCryptOpenStorageProvider,
-    PFXImportCertStore, PFXIsPFXBlob, PKCS_7_ASN_ENCODING, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
-    szOID_PKIX_KP_SERVER_AUTH,
+    CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_DEFINED_NAME_CONSTRAINT,
+    CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT,
+    CERT_TRUST_HAS_NOT_SUPPORTED_NAME_CONSTRAINT, CERT_TRUST_HAS_WEAK_SIGNATURE,
+    CERT_TRUST_INVALID_BASIC_CONSTRAINTS, CERT_TRUST_INVALID_NAME_CONSTRAINTS,
+    CERT_TRUST_IS_CYCLIC, CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_NOT_TIME_VALID,
+    CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_IS_PARTIAL_CHAIN, CERT_TRUST_IS_UNTRUSTED_ROOT,
+    CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+    CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE, CertAddEncodedCertificateToStore,
+    CertCloseStore, CertCreateCertificateChainEngine, CertCreateCertificateContext,
+    CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFindCertificateInStore,
+    CertFreeCertificateChain, CertFreeCertificateChainEngine, CertFreeCertificateContext,
+    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy,
+    CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE,
+    HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE,
+    NCryptFreeObject, NCryptOpenStorageProvider, PFXImportCertStore, PFXIsPFXBlob,
+    PKCS_7_ASN_ENCODING, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
 };
 use windows_sys::core::{HRESULT, PCWSTR};
 
@@ -649,6 +651,23 @@ const ERRORS: &[(u32, &str)] = &[
         CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT,
         "UnsupportedCriticalExtension",
     ),
+    (
+        CERT_TRUST_INVALID_NAME_CONSTRAINTS,
+        "InvalidNameConstraints",
+    ),
+    (
+        CERT_TRUST_HAS_NOT_SUPPORTED_NAME_CONSTRAINT,
+        "UnsupportedNameConstraint",
+    ),
+    (
+        CERT_TRUST_HAS_NOT_DEFINED_NAME_CONSTRAINT,
+        "UndefinedNameConstraint",
+    ),
+    (
+        CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT,
+        "NameNotPermitted",
+    ),
+    (CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT, "NameExcluded"),
 ];
 
 /// Names of the set `CERT_TRUST_STATUS::dwErrorStatus` bits, for error messages.

@@ -1118,6 +1118,12 @@ Use SHA-256 for new thumbprint policies. SHA-1 remains useful for Windows
 store selectors and compatibility. These helpers do not verify certificate
 chains, regardless of the digest you choose.
 
+Name constraints limit the SAN entries of the certificates a CA issues, not
+their subject CN. A CA constrained to `partner.example` can still issue a
+certificate with the CN `admin.corp.example`, which `is_trusted` accepts. If a
+CA you trust is name-constrained, match a SAN kind such as
+`auth::NameField::Dns` or `Uri`, not `auth::NameField::Subject`.
+
 ### Backend differences
 
 If your application runs on several platforms, check how each backend applies
@@ -1135,6 +1141,10 @@ checks the EKU of the registered anchor, and the key usage of the leaf. Every
 backend decides whether a registered certificate is a CA by OpenSSL's rule, so
 one that isn't never issues. Check the [`CaCerts` documentation][CaCerts] when
 your policy needs to work consistently across platforms.
+
+OpenSSL before 4.0 also applies DNS name constraints to a leaf CN that
+contains a dot, when the leaf has no DNS SAN. OpenSSL 4.0, WebPKI, and Windows
+don't check the CN.
 
 ## Operational guidance
 

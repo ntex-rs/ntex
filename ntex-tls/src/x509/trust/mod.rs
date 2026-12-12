@@ -11,6 +11,8 @@
 //!   extended key usage extension without `clientAuth`;
 //! - validity periods of all certificates on the verified path, including the anchor, are
 //!   checked against `now`;
+//! - name constraints of the CAs on the path bound the leaf's SAN entries, not its subject
+//!   CN: a name-constrained CA can issue a leaf with any CN (see below for OpenSSL before 4.0);
 //! - on success the earliest `not_after` of the verified path (leaf, intermediates and
 //!   anchor) is returned, the session must not outlive it;
 //! - no revocation checking.
@@ -27,7 +29,8 @@
 //! checks the extended key usage of the anchor, and the key usage of the leaf, pinned or
 //! not: it must allow `digitalSignature` or `keyAgreement` if present. OpenSSL, `WebPKI`
 //! and the pinned-leaf check of every backend don't accept `anyExtendedKeyUsage` in place
-//! of `clientAuth`.
+//! of `clientAuth`. OpenSSL before 4.0 also applies DNS name constraints to a leaf CN that
+//! contains a dot when the leaf has no DNS SAN; OpenSSL 4.0, `WebPKI` and Crypt32 don't.
 //!
 //! The Crypt32 backend (Windows) differs from OpenSSL in these accepted ways:
 //! - weak signature algorithms (e.g. SHA-1) follow the Windows weak crypto policy;
@@ -493,6 +496,69 @@ mod tests {
                 store.is_trusted(&peer, now),
                 Err(TrustError::Unauthenticated(_))
             ));
+        }
+    }
+
+    /// STATEMENT: DNS name constraints of a CA bound the DNS SANs of the leaves it issues on
+    /// every backend, but not their subject CN.
+    ///
+    /// HOW:
+    /// - Issue a CA permitting only `partner.example` DNS names from a root, and register
+    ///   either the root (the peer sends the CA) or the CA itself.
+    /// - Trust a leaf with DNS SAN `x.partner.example` and CN `admin.corp.example`, and check
+    ///   `auth::field` returns that CN as the subject.
+    /// - Reject a leaf with DNS SAN `admin.corp.example`, with the backend's name constraint
+    ///   error.
+    #[test]
+    fn dns_name_constraints_bound_san_not_cn() {
+        use crate::x509::auth::{NameField, field};
+        let now = SystemTime::now();
+        let rk = testgen::key();
+        let root = testgen::cert("root", true, None, &rk, &San::default(), (-1, 10));
+        let ck = testgen::key();
+        let ca = testgen::constrained_ca(
+            "ca",
+            Some((&root, &rk)),
+            &ck,
+            &["partner.example"],
+            (-1, 10),
+        );
+        let leaf = |dns: &str| {
+            let san = San {
+                dns: &[dns],
+                ..San::default()
+            };
+            testgen::cert(
+                "admin.corp.example",
+                false,
+                Some((&ca, &ck)),
+                &testgen::key(),
+                &san,
+                (-1, 10),
+            )
+        };
+        let inside = leaf("x.partner.example");
+        let outside = leaf("admin.corp.example");
+        #[cfg(all(not(windows), feature = "rustls"))]
+        let violation = "NameConstraintViolation";
+        #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
+        let violation = "permitted subtree violation";
+        #[cfg(windows)]
+        let violation = "NameNotPermitted";
+
+        for (anchor, chain) in [(root.clone(), vec![ca.clone()]), (ca.clone(), vec![])] {
+            let store = CaCerts::from_certs([anchor]);
+            let peer = PeerCerts::new(inside.clone(), chain.clone());
+            store.is_trusted(&peer, now).unwrap();
+            assert_eq!(
+                field(peer.leaf(), NameField::Subject),
+                Ok(Some("admin.corp.example".into()))
+            );
+            let peer = PeerCerts::new(outside.clone(), chain);
+            match store.is_trusted(&peer, now) {
+                Err(TrustError::Unauthenticated(e)) => assert!(e.contains(violation), "{e}"),
+                other => panic!("{other:?}"),
+            }
         }
     }
 
