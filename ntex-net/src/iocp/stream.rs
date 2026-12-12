@@ -444,11 +444,18 @@ impl Handler for StreamOpsHandler {
     }
 
     fn notified(&mut self, id: usize, _events: u32) {
+        // Every event reads: input and hangup are subscribed, errors are always
+        // reported, and the removal event is never seen, `closesocket` drops
+        // the registration without posting one.
+        //
         // A notification queued before the socket was closed can arrive after
         // the slot is reused. It then acts as a spurious `read()`, which is
         // harmless: a non-blocking socket is found drained, a blocking one is
         // not read before the kernel reports input, and a paused stream is
         // not read at all.
+        //
+        // A new stream is not paused, input that arrives before its io task
+        // first reads is read once notified, as the polling backend does.
         if self.inner.stopped.get() {
             return;
         }
