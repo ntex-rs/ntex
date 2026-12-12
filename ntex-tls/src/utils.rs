@@ -496,6 +496,44 @@ mod tests {
         }
     }
 
+    /// STATEMENT: A transport `UnexpectedEof` error is resolved by the final handshake state.
+    ///
+    /// HOW:
+    /// - Fail a read with `UnexpectedEof` before the first poll, where the flush reports it,
+    ///   and while the handshake waits for input, where the read reports it.
+    /// - Check a completed state succeeds, a pending state returns `UnexpectedEof`, and a
+    ///   failed state returns the handshake error.
+    #[ntex::test]
+    async fn handshake_final_state_at_eof_error() {
+        for while_reading in [false, true] {
+            for state in [Some(false), Some(true), None] {
+                let (io, ctx) = testing::io("TLS");
+                let current = Cell::new(Some(true));
+                let mut handshake = pin!(handshake(&io, || {
+                    current.get().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "handshake rejected")
+                    })
+                }));
+                if while_reading {
+                    assert!(lazy(|cx| handshake.as_mut().poll(cx)).await.is_pending());
+                }
+
+                current.set(state);
+                ctx.with_read_buf(|_| Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())));
+                let Poll::Ready(result) = lazy(|cx| handshake.as_mut().poll(cx)).await else {
+                    panic!("handshake did not finish after EOF error");
+                };
+                match state {
+                    Some(false) => result.unwrap(),
+                    Some(true) => {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    }
+                    None => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData),
+                }
+            }
+        }
+    }
+
     /// STATEMENT: A handshake error waits for its alert to flush and survives a flush failure.
     ///
     /// HOW:

@@ -18,7 +18,7 @@ use ntex_service::{Ctx, Pipeline, Service, cfg::SharedCfg, fn_service};
 use ntex_tls::client::{Backend, DefaultBackend, TlsClientConfig, TlsClientConnector};
 use ntex_tls::x509::Certificate;
 use ntex_tls::x509::testgen::{self, ExtKeyUsage, Key, San};
-use ntex_tls::{PeerCertChainDer, PeerCertDer, TlsConfig, TlsVersion};
+use ntex_tls::{Engine, PeerCertChainDer, PeerCertDer, TlsConfig, TlsVersion};
 use ntex_util::future::join;
 use ntex_util::time::{Millis, Seconds, timeout};
 
@@ -510,11 +510,14 @@ fn invalid_alpn<B: Backend>() {
     }
 }
 
-/// STATEMENT: The result keeps the backend filter type, so further layers stack on it.
+/// STATEMENT: The result keeps the backend filter type, so further layers stack on it,
+/// and the backend's metadata stays available through them.
 ///
 /// HOW:
 /// - Access the backend filter of the client result through `Io::filter`.
 /// - Stack a WebSocket transport on both TLS ends and exchange data through it.
+/// - Check the client's `Engine` query, answered through the WebSocket layer, names the
+///   backend.
 async fn typed_filter_layering<B: Backend>() {
     let pki = pki();
     let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
@@ -527,6 +530,11 @@ async fn typed_filter_layering<B: Backend>() {
         WsTransport::create(client, ws::Codec::new().set_client_mode());
     let server = WsTransport::create(server, ws::Codec::new());
     round_trip(&client, &server).await;
+    let engine = client.query::<Engine>();
+    assert_eq!(
+        engine.as_ref().map(ToString::to_string).as_deref(),
+        Some(B::NAME)
+    );
 }
 
 fn assert_shared<T: Clone + Send + Sync + fmt::Debug>() {}
@@ -867,6 +875,37 @@ async fn pinned_leaf<B: Backend>() {
     }
 }
 
+/// STATEMENT: A server certificate given as a custom root is trusted by itself only
+/// within its validity period.
+///
+/// HOW:
+/// - Make self-signed `localhost` certificates valid now, expired since yesterday and
+///   valid from tomorrow.
+/// - A client trusting only one of them accepts a server presenting the current one
+///   and rejects the others.
+async fn pinned_leaf_validity<B: Backend>() {
+    let san = San {
+        dns: &["localhost"],
+        ..San::default()
+    };
+    for (days, valid) in [((-1, 1), true), ((-30, -1), false), ((1, 30), false)] {
+        let key = testgen::key();
+        let pin = testgen::cert("localhost", false, None, &key, &san, days);
+        let pinned = connector::<B>(&TlsClientConfig::new().roots([pin.clone()]));
+        let server = Server::plain(&Pki {
+            server: pin,
+            server_key: key,
+            ..pki()
+        });
+        let (client, srv) = handshake(&pinned, "localhost", &server).await;
+        if valid {
+            round_trip(&client.unwrap(), &srv.unwrap()).await;
+        } else {
+            assert!(client.is_err(), "{days:?}");
+        }
+    }
+}
+
 /// STATEMENT: An intermediate CA in the custom roots is a trust anchor, and it doesn't
 /// make its issuer trusted.
 ///
@@ -1061,6 +1100,11 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn custom_root_validity() {
             super::custom_root_validity::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn pinned_leaf_validity() {
+            super::pinned_leaf_validity::<B>().await;
         }
 
         #[ntex::test]

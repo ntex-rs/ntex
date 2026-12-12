@@ -639,6 +639,55 @@ async fn alpn_ignore<B: Backend>() {
     }
 }
 
+/// STATEMENT: `accept` rejects a client that isn't TLS, and returns `UnexpectedEof` for
+/// one that disconnects during its `ClientHello`, also with `AlpnMismatch::Ignore`,
+/// which parses the hello before the handshake.
+///
+/// HOW:
+/// - Build `[h2]` acceptors with `Reject` and with `Ignore`.
+/// - Send an HTTP request: `accept` fails with neither `UnexpectedEof` nor `TimedOut`.
+/// - Send the first 20 bytes of a `ClientHello` and close: `accept` fails with
+///   `UnexpectedEof`.
+async fn accept_bad_hello<B: Backend>() {
+    for mismatch in [AlpnMismatch::Reject, AlpnMismatch::Ignore] {
+        let cfg = TlsServerConfig::new(identity())
+            .alpn(["h2"])
+            .alpn_mismatch(mismatch);
+        let acceptor = acceptor::<B>(&cfg);
+        for truncated in [false, true] {
+            let (client, server) = pair();
+            if truncated {
+                client.write(&client_hello([3, 3])[..20]);
+                client.close().await;
+            } else {
+                client.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            }
+            let accept = acceptor.accept(Io::new(server, SharedCfg::new("SRV")));
+            let Err(err) = timeout(Millis(5_000), accept)
+                .await
+                .expect("handshake stalled")
+            else {
+                panic!("{mismatch:?}: accepted a bad hello, truncated {truncated}");
+            };
+            if truncated {
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "{mismatch:?}: {err}"
+                );
+            } else {
+                assert!(
+                    !matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut
+                    ),
+                    "{mismatch:?}: {err}"
+                );
+            }
+        }
+    }
+}
+
 /// STATEMENT: ALPN lists that can't be encoded fail `new` with `InvalidInput`.
 ///
 /// HOW:
@@ -668,7 +717,8 @@ fn invalid_alpn<B: Backend>() {
 /// HOW:
 /// - Roots `[root]`: a client without a certificate and a client with a self-signed
 ///   certificate fail on the server.
-/// - A client sending its leaf and intermediate succeeds and `PeerCertDer` is the leaf.
+/// - A client sending its leaf and intermediate succeeds, and so does one limited to
+///   TLS 1.2, which negotiates TLS 1.2; for both `PeerCertDer` is the leaf.
 /// - Roots `[intermediate]`: a client sending only its leaf succeeds.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn client_auth_required<B: Backend>() {
@@ -700,11 +750,18 @@ async fn client_auth_required<B: Backend>() {
     let (_client, server) = handshake(&by_root, &connector(&rogue)).await;
     assert!(server.is_err());
 
-    let trusted = client_cfg().identity(testgen::client(leaf, leaf_key, &[inter]));
-    let (client, server) = handshake(&by_root, &connector(&trusted)).await;
-    let (client, server) = (client.unwrap(), server.unwrap());
-    assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
-    round_trip(&client, &server).await;
+    let chain = testgen::client(leaf, leaf_key, &[inter]);
+    for tls12 in [false, true] {
+        let client = if tls12 { tls12_client() } else { client_cfg() };
+        let (client, server) =
+            handshake(&by_root, &connector(&client.identity(chain.clone()))).await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        if tls12 {
+            assert_eq!(version(&server), Some(TlsVersion::Tls12));
+        }
+        assert_eq!(peer_cert(&server).as_ref(), Some(leaf.der()));
+        round_trip(&client, &server).await;
+    }
 
     let by_inter = acceptor::<B>(&cfg.client_auth(ClientAuth::Required(vec![inter.clone()])));
     let leaf_only = client_cfg().identity(testgen::client(leaf, leaf_key, &[]));
@@ -1216,12 +1273,17 @@ async fn min_version_tls13<B: Backend>() {
 }
 
 /// STATEMENT: `cipher_suites` restricts the negotiated suites for TLS 1.3 and TLS 1.2,
-/// and a list without supported suites fails `new` with `InvalidInput`.
+/// a list without a suite of one version disables that version, and a list without
+/// supported suites fails `new` with `InvalidInput`.
 ///
 /// HOW:
 /// - Allow one TLS 1.2 and one TLS 1.3 suite with AES-256-GCM.
 /// - A default client negotiates the TLS 1.3 suite, a TLS 1.2 client the TLS 1.2 suite.
 /// - A client offering only AES-128-GCM suites fails on the server.
+/// - Allow the TLS 1.3 suite and an unsupported TLS 1.2 suite: a default client
+///   succeeds, a TLS 1.2 client fails.
+/// - Allow only the TLS 1.2 suite: default and TLS 1.2 clients negotiate it with
+///   TLS 1.2, and adding a TLS 1.3 minimum fails `new` with `InvalidInput`.
 /// - An unknown suite name alone fails `new` with `InvalidInput`.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn cipher_suites<B: Backend>() {
@@ -1251,6 +1313,19 @@ async fn cipher_suites<B: Backend>() {
     round_trip(&client, &server).await;
     let (_client, server) = handshake(&tls13_only, &connector(&tls12_client())).await;
     assert!(server.is_err());
+
+    let tls12 = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384";
+    let cfg = TlsServerConfig::new(identity()).cipher_suites([tls12]);
+    let tls12_only = self::acceptor::<B>(&cfg);
+    for client in [client_cfg(), tls12_client()] {
+        let (client, server) = handshake(&tls12_only, &connector(&client)).await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        assert_eq!(version(&server), Some(TlsVersion::Tls12));
+        assert_eq!(cipher_name(&server), Some(tls12));
+        round_trip(&client, &server).await;
+    }
+    let cfg = cfg.min_version(TlsVersion::Tls13);
+    assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
 
     let cfg = TlsServerConfig::new(identity()).cipher_suites(["TLS_NO_SUCH_SUITE"]);
     assert_eq!(build_error::<B>(&cfg).kind(), io::ErrorKind::InvalidInput);
@@ -1395,6 +1470,11 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn alpn_ignore() {
             super::alpn_ignore::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn accept_bad_hello() {
+            super::accept_bad_hello::<B>().await;
         }
 
         #[test]

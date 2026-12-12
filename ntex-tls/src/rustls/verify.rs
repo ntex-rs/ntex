@@ -392,6 +392,10 @@ impl ClientCertVerifier for PinnedClient {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, time::Duration};
+
+    use tls_rustls::pki_types::Der;
+
     use super::*;
     use crate::x509::testgen::{self, San};
 
@@ -424,5 +428,50 @@ mod tests {
         }
         assert_eq!((system.anchors.len(), system.pins.len()), (1, 1));
         assert_eq!((custom.anchors.len(), custom.pins.len()), (2, 2));
+    }
+
+    /// STATEMENT: Dated anchors build a value only when the set of valid anchors changes.
+    ///
+    /// HOW:
+    /// - Register anchors `a` and `b`, valid for seconds 0-100 and 50-200, and count `build`
+    ///   calls, which return the subjects they receive.
+    /// - Check a time with every anchor valid returns `all` without building, a repeated set
+    ///   reuses the cached value, and a different set builds from only its valid anchors.
+    #[test]
+    fn dated_anchors_rebuild_on_change() {
+        let anchor = |name: &'static [u8]| TrustAnchor {
+            subject: Der::from_slice(name),
+            subject_public_key_info: Der::from_slice(b""),
+            name_constraints: None,
+        };
+        let dated = DatedAnchors::new(
+            vec![anchor(b"a"), anchor(b"b")],
+            vec![(0, 100), (50, 200)],
+            vec![b"all".to_vec()],
+        );
+        let builds = Cell::new(0);
+        let at = |secs| {
+            let value = dated.at(
+                UnixTime::since_unix_epoch(Duration::from_secs(secs)),
+                |store| {
+                    builds.set(builds.get() + 1);
+                    store
+                        .roots
+                        .iter()
+                        .map(|a| a.subject.as_ref().to_vec())
+                        .collect()
+                },
+            );
+            (value, builds.get())
+        };
+        let names = |names: &[&[u8]]| names.iter().map(|n| n.to_vec()).collect::<Vec<_>>();
+
+        assert_eq!(at(10), (names(&[b"a"]), 1));
+        assert_eq!(at(20), (names(&[b"a"]), 1));
+        assert_eq!(at(60), (names(&[b"all"]), 1));
+        assert_eq!(at(150), (names(&[b"b"]), 2));
+        assert_eq!(at(10), (names(&[b"a"]), 3));
+        assert_eq!(at(300), (names(&[]), 4));
+        assert_eq!(at(300), (names(&[]), 4));
     }
 }
