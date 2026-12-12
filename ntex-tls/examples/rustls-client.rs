@@ -12,7 +12,12 @@ async fn main() -> io::Result<()> {
     env_logger::init();
 
     // rustls config
-    let config = ClientConfig::builder_with_protocol_versions(tls_rustls::ALL_VERSIONS)
+    // rustls deprecates ring for lacking post-quantum key exchange
+    #[allow(deprecated)]
+    let provider = Arc::new(tls_rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(tls_rustls::ALL_VERSIONS)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
         .with_no_client_auth();

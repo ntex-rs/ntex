@@ -1,24 +1,38 @@
 #![allow(dead_code)]
 use std::{fs::File, io::BufReader, sync::Arc};
 
-use tls_rustls::ClientConfig;
 use tls_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tls_rustls::{ClientConfig, SupportedProtocolVersion, crypto::CryptoProvider};
 
-pub(crate) fn tls_connector() -> ClientConfig {
-    ClientConfig::builder_with_protocol_versions(tls_rustls::ALL_VERSIONS)
+/// The ring crypto provider.
+pub(crate) fn ring() -> Arc<CryptoProvider> {
+    // deprecated for lacking post-quantum key exchange, which the tests do not need
+    #[allow(deprecated)]
+    let provider = tls_rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
+/// Client configuration for `versions` that skips certificate verification and uses ring.
+pub(crate) fn insecure_rustls_client(
+    versions: &[&'static SupportedProtocolVersion],
+) -> ClientConfig {
+    ClientConfig::builder_with_provider(ring())
+        .with_protocol_versions(versions)
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
         .with_no_client_auth()
 }
 
+pub(crate) fn tls_connector() -> ClientConfig {
+    insecure_rustls_client(tls_rustls::ALL_VERSIONS)
+}
+
 /// `secure` configuration that skips certificate verification and uses ring.
 pub(crate) fn insecure_client_config() -> ntex::tls::client::TlsClientConfig {
-    // deprecated for lacking post-quantum key exchange, which the tests do not need
-    #[allow(deprecated)]
-    let provider = tls_rustls::crypto::ring::default_provider();
     ntex::tls::client::TlsClientConfig::new()
         .danger_accept_invalid_certs(true)
-        .rustls_provider(Arc::new(provider))
+        .rustls_provider(ring())
 }
 
 /// Native rustls acceptor for the test certificate, offering `protos` over ALPN.
@@ -37,9 +51,7 @@ pub(crate) fn tls_server_acceptor(
 ) -> ntex::tls::server::TlsServerAcceptor<ntex::tls::Rustls> {
     use ntex::tls::{server::TlsServerAcceptor, server::TlsServerConfig, x509::Identity};
 
-    // deprecated for lacking post-quantum key exchange, which the tests do not need
-    #[allow(deprecated)]
-    let provider = Arc::new(tls_rustls::crypto::ring::default_provider());
+    let provider = ring();
     let identity = Identity::from_pem_with_provider(
         &std::fs::read("tests/cert.pem").unwrap(),
         &std::fs::read("tests/key.pem").unwrap(),
@@ -63,7 +75,9 @@ pub(crate) fn tls_acceptor() -> tls_rustls::ServerConfig {
         .map(|r| r.unwrap())
         .collect();
     let key = rustls_pemfile::private_key(key_file).unwrap().unwrap();
-    tls_rustls::ServerConfig::builder()
+    tls_rustls::ServerConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .unwrap()

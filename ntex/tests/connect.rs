@@ -801,11 +801,7 @@ async fn test_rustls_keyupdate_response_flushed() {
     });
 
     // raw blocking rustls client, tls 1.3 only (KeyUpdate requires it)
-    let config =
-        tls_rustls::ClientConfig::builder_with_protocol_versions(&[&tls_rustls::version::TLS13])
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(rustls_utils::NoCertificateVerification))
-            .with_no_client_auth();
+    let config = rustls_utils::insecure_rustls_client(&[&tls_rustls::version::TLS13]);
     let mut conn = tls_rustls::ClientConnection::new(
         Arc::new(config),
         ServerName::try_from("localhost").unwrap(),

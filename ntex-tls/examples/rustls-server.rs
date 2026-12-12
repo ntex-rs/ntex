@@ -21,8 +21,13 @@ async fn main() -> io::Result<()> {
     let cert_chain = rustls_pemfile::certs(cert_file)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    // rustls deprecates ring for lacking post-quantum key exchange
+    #[allow(deprecated)]
+    let provider = Arc::new(tls_rustls::crypto::ring::default_provider());
     let tls_config = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert_chain, keys)
             .unwrap(),

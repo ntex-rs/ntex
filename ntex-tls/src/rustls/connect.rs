@@ -135,7 +135,12 @@ mod tests {
             .iter()
             .cloned()
             .collect::<RootCertStore>();
-        let config = ClientConfig::builder()
+        // deprecated for lacking post-quantum key exchange, which the test does not need
+        #[allow(deprecated)]
+        let provider = tls_rustls::crypto::ring::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(cert_store)
             .with_no_client_auth();
         let _: TlsConnector<Connector<&'static str>> = TlsConnector::new(config.clone()).clone();
