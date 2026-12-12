@@ -15,6 +15,11 @@
   IPv4 socket for all families, and a failed lookup panicked and left the
   reactor unusable
 
+* iocp: Fail new connects and `from_tcp_stream` conversions once the reactor
+  has shut down, for example from destructors of the tasks the runtime drops
+  then. A connect never completed, and a stream could start a send that the
+  kernel still owned when its memory was freed
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections

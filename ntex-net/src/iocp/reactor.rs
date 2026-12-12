@@ -106,6 +106,8 @@ pub struct Reactor {
     reactor: Arc<ReactorInner>,
     #[allow(clippy::box_collection, clippy::type_complexity)]
     handlers: Cell<Option<Box<Vec<Box<dyn Handler>>>>>,
+    /// The reactor has shut down, see [`Reactor::check_running()`]
+    stopped: Cell<bool>,
 }
 
 impl Reactor {
@@ -115,6 +117,7 @@ impl Reactor {
             hid: Cell::new(0),
             reactor: Arc::new(ReactorInner::new()?),
             handlers: Cell::new(Some(Box::new(vec![Box::new(Dummy)]))),
+            stopped: Cell::new(false),
         })
     }
 
@@ -156,7 +159,9 @@ impl AsRawHandle for Reactor {
 impl crate::Reactor for Reactor {
     fn tcp_connect(&self, addr: net::SocketAddr, cfg: SharedCfg) -> Receiver<Io> {
         let addr = SockAddr::from(addr);
-        let result = Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP))
+        let result = self
+            .check_running()
+            .and_then(|()| Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP)))
             .and_then(crate::helpers::prep_tcp_socket)
             .map(move |sock| (addr, sock));
 
@@ -167,9 +172,12 @@ impl crate::Reactor for Reactor {
     }
 
     fn unix_connect(&self, addr: std::path::PathBuf, cfg: SharedCfg) -> Receiver<Io> {
-        let result = SockAddr::unix(addr).and_then(|addr| {
-            Socket::new(addr.domain(), Type::STREAM, None).map(move |sock| (addr, sock))
-        });
+        let result = self
+            .check_running()
+            .and_then(|()| SockAddr::unix(addr))
+            .and_then(|addr| {
+                Socket::new(addr.domain(), Type::STREAM, None).map(move |sock| (addr, sock))
+            });
 
         match result {
             Err(err) => Receiver::new(Err(err)),
@@ -197,6 +205,19 @@ impl crate::Reactor for Reactor {
 }
 
 impl Reactor {
+    /// Fails once the reactor has shut down.
+    ///
+    /// Nothing dispatches completions anymore, so an operation started then
+    /// could never release its memory, and the handlers that would own it
+    /// have been cleaned up.
+    fn check_running(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            Err(io::Error::other("reactor is stopped"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn attach_tcp_stream(
         &self,
         stream: net::TcpStream,
@@ -204,6 +225,7 @@ impl Reactor {
         prepared: bool,
         cfg: SharedCfg,
     ) -> io::Result<Io> {
+        self.check_running()?;
         let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
         self.reactor
             .attach_stream(stream.as_raw_socket() as _, domain)?;
@@ -326,7 +348,11 @@ impl Reactor {
     /// The kernel writes the completion of an operation into its `OVERLAPPED`
     /// and buffers even after its socket is closed, so `cleanup()` has to
     /// leak the memory of the operations still in flight.
+    ///
+    /// New streams and connects fail from here on. Destructors of the tasks
+    /// that the runtime drops afterwards still run with this reactor current.
     fn shutdown(&self, timeout: Duration) {
+        self.stopped.set(true);
         let mut handlers = self.handlers.take().unwrap();
         for h in handlers.iter_mut() {
             h.cancel();
@@ -683,6 +709,7 @@ impl fmt::Debug for Reactor {
         f.debug_struct("Reactor")
             .field("hid", &self.hid)
             .field("reactor", &self.reactor)
+            .field("stopped", &self.stopped)
             .finish()
     }
 }
@@ -1097,6 +1124,66 @@ mod tests {
         );
         drop(io1);
         drop(io2);
+    }
+
+    /// STATEMENT: Once the reactor has shut down, new streams and connects fail
+    /// instead of starting operations whose completions are never dispatched.
+    ///
+    /// HOW:
+    /// - Create the stream and connect handlers, then shut the reactor down.
+    /// - Convert an accepted stream with `from_tcp_stream` and
+    ///   `from_prepared_tcp_stream`; expect both to fail.
+    /// - Connect over TCP to a live listener and over a Unix socket; expect
+    ///   both to resolve to the error right away, and the listener to see no
+    ///   connection.
+    #[ntex::test]
+    async fn shutdown_rejects_new_streams_and_connects() {
+        use ntex::time::{Millis, timeout};
+
+        let reactor = Reactor::new().unwrap();
+        connect::ConnectOps::get(&reactor);
+        reactor.shutdown(Duration::ZERO);
+
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client1 = net::TcpStream::connect(addr).unwrap();
+        let _client2 = net::TcpStream::connect(addr).unwrap();
+        let (stream1, _) = listener.accept().unwrap();
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_nonblocking(true).unwrap();
+
+        let err = crate::Reactor::from_tcp_stream(&reactor, stream1, SharedCfg::default())
+            .expect_err("stream was registered after shutdown");
+        assert_eq!(err.to_string(), "reactor is stopped");
+        let err =
+            crate::Reactor::from_prepared_tcp_stream(&reactor, stream2, None, SharedCfg::default())
+                .expect_err("prepared stream was registered after shutdown");
+        assert_eq!(err.to_string(), "reactor is stopped");
+
+        let err = timeout(
+            Millis(1_000),
+            crate::Reactor::tcp_connect(&reactor, addr, SharedCfg::default()),
+        )
+        .await
+        .expect("tcp connect did not resolve")
+        .expect_err("tcp connect succeeded after shutdown");
+        assert_eq!(err.to_string(), "reactor is stopped");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "tcp connect reached the listener"
+        );
+
+        let path = std::env::temp_dir().join("ntex-iocp-stopped-reactor.sock");
+        let err = timeout(
+            Millis(1_000),
+            crate::Reactor::unix_connect(&reactor, path, SharedCfg::default()),
+        )
+        .await
+        .expect("unix connect did not resolve")
+        .expect_err("unix connect succeeded after shutdown");
+        assert_eq!(err.to_string(), "reactor is stopped");
     }
 
     /// STATEMENT: The IFS check rejects handles that are not sockets.
