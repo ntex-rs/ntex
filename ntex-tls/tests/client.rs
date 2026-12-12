@@ -170,12 +170,19 @@ impl Server {
         self.acceptor.accept(io).await
     }
 
+    // A client answering a `HelloRetryRequest` repeats its hello, so consecutive equal
+    // entries are counted once. rustls servers send one to OpenSSL clients since 0.23.49:
+    // they choose `secp384r1`, which OpenSSL offers without a key share.
     fn alpn(&self) -> Vec<Vec<Vec<u8>>> {
-        self.seen.lock().unwrap().alpn.clone()
+        let mut alpn = self.seen.lock().unwrap().alpn.clone();
+        alpn.dedup();
+        alpn
     }
 
     fn sni(&self) -> Vec<String> {
-        self.seen.lock().unwrap().sni.clone()
+        let mut sni = self.seen.lock().unwrap().sni.clone();
+        sni.dedup();
+        sni
     }
 }
 
