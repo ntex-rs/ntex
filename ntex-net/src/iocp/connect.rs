@@ -179,13 +179,18 @@ impl ConnectOps {
             )
         };
 
-        match ops::win32_result(res) {
+        let res = match ops::win32_result(res) {
             Poll::Pending => {
                 entry.insert(op);
+                return rx;
             }
-            Poll::Ready(Ok(())) => op.into_inner().complete(Ok(()), &self.0.streams),
-            Poll::Ready(Err(err)) => op.into_inner().complete(Err(err), &self.0.streams),
-        }
+            Poll::Ready(res) => res,
+        };
+        // Completed inline, no packet is queued for a socket attached with
+        // `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`. Release the slab before
+        // completion creates the stream.
+        drop(ops);
+        op.into_inner().complete(res, &self.0.streams);
         rx
     }
 }
@@ -348,7 +353,7 @@ mod tests {
     use socket2::{Protocol, Type};
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::System::IO::GetQueuedCompletionStatus;
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::IO::GetQueuedCompletionStatus};
 
     use super::*;
 
@@ -552,6 +557,43 @@ mod tests {
         assert_eq!(handler.in_flight(), 0);
         let err = rx.await.unwrap_err();
         assert_eq!(err.to_string(), "IO Driver is gone");
+    }
+
+    /// STATEMENT: A `ConnectEx` that fails synchronously fails its receiver inline, without
+    /// storing the operation or queueing a completion for it.
+    ///
+    /// HOW:
+    /// - Connect to port 0 on loopback, which `ConnectEx` rejects before going pending.
+    /// - Expect no stored operation and no queued completion packet.
+    /// - Expect the receiver to fail with `WSAEADDRNOTAVAIL`.
+    #[ntex::test]
+    async fn sync_connect_failure_completes_inline() {
+        let reactor = Reactor::new().unwrap();
+        let ops = ConnectOps::get(&reactor);
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let addr = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, 0));
+        let rx = ops.connect(sock, addr.into(), SharedCfg::default());
+        assert!(ops.0.ops.borrow().is_empty(), "failed connect was stored");
+
+        let (mut bytes, mut key, mut completed) = (0, 0, ptr::null_mut());
+        let res = syscall!(
+            BOOL,
+            GetQueuedCompletionStatus(
+                reactor.as_raw_handle().cast(),
+                &raw mut bytes,
+                &raw mut key,
+                &raw mut completed,
+                0,
+            )
+        );
+        assert_eq!(
+            res.unwrap_err().raw_os_error(),
+            Some(WAIT_TIMEOUT.cast_signed()),
+            "failed connect queued a completion"
+        );
+
+        let err = rx.await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WinSock::WSAEADDRNOTAVAIL));
     }
 
     fn lookup_error() -> io::Error {
