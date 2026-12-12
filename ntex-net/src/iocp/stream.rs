@@ -469,7 +469,8 @@ impl Handler for StreamOpsHandler {
                 .map(|item| (item.ops.read_ptr(), item.ops.read_overlapped()))
         });
         if let Some((op, overlapped)) = op {
-            // SAFETY: see `StreamCtl::read()`
+            // SAFETY: as in `StreamCtl::read()`. The item is not closing, so
+            // its `StreamCtl` is alive, see `StreamOpsStorage::drop_stream()`.
             unsafe { ops::ReadOperation::notified(op, overlapped) };
         }
     }
@@ -777,6 +778,20 @@ impl StreamItem {
 }
 
 impl StreamOpsStorage {
+    /// Marks the io task's handle dropped. The item is freed once the
+    /// `Handle` is dropped too and no operation is in flight.
+    ///
+    /// The ops are not paused here. A dispatch that reaches the io layer can
+    /// drop the `Handle`, so it relies on `StreamCtl` staying alive. Tasks
+    /// are not polled from a dispatch, and the io task is dropped only:
+    /// - after its `shutdown()` started the close, completions are then
+    ///   handled without the io layer and notifications skip the item,
+    /// - when its poll panics. ntex-rt does not catch task panics, the
+    ///   panic ends the reactor's run loop, and the reactor shuts down
+    ///   without dispatching to the io layer again, see `Driver::run()`,
+    /// - when the runtime is dropped, after the reactor has shut down.
+    ///
+    /// A runtime that catches the panics of its tasks would break this.
     fn drop_stream(&mut self, id: usize) {
         // Dropping while `StreamOps` handling event. The item is gone if
         // `cleanup()` already released it.

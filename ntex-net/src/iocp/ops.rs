@@ -409,9 +409,17 @@ impl ReadOperation {
         if let Some((ctx, err)) = failed {
             ctx.with_read_buf(|_| Poll::Ready(Err(err)));
         } else {
-            // SAFETY: the op stays live, its item is freed only once
-            // `StreamCtl` is dropped, and `optr` is its kernel header. No
-            // borrow of the op is held.
+            // `read()` does not take the completion as readiness, a blocking
+            // socket is re-checked with another zero-byte recv first. This
+            // costs one call per input on the blocking fallback only, and a
+            // recv cancelled from outside reports no input, so reading after
+            // it would block the reactor.
+            //
+            // SAFETY: `optr` is the op's kernel header, and no borrow of the
+            // op is held. The op stays live even if the read drops the
+            // stream's `Handle`: the item is freed only once `StreamCtl` is
+            // dropped too, which does not happen while a stream that is not
+            // closing is dispatched, see `StreamOpsStorage::drop_stream()`.
             unsafe { Self::read(this, optr.cast()) };
         }
         None
@@ -593,8 +601,8 @@ impl WriteOperation {
         };
 
         let status = ctx.update_write_status(st);
-        // SAFETY: the op stays live, its item is freed only once `StreamCtl`
-        // is dropped, and the io task that owns it does not run from here.
+        // SAFETY: the op stays live even if the write drops the stream's
+        // `Handle`, as for a read completion, see `ReadOperation::completed()`.
         // No borrow of the op is held.
         if unsafe { (*this).resume(status) } {
             // SAFETY: as above, `optr` is the op's kernel header
