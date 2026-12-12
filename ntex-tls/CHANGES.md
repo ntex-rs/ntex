@@ -71,6 +71,13 @@
   identity is loaded, as `PemFiles` does with the key file; an archive without
   a password holds its private key in plaintext
 
+* server (openssl and rustls): a certificate request lists only the subjects
+  of the CA certificates among the `ClientAuth` roots as acceptable issuers;
+  before, it also listed the subjects of pinned (non-CA) client certificates,
+  disclosing them to any client. A client that picks its certificate by these
+  names doesn't see the pinned ones, and with only pinned roots the list is
+  empty, which most clients read as any issuer
+
 * rustls and Windows: a trusted certificate that is not a CA (by OpenSSL's
   `X509_check_ca` rule) is trusted only as that exact peer certificate; before,
   any certificate signed with its key was trusted too (on Windows, if it had no

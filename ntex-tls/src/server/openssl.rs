@@ -223,7 +223,10 @@ fn client_auth(builder: &mut SslAcceptorBuilder, auth: &ClientAuth) -> io::Resul
             continue;
         }
         let cert = X509::from_der(root.der()).map_err(err)?;
-        builder.add_client_ca(&cert).map_err(err)?;
+        // Only CA names are listed to clients, a pinned certificate's name is not disclosed.
+        if crate::x509::crypto::is_ca_der(root.der()) {
+            builder.add_client_ca(&cert).map_err(err)?;
+        }
         store.add_cert(cert).map_err(err)?;
     }
     builder.set_cert_store(store.build());
