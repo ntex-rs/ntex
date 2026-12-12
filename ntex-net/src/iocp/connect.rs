@@ -1,12 +1,13 @@
 use std::os::windows::io::{AsRawSocket, RawSocket};
-use std::{cell::RefCell, io, mem, net, ptr, rc::Rc, task::Poll};
+use std::{cell::Cell, cell::RefCell, ffi::c_void, io, mem, net, ptr, rc::Rc, task::Poll};
 
 use ntex_io::Io;
 use ntex_rt::{Arbiter, syscall};
 use ntex_service::cfg::SharedCfg;
 use slab::Slab;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use windows_sys::{Win32::Networking::WinSock, core::GUID};
+use socket2::{Domain, SockAddr, Socket};
+use windows_sys::Win32::{Networking::WinSock, System::IO::OVERLAPPED};
+use windows_sys::core::{BOOL, GUID};
 
 use super::{
     Handler, OpBox, Overlapped, Reactor, ReactorApi, TcpStream, UnixStream, ops, stream::StreamOps,
@@ -30,12 +31,58 @@ struct ConnectOp {
 
 type Operations = RefCell<Slab<OpBox<ConnectOp>>>;
 
+/// `ConnectEx`, see [`ConnectOpsInner::connect_ex()`].
+type ConnectExFn = unsafe extern "system" fn(
+    WinSock::SOCKET,
+    *const WinSock::SOCKADDR,
+    i32,
+    *const c_void,
+    u32,
+    *mut u32,
+    *mut OVERLAPPED,
+) -> BOOL;
+
+/// Socket domains whose `ConnectEx` is cached.
+const CONNECT_EX_DOMAINS: [Domain; 3] = [Domain::IPV4, Domain::IPV6, Domain::UNIX];
+
 struct ConnectOpsInner {
     api: ReactorApi,
     streams: StreamOps,
     ops: Operations,
     cancelled: Queue<usize>,
-    connect: WinSock::LPFN_CONNECTEX,
+    /// `ConnectEx` of each of `CONNECT_EX_DOMAINS`, once looked up
+    connect_ex: [Cell<Option<ConnectExFn>>; CONNECT_EX_DOMAINS.len()],
+}
+
+impl ConnectOpsInner {
+    /// Returns the `ConnectEx` of the provider of `sock`.
+    ///
+    /// Extension functions belong to the provider of the socket they are
+    /// looked up on, which the Winsock catalog selects by the domain, type
+    /// and protocol of the socket. All connected sockets are TCP or Unix
+    /// stream sockets, so the function is looked up once per domain, on the
+    /// first socket that connects. A failed lookup is not cached.
+    fn connect_ex(&self, sock: &Socket, domain: Domain) -> io::Result<ConnectExFn> {
+        let slot = CONNECT_EX_DOMAINS
+            .iter()
+            .position(|d| *d == domain)
+            .map(|idx| &self.connect_ex[idx]);
+        if let Some(connect) = slot.and_then(Cell::get) {
+            return Ok(connect);
+        }
+
+        let connect = get_wsa_fn::<ConnectExFn>(sock.as_raw_socket(), WinSock::WSAID_CONNECTEX)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The socket provider has no ConnectEx function",
+                )
+            })?;
+        if let Some(slot) = slot {
+            slot.set(Some(connect));
+        }
+        Ok(connect)
+    }
 }
 
 impl ConnectOps {
@@ -45,17 +92,12 @@ impl ConnectOps {
         Arbiter::get_value(move || {
             let mut inner = None;
             reactor.register(|api| {
-                let dummy = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
-                    .expect("Cannot create socket");
-                let connect = get_wsa_fn(dummy.as_raw_socket(), WinSock::WSAID_CONNECTEX)
-                    .expect("Cannot get ConnectEx function");
-
                 let ops = Rc::new(ConnectOpsInner {
                     api,
                     streams,
-                    connect,
                     ops: RefCell::new(Slab::new()),
                     cancelled: Queue::new(),
+                    connect_ex: Default::default(),
                 });
                 inner = Some(ops.clone());
                 Box::new(ConnectOpsHandler { inner: ops })
@@ -87,61 +129,64 @@ impl ConnectOps {
             ))
         }
         .and_then(|baddr| sock.bind(&baddr))
-        .and_then(|()| {
+        .and_then(|()| self.0.connect_ex(&sock, addr.domain()))
+        .and_then(|connect| {
             self.0
                 .api
                 .attach_stream(sock.as_raw_socket() as _, addr.domain())
+                .map(|()| connect)
         });
 
-        if let Err(err) = result {
-            Receiver::new(Err(err))
-        } else {
-            let mut ops = self.0.ops.borrow_mut();
-            let entry = ops.vacant_entry();
+        let connect = match result {
+            Ok(connect) => connect,
+            Err(err) => return Receiver::new(Err(err)),
+        };
+        let mut ops = self.0.ops.borrow_mut();
+        let entry = ops.vacant_entry();
 
-            let idx = entry.key();
-            let inner = Rc::downgrade(&self.0);
-            let (sender, rx) = channel::create_with_cancel(move || {
-                if let Some(inner) = inner.upgrade() {
-                    inner.cancelled.push(idx);
-                    if let Err(err) = inner.api.notify() {
-                        log::error!("Cannot notify IOCP driver of cancelled connect: {err:?}");
-                    }
+        let idx = entry.key();
+        let inner = Rc::downgrade(&self.0);
+        let (sender, rx) = channel::create_with_cancel(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner.cancelled.push(idx);
+                if let Err(err) = inner.api.notify() {
+                    log::error!("Cannot notify IOCP driver of cancelled connect: {err:?}");
                 }
-            });
-            let op = OpBox::new(
-                self.0.api.overlapped(idx as u32),
-                ConnectOp {
-                    sock: Some(sock),
-                    addr,
-                    sender,
-                    cfg,
-                },
-            );
-            let mut sent = 0;
-            // SAFETY: The stored op keeps the socket, address and header live until completion;
-            // `ConnectEx` receives no data buffer and writes `sent` only during this call.
-            let res = unsafe {
-                self.0.connect.as_ref().unwrap()(
-                    op.sock.as_ref().unwrap().as_raw_socket() as _,
-                    op.addr.as_ptr().cast(),
-                    op.addr.len(),
-                    ptr::null(),
-                    0,
-                    &raw mut sent,
-                    op.as_overlapped(),
-                )
-            };
-
-            match ops::win32_result(res) {
-                Poll::Pending => {
-                    entry.insert(op);
-                }
-                Poll::Ready(Ok(())) => op.into_inner().complete(Ok(()), &self.0.streams),
-                Poll::Ready(Err(err)) => op.into_inner().complete(Err(err), &self.0.streams),
             }
-            rx
+        });
+        let op = OpBox::new(
+            self.0.api.overlapped(idx as u32),
+            ConnectOp {
+                sock: Some(sock),
+                addr,
+                sender,
+                cfg,
+            },
+        );
+        let mut sent = 0;
+        // SAFETY: `connect` is the `ConnectEx` of the socket's provider. The stored op keeps the
+        // socket, address and header live until completion; `ConnectEx` receives no data buffer
+        // and writes `sent` only during this call.
+        let res = unsafe {
+            connect(
+                op.sock.as_ref().unwrap().as_raw_socket() as _,
+                op.addr.as_ptr().cast(),
+                op.addr.len(),
+                ptr::null(),
+                0,
+                &raw mut sent,
+                op.as_overlapped(),
+            )
+        };
+
+        match ops::win32_result(res) {
+            Poll::Pending => {
+                entry.insert(op);
+            }
+            Poll::Ready(Ok(())) => op.into_inner().complete(Ok(()), &self.0.streams),
+            Poll::Ready(Err(err)) => op.into_inner().complete(Err(err), &self.0.streams),
         }
+        rx
     }
 }
 
@@ -274,6 +319,11 @@ impl Handler for ConnectOpsHandler {
 }
 
 fn get_wsa_fn<F>(sock: RawSocket, fguid: GUID) -> io::Result<Option<F>> {
+    #[cfg(test)]
+    if let Some(res) = tests::LOOKUP.take() {
+        return res.map(|()| None);
+    }
+
     let mut fptr = None;
     let mut returned = 0;
     syscall!(
@@ -295,6 +345,7 @@ fn get_wsa_fn<F>(sock: RawSocket, fguid: GUID) -> io::Result<Option<F>> {
 
 #[cfg(test)]
 mod tests {
+    use socket2::{Protocol, Type};
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::IO::GetQueuedCompletionStatus;
@@ -501,5 +552,84 @@ mod tests {
         assert_eq!(handler.in_flight(), 0);
         let err = rx.await.unwrap_err();
         assert_eq!(err.to_string(), "IO Driver is gone");
+    }
+
+    fn lookup_error() -> io::Error {
+        io::Error::from_raw_os_error(WinSock::WSAENOBUFS)
+    }
+
+    /// STATEMENT: A failed `ConnectEx` lookup fails only the connect that needs it, and
+    /// the next connect looks the function up again.
+    ///
+    /// HOW:
+    /// - Fail the lookup before creating the connect ops; expect them created, and the
+    ///   first connect to fail with the lookup error without storing an operation.
+    /// - Return a null function from the lookup; expect the connect to fail as
+    ///   unsupported.
+    /// - Connect again; expect it pending.
+    #[ntex::test]
+    async fn connect_ex_lookup_failure_fails_the_connect() {
+        let reactor = Reactor::new().unwrap();
+        let addr = net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let connect = |ops: &ConnectOps| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            ops.connect(sock, addr.into(), SharedCfg::default())
+        };
+
+        LOOKUP.set(Some(Err(lookup_error())));
+        let ops = ConnectOps::get(&reactor);
+        let err = connect(&ops).await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WinSock::WSAENOBUFS));
+        assert!(ops.0.ops.borrow().is_empty());
+
+        LOOKUP.set(Some(Ok(())));
+        let err = connect(&ops).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(ops.0.ops.borrow().is_empty());
+
+        let (rx, _, _) = pending_connect(&ops, addr);
+        drop(rx);
+        drain_connects(&reactor, &ops);
+    }
+
+    /// STATEMENT: `ConnectEx` is looked up once per socket domain, on a socket of that
+    /// domain.
+    ///
+    /// HOW:
+    /// - Start an IPv4 connect, then make the next lookup fail.
+    /// - Start another IPv4 connect; expect it pending without a lookup.
+    /// - Connect a Unix socket; expect it to fail with the lookup error.
+    #[ntex::test]
+    async fn connect_ex_is_looked_up_per_domain() {
+        let reactor = Reactor::new().unwrap();
+        let ops = ConnectOps::get(&reactor);
+        let addr = net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (rx, _, _) = pending_connect(&ops, addr);
+        drop(rx);
+        drain_connects(&reactor, &ops);
+
+        LOOKUP.set(Some(Err(lookup_error())));
+        let (rx, _, _) = pending_connect(&ops, addr);
+        drop(rx);
+        drain_connects(&reactor, &ops);
+
+        let path = std::env::temp_dir().join(format!("ntex-connect-ex-{}", std::process::id()));
+        let sock = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let err = ops
+            .connect(sock, SockAddr::unix(path).unwrap(), SharedCfg::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WinSock::WSAENOBUFS));
+    }
+
+    thread_local! {
+        /// Result of the next extension function lookup, `Ok` returns a null function.
+        pub(super) static LOOKUP: Cell<Option<io::Result<()>>> = const { Cell::new(None) };
     }
 }

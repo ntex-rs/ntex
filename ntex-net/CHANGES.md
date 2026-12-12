@@ -10,6 +10,11 @@
   example after a peer reset: the read held a mutable borrow of its operation
   while the stream's handle, dropped by the termination, read it
 
+* iocp: Look up `ConnectEx` on the socket being connected, once per address
+  family, and fail that connect if the lookup fails. It was looked up on an
+  IPv4 socket for all families, and a failed lookup panicked and left the
+  reactor unusable
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections
