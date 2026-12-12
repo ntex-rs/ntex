@@ -236,29 +236,14 @@ pub(crate) fn from_store(
             })?;
             (ctx, key)
         }
-        StoreSelector::Subject(subject) => {
-            let mut found: Option<(u64, CertContext, KeyHandle)> = None;
-            store
-                .for_each_subject(subject, |cert| {
-                    if !cert.is_time_valid() {
-                        return;
-                    }
-                    let not_after = cert.not_after();
-                    if found.as_ref().is_some_and(|(last, ..)| not_after <= *last) {
-                        return;
-                    }
-                    if let Some(key) = acquire_key(cert) {
-                        found = Some((not_after, cert.duplicate(), key));
-                    }
-                })
-                .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
-            let (_, ctx, key) = found.ok_or_else(|| {
+        StoreSelector::Subject(subject) => store
+            .select_by_subject(subject, acquire_key)
+            .map_err(|e| Error::InvalidIdentity(e.to_string()))?
+            .ok_or_else(|| {
                 Error::NotFound(format!(
                     "no valid certificate with an accessible private key matches subject {subject:?} in {name}"
                 ))
-            })?;
-            (ctx, key)
-        }
+            })?,
     };
     identity(ctx, key, engine, None, false, None)
 }

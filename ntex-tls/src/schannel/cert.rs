@@ -9,10 +9,12 @@ use windows_sys::Win32::Foundation::E_ACCESSDENIED;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom,
     CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_PARA, CERT_CONTEXT,
-    CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
-    CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE,
-    CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_EXPORTABLE,
-    CRYPT_KEY_PROV_INFO, CertGetCertificateContextProperty, CertSetCertificateContextProperty,
+    CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC,
+    CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_NCRYPT_KEY_SPEC, CERT_SYSTEM_STORE_CURRENT_USER,
+    CERT_SYSTEM_STORE_LOCAL_MACHINE, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
+    CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG,
+    CRYPT_EXPORTABLE, CRYPT_KEY_PROV_INFO, CertGetCertificateContextProperty,
+    CertSetCertificateContextProperty, CryptAcquireCertificatePrivateKey, CryptReleaseContext,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_ALLOW_EXPORT_FLAG, NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG,
     NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG,
     NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NCRYPT_SILENT_FLAG, NCRYPTBUFFER_PKCS_KEY_NAME,
@@ -132,7 +134,7 @@ impl Certificate {
         let flags = PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP | CRYPT_EXPORTABLE;
         let store = CertStore::from_pfx(der, Some(password), flags)?;
         let (cert, ()) = store
-            .find_map(|cert| has_private_key(cert).then_some(()))
+            .find_map(|cert| cert.has_private_key().then_some(()))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -176,7 +178,7 @@ impl Certificate {
         let cert = store
             .find_sha1(thumbprint)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "certificate is not found"))?;
-        if has_private_key(&cert) {
+        if cert.has_private_key() {
             Ok(Self(Arc::new(CertContext::new(cert))))
         } else {
             Err(io::Error::new(
@@ -193,8 +195,12 @@ impl Certificate {
     /// `", "`, case-insensitively, for example `"client.example.com"`.
     /// Attribute names are not part of the matched string, `"CN=client.example.com"`
     /// does not match.
-    /// Only currently valid certificates with a private key are considered,
-    /// the one that expires last is used.
+    /// Only currently valid certificates whose private key this process can open
+    /// are considered. As with Kestrel, a certificate whose simple name (its CN,
+    /// or another name attribute without one) equals `subject`, case-insensitively,
+    /// is preferred to one that only contains it; among the preferred ones, the one
+    /// that expires last is used. A preferred certificate skipped because its private
+    /// key can't be opened is logged as a warning.
     /// The existing store is opened read-only and no chain trust validation is
     /// performed.
     ///
@@ -215,23 +221,13 @@ impl Certificate {
             ));
         }
         let store = open_store(location, store)?;
-
-        let mut found: Option<(u64, win::CertContext)> = None;
-        store.for_each_subject(subject, |cert| {
-            if !cert.is_time_valid() || !has_private_key(cert) {
-                return;
-            }
-            let not_after = cert.not_after();
-            if found.as_ref().is_none_or(|(last, _)| not_after > *last) {
-                found = Some((not_after, cert.duplicate()));
-            }
-        })?;
-        found
-            .map(|(_, cert)| Self(Arc::new(CertContext::new(cert))))
+        store
+            .select_by_subject(subject, |cert| can_open_key(cert).then_some(()))?
+            .map(|(cert, ())| Self(Arc::new(CertContext::new(cert))))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "no valid certificate with a private key matches the subject",
+                    "no valid certificate with an accessible private key matches the subject",
                 )
             })
     }
@@ -859,25 +855,35 @@ fn describe(cert: &Cert) -> String {
     out
 }
 
-/// Checks a certificate context for a key handle or provider association.
+/// Opens the private key of `cert` silently, CNG or `CryptoAPI`, and releases it.
 ///
-/// This examines properties only; it does not open the key or prove that the
-/// current process has permission to use it.
-fn has_private_key(cert: &Cert) -> bool {
-    [
-        CERT_KEY_PROV_INFO_PROP_ID,
-        CERT_KEY_CONTEXT_PROP_ID,
-        CERT_NCRYPT_KEY_HANDLE_PROP_ID,
-    ]
-    .into_iter()
-    .any(|prop| {
-        let mut len = 0u32;
-        // SAFETY: the context is live; null output queries the size.
-        unsafe {
-            CertGetCertificateContextProperty(cert.as_ptr(), prop, ptr::null_mut(), &raw mut len)
-                != 0
+/// Unlike [`Cert::has_private_key`], this fails if the key is missing or the current
+/// process may not use it.
+fn can_open_key(cert: &Cert) -> bool {
+    let mut handle = 0;
+    let mut spec: CERT_KEY_SPEC = 0;
+    let mut free = 0;
+    // SAFETY: `cert` is live, the out pointers are valid.
+    let ok = unsafe {
+        CryptAcquireCertificatePrivateKey(
+            cert.as_ptr(),
+            CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+            ptr::null(),
+            &raw mut handle,
+            &raw mut spec,
+            &raw mut free,
+        )
+    } != 0;
+    if ok && free != 0 {
+        if spec == CERT_NCRYPT_KEY_SPEC {
+            // SAFETY: `pfCallerFreeProvOrNCryptKey` set, the caller owns the CNG key.
+            unsafe { NCryptFreeObject(handle) };
+        } else {
+            // SAFETY: `pfCallerFreeProvOrNCryptKey` set, the caller owns the provider.
+            unsafe { CryptReleaseContext(handle, 0) };
         }
-    })
+    }
+    ok
 }
 
 #[cfg(test)]
@@ -965,7 +971,7 @@ mod tests {
         let other = Certificate::from_pkcs12(PFX, "ntex").unwrap();
         assert!(format!("{cert:?}").contains("Certificate"));
         assert_eq!(cert.der(), other.der());
-        assert!(has_private_key(cert.context()));
+        assert!(cert.context().has_private_key());
 
         let name = key_name(&cert);
         let other_name = key_name(&other);
@@ -1045,7 +1051,7 @@ mod tests {
         let store = open_store(CertStoreLocation::CurrentUser, "Root").unwrap();
         let (_, thumbprint) = store
             .find_map(|cert| {
-                if has_private_key(cert) {
+                if cert.has_private_key() {
                     return None;
                 }
                 let mut thumbprint = [0u8; 20];

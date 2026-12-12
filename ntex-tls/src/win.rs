@@ -13,25 +13,27 @@ use windows_sys::Win32::Security::Cryptography::{
     AUTHTYPE_SERVER, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
     CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_ENGINE_CONFIG, CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG,
     CERT_CHAIN_PARA, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
-    CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_FIND_SUBJECT_STR_W, CERT_INFO, CERT_STORE_ADD_ALWAYS,
-    CERT_STORE_ADD_NEW, CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG,
-    CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
-    CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_DEFINED_NAME_CONSTRAINT,
-    CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT,
-    CERT_TRUST_HAS_NOT_SUPPORTED_NAME_CONSTRAINT, CERT_TRUST_HAS_WEAK_SIGNATURE,
-    CERT_TRUST_INVALID_BASIC_CONSTRAINTS, CERT_TRUST_INVALID_NAME_CONSTRAINTS,
-    CERT_TRUST_IS_CYCLIC, CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_NOT_TIME_VALID,
-    CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_IS_PARTIAL_CHAIN, CERT_TRUST_IS_UNTRUSTED_ROOT,
-    CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
-    CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE, CertAddEncodedCertificateToStore,
-    CertCloseStore, CertCreateCertificateChainEngine, CertCreateCertificateContext,
-    CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFindCertificateInStore,
-    CertFreeCertificateChain, CertFreeCertificateChainEngine, CertFreeCertificateContext,
-    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy,
-    CertVerifyTimeValidity, CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE,
-    HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE,
-    NCryptFreeObject, NCryptOpenStorageProvider, PFXImportCertStore, PFXIsPFXBlob,
-    PKCS_7_ASN_ENCODING, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
+    CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_FIND_SUBJECT_STR_W, CERT_INFO,
+    CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_STORE_ADD_ALWAYS, CERT_STORE_ADD_NEW,
+    CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY,
+    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT,
+    CERT_TRUST_HAS_NOT_DEFINED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT,
+    CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT, CERT_TRUST_HAS_NOT_SUPPORTED_NAME_CONSTRAINT,
+    CERT_TRUST_HAS_WEAK_SIGNATURE, CERT_TRUST_INVALID_BASIC_CONSTRAINTS,
+    CERT_TRUST_INVALID_NAME_CONSTRAINTS, CERT_TRUST_IS_CYCLIC, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
+    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_TRUST_IS_PARTIAL_CHAIN,
+    CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_NO_ERROR, CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB,
+    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateChainEngine,
+    CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
+    CertFindCertificateInStore, CertFreeCertificateChain, CertFreeCertificateChainEngine,
+    CertFreeCertificateContext, CertGetCertificateChain, CertGetCertificateContextProperty,
+    CertGetNameStringW, CertOpenStore, CertVerifyCertificateChainPolicy, CertVerifyTimeValidity,
+    CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData,
+    HTTPSPolicyCallbackData_0, MS_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCryptFreeObject,
+    NCryptOpenStorageProvider, PFXImportCertStore, PFXIsPFXBlob, PKCS_7_ASN_ENCODING,
+    USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
 };
 use windows_sys::core::{HRESULT, PCWSTR};
 
@@ -149,6 +151,56 @@ impl Cert {
     pub(crate) fn not_after(&self) -> u64 {
         let t = self.info().NotAfter;
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+
+    /// Simple display name of the subject: its CN or, without one, another name attribute,
+    /// like .NET's `X509NameType.SimpleName`; empty if there is none.
+    pub(crate) fn simple_name(&self) -> String {
+        let name = |buf: *mut u16, len: u32| {
+            // SAFETY: the context is live; `buf` is null with `len` 0 to query the length, or
+            // writable for `len` units.
+            unsafe {
+                CertGetNameStringW(
+                    self.as_ptr(),
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    0,
+                    ptr::null(),
+                    buf,
+                    len,
+                )
+            }
+        };
+        let len = name(ptr::null_mut(), 0);
+        let mut buf = vec![0u16; len as usize];
+        let len = name(buf.as_mut_ptr(), len) as usize;
+        // the length includes the terminating NUL
+        buf.truncate(len.saturating_sub(1));
+        String::from_utf16_lossy(&buf)
+    }
+
+    /// Checks the context for a key handle or provider association.
+    ///
+    /// This examines properties only; it does not open the key or prove that the current
+    /// process has permission to use it.
+    pub(crate) fn has_private_key(&self) -> bool {
+        [
+            CERT_KEY_PROV_INFO_PROP_ID,
+            CERT_KEY_CONTEXT_PROP_ID,
+            CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+        ]
+        .into_iter()
+        .any(|prop| {
+            let mut len = 0u32;
+            // SAFETY: the context is live; null output queries the size.
+            unsafe {
+                CertGetCertificateContextProperty(
+                    self.as_ptr(),
+                    prop,
+                    ptr::null_mut(),
+                    &raw mut len,
+                ) != 0
+            }
+        })
     }
 
     /// Takes a new owned reference to this context.
@@ -434,23 +486,48 @@ impl CertStore {
         unsafe { scan(self.as_raw(), Query::All, f) }
     }
 
-    /// Visits the certificates whose subject contains `subject`, see `CERT_FIND_SUBJECT_STR_W`.
+    /// Selects a currently valid certificate by subject, like Kestrel's `LoadFromStoreCert`.
+    ///
+    /// Candidates contain `subject` in their subject attribute values joined by `", "`,
+    /// case-insensitively, see `CERT_FIND_SUBJECT_STR_W`. Those whose simple name equals
+    /// `subject` case-insensitively are tried first, each group from the one that expires last.
+    /// Returns the first candidate `key` maps to `Some`, with the mapped value. Candidates
+    /// skipped although they have a private key are logged.
     ///
     /// Fails with `InvalidInput` if `subject` contains a NUL.
-    pub(crate) fn for_each_subject(
+    pub(crate) fn select_by_subject<T>(
         &self,
         subject: &str,
-        mut f: impl FnMut(&Cert),
-    ) -> io::Result<()> {
-        let subject = wide(subject, "certificate subject")?;
+        mut key: impl FnMut(&Cert) -> Option<T>,
+    ) -> io::Result<Option<(CertContext, T)>> {
+        let query = wide(subject, "certificate subject")?;
+        let lower = subject.to_lowercase();
+        let mut found = Vec::new();
         // SAFETY: the store is open.
         unsafe {
-            scan(self.as_raw(), Query::Subject(&subject), |cert| {
-                f(cert);
+            scan(self.as_raw(), Query::Subject(&query), |cert| {
+                if cert.is_time_valid() {
+                    let exact = cert.simple_name().to_lowercase() == lower;
+                    found.push((exact, cert.not_after(), cert.duplicate()));
+                }
                 None::<()>
             })
         };
-        Ok(())
+        // stable, equal candidates keep the store order
+        found.sort_by_key(|&(exact, not_after, _)| std::cmp::Reverse((exact, not_after)));
+        for (_, _, cert) in found {
+            if let Some(value) = key(&cert) {
+                return Ok(Some((cert, value)));
+            }
+            if cert.has_private_key() {
+                log::warn!(
+                    "Certificate '{}' ({}) matches subject {subject:?} but its private key is not usable, it is skipped",
+                    cert.simple_name(),
+                    hex::encode_upper(crate::x509::digest::sha1(cert.der())),
+                );
+            }
+        }
+        Ok(None)
     }
 }
 
