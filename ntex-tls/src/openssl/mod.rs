@@ -1070,6 +1070,70 @@ pub(crate) mod tests {
         res.unwrap();
     }
 
+    /// STATEMENT: After a PSK handshake both ends report the client's PSK identity.
+    ///
+    /// HOW:
+    /// - Configure a TLS 1.2 PSK cipher suite without certificates; the client callback
+    ///   sends identity `ntex-client` and the server callback accepts only it.
+    /// - Check `PskIdentity` on both ends and exchange data.
+    #[ntex::test]
+    async fn psk_identity() {
+        const PSK: &[u8] = b"0123456789abcdef";
+        let context = |server: bool| {
+            let mut builder = ssl::SslContext::builder(SslMethod::tls()).unwrap();
+            builder.set_cipher_list("PSK-AES128-GCM-SHA256").unwrap();
+            builder
+                .set_max_proto_version(Some(ssl::SslVersion::TLS1_2))
+                .unwrap();
+            if server {
+                builder.set_psk_server_callback(|_, identity, psk| {
+                    if identity != Some(b"ntex-client") {
+                        return Ok(0);
+                    }
+                    psk[..PSK.len()].copy_from_slice(PSK);
+                    Ok(PSK.len())
+                });
+            } else {
+                builder.set_psk_client_callback(|_, _, identity, psk| {
+                    identity[..12].copy_from_slice(b"ntex-client\0");
+                    psk[..PSK.len()].copy_from_slice(PSK);
+                    Ok(PSK.len())
+                });
+            }
+            builder.build()
+        };
+
+        let (client, server) = pair();
+        let (client, server) = join(
+            connect(
+                Io::new(client, SharedCfg::new("CLI")),
+                ssl::Ssl::new(&context(false)).unwrap(),
+            ),
+            handshake(
+                Io::new(server, SharedCfg::new("SRV")),
+                ssl::Ssl::new(&context(true)).unwrap(),
+                true,
+            ),
+        )
+        .await;
+        let (client, server) = (client.unwrap(), server.unwrap());
+        for io in [&client, &server] {
+            assert_eq!(
+                io.query::<PskIdentity>().as_ref(),
+                Some(&PskIdentity(Bytes::from_static(b"ntex-client")))
+            );
+        }
+
+        client
+            .send(Bytes::from_static(b"ping"), &BytesCodec)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.recv(&BytesCodec).await.unwrap().unwrap(),
+            &b"ping"[..]
+        );
+    }
+
     /// STATEMENT: Connections without ALPN or SNI report HTTP/1 and no server name.
     ///
     /// HOW:
@@ -1334,12 +1398,16 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
-    /// STATEMENT: Handshake failures preserve timeout and disconnect errors and reject non-TLS data.
+    /// STATEMENT: Handshake failures preserve timeout and disconnect errors, reject non-TLS
+    /// data, and a session OpenSSL can't start fails at once.
     ///
     /// HOW:
     /// - Stall an acceptor with a 50 ms timeout and check for `TimedOut` and released capacity.
     /// - Disconnect during server negotiation and check for `UnexpectedEof`; also check
     ///   that plain HTTP input and a disconnected connector peer produce errors.
+    /// - Check a client handshake error flushes its alert to the server.
+    /// - Connect with a minimum version above the maximum to a peer that never answers
+    ///   and check `connect` returns `Other`.
     #[ntex::test]
     async fn handshake_errors() {
         use ntex_service::Pipeline;
@@ -1410,6 +1478,29 @@ pub(crate) mod tests {
             srv_err.to_string().contains("alert"),
             "expected TLS alert error, got {srv_err}"
         );
+
+        // a session OpenSSL can't start fails without waiting for the peer
+        let (_client, server) = pair();
+        let mut no_versions = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
+        no_versions
+            .set_min_proto_version(Some(ssl::SslVersion::TLS1_3))
+            .unwrap();
+        no_versions
+            .set_max_proto_version(Some(ssl::SslVersion::TLS1_2))
+            .unwrap();
+        let ssl = no_versions
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let res = ntex_util::time::timeout(
+            Millis(5_000),
+            connect(Io::new(server, SharedCfg::new("CLI")), ssl),
+        )
+        .await
+        .expect("handshake waited for the peer");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Other);
     }
 
     /// STATEMENT: Acceptor readiness waits for handshake capacity and resumes when it is released.
