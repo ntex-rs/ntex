@@ -88,6 +88,9 @@ impl ClientBuilder<Identity> {
                 .iter()
                 .cloned()
                 .collect::<RootCertStore>();
+            // `builder_with_provider` can't keep this provider choice: the process
+            // default, else the one enabled by the rustls crate features
+            #[allow(deprecated)]
             let mut config = RustlsClientConfig::builder()
                 .with_root_certificates(cert_store)
                 .with_no_client_auth();

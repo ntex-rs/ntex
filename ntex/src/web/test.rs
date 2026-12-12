@@ -1757,7 +1757,10 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         let key = rustls_pemfile::private_key(key_file).unwrap().unwrap();
-        let cfg = tls_rustls::ServerConfig::builder()
+        let provider = tls_rustls::crypto::ring::default_provider();
+        let cfg = tls_rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
             .unwrap();
