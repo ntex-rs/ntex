@@ -152,6 +152,24 @@ impl ReadOperation {
         self.flags.contains(Flags::WAITING)
     }
 
+    /// Drops the parts of a leaked operation that the kernel does not use.
+    ///
+    /// A recv in flight is zero-byte, the kernel only completes into the
+    /// operation's header, see `OpPairBox::leak()`.
+    ///
+    /// # Safety
+    ///
+    /// `this` points to a live operation in a leaked allocation, which is not
+    /// used afterwards.
+    pub(crate) unsafe fn release_leaked(this: *mut Self) {
+        // SAFETY: the caller gives up the operation, each field is read once
+        // and the allocation is never dropped
+        unsafe {
+            drop(ptr::read(&raw const (*this).ctx));
+            drop(ptr::read(&raw const (*this).resumer));
+        }
+    }
+
     /// Whether the socket could not be switched to non-blocking mode.
     pub(crate) fn is_blocking(&self) -> bool {
         self.flags.contains(Flags::BLOCKING)
@@ -548,6 +566,27 @@ impl WriteOperation {
     /// Whether a send is in flight, so the kernel still owns this operation.
     pub(crate) fn is_pending(&self) -> bool {
         self.flags.contains(Flags::WAITING)
+    }
+
+    /// Drops the parts of a leaked operation that the kernel does not use.
+    ///
+    /// The kernel completes into the operation's header, and reads the pages
+    /// of a send in flight, see `OpPairBox::leak()`.
+    ///
+    /// # Safety
+    ///
+    /// `this` points to a live operation in a leaked allocation, which is not
+    /// used afterwards.
+    pub(crate) unsafe fn release_leaked(this: *mut Self) {
+        // SAFETY: the caller gives up the operation, each field is read once
+        // and the allocation is never dropped
+        unsafe {
+            if !(*this).is_pending() {
+                drop(ptr::read(&raw const (*this).pages));
+            }
+            drop(ptr::read(&raw const (*this).ctx));
+            drop(ptr::read(&raw const (*this).resumer));
+        }
     }
 
     pub(crate) fn pause(&mut self, overlapped: *mut OVERLAPPED) -> bool {
