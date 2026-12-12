@@ -905,8 +905,14 @@ impl WeakStreamCtl {
             .flatten()
     }
 
+    /// Starts a send of buffered output, without the write task.
+    ///
+    /// Does nothing if called while the storage is in use, from a filter that
+    /// processes the output of another stream for example. The write task
+    /// sends the output then: the io layer unpauses writes before this call,
+    /// and wakes the write task if they are still unpaused after it.
     pub(crate) fn write(&self) {
-        self.inner.with(|st| {
+        let _ = self.inner.try_with(|st| {
             if let Some(item) = st.streams.get(self.id)
                 && !item.is_closing()
             {
