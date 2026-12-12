@@ -6,8 +6,8 @@ use tls_rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Se
 use tls_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use tls_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tls_rustls::{
-    ClientConfig, DigitallySignedStruct, SignatureScheme, SupportedProtocolVersion,
-    sign::SingleCertAndKey, version,
+    CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme,
+    SupportedProtocolVersion, sign::SingleCertAndKey, version,
 };
 
 use super::{Backend, TlsClientConfig, private};
@@ -79,7 +79,8 @@ impl Backend for Rustls {
 
 /// Custom roots, or the operating system trust store, split into CA anchors and pins.
 ///
-/// Custom CA roots are trusted only within their validity period.
+/// Custom CA roots are trusted only within their validity period. System roots not valid
+/// now are skipped.
 fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
     if let Some(roots) = &cfg.roots {
         let mut store = Roots::new();
@@ -91,16 +92,24 @@ fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
         return Ok(store);
     }
 
-    let mut store = Roots::system();
+    let mut store = Roots::system(UnixTime::now());
     let native = rustls_native_certs::load_native_certs();
     for err in &native.errors {
         log::warn!("Cannot load system trust roots: {err}");
     }
-    let ignored = native
-        .certs
-        .iter()
-        .filter(|cert| store.add(cert).is_err())
-        .count();
+    let (mut outdated, mut ignored) = (0, 0);
+    for cert in &native.certs {
+        match store.add(cert) {
+            Ok(()) => {}
+            Err(tls_rustls::Error::InvalidCertificate(
+                CertificateError::Expired | CertificateError::NotValidYet,
+            )) => outdated += 1,
+            Err(_) => ignored += 1,
+        }
+    }
+    if outdated > 0 {
+        log::debug!("Ignored {outdated} system trust roots outside their validity period");
+    }
     if ignored > 0 {
         log::debug!("Ignored {ignored} unparsable system trust roots");
     }

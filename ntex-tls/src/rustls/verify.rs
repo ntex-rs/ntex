@@ -8,7 +8,7 @@
 //!
 //! A `WebPKI` anchor also omits the validity period of its certificate. Only the anchors
 //! valid at verification time take part in path building, as OpenSSL and the Windows
-//! chain checks require.
+//! chain checks require. System trust store roots are checked once, when loaded.
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tls_rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -31,8 +31,9 @@ pub(crate) struct Roots {
     pub(crate) anchors: RootCertStore,
     /// Validity period of each anchor, in seconds since the Unix epoch.
     validity: Vec<(i64, i64)>,
-    /// Whether anchors are trusted only within their validity period.
-    dated: bool,
+    /// For system roots, the load time, in seconds since the Unix epoch; `None` if anchors
+    /// are trusted only within their validity period.
+    loaded_at: Option<i64>,
     pub(crate) pins: Vec<Pin>,
 }
 
@@ -42,16 +43,16 @@ impl Roots {
         Self {
             anchors: RootCertStore::empty(),
             validity: Vec::new(),
-            dated: true,
+            loaded_at: None,
             pins: Vec::new(),
         }
     }
 
-    /// Roots of the system trust store, whose CA anchors are trusted at any time, as by
-    /// `WebPKI`.
-    pub(crate) fn system() -> Self {
+    /// Roots of the system trust store, loaded at `now`. A certificate not valid at `now`
+    /// is rejected; the CA anchors are then trusted at any time, as by `WebPKI`.
+    pub(crate) fn system(now: UnixTime) -> Self {
         Self {
-            dated: false,
+            loaded_at: Some(secs(now)),
             ..Self::new()
         }
     }
@@ -59,27 +60,32 @@ impl Roots {
     /// Adds a CA certificate as an anchor, and any other certificate as a pin.
     ///
     /// # Errors
-    /// The certificate can't be parsed, or rustls rejects it as an anchor.
+    /// The certificate can't be parsed, rustls rejects it as an anchor, or, for system
+    /// roots, it is not valid at the load time.
     pub(crate) fn add(&mut self, der: &[u8]) -> Result<(), Error> {
         let bad = || Error::InvalidCertificate(CertificateError::BadEncoding);
         let (_, cert) = X509Certificate::from_der(der).map_err(|_| bad())?;
         // A pin must parse as an anchor too.
         webpki::anchor_from_trusted_cert(&CertificateDer::from(der)).map_err(|_| bad())?;
+        let not_before = cert.validity().not_before.timestamp();
+        let not_after = cert.validity().not_after.timestamp();
+        match self.loaded_at {
+            Some(now) if now < not_before => return Err(CertificateError::NotValidYet.into()),
+            Some(now) if now > not_after => return Err(CertificateError::Expired.into()),
+            _ => {}
+        }
         if is_ca(&cert) {
             self.anchors.add(CertificateDer::from(der.to_vec()))?;
-            self.validity.push(if self.dated {
-                (
-                    cert.validity().not_before.timestamp(),
-                    cert.validity().not_after.timestamp(),
-                )
+            self.validity.push(if self.loaded_at.is_none() {
+                (not_before, not_after)
             } else {
                 (i64::MIN, i64::MAX)
             });
         } else {
             self.pins.push(Pin {
                 der: der.to_vec(),
-                not_before: cert.validity().not_before.timestamp(),
-                not_after: cert.validity().not_after.timestamp(),
+                not_before,
+                not_after,
                 server_auth: eku_allows(&cert, |eku| eku.server_auth),
                 client_auth: eku_allows(&cert, |eku| eku.client_auth),
             });
@@ -381,5 +387,42 @@ impl ClientCertVerifier for PinnedClient {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x509::testgen::{self, San};
+
+    /// STATEMENT: A system trust root not valid at load time is rejected, CA or not, while
+    /// custom roots keep it and check its validity at verification time.
+    ///
+    /// HOW:
+    /// - Make an expired, a future and a currently valid self-signed certificate, each as
+    ///   a CA and as a non-CA.
+    /// - Add them to `Roots::system(now)`: the expired one fails with `Expired`, the future
+    ///   one with `NotValidYet`, and only the valid CA and non-CA are kept.
+    /// - Add the expired and future ones to `Roots::new()`: all are kept.
+    #[test]
+    fn system_roots_valid_at_load() {
+        let key = testgen::key();
+        let cert =
+            |ca, days| testgen::cert("ntex system root", ca, None, &key, &San::default(), days);
+        let mut system = Roots::system(UnixTime::now());
+        let mut custom = Roots::new();
+        for ca in [true, false] {
+            for (days, err) in [
+                ((-30, -1), CertificateError::Expired),
+                ((1, 30), CertificateError::NotValidYet),
+            ] {
+                let cert = cert(ca, days);
+                assert_eq!(system.add(cert.der()), Err(err.into()));
+                custom.add(cert.der()).unwrap();
+            }
+            system.add(cert(ca, (-1, 30)).der()).unwrap();
+        }
+        assert_eq!((system.anchors.len(), system.pins.len()), (1, 1));
+        assert_eq!((custom.anchors.len(), custom.pins.len()), (2, 2));
     }
 }
