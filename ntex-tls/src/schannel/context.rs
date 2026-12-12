@@ -537,21 +537,30 @@ impl Context {
         Ok(())
     }
 
-    /// Refuses a TLS 1.2 or earlier renegotiation on the server.
+    /// Refuses a TLS 1.2 or earlier renegotiation on the server, or on any
+    /// connection that has already sent `close_notify`.
     ///
-    /// Schannel would complete it without the client verifier, and the client
-    /// could replace or drop the verified certificate. TLS 1.3 post-handshake
-    /// messages, e.g. key updates, are allowed. On refusal appends a fatal
-    /// alert to `output`, best effort, and fails with `InvalidData`.
+    /// On a server, Schannel would complete it without the client verifier,
+    /// and the client could replace or drop the verified certificate. After
+    /// `close_notify`, no further handshake messages may be sent. TLS 1.3
+    /// post-handshake messages, e.g. key updates, are allowed. On refusal
+    /// while streaming, appends a fatal alert to `output`, best effort, and
+    /// fails with `InvalidData`.
     pub(super) fn check_renegotiation(
         &mut self,
+        closed: bool,
         output: &mut ntex_bytes::BytePages,
     ) -> io::Result<()> {
-        if !self.is_server() || self.version == Some(TlsVersion::Tls13) {
+        if self.version == Some(TlsVersion::Tls13) {
             return Ok(());
         }
-        // sent as `handshake_failure`, `no_renegotiation` is a warning only
-        let _ = self.fatal_alert(SEC_I_RENEGOTIATE, output);
+        if !closed && !self.is_server() {
+            return Ok(());
+        }
+        if !closed {
+            // sent as `handshake_failure`, `no_renegotiation` is a warning only
+            let _ = self.fatal_alert(SEC_I_RENEGOTIATE, output);
+        }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "TLS renegotiation is not supported",
