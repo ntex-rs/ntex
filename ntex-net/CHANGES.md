@@ -6,6 +6,10 @@
   as errors instead of zero-byte transfers or successful connects, and a send
   to a shut down socket as `BrokenPipe`
 
+* iocp: Fix undefined behavior when a read terminates the connection, for
+  example after a peer reset: the read held a mutable borrow of its operation
+  while the stream's handle, dropped by the termination, read it
+
 ## [4.14.1] - 2026-12-04
 
 * The io-uring, polling and IOCP reactors send the writes that connections
