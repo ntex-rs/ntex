@@ -1,38 +1,41 @@
 # Changes
 
-## [4.13.0] - 2026-12-12
+## [4.13.0] - 2026-12-13
 
-* client: `ClientBuilder::secure(cfg, backend)` configures HTTPS with a
+* client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a
   backend-neutral `ntex::tls::client::TlsClientConfig` and a backend
   (`Openssl`, `Rustls`, `Schannel`); without ALPN protocols in `cfg` it offers
   h2 and http/1.1
 
-* ws: `WsClient::secure(cfg, backend)` configures TLS the same way; without
+* ws: `WsClient::tls(cfg, backend)` configures TLS the same way; without
   ALPN protocols in `cfg` it offers http/1.1
 
 * client, ws: Deprecate `ClientBuilder::openssl`, `ClientBuilder::rustls`,
-  `WsClient::openssl` and `WsClient::rustls`; use `secure`, or pass a native
-  connector to `ClientBuilder::secure_connector` or `WsClient::connector`
+  `WsClient::openssl` and `WsClient::rustls`; use `tls`, or pass a native
+  connector to `ClientBuilder::tls_connector` or `WsClient::connector`
 
-* http: `http::secure(acceptor, service)` serves an HTTP service through any
+* client: Rename `ClientBuilder::secure_connector` to
+  `ClientBuilder::tls_connector`; the old name is deprecated
+
+* http: `http::over_tls(acceptor, service)` serves an HTTP service through any
   TLS acceptor, including `ntex::tls::server::TlsServerAcceptor`; it adds no
   ALPN protocols of its own
 
-* web: `HttpServer::bind_secure(addr, &tls, backend, cfg)` and
-  `HttpServer::listen_secure` serve HTTPS with a backend-neutral
+* web: `HttpServer::bind_tls(addr, &tls, backend, cfg)` and
+  `HttpServer::listen_tls` serve HTTPS with a backend-neutral
   `ntex::tls::server::TlsServerConfig` and a backend (`Openssl`, `Rustls`,
   `Schannel`); without ALPN protocols in `tls` they offer h2 and http/1.1, and
   a client offering only other protocols is rejected unless the config sets
   `AlpnMismatch::Ignore`
 
-* web: `web::test::TestServerConfig::secure(acceptor)` runs the test server
+* web: `web::test::TestServerConfig::tls(acceptor)` runs the test server
   over TLS with any `Send + Sync` acceptor
 
 * http, web: Deprecate `http::openssl`, `http::rustls`,
   `HttpServer::bind_openssl`, `HttpServer::bind_rustls`,
   `HttpServer::listen_openssl`, `HttpServer::listen_rustls`,
-  `TestServerConfig::openssl` and `TestServerConfig::rustls`; use `secure`,
-  `bind_secure` or `listen_secure`
+  `TestServerConfig::openssl` and `TestServerConfig::rustls`; use
+  `http::over_tls`, `bind_tls`, `listen_tls` or `TestServerConfig::tls`
 
 * http: JSON bodies and payloads are encoded and decoded with `serde_json` by
   default; `sonic-rs` is an optional dependency, enabled with the new

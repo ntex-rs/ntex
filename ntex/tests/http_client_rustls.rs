@@ -13,7 +13,7 @@ mod rustls_utils;
 /// STATEMENT: The rustls HTTP client reuses one negotiated HTTP/2 connection.
 ///
 /// HOW:
-/// - Count server connections and build the client with `ClientBuilder::secure` and the rustls
+/// - Count server connections and build the client with `ClientBuilder::tls` and the rustls
 ///   backend, which offers HTTP/2 and HTTP/1.1.
 /// - Send GET then POST, assert successful statuses and HTTP/2 on the latter, and assert one accepted connection.
 #[ntex::test]
@@ -27,7 +27,7 @@ async fn test_connection_reuse_h2() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(http::secure(
+        .and_then(http::over_tls(
             rustls_utils::rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
@@ -36,7 +36,7 @@ async fn test_connection_reuse_h2() {
     });
 
     let client = Client::builder()
-        .secure(rustls_utils::insecure_client_config(), Rustls)
+        .tls(rustls_utils::insecure_client_config(), Rustls)
         .unwrap()
         .build(SharedCfg::default());
 

@@ -15,7 +15,7 @@ async fn main() -> Result<(), Error<ClientError>> {
 
     // create client
     let client = Client::builder()
-        .secure(tls, Openssl)
+        .tls(tls, Openssl)
         .unwrap()
         .build(SharedCfg::new("H").add(ClientConfig::new().set_response_timeout(Seconds(5))));
 

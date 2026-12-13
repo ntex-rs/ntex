@@ -56,7 +56,7 @@ impl RustlsClient {
             .build();
 
         let client = client::Client::builder()
-            .secure(insecure_client_config(), Rustls)
+            .tls(insecure_client_config(), Rustls)
             .unwrap()
             .build(cfg.clone());
 
@@ -74,7 +74,7 @@ impl RustlsClient {
 
     async fn wss(&self) -> WsConnection<impl Filter> {
         WsClient::new(self.surl("/"), &self.cfg)
-            .secure(insecure_client_config(), Rustls)
+            .tls(insecure_client_config(), Rustls)
             .unwrap()
             .connect()
             .await
@@ -105,7 +105,7 @@ where
 #[ntex::test]
 async fn test_h2() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().build())),
         )
@@ -125,7 +125,7 @@ async fn test_h2() -> io::Result<()> {
 #[ntex::test]
 async fn test_h1() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H1),
             HttpService::h1(async |_| Ok::<_, io::Error>(Response::Ok().build())),
         )
@@ -145,7 +145,7 @@ async fn test_h1() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_1() -> io::Result<()> {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTOS),
             HttpService::new(async |req: Request| {
                 assert!(req.peer_addr().is_some());
@@ -170,7 +170,7 @@ async fn test_h2_1() -> io::Result<()> {
 async fn test_h2_body() -> io::Result<()> {
     let data = "HELLOWORLD".to_owned().repeat(64 * 1024);
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async move |mut req: Request| {
                 let body = load_body(req.take_payload())
@@ -202,7 +202,7 @@ async fn test_h2_body() -> io::Result<()> {
 #[ntex::test]
 async fn test_h2_content_length() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async move |req: Request| {
                 let indx: usize = req.uri().path().as_str()[1..].parse().unwrap();
@@ -255,7 +255,7 @@ async fn test_h2_headers() {
 
     let srv = test_server(async move |_| {
         let data = data.clone();
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async move |_| {
                 let mut builder = Response::Ok();
@@ -321,7 +321,7 @@ const STR: &str = "Hello World Hello World Hello World Hello World Hello World \
 #[ntex::test]
 async fn test_h2_body2() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -344,7 +344,7 @@ async fn test_h2_body2() {
 #[ntex::test]
 async fn test_h2_head_empty() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -373,7 +373,7 @@ async fn test_h2_head_empty() {
 #[ntex::test]
 async fn test_h2_head_binary() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| {
                 Ok::<_, io::Error>(Response::Ok().content_length(STR.len() as u64).body(STR))
@@ -403,7 +403,7 @@ async fn test_h2_head_binary() {
 #[ntex::test]
 async fn test_h2_head_binary2() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().body(STR))),
         )
@@ -427,7 +427,7 @@ async fn test_h2_head_binary2() {
 #[ntex::test]
 async fn test_h2_body_length() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| {
                 let body = once(ready(Ok(Bytes::from_static(STR.as_ref()))));
@@ -455,7 +455,7 @@ async fn test_h2_body_length() {
 #[ntex::test]
 async fn test_h2_body_chunked_explicit() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| {
                 let body = once(ready(Ok::<_, io::Error>(Bytes::from_static(STR.as_ref()))));
@@ -488,7 +488,7 @@ async fn test_h2_body_chunked_explicit() {
 #[ntex::test]
 async fn test_h2_response_http_error_handling() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| {
                 let broken_header = Bytes::from_static(b"\0\0\0");
@@ -518,7 +518,7 @@ async fn test_h2_response_http_error_handling() {
 #[ntex::test]
 async fn test_h2_service_error() {
     let srv = test_server(async move |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async |_| {
                 Err::<Response, _>(InternalError::default("error", StatusCode::BAD_REQUEST))
@@ -562,7 +562,7 @@ async fn test_h2_client_drop() -> io::Result<()> {
         let tx = tx.clone();
         let count = count2.clone();
         let started = started2.clone();
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async move |req: Request| {
                 let st = SetOnDrop(count.clone(), tx.clone());
@@ -606,7 +606,7 @@ async fn test_ssl_handshake_timeout() {
 
     let srv = test::server_with_config(
         async move |_| {
-            http::secure(
+            http::over_tls(
                 rustls_acceptor(http::ALPN_PROTO_H2),
                 HttpService::h2(async |_| Ok::<_, io::Error>(Response::Ok().build())),
             )
@@ -628,7 +628,7 @@ async fn test_ssl_handshake_timeout() {
 #[ntex::test]
 async fn test_ws_transport() {
     let srv = test_server(async |_| {
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTOS),
             HttpService::new(async |_| Ok::<_, io::Error>(Response::NotFound())).h1_control(
                 async move |req: h1::Control<_, _>| {
@@ -695,7 +695,7 @@ async fn test_h2_not_graceful_shutdown() -> io::Result<()> {
     let srv = test_server(async move |_| {
         let tx = tx.clone();
         let count = count2.clone();
-        http::secure(
+        http::over_tls(
             rustls_acceptor(http::ALPN_PROTO_H2),
             HttpService::h2(async move |_| {
                 let count = count.clone();

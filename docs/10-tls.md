@@ -138,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             web::resource("/").to(|| async { HttpResponse::Ok().body("Hello over TLS!") }),
         )
     })
-    .bind_secure("127.0.0.1:8443", &tls, Rustls, ntex::SharedCfg::new("HTTPS"))?
+    .bind_tls("127.0.0.1:8443", &tls, Rustls, ntex::SharedCfg::new("HTTPS"))?
     .run()
     .await?;
     Ok(())
@@ -162,7 +162,7 @@ through an authority it trusts.
 
 The application, routes, and handler stay the same as for a plain HTTP server.
 The setup code loads an identity into a `TlsServerConfig` and calls
-`bind_secure` instead of `bind`. The `Rustls` marker selects the TLS engine:
+`bind_tls` instead of `bind`. The `Rustls` marker selects the TLS engine:
 pass `ntex::tls::Openssl`, or `ntex::tls::Schannel` on Windows, to switch
 engines without other changes.
 [Engine-neutral TLS servers](#engine-neutral-tls-servers) lists the settings
@@ -516,7 +516,7 @@ connection stay below TLS.
 
 ### HTTP and WebSocket clients
 
-`ClientBuilder::secure(cfg, backend)` and `WsClient::secure(cfg, backend)`
+`ClientBuilder::tls(cfg, backend)` and `WsClient::tls(cfg, backend)`
 build a connector from the same configuration:
 
 - When `cfg` offers no ALPN protocols, the HTTP client offers `h2` and
@@ -524,7 +524,7 @@ build a connector from the same configuration:
 - An ALPN list you set is used as given.
 
 To share a connector or change its transport, build it yourself and pass it to
-`ClientBuilder::secure_connector`:
+`ClientBuilder::tls_connector`:
 
 ```rust,no_run
 use ntex::tls::client::{Rustls, TlsClientConfig, TlsClientConnector};
@@ -532,12 +532,12 @@ use ntex::tls::client::{Rustls, TlsClientConfig, TlsClientConnector};
 fn client() -> std::io::Result<ntex::client::Client> {
     let cfg = TlsClientConfig::new().alpn(ntex::http::ALPN_PROTOS);
     Ok(ntex::client::Client::builder()
-        .secure_connector(TlsClientConnector::new(&cfg, Rustls)?)
+        .tls_connector(TlsClientConnector::new(&cfg, Rustls)?)
         .build(ntex::SharedCfg::new("HTTPS")))
 }
 ```
 
-A client built without `secure` or `secure_connector` uses its own defaults
+A client built without `tls` or `tls_connector` uses its own defaults
 rather than `TlsClientConfig`'s. With the `openssl` feature it uses OpenSSL's
 default trust store; with only rustls, it uses the bundled `webpki-roots`
 instead of the operating system's roots. See [HTTP client](#http-client).
@@ -565,7 +565,7 @@ accepted connections to TLS. Like the client module, this module is available
 with the `openssl` or `rustls` feature, or on Windows.
 
 For a `web` application you usually don't build the acceptor yourself.
-`HttpServer::bind_secure` takes the configuration and a backend marker, as in
+`HttpServer::bind_tls` takes the configuration and a backend marker, as in
 the [quick start](#quick-start-an-https-server). Build an acceptor when you
 serve a custom protocol, compose your own service chain, or choose TLS
 settings per connection.
@@ -776,7 +776,7 @@ Schannel `ServerConfig`.
 ### Serving connections
 
 For an HTTP service without `web`, join the acceptor and `HttpService` with
-`ntex::http::secure`. This function is generic over the engine; switching
+`ntex::http::over_tls`. This function is generic over the engine; switching
 engines changes only the marker you pass:
 
 ```rust,no_run
@@ -801,7 +801,7 @@ async fn serve<B: Backend>(backend: B) -> Result<(), Box<dyn std::error::Error>>
                 let service = HttpService::new(async |_| {
                     Ok::<_, std::io::Error>(Response::Ok().body("Hello over TLS!"))
                 });
-                http::secure(acceptor.clone(), service)
+                http::over_tls(acceptor.clone(), service)
             },
         )?
         .run()
@@ -812,7 +812,7 @@ async fn serve<B: Backend>(backend: B) -> Result<(), Box<dyn std::error::Error>>
 // serve(ntex::tls::Rustls), serve(ntex::tls::Openssl) or serve(ntex::tls::Schannel)
 ```
 
-`http::secure` maps handshake failures to `TlsError::Tls` and service failures
+`http::over_tls` maps handshake failures to `TlsError::Tls` and service failures
 to `TlsError::Service`. It adds no ALPN of its own, so set the protocols on the
 configuration: without them, `HttpService::new` serves only HTTP/1.1.
 
@@ -861,7 +861,7 @@ timeout expires, `UnexpectedEof` when the client closes the connection early,
 and other kinds for negotiation and transport errors.
 
 To test a `web` application over TLS, pass an acceptor to
-`web::test::config().secure`. The acceptor's ALPN is used as given, so set
+`web::test::config().tls`. The acceptor's ALPN is used as given, so set
 `h2` for a test server in `.h2()` mode:
 
 ```rust,no_run
@@ -873,7 +873,7 @@ fn start(identity: Identity) -> std::io::Result<test::TestServer> {
     let tls = TlsServerConfig::new(identity).alpn([ALPN_H2]);
     let acceptor = TlsServerAcceptor::new(&tls, Rustls)?;
     Ok(test::server_with(
-        test::config().h2().secure(acceptor),
+        test::config().h2().tls(acceptor),
         async |_| App::new().service(web::resource("/").to(|| async { HttpResponse::Ok() })),
     ))
 }
@@ -886,7 +886,7 @@ enabled.
 ### Handshake timeout and limits
 
 The acceptor reads [`TlsConfig`] from each connection's configuration: the
-`SharedCfg` you pass to `bind`, `listen`, or `bind_secure`. The timeout covers
+`SharedCfg` you pass to `bind`, `listen`, or `bind_tls`. The timeout covers
 both the wait for a handshake slot and the handshake itself. The default is
 five seconds.
 
@@ -1093,7 +1093,7 @@ the self-signed root. It does not change how peers are verified.
 The `mozilla_intermediate_v5` preset supports modern TLS, including TLS 1.3.
 To serve HTTP with this acceptor configuration, wrap it in
 `ntex::server::openssl::SslAcceptor::new(config.build())` and pass that to
-`ntex::http::secure`. For other protocols, build a
+`ntex::http::over_tls`. For other protocols, build a
 `ntex::tls::openssl::SslConnector` service or an `SslAcceptor` service.
 If you are building a custom protocol, set its ALPN instead of copying the HTTP
 protocol list.
@@ -1256,7 +1256,7 @@ clients, so use the section that matches your application.
 
 ### HTTP client
 
-For HTTPS with your own settings, call `ClientBuilder::secure(cfg, backend)`.
+For HTTPS with your own settings, call `ClientBuilder::tls(cfg, backend)`.
 `cfg` is a backend-neutral `ntex::tls::client::TlsClientConfig`, and `backend`
 is `Openssl`, `Rustls`, or `Schannel` on Windows. Request and response handling
 stay the same:
@@ -1268,7 +1268,7 @@ use ntex::tls::x509::Certificate;
 async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
     let ca = Certificate::from_pem(&std::fs::read("../certs/ca.pem")?)?;
     let client = ntex::client::Client::builder()
-        .secure(TlsClientConfig::new().roots([ca]), Rustls)?
+        .tls(TlsClientConfig::new().roots([ca]), Rustls)?
         .build(ntex::SharedCfg::new("HTTPS"));
     let response = client.get("https://localhost:8443/").send().await?;
     println!("{}: {}", response.status(), String::from_utf8_lossy(&response.body().await?));
@@ -1278,8 +1278,8 @@ async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
 
 `TlsClientConfig` verifies the server's certificate and name against the
 operating system's roots, or against the ones you set with `roots`. When it
-offers no ALPN protocols, `secure` offers `h2` and `http/1.1`. A setting the
-backend can't honor makes `secure` fail with `InvalidInput`.
+offers no ALPN protocols, `tls` offers `h2` and `http/1.1`. A setting the
+backend can't honor makes `tls` fail with `InvalidInput`.
 [Engine-neutral TLS clients](#engine-neutral-tls-clients) describes every
 setting, how each engine verifies the server, and client identities.
 
@@ -1297,7 +1297,7 @@ connection runs a full handshake.
 
 For settings that `TlsClientConfig` does not cover, such as a custom rustls
 certificate verifier, pass your own TLS connector service to
-`secure_connector`. For example, a Schannel connector with a native
+`tls_connector`. For example, a Schannel connector with a native
 configuration:
 
 ```rust,no_run
@@ -1305,7 +1305,7 @@ configuration:
 fn client() -> ntex::client::Client {
     use ntex::tls::schannel::{ClientConfig, TlsConnector};
     ntex::client::Client::builder()
-        .secure_connector(TlsConnector::with_config(ClientConfig::new()))
+        .tls_connector(TlsConnector::with_config(ClientConfig::new()))
         .build(ntex::SharedCfg::new("HTTPS"))
 }
 ```
@@ -1315,12 +1315,12 @@ the HTTPS connector unchanged.
 
 The built-in default OpenSSL connector verifies server certificates against
 OpenSSL's default trust store (the system roots) and checks the request host.
-To trust a private root, call `secure` with `TlsClientConfig::roots`, as above.
+To trust a private root, call `tls` with `TlsClientConfig::roots`, as above.
 
 The default rustls configuration uses webpki roots and sends no client identity.
 If you enable both backend features, the default HTTP client selects OpenSSL.
 On Windows without either feature, install Schannel explicitly with
-`secure(cfg, Schannel)`.
+`tls(cfg, Schannel)`.
 
 The [HTTP client example][http-client-example] shows a custom HTTPS connector.
 The backend examples also show how to use private trust roots and client
@@ -1336,10 +1336,10 @@ error type or `Box<dyn std::error::Error>`. Avoid converting it to an
 `Client`. Its default connector uses plain TCP: **a `wss://` URL alone does
 not enable TLS.**
 
-Install TLS explicitly with `WsClient::secure(cfg, backend)`, which takes the
+Install TLS explicitly with `WsClient::tls(cfg, backend)`, which takes the
 same `TlsClientConfig` and backends as the HTTP client. These WebSocket APIs
 use an HTTP/1.1 upgrade rather than HTTP/2 extended CONNECT, so when the
-configuration offers no ALPN protocols, `secure` offers only `http/1.1`. If you
+configuration offers no ALPN protocols, `tls` offers only `http/1.1`. If you
 set ALPN yourself, offer `http/1.1` instead of `h2`:
 
 ```rust,no_run
@@ -1351,7 +1351,7 @@ use ntex::{SharedCfg, ws::WsClient};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca = Certificate::from_pem(&std::fs::read("../../tls/certs/ca.pem")?)?;
     let connection = WsClient::new("wss://localhost:8443/ws/", SharedCfg::default())
-        .secure(TlsClientConfig::new().roots([ca]), Openssl)?
+        .tls(TlsClientConfig::new().roots([ca]), Openssl)?
         .connect()
         .await?
         .seal();
@@ -1376,8 +1376,8 @@ For web applications, `HttpServer` serves HTTPS with any backend:
 
 | Method | Arguments after `self` |
 | --- | --- |
-| `bind_secure` | address, `&TlsServerConfig`, backend, shared configuration |
-| `listen_secure` | existing listener, `&TlsServerConfig`, backend, shared configuration |
+| `bind_tls` | address, `&TlsServerConfig`, backend, shared configuration |
+| `listen_tls` | existing listener, `&TlsServerConfig`, backend, shared configuration |
 
 They perform the TLS handshake with a
 [`TlsServerAcceptor`](#engine-neutral-tls-servers) before serving HTTP.
@@ -1397,23 +1397,23 @@ The backend-specific helpers are deprecated:
 
 | Deprecated | Replacement |
 | --- | --- |
-| `bind_openssl`, `listen_openssl` | `bind_secure`, `listen_secure` with `ntex::tls::Openssl` |
-| `bind_rustls`, `listen_rustls` | `bind_secure`, `listen_secure` with `ntex::tls::Rustls` |
-| `http::openssl`, `http::rustls` | `http::secure` with a `TlsServerAcceptor`, or with the engine's own acceptor |
-| `web::test::TestServerConfig::openssl`, `rustls` | `TestServerConfig::secure` with a `TlsServerAcceptor` |
+| `bind_openssl`, `listen_openssl` | `bind_tls`, `listen_tls` with `ntex::tls::Openssl` |
+| `bind_rustls`, `listen_rustls` | `bind_tls`, `listen_tls` with `ntex::tls::Rustls` |
+| `http::openssl`, `http::rustls` | `http::over_tls` with a `TlsServerAcceptor`, or with the engine's own acceptor |
+| `web::test::TestServerConfig::openssl`, `rustls` | `TestServerConfig::tls` with a `TlsServerAcceptor` |
 
 The replacements differ in a few ways:
 
 - `bind_openssl` replaces the ALPN selection with its own callback, which
   serves a client with no protocol in common over HTTP/1.1. With
-  `bind_secure`, set `alpn_mismatch(AlpnMismatch::Ignore)` for that behavior.
-- `http::rustls` sets ALPN from its `protos` argument; `http::secure` adds
+  `bind_tls`, set `alpn_mismatch(AlpnMismatch::Ignore)` for that behavior.
+- `http::rustls` sets ALPN from its `protos` argument; `http::over_tls` adds
   none, so set it on the acceptor.
 - Tune engine settings that `TlsServerConfig` doesn't cover with
   `openssl_hook`, `rustls_provider`, or `rustls_hook`.
 - A key that can't be loaded into an `Identity`, such as one held by an
   OpenSSL engine, needs the lower-level builder with the engine's acceptor:
-  `http::secure(ntex::server::openssl::SslAcceptor::new(acceptor), service)`.
+  `http::over_tls(ntex::server::openssl::SslAcceptor::new(acceptor), service)`.
 
 A WebSocket connection starts as HTTP. Use an HTTPS listener and keep your
 upgrade and frame handlers. TLS stays in place after the upgrade;
@@ -1427,7 +1427,7 @@ services in the order you want them to run:
 listener -> TLS acceptor -> optional authorization gate -> HttpService / protocol service
 ```
 
-`ntex::http::secure(acceptor, service)` joins a TLS acceptor and an HTTP
+`ntex::http::over_tls(acceptor, service)` joins a TLS acceptor and an HTTP
 service. It maps handshake failures to `TlsError::Tls` and service failures to
 `TlsError::Service`. It adds no ALPN: without ALPN on the acceptor,
 `HttpService::new` serves only HTTP/1.1. The

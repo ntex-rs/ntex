@@ -191,8 +191,8 @@ fn create_client() -> Client {
 }
 ```
 
-Use `ClientBuilder::connector()` or `ClientBuilder::secure_connector()` to
-install a custom connector service.
+Use `ClientBuilder::connector()` or `ClientBuilder::tls_connector()`
+(`secure_connector()` before 4.13) to install a custom connector service.
 
 Request defaults have moved from `ClientBuilder` to `ClientConfig`:
 

@@ -29,7 +29,7 @@ struct Config {
 /// [`listen`](Self::listen), `bind_uds` and `listen_uds`, are one endpoint of
 /// the server: each worker serves them with one application, and they share
 /// its readiness. Each call of a TLS method, such as
-/// [`bind_secure`](Self::bind_secure) or [`listen_secure`](Self::listen_secure),
+/// [`bind_tls`](Self::bind_tls) or [`listen_tls`](Self::listen_tls),
 /// adds an endpoint of its own. An endpoint is named
 /// `ntex-web-{tag}` after the tag of its I/O configuration, or `ntex-web`
 /// with the default configuration; the plain endpoint after the
@@ -332,29 +332,26 @@ where
     #[cfg(any(feature = "openssl", feature = "rustls", windows))]
     /// Use listener for accepting incoming TLS connections with TLS `backend`.
     ///
-    /// Like [`bind_secure`](Self::bind_secure), for an existing listener.
+    /// Like [`bind_tls`](Self::bind_tls), for an existing listener.
     /// `HttpServer` does not change any configuration for `TcpListener`.
     ///
     /// # Errors
     ///
     /// Invalid settings and settings the backend can't honor return
     /// [`io::ErrorKind::InvalidInput`].
-    pub fn listen_secure<B: Backend>(
+    pub fn listen_tls<B: Backend>(
         self,
         lst: net::TcpListener,
         tls: &TlsServerConfig,
         backend: B,
         cfg: impl Into<SharedCfg>,
     ) -> io::Result<Self> {
-        let acceptor = secure_acceptor(tls, backend)?;
-        self.secure_set(vec![lst], cfg.into(), move || acceptor.clone())
+        let acceptor = tls_acceptor(tls, backend)?;
+        self.tls_set(vec![lst], cfg.into(), move || acceptor.clone())
     }
 
     #[cfg(feature = "openssl")]
-    #[deprecated(
-        since = "4.13.0",
-        note = "use `listen_secure` with `ntex::tls::Openssl`"
-    )]
+    #[deprecated(since = "4.13.0", note = "use `listen_tls` with `ntex::tls::Openssl`")]
     /// Use listener for accepting incoming tls connection requests.
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
@@ -365,16 +362,13 @@ where
         builder: SslAcceptorBuilder,
     ) -> io::Result<Self> {
         let acceptor = openssl_acceptor(builder)?;
-        self.secure_set(vec![lst], cfg.into(), move || {
+        self.tls_set(vec![lst], cfg.into(), move || {
             crate::server::openssl::SslAcceptor::new(acceptor.clone())
         })
     }
 
     #[cfg(feature = "rustls")]
-    #[deprecated(
-        since = "4.13.0",
-        note = "use `listen_secure` with `ntex::tls::Rustls`"
-    )]
+    #[deprecated(since = "4.13.0", note = "use `listen_tls` with `ntex::tls::Rustls`")]
     /// Use listener for accepting incoming tls connection requests.
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
@@ -385,7 +379,7 @@ where
         config: RustlsServerConfig,
     ) -> io::Result<Self> {
         let config = rustls_config(config);
-        self.secure_set(vec![lst], cfg.into(), move || {
+        self.tls_set(vec![lst], cfg.into(), move || {
             crate::server::rustls::TlsAcceptor::new(config.clone())
         })
     }
@@ -395,7 +389,7 @@ where
     ///
     /// Each worker creates its acceptor with `make`; the engine-specific
     /// acceptors capture the handshake counter of the thread that creates them.
-    fn secure_set<M, A, T>(
+    fn tls_set<M, A, T>(
         mut self,
         lsts: Vec<net::TcpListener>,
         cfg: SharedCfg,
@@ -414,7 +408,7 @@ where
 
         self.builder = self.builder.listeners(name, set, async move |st| {
             let state = st.clone();
-            http::secure(
+            http::over_tls(
                 make(),
                 fn_service(async move |req| {
                     Ok(State {
@@ -503,7 +497,7 @@ where
     ///     // `ntex::tls::Openssl` or `ntex::tls::Schannel` switch the TLS engine
     ///     HttpServer::new(
     ///         async |_| App::new().service(web::resource("/").to(async || { HttpResponse::Ok() })))
-    ///         .bind_secure("127.0.0.1:8443", &tls, Rustls, ntex::SharedCfg::default())?
+    ///         .bind_tls("127.0.0.1:8443", &tls, Rustls, ntex::SharedCfg::default())?
     ///         .run()
     ///         .await?;
     ///     Ok(())
@@ -516,7 +510,7 @@ where
     ///
     /// Invalid settings and settings the backend can't honor return
     /// [`io::ErrorKind::InvalidInput`] before any listener is created.
-    pub fn bind_secure<A, B>(
+    pub fn bind_tls<A, B>(
         self,
         addr: A,
         tls: &TlsServerConfig,
@@ -527,13 +521,13 @@ where
         A: net::ToSocketAddrs,
         B: Backend,
     {
-        let acceptor = secure_acceptor(tls, backend)?;
+        let acceptor = tls_acceptor(tls, backend)?;
         let sockets = self.bind2(addr)?;
-        self.secure_set(sockets, cfg.into(), move || acceptor.clone())
+        self.tls_set(sockets, cfg.into(), move || acceptor.clone())
     }
 
     #[cfg(feature = "openssl")]
-    #[deprecated(since = "4.13.0", note = "use `bind_secure` with `ntex::tls::Openssl`")]
+    #[deprecated(since = "4.13.0", note = "use `bind_tls` with `ntex::tls::Openssl`")]
     /// Start listening for incoming tls connections.
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
@@ -549,13 +543,13 @@ where
         let cfg = cfg.into();
         let sockets = self.bind2(addr)?;
         let acceptor = openssl_acceptor(builder)?;
-        self.secure_set(sockets, cfg, move || {
+        self.tls_set(sockets, cfg, move || {
             crate::server::openssl::SslAcceptor::new(acceptor.clone())
         })
     }
 
     #[cfg(feature = "rustls")]
-    #[deprecated(since = "4.13.0", note = "use `bind_secure` with `ntex::tls::Rustls`")]
+    #[deprecated(since = "4.13.0", note = "use `bind_tls` with `ntex::tls::Rustls`")]
     /// Start listening for incoming tls connections.
     ///
     /// This method sets alpn protocols to "h2" and "http/1.1"
@@ -568,7 +562,7 @@ where
         let cfg = cfg.into();
         let sockets = self.bind2(addr)?;
         let config = rustls_config(config.clone());
-        self.secure_set(sockets, cfg, move || {
+        self.tls_set(sockets, cfg, move || {
             crate::server::rustls::TlsAcceptor::new(config.clone())
         })
     }
@@ -674,12 +668,9 @@ fn endpoint_name(cfg: &SharedCfg) -> String {
 }
 
 #[cfg(any(feature = "openssl", feature = "rustls", windows))]
-/// Builds the acceptor of `bind_secure` and `listen_secure`, with HTTP ALPN
+/// Builds the acceptor of `bind_tls` and `listen_tls`, with HTTP ALPN
 /// unless `tls` sets its own protocols.
-fn secure_acceptor<B: Backend>(
-    tls: &TlsServerConfig,
-    backend: B,
-) -> io::Result<TlsServerAcceptor<B>> {
+fn tls_acceptor<B: Backend>(tls: &TlsServerConfig, backend: B) -> io::Result<TlsServerAcceptor<B>> {
     if tls.alpn_protocols().next().is_none() {
         let tls = tls
             .clone()

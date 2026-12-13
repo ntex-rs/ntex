@@ -869,7 +869,7 @@ fn start_server(cfg: TestServerConfig, factory: AppFactory) -> TestServer {
 
             let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
             Client::builder()
-                .secure(tls, Openssl)
+                .tls(tls, Openssl)
                 .expect("TLS client configuration")
                 .build(cfg.clone())
         }
@@ -980,10 +980,10 @@ impl TestServerConfig {
     /// Serves the test server over TLS with `acceptor`.
     ///
     /// Any acceptor that is `Send` and `Sync` works, such as
-    /// `ntex::tls::server::TlsServerAcceptor`, see [`http::secure`]. ALPN is
+    /// `ntex::tls::server::TlsServerAcceptor`, see [`http::over_tls`]. ALPN is
     /// the acceptor's: offer "h2" for an [`h2`](Self::h2) server, since the
     /// test client speaks HTTP/1.1 when no protocol is negotiated.
-    pub fn secure<A, F>(self, acceptor: A) -> Self
+    pub fn tls<A, F>(self, acceptor: A) -> Self
     where
         A: Service<(), Io, Res = Io<F>, Error = io::Error> + Clone + Send + Sync + 'static,
         F: Filter,
@@ -995,7 +995,7 @@ impl TestServerConfig {
     #[cfg(feature = "openssl")]
     #[deprecated(
         since = "4.13.0",
-        note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`"
+        note = "use `tls` with `ntex::tls::server::TlsServerAcceptor`"
     )]
     /// Start openssl server.
     pub fn openssl(self, acceptor: tls_openssl::ssl::SslAcceptor) -> Self {
@@ -1006,7 +1006,7 @@ impl TestServerConfig {
     #[cfg(feature = "rustls")]
     #[deprecated(
         since = "4.13.0",
-        note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`"
+        note = "use `tls` with `ntex::tls::server::TlsServerAcceptor`"
     )]
     /// Start rustls server.
     ///
@@ -1037,9 +1037,9 @@ impl TestServerConfig {
         F: Filter,
     {
         self.stream = StreamType::Secure(Arc::new(move |tp, app| match tp {
-            HttpVer::Http1 => boxed::service(http::secure(make(tp), HttpService::h1(app))),
-            HttpVer::Http2 => boxed::service(http::secure(make(tp), HttpService::h2(app))),
-            HttpVer::Both => boxed::service(http::secure(make(tp), HttpService::new(app))),
+            HttpVer::Http1 => boxed::service(http::over_tls(make(tp), HttpService::h1(app))),
+            HttpVer::Http2 => boxed::service(http::over_tls(make(tp), HttpService::h2(app))),
+            HttpVer::Both => boxed::service(http::over_tls(make(tp), HttpService::new(app))),
         }));
         self
     }
@@ -1182,7 +1182,7 @@ impl TestServer {
 
             let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
             return WsClient::new(self.url(path), &self.cfg)
-                .secure(tls, Openssl)
+                .tls(tls, Openssl)
                 .expect("TLS client configuration")
                 .connect()
                 .await
@@ -1663,7 +1663,7 @@ mod tests {
             (config(), &["h2", "http/1.1"][..], http::Version::HTTP_2),
             (config(), &[][..], http::Version::HTTP_11),
         ] {
-            let cfg = cfg.secure(tls_acceptor(backend, alpn));
+            let cfg = cfg.tls(tls_acceptor(backend, alpn));
             assert!(format!("{cfg:?}").contains("StreamType::Secure"));
 
             let srv = server_with(cfg, async |()| {
@@ -1676,7 +1676,7 @@ mod tests {
         }
     }
 
-    /// STATEMENT: `TestServerConfig::secure` with an OpenSSL `TlsServerAcceptor` serves HTTPS
+    /// STATEMENT: `TestServerConfig::tls` with an OpenSSL `TlsServerAcceptor` serves HTTPS
     /// with the HTTP version that the server mode and the acceptor's ALPN select.
     ///
     /// HOW:
@@ -1689,7 +1689,7 @@ mod tests {
         server_secure(crate::tls::Openssl).await;
     }
 
-    /// STATEMENT: `TestServerConfig::secure` with a rustls `TlsServerAcceptor` serves HTTPS
+    /// STATEMENT: `TestServerConfig::tls` with a rustls `TlsServerAcceptor` serves HTTPS
     /// with the HTTP version that the server mode and the acceptor's ALPN select.
     ///
     /// HOW:
@@ -1702,7 +1702,7 @@ mod tests {
         server_secure(crate::tls::Rustls).await;
     }
 
-    /// STATEMENT: `TestServerConfig::secure` with a Schannel `TlsServerAcceptor` serves HTTPS
+    /// STATEMENT: `TestServerConfig::tls` with a Schannel `TlsServerAcceptor` serves HTTPS
     /// with the HTTP version that the server mode and the acceptor's ALPN select.
     ///
     /// HOW:
@@ -1716,7 +1716,7 @@ mod tests {
     }
 
     /// STATEMENT: The test-server WebSocket helper connects to an upgrade handler behind
-    /// `TestServerConfig::secure`.
+    /// `TestServerConfig::tls`.
     ///
     /// HOW:
     /// - Start a TLS HTTP/1 server with the default-backend `TlsServerAcceptor`, whose root
@@ -1726,7 +1726,7 @@ mod tests {
     #[crate::rt_test]
     async fn test_server_secure_ws() {
         let acceptor = tls_acceptor(crate::tls::server::DefaultBackend::default(), &[]);
-        let srv = server_with(config().h1().secure(acceptor), async |()| {
+        let srv = server_with(config().h1().tls(acceptor), async |()| {
             App::new().service(
                 web::resource("/").route(web::to(async |req: web::HttpRequest| {
                     let _ = web::ws::start(&req, None, async |_: web::ws::Frame| {

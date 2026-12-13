@@ -945,7 +945,7 @@ async fn test_reading_deflate_encoding_large_random_rustls() {
         .collect::<String>();
 
     let srv = test::server_with(
-        test::config().secure(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTOS)),
+        test::config().tls(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTOS)),
         async |_| {
             App::new().service(web::resource("/").route(web::to(async |bytes: Bytes| {
                 HttpResponse::Ok()
@@ -992,7 +992,7 @@ async fn test_reading_deflate_encoding_large_random_rustls_h1() {
 
     let srv = test::server_with(
         test::config()
-            .secure(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTO_H1))
+            .tls(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTO_H1))
             .h1(),
         async |_| {
             App::new().service(web::resource("/").route(web::to(async |bytes: Bytes| {
@@ -1040,7 +1040,7 @@ async fn test_reading_deflate_encoding_large_random_rustls_h2() {
 
     let srv = test::server_with(
         test::config()
-            .secure(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTO_H2))
+            .tls(rustls_utils::tls_server_acceptor(ntex::http::ALPN_PROTO_H2))
             .h2(),
         async |_| {
             App::new().service(web::resource("/").route(web::to(async |bytes: Bytes| {

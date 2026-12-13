@@ -400,7 +400,7 @@ mod tls_server {
                         }
                         Ok(ack)
                     });
-                ntex::http::secure(acceptor.clone(), h1)
+                ntex::http::over_tls(acceptor.clone(), h1)
             }
         });
 
@@ -414,7 +414,7 @@ mod tls_server {
             srv.url("/"),
             WsClientConfig::new().set_protocols(["mqtt"]).unwrap(),
         )
-        .secure(tls, ClientBackend::default())
+        .tls(tls, ClientBackend::default())
         .unwrap()
         .connect()
         .await

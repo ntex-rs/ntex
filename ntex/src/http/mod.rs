@@ -89,7 +89,7 @@ use crate::{IntoService, Service, io::Filter, io::Io, server::TlsError};
 ///
 ///     ntex::server::build()
 ///         .bind("https", "127.0.0.1:8443", ntex::SharedCfg::default(), async move |_| {
-///             http::secure(
+///             http::over_tls(
 ///                 acceptor.clone(),
 ///                 HttpService::new(async |_| {
 ///                     Ok::<_, std::io::Error>(Response::Ok().body("Hello over TLS!"))
@@ -103,7 +103,7 @@ use crate::{IntoService, Service, io::Filter, io::Io, server::TlsError};
 /// # #[cfg(not(feature = "rustls"))]
 /// # fn main() {}
 /// ```
-pub fn secure<A, S, F, St>(
+pub fn over_tls<A, S, F, St>(
     acceptor: A,
     service: impl IntoService<S, St, A::Res>,
 ) -> impl Service<St, Io<F>, Res = S::Res, Error = TlsError<S::Error>>
@@ -120,8 +120,8 @@ where
 #[cfg(feature = "openssl")]
 #[deprecated(
     since = "4.13.0",
-    note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`, or \
-            `secure(ntex::server::openssl::SslAcceptor::new(acceptor), service)`"
+    note = "use `over_tls` with `ntex::tls::server::TlsServerAcceptor`, or \
+            `over_tls(ntex::server::openssl::SslAcceptor::new(acceptor), service)`"
 )]
 /// Wraps an HTTP service in an OpenSSL TLS acceptor.
 ///
@@ -137,14 +137,14 @@ where
     F: Filter,
     S: Service<St, Io<Layer<crate::server::openssl::SslFilter, F>>>,
 {
-    secure(crate::server::openssl::SslAcceptor::new(acceptor), service)
+    over_tls(crate::server::openssl::SslAcceptor::new(acceptor), service)
 }
 
 #[cfg(feature = "rustls")]
 #[deprecated(
     since = "4.13.0",
-    note = "use `secure` with `ntex::tls::server::TlsServerAcceptor`, or \
-            `secure(ntex::server::rustls::TlsAcceptor::from(config), service)` \
+    note = "use `over_tls` with `ntex::tls::server::TlsServerAcceptor`, or \
+            `over_tls(ntex::server::rustls::TlsAcceptor::from(config), service)` \
             with ALPN set on `config`"
 )]
 /// Creates a rustls-based HTTP service.
@@ -166,7 +166,7 @@ where
         config.alpn_protocols = protos.iter().map(|s| s.to_string().into()).collect();
     }
 
-    secure(crate::server::rustls::TlsAcceptor::from(config), service)
+    over_tls(crate::server::rustls::TlsAcceptor::from(config), service)
 }
 
 use crate::error::Error;
@@ -194,32 +194,32 @@ mod tests {
     use crate::io::testing::IoTest;
     use crate::service::{Pipeline, fn_service};
 
-    /// STATEMENT: `secure` maps acceptor failures to `TlsError::Tls` and service failures
+    /// STATEMENT: `over_tls` maps acceptor failures to `TlsError::Tls` and service failures
     /// to `TlsError::Service`, and passes the accepted I/O to the service.
     ///
     /// HOW:
-    /// - Call `secure` with an acceptor that fails and assert `TlsError::Tls` with its error.
+    /// - Call `over_tls` with an acceptor that fails and assert `TlsError::Tls` with its error.
     /// - Call it with an acceptor that passes the I/O through and a failing service, and
     ///   assert `TlsError::Service` with the service's error.
     /// - Call it with the passing acceptor and a service that succeeds, and assert its result.
     #[crate::rt_test]
-    async fn secure_maps_errors() {
+    async fn over_tls_maps_errors() {
         let io = || Io::from(IoTest::create().1);
         let reject = fn_service(async |_: Io| Err::<Io, _>(std::io::Error::other("handshake")));
         let accept = fn_service(async |io: Io| Ok::<_, std::io::Error>(io));
 
-        let svc = secure(reject, fn_service(async |_: Io| Ok::<_, &str>("ok")));
+        let svc = over_tls(reject, fn_service(async |_: Io| Ok::<_, &str>("ok")));
         let res = Pipeline::new((), svc).call(io()).await;
         assert!(matches!(res, Err(TlsError::Tls(e)) if e.to_string() == "handshake"));
 
-        let svc = secure(
+        let svc = over_tls(
             accept.clone(),
             fn_service(async |_: Io| Err::<(), _>("service")),
         );
         let res = Pipeline::new((), svc).call(io()).await;
         assert!(matches!(res, Err(TlsError::Service("service"))));
 
-        let svc = secure(accept, fn_service(async |_: Io| Ok::<_, &str>("ok")));
+        let svc = over_tls(accept, fn_service(async |_: Io| Ok::<_, &str>("ok")));
         let res = Pipeline::new((), svc).call(io()).await;
         assert!(matches!(res, Ok("ok")));
     }
