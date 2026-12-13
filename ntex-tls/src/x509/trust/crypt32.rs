@@ -30,7 +30,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use super::TrustError;
+use super::{BackendBuilder, BackendStore, TrustError};
 use crate::win::{CertStore, ChainContext, Engine, error_names, filetime, memory_store};
 use crate::x509::{Certificate, PeerCerts, crypto};
 
@@ -41,8 +41,10 @@ pub(super) struct Builder {
     no_client_auth: Vec<Certificate>,
 }
 
-impl Builder {
-    pub(super) fn new() -> Self {
+impl BackendBuilder for Builder {
+    type Store = Store;
+
+    fn new() -> Self {
         Builder {
             roots: memory_store(),
             anchors: Vec::new(),
@@ -51,7 +53,7 @@ impl Builder {
         }
     }
 
-    pub(super) fn add(&mut self, cert: &Certificate) -> Result<(), String> {
+    fn add(&mut self, cert: &Certificate) -> Result<(), String> {
         let roots = self.roots.as_ref().map_err(Clone::clone)?;
         roots
             .add_encoded_only(cert.der())
@@ -70,7 +72,7 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn build(self) -> Store {
+    fn build(self) -> Store {
         let engine = self.roots.and_then(Engine::new);
         if let Err(e) = &engine {
             log::error!("Unable to create certificate chain engine: {e}");
@@ -102,12 +104,8 @@ fn internal(e: impl std::fmt::Display) -> TrustError {
     TrustError::Internal(format!("Certificate verification failed: {e}").into())
 }
 
-impl Store {
-    pub(super) fn verify(
-        &self,
-        peer: &PeerCerts,
-        now: SystemTime,
-    ) -> Result<SystemTime, TrustError> {
+impl BackendStore for Store {
+    fn verify(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         let leaf = peer.leaf();
 
         // Pinned leaf: checked for validity and client-auth extended key usage, as in the

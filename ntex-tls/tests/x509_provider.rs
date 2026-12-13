@@ -3,23 +3,30 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "openssl")]
+use ntex_tls::x509::OpensslCaCerts;
 use ntex_tls::x509::{CaCerts, Certificate, Error, Identity, PeerCerts, TrustError};
 
 /// STATEMENT: Only the explicit ring feature permits fallback, an explicit provider needs no
-/// process default, and installed providers take priority.
+/// process default, installed providers take priority, and `OpensslCaCerts` always uses
+/// OpenSSL independently of the rustls provider.
 ///
 /// HOW:
-/// - Hash without a provider; key loading and trust require the explicit ring fallback feature.
+/// - Hash without a provider; key loading and `CaCerts` trust require the explicit ring
+///   fallback feature, while `OpensslCaCerts` (when `openssl` is enabled) verifies without one.
 /// - With an explicit ring provider and no process default, `Identity::from_pem_with_provider`,
 ///   `ordered_chain` and `rustls::certified_key_with` succeed in both feature modes.
 /// - Install a ring-based provider with no certificate-verification algorithms.
-/// - Load its matching key but reject a valid chain, without falling back to another backend.
+/// - Load its matching key; `CaCerts` rejects the valid chain without falling back, while
+///   `OpensslCaCerts` (when `openssl` is enabled) still trusts it.
 #[test]
 fn configured_provider() {
     let root = Certificate::from_pem(include_bytes!("testdata/root.pem")).unwrap();
     let inter = Certificate::from_pem(include_bytes!("testdata/inter.pem")).unwrap();
     let leaf = Certificate::from_pem(include_bytes!("testdata/leaf.pem")).unwrap();
     let now = leaf.not_before() + std::time::Duration::from_secs(60);
+    #[cfg(feature = "openssl")]
+    let openssl_store = OpensslCaCerts::from_certs([root.clone()]);
     let store = CaCerts::from_certs([root]);
     let peer = PeerCerts::new(leaf, vec![inter]);
     let cert = include_bytes!("../examples/cert.pem");
@@ -40,6 +47,8 @@ fn configured_provider() {
             Err(TrustError::Internal(_))
         ));
     }
+    #[cfg(feature = "openssl")]
+    assert!(openssl_store.is_trusted(&peer, now).is_ok());
 
     #[allow(deprecated)]
     let ring = Arc::new(tls_rustls::crypto::ring::default_provider());
@@ -58,4 +67,6 @@ fn configured_provider() {
         store.is_trusted(&peer, now),
         Err(TrustError::Unauthenticated(_))
     ));
+    #[cfg(feature = "openssl")]
+    assert!(openssl_store.is_trusted(&peer, now).is_ok());
 }

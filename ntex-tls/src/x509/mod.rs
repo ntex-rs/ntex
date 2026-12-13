@@ -45,6 +45,9 @@ pub use self::error::Error;
 pub use self::identity::{ClientIdentity, Identity, IdentitySource};
 pub use self::key::{HashAlg, PrivateKey, SignScheme};
 pub use self::peer::PeerCerts;
+#[doc(hidden)]
+#[cfg(feature = "openssl")]
+pub use self::trust::OpensslCaCerts;
 pub use self::trust::{CaCerts, TrustError};
 
 #[cfg(any(

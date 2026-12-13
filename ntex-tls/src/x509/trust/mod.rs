@@ -51,15 +51,82 @@ use ntex_bytes::ByteString;
 
 use crate::x509::{Certificate, PeerCerts, digest};
 
-#[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
-#[path = "openssl.rs"]
-mod backend;
 #[cfg(all(not(windows), feature = "rustls"))]
 #[path = "rustls.rs"]
-mod backend;
+mod default_backend;
+#[cfg(feature = "openssl")]
+mod openssl;
+#[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
+use self::openssl as default_backend;
 #[cfg(windows)]
 #[path = "crypt32.rs"]
-mod backend;
+mod default_backend;
+
+trait BackendBuilder {
+    type Store: BackendStore;
+
+    fn new() -> Self;
+    fn add(&mut self, cert: &Certificate) -> Result<(), String>;
+    fn build(self) -> Self::Store;
+}
+
+trait BackendStore {
+    fn verify(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError>;
+}
+
+struct Inner<S> {
+    anchors: Vec<Certificate>,
+    store: S,
+}
+
+impl<S: BackendStore> Inner<S> {
+    fn from_certs<B, I, C>(certs: I) -> Self
+    where
+        B: BackendBuilder<Store = S>,
+        I: IntoIterator<Item = C>,
+        C: Into<Certificate>,
+    {
+        Self::from_certs_with::<B, _, _>(certs.into_iter().map(|c| {
+            let c = c.into();
+            let sha1 = c.thumbprint(digest::Algorithm::Sha1);
+            (c, move |e: &str| {
+                log::error!("Unable to add cert '{sha1}' (SHA1 thumbprint) into X509Store: {e}");
+            })
+        }))
+    }
+
+    fn from_certs_with<B, I, F>(certs: I) -> Self
+    where
+        B: BackendBuilder<Store = S>,
+        I: IntoIterator<Item = (Certificate, F)>,
+        F: FnOnce(&str),
+    {
+        let mut builder = B::new();
+        let mut anchors: Vec<Certificate> = Vec::new();
+        for (cert, on_error) in certs {
+            if anchors.contains(&cert) {
+                continue;
+            }
+            match builder.add(&cert) {
+                Ok(()) => anchors.push(cert),
+                Err(e) => on_error(&e),
+            }
+        }
+        Inner {
+            anchors,
+            store: builder.build(),
+        }
+    }
+
+    fn is_trusted(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
+        if self.anchors.is_empty() {
+            return Err(TrustError::Unauthenticated(
+                "No CA certificates registered".into(),
+            ));
+        }
+        self.store.verify(peer, now)
+    }
+}
 
 /// Trust verification failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,10 +138,7 @@ pub enum TrustError {
 }
 
 /// Registered CA certificates (trust anchors).
-pub struct CaCerts {
-    anchors: Vec<Certificate>,
-    store: backend::Store,
-}
+pub struct CaCerts(Inner<default_backend::Store>);
 
 impl CaCerts {
     /// Builds a trust store from certificates.
@@ -86,13 +150,7 @@ impl CaCerts {
         I: IntoIterator<Item = C>,
         C: Into<Certificate>,
     {
-        Self::from_certs_with(certs.into_iter().map(|c| {
-            let c = c.into();
-            let sha1 = c.thumbprint(digest::Algorithm::Sha1);
-            (c, move |e: &str| {
-                log::error!("Unable to add cert '{sha1}' (SHA1 thumbprint) into X509Store: {e}");
-            })
-        }))
+        Self(Inner::from_certs::<default_backend::Builder, _, _>(certs))
     }
 
     /// Builds a trust store from certificates, each paired with an error handler.
@@ -105,39 +163,27 @@ impl CaCerts {
         I: IntoIterator<Item = (Certificate, F)>,
         F: FnOnce(&str),
     {
-        let mut builder = backend::Builder::new();
-        let mut anchors: Vec<Certificate> = Vec::new();
-        for (cert, on_error) in certs {
-            if anchors.contains(&cert) {
-                continue;
-            }
-            match builder.add(&cert) {
-                Ok(()) => anchors.push(cert),
-                Err(e) => on_error(&e),
-            }
-        }
-        CaCerts {
-            anchors,
-            store: builder.build(),
-        }
+        Self(Inner::from_certs_with::<default_backend::Builder, _, _>(
+            certs,
+        ))
     }
 
     /// Number of registered certificates (duplicates are counted once).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.anchors.len()
+        self.0.anchors.len()
     }
 
     /// Returns `true` if no certificates are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.anchors.is_empty()
+        self.0.anchors.is_empty()
     }
 
     /// Registered certificates.
     #[must_use]
     pub fn certs(&self) -> &[Certificate] {
-        &self.anchors
+        &self.0.anchors
     }
 
     /// Verifies the peer certificates against the registered CA certificates at time `now`.
@@ -149,12 +195,7 @@ impl CaCerts {
     ///   certificate is rejected;
     /// - [`TrustError::Internal`] if the verification could not be performed.
     pub fn is_trusted(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
-        if self.is_empty() {
-            return Err(TrustError::Unauthenticated(
-                "No CA certificates registered".into(),
-            ));
-        }
-        self.store.verify(peer, now)
+        self.0.is_trusted(peer, now)
     }
 }
 
@@ -166,7 +207,90 @@ impl Default for CaCerts {
 
 impl fmt::Debug for CaCerts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("CaCerts").field(&self.anchors).finish()
+        f.debug_tuple("CaCerts").field(&self.0.anchors).finish()
+    }
+}
+
+/// Registered CA certificates (trust anchors) backed explicitly by OpenSSL `X509Store`.
+///
+/// Uses OpenSSL with `PARTIAL_CHAIN` and the `sslclient` purpose regardless of whether
+/// `rustls` is also enabled or the target is Windows. See the module docs for OpenSSL
+/// verification semantics.
+#[doc(hidden)]
+#[cfg(feature = "openssl")]
+pub struct OpensslCaCerts(Inner<openssl::Store>);
+
+#[cfg(feature = "openssl")]
+impl OpensslCaCerts {
+    /// Builds a trust store from certificates.
+    ///
+    /// Certificates OpenSSL refuses are logged (with the SHA-1 thumbprint) and skipped.
+    #[must_use]
+    pub fn from_certs<I, C>(certs: I) -> Self
+    where
+        I: IntoIterator<Item = C>,
+        C: Into<Certificate>,
+    {
+        Self(Inner::from_certs::<openssl::Builder, _, _>(certs))
+    }
+
+    /// Builds a trust store from certificates, each paired with an error handler.
+    ///
+    /// The handler is called with the OpenSSL error if the certificate is refused; the
+    /// certificate is then skipped. Duplicates are added once and their handler is not called.
+    /// Lets callers report refusals with their own context (e.g. a configured name).
+    pub fn from_certs_with<I, F>(certs: I) -> Self
+    where
+        I: IntoIterator<Item = (Certificate, F)>,
+        F: FnOnce(&str),
+    {
+        Self(Inner::from_certs_with::<openssl::Builder, _, _>(certs))
+    }
+
+    /// Number of registered certificates (duplicates are counted once).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.anchors.len()
+    }
+
+    /// Returns `true` if no certificates are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.anchors.is_empty()
+    }
+
+    /// Registered certificates.
+    #[must_use]
+    pub fn certs(&self) -> &[Certificate] {
+        &self.0.anchors
+    }
+
+    /// Verifies the peer certificates against the registered CA certificates at time `now`.
+    ///
+    /// Returns the earliest `not_after` of the verified path, see the module docs.
+    ///
+    /// # Errors
+    /// - [`TrustError::Unauthenticated`] if no CA certificates are registered or the peer
+    ///   certificate is rejected;
+    /// - [`TrustError::Internal`] if the verification could not be performed.
+    pub fn is_trusted(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
+        self.0.is_trusted(peer, now)
+    }
+}
+
+#[cfg(feature = "openssl")]
+impl Default for OpensslCaCerts {
+    fn default() -> Self {
+        Self::from_certs_with(std::iter::empty::<(Certificate, fn(&str))>())
+    }
+}
+
+#[cfg(feature = "openssl")]
+impl fmt::Debug for OpensslCaCerts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OpensslCaCerts")
+            .field(&self.0.anchors)
+            .finish()
     }
 }
 
@@ -659,5 +783,119 @@ mod tests {
             store.is_trusted(&peer, year(NOW)).unwrap(),
             peer.leaf().not_after()
         );
+    }
+
+    /// STATEMENT: `OpensslCaCerts` formats registered certificates once, rejects every peer when
+    /// empty, and enforces OpenSSL `X509Store` trust semantics even when `rustls` is also enabled.
+    ///
+    /// HOW:
+    /// - Format an empty store and a deduplicated store, and reject a peer against the empty store.
+    /// - Verify complete chains, partial chains, pinned leaves, path expiry, `now` bounds,
+    ///   expired anchors, malformed basic constraints, and OpenSSL DNS name constraint errors.
+    /// - Reject a forged signature and check the thread's OpenSSL error queue is drained.
+    #[cfg(feature = "openssl")]
+    #[test]
+    fn openssl_ca_certs_uses_openssl_backend() {
+        use tls_openssl::error::ErrorStack;
+
+        let root = c("root");
+        let empty = OpensslCaCerts::default();
+        assert!(empty.is_empty());
+        assert_eq!(format!("{empty:?}"), "OpensslCaCerts([])");
+        let peer = PeerCerts::new(c("leaf"), vec![c("inter")]);
+        assert_eq!(
+            empty.is_trusted(&peer, year(NOW)),
+            Err(TrustError::Unauthenticated(
+                "No CA certificates registered".into()
+            ))
+        );
+
+        let store = OpensslCaCerts::from_certs([root.clone(), root.clone()]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.certs(), std::slice::from_ref(&root));
+        assert_eq!(format!("{store:?}"), format!("OpensslCaCerts([{root:?}])"));
+        assert_eq!(
+            store.is_trusted(&peer, year(NOW)).unwrap(),
+            c("leaf").not_after()
+        );
+        assert!(store.is_trusted(&peer, year(2101)).is_err());
+
+        let short = OpensslCaCerts::from_certs([c("shortroot")]);
+        let short_peer = PeerCerts::new(c("shortleaf"), vec![]);
+        assert_eq!(
+            short.is_trusted(&short_peer, year(NOW)).unwrap(),
+            year(2060)
+        );
+        assert!(matches!(
+            short.is_trusted(&short_peer, year(2070)),
+            Err(TrustError::Unauthenticated(_))
+        ));
+
+        let inter_store = OpensslCaCerts::from_certs([c("inter")]);
+        assert_eq!(
+            inter_store
+                .is_trusted(&PeerCerts::new(c("leaf"), vec![]), year(NOW))
+                .unwrap(),
+            c("leaf").not_after()
+        );
+
+        let pin = c("badbc");
+        let pin_store = OpensslCaCerts::from_certs([pin.clone()]);
+        assert_eq!(
+            pin_store
+                .is_trusted(&PeerCerts::new(pin.clone(), vec![]), year(NOW))
+                .unwrap(),
+            pin.not_after()
+        );
+        assert!(matches!(
+            pin_store.is_trusted(&PeerCerts::new(c("badbcleaf"), vec![pin]), year(NOW)),
+            Err(TrustError::Unauthenticated(_))
+        ));
+
+        let now = SystemTime::now();
+        let rk = testgen::key();
+        let ca_root = testgen::cert("root", true, None, &rk, &San::default(), (-1, 10));
+        let ck = testgen::key();
+        let ca = testgen::constrained_ca(
+            "ca",
+            Some((&ca_root, &rk)),
+            &ck,
+            &["partner.example"],
+            (-1, 10),
+        );
+        let outside = testgen::cert(
+            "admin.corp.example",
+            false,
+            Some((&ca, &ck)),
+            &testgen::key(),
+            &San {
+                dns: &["admin.corp.example"],
+                ..San::default()
+            },
+            (-1, 10),
+        );
+        let constrained = OpensslCaCerts::from_certs([ca.clone()]);
+        match constrained.is_trusted(&PeerCerts::new(outside, vec![]), now) {
+            Err(TrustError::Unauthenticated(e)) => {
+                assert!(e.contains("permitted subtree violation"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let forged = testgen::cert(
+            "leaf",
+            false,
+            Some((&ca_root, &testgen::key())),
+            &testgen::key(),
+            &San::default(),
+            (-1, 10),
+        );
+        let forged_store = OpensslCaCerts::from_certs_with([(ca_root, |e: &str| panic!("{e}"))]);
+        drop(ErrorStack::get());
+        match forged_store.is_trusted(&PeerCerts::new(forged, vec![]), now) {
+            Err(TrustError::Unauthenticated(e)) => assert!(e.contains("signature"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(ErrorStack::get().errors().is_empty());
     }
 }

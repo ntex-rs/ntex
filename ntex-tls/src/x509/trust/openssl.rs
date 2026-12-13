@@ -1,4 +1,4 @@
-//! OpenSSL trust backend (unix).
+//! OpenSSL trust backend.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foreign_types_shared::ForeignTypeRef;
@@ -10,7 +10,7 @@ use tls_openssl::x509::{
     X509, X509PurposeId, X509StoreContext, X509StoreContextRef, verify::X509VerifyFlags,
 };
 
-use super::TrustError;
+use super::{BackendBuilder, BackendStore, TrustError};
 use crate::x509::{Certificate, PeerCerts};
 
 unsafe extern "C" {
@@ -24,8 +24,10 @@ unsafe extern "C" {
 
 pub(super) struct Builder(X509StoreBuilder);
 
-impl Builder {
-    pub(super) fn new() -> Self {
+impl BackendBuilder for Builder {
+    type Store = Store;
+
+    fn new() -> Self {
         let mut builder = X509StoreBuilder::new().expect("can allocate memory");
         builder
             .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
@@ -38,24 +40,20 @@ impl Builder {
         Builder(builder)
     }
 
-    pub(super) fn add(&mut self, cert: &Certificate) -> Result<(), String> {
+    fn add(&mut self, cert: &Certificate) -> Result<(), String> {
         let x509 = X509::from_der(cert.der()).map_err(|e| format!("{e:?}"))?;
         self.0.add_cert(x509).map_err(|e| format!("{e:?}"))
     }
 
-    pub(super) fn build(self) -> Store {
+    fn build(self) -> Store {
         Store(self.0.build())
     }
 }
 
 pub(super) struct Store(X509Store);
 
-impl Store {
-    pub(super) fn verify(
-        &self,
-        peer: &PeerCerts,
-        now: SystemTime,
-    ) -> Result<SystemTime, TrustError> {
+impl BackendStore for Store {
+    fn verify(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         let internal = |e: &dyn std::fmt::Display| {
             TrustError::Internal(format!("Certificate verification failed: {e}").into())
         };
