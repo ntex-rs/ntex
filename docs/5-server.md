@@ -441,12 +441,15 @@ For each connection, `IncomingCpu` follows these steps:
 
 1. Ask the operating system which CPU receives the connection's packets.
    This happens once, when the connection is accepted.
-2. Find workers placed on that CPU. If there are none, find workers whose
-   physical core contains it. This includes SMT siblings the process may not
-   use, for example with `taskset`. The network stack may still process
-   packets on those CPUs.
-3. Choose an unblocked worker with the lowest utilization, then the fewest
-   connections.
+2. Find the workers placed on the physical core that contains that CPU. The
+   workers of a core share its caches, so a worker on an SMT sibling is as
+   local as a worker on the CPU itself. Windows uses only one CPU of each
+   core for RSS, so with a worker on every CPU, the sibling workers would
+   otherwise get few connections. The core includes SMT siblings the process
+   may not use, for example with `taskset`. The network stack may still
+   process packets on those CPUs.
+3. Choose the least loaded unblocked worker among them, comparing two
+   workers like `LeastLoaded` does.
 4. Compare it with the `LeastLoaded` choice. Use the local worker unless its
    utilization is more than 20% higher or its load exceeds the other worker's
    load by more than half plus 16 connections.
@@ -759,12 +762,13 @@ other workers. Only `Server::pause()` counts in `accept_pauses` and
 ### Incoming CPU
 
 These counters show how often `LoadBalancing::IncomingCpu` keeps a connection
-on the CPU receiving its packets. Both fields are on `ServerMetrics`.
+on the physical core of the CPU receiving its packets. Both fields are on
+`ServerMetrics`.
 
 | Metric | Kind | Meaning |
 |--------|------|---------|
-| `incoming_cpu_hits` | counter | Connections sent to the worker on the CPU that receives their packets. |
-| `incoming_cpu_misses` | counter | Connections with a known incoming CPU sent to another worker, because no worker is placed on that CPU or its worker was busier. |
+| `incoming_cpu_hits` | counter | Connections sent to a worker on the physical core of the CPU that receives their packets. |
+| `incoming_cpu_misses` | counter | Connections with a known incoming CPU sent to another worker, because no worker is placed on that core or its workers were busier. |
 
 Neither counter includes connections without a known incoming CPU. These
 include Windows loopback connections and servers on platforms other than

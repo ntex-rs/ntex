@@ -24,14 +24,15 @@ pub enum LoadBalancing {
     /// by their open connections plus queued items. Workers whose runtime
     /// is blocked by a task are skipped while another worker is available.
     LeastLoaded,
-    /// Each connection is sent to the worker placed on the CPU that receives
-    /// its network packets, unless that worker is busier than other workers.
+    /// Each connection is sent to a worker placed on the physical core of the
+    /// CPU that receives its network packets, unless that worker is busier
+    /// than other workers. The workers of a core share its caches.
     ///
-    /// The worker on the incoming CPU, or on an SMT sibling of it if no worker
-    /// is placed on that CPU, is used if its utilization exceeds the
-    /// [`LeastLoaded`](Self::LeastLoaded) choice by at most 20% and its load by
-    /// at most half plus 16. Otherwise, and for items without a known
-    /// incoming CPU, it works like [`LeastLoaded`](Self::LeastLoaded).
+    /// The least loaded worker on that core, comparing two workers like
+    /// [`LeastLoaded`](Self::LeastLoaded) does, is used if its utilization
+    /// exceeds the [`LeastLoaded`](Self::LeastLoaded) choice by at most 20%
+    /// and its load by at most half plus 16. Otherwise, and for items without
+    /// a known incoming CPU, it works like [`LeastLoaded`](Self::LeastLoaded).
     ///
     /// The incoming CPU is the receive-side scaling (RSS) CPU of the
     /// connection on Windows, known for connections over network adapters
@@ -82,11 +83,11 @@ const TAU: Duration = Duration::from_millis(250);
 const BLOCKED: Duration = Duration::from_millis(100);
 /// Utilization difference below which workers are compared by load.
 const UTIL_SLACK: f64 = 0.1;
-/// Utilization by which the worker on the incoming CPU may exceed the
-/// least loaded choice.
+/// Utilization by which a worker on the core of the incoming CPU may exceed
+/// the least loaded choice.
 const LOCAL_UTIL_SLACK: f64 = 0.2;
-/// Load by which the worker on the incoming CPU may exceed the least loaded
-/// choice, on top of half of that choice's load.
+/// Load by which a worker on the core of the incoming CPU may exceed the
+/// least loaded choice, on top of half of that choice's load.
 const LOCAL_LOAD_SLACK: usize = 16;
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -182,8 +183,7 @@ pub(crate) struct Balancer {
     ready: Vec<usize>,
     refreshed: Option<Instant>,
     rng: u64,
-    /// Indexes of the workers placed on each CPU, or on an SMT sibling of a
-    /// CPU without its own worker.
+    /// Indexes of the workers placed on the physical core of each CPU.
     local: HashMap<usize, Vec<usize>>,
     /// `local` must be rebuilt.
     local_stale: bool,
@@ -402,29 +402,20 @@ impl Balancer {
         }
     }
 
-    /// Maps CPUs to the workers placed on them, `cpus` yields the CPU of
-    /// each worker followed by its SMT siblings.
+    /// Maps each CPU to the workers placed on its physical core, `cpus`
+    /// yields the CPU of each worker followed by its SMT siblings.
     fn map_cpus<'a>(&mut self, cpus: impl Iterator<Item = &'a [usize]>) {
-        let cpus: Vec<_> = cpus.collect();
         self.local.clear();
-        for (idx, cpus) in cpus.iter().enumerate() {
-            if let Some(&cpu) = cpus.first() {
+        for (idx, cpus) in cpus.enumerate() {
+            for &cpu in cpus {
                 self.local.entry(cpu).or_default().push(idx);
             }
         }
-        let mut siblings = HashMap::<usize, Vec<usize>>::default();
-        for (idx, cpus) in cpus.iter().enumerate() {
-            for cpu in cpus.iter().skip(1) {
-                if !self.local.contains_key(cpu) {
-                    siblings.entry(*cpu).or_default().push(idx);
-                }
-            }
-        }
-        self.local.extend(siblings);
     }
 
-    /// Returns the least loaded eligible worker for the incoming `cpu`,
-    /// unless it is busier than `other`, the least loaded choice.
+    /// Returns the least loaded eligible worker on the core of the incoming
+    /// `cpu`, compared by [`less_loaded`](Self::less_loaded), unless it is
+    /// busier than `other`, the least loaded choice.
     fn local_worker(
         &self,
         cpu: usize,
@@ -439,11 +430,7 @@ impl Balancer {
             .iter()
             .copied()
             .filter(|&idx| !self.states[idx].blocked && eligible(idx))
-            .min_by(|&a, &b| {
-                util(a)
-                    .total_cmp(&util(b))
-                    .then_with(|| load(a).cmp(&load(b)))
-            })?;
+            .reduce(|a, b| self.less_loaded(a, b, &load))?;
         let max_load = load(other) + load(other) / 2 + LOCAL_LOAD_SLACK;
         (best == other || (util(best) <= util(other) + LOCAL_UTIL_SLACK && load(best) <= max_load))
             .then_some(best)
@@ -842,13 +829,12 @@ mod tests {
         assert_eq!(b.round_robin(2, |_| true).unwrap(), 0);
     }
 
-    /// STATEMENT: CPU mapping assigns each CPU to the workers placed on it, and sibling CPUs
-    /// only when no worker is placed on them.
+    /// STATEMENT: CPU mapping assigns each CPU to every worker placed on its physical core.
     ///
     /// HOW:
-    /// - Map 5 workers: two on one core, two on other cores, one not placed.
-    /// - Expect each placement CPU mapped to its worker and free siblings to their core's
-    ///   worker.
+    /// - Map 5 workers: two on the two CPUs of one core, two on other cores, one not placed.
+    /// - Expect both CPUs of the shared core mapped to both of its workers, and the CPUs of
+    ///   the other cores to their worker.
     /// - Remap 2 workers on CPU 0; expect both on CPU 0 and the old entries gone.
     #[test]
     fn map_cpus() {
@@ -861,8 +847,8 @@ mod tests {
         assert_eq!(
             local,
             [
-                (0, vec![0]),
-                (1, vec![1]),
+                (0, vec![0, 1]),
+                (1, vec![0, 1]),
                 (2, vec![2]),
                 (3, vec![2]),
                 (4, vec![3]),
@@ -876,19 +862,20 @@ mod tests {
         assert_eq!(b.local.len(), 1);
     }
 
-    /// STATEMENT: The worker on the incoming CPU is used unless it is blocked, not eligible,
-    /// or much busier than the least-loaded choice.
+    /// STATEMENT: A worker on the core of the incoming CPU is used unless it is blocked, not
+    /// eligible, or much busier than the least-loaded choice.
     ///
     /// HOW:
-    /// - Expect the worker on the CPU, the less utilized of two on a CPU, and none for an
-    ///   unmapped CPU.
+    /// - Expect the worker on the CPU, and none for an unmapped CPU.
+    /// - Of two workers on a CPU whose utilization differs by less than `UTIL_SLACK`, expect
+    ///   the one with the lower load, whichever is less utilized.
     /// - Expect none when utilization exceeds the other choice by more than
     ///   `LOCAL_UTIL_SLACK`, unless the local worker is that choice.
     /// - Expect none when its load exceeds the other choice's by more than half plus a slack,
     ///   and the local worker otherwise.
     /// - Expect none when the local worker is blocked.
-    /// - Expect the less utilized eligible worker on a CPU, and none when no worker on the
-    ///   CPU is eligible.
+    /// - Expect the eligible one of two workers on a CPU, and none when no worker on the CPU
+    ///   is eligible.
     #[test]
     fn local_worker() {
         let t = Instant::now();
@@ -900,10 +887,12 @@ mod tests {
 
         // the worker on the incoming CPU is preferred
         assert_eq!(b.local_worker(0, 1, load, |_| true), Some(0));
-        // the least utilized of the workers on the CPU
-        assert_eq!(b.local_worker(2, 2, load, |_| true), Some(3));
         // no worker on the CPU
         assert_eq!(b.local_worker(7, 1, load, |_| true), None);
+        // workers with similar utilization are compared by load
+        assert!(b.states[2].util - b.states[3].util < UTIL_SLACK);
+        assert_eq!(b.local_worker(2, 2, |i| [0, 0, 5, 1][i], |_| true), Some(3));
+        assert_eq!(b.local_worker(2, 3, |i| [0, 0, 1, 5][i], |_| true), Some(2));
         // utilization exceeds the other choice by more than the slack
         assert!(b.states[3].util > b.states[1].util + LOCAL_UTIL_SLACK);
         assert_eq!(b.local_worker(2, 1, load, |_| true), None);
@@ -923,9 +912,31 @@ mod tests {
 
         // workers that are not eligible
         b.map_cpus([&[0][..], &[1], &[2], &[2]].into_iter());
-        assert_eq!(b.local_worker(2, 2, |_| 0, |_| true), Some(3));
         assert_eq!(b.local_worker(2, 2, |_| 0, |i| i != 3), Some(2));
+        assert_eq!(b.local_worker(2, 2, |_| 0, |i| i != 2), Some(3));
         assert_eq!(b.local_worker(1, 1, |_| 0, |i| i != 1), None);
+    }
+
+    /// STATEMENT: Items whose incoming CPU is one CPU of a core are shared evenly by the
+    /// workers placed on both CPUs of that core.
+    ///
+    /// HOW:
+    /// - Place 2 idle workers on the two CPUs of core (0, 1).
+    /// - Send 64 items with incoming CPU 0, each to the local worker, or else to the least
+    ///   loaded choice, and count the items of each worker as its load.
+    /// - Expect 32 items on each worker.
+    #[test]
+    fn core_workers_share_incoming_cpu() {
+        let mut b = balancer(2);
+        b.map_cpus([&[0, 1][..], &[1, 0]].into_iter());
+        let mut items = [0usize; 2];
+        for _ in 0..64 {
+            let load = |i: usize| items[i];
+            let other = b.least_loaded(load, |_| true).unwrap();
+            let idx = b.local_worker(0, other, load, |_| true).unwrap_or(other);
+            items[idx] += 1;
+        }
+        assert_eq!(items, [32, 32]);
     }
 
     /// STATEMENT: The balancer's random generator covers the whole range below `n`.
