@@ -467,7 +467,7 @@ to reuse a healthy connection; the limit keeps buffering bounded.
 This is not a transparent proxy. It accepts successful upstream responses,
 returns plain text, and maps transport errors and other statuses to 502.
 Do not blindly copy hop-by-hop headers or let callers choose internal URLs.
-HTTPS needs an enabled TLS backend or a configured secure connector. See
+HTTPS needs an enabled TLS backend or a configured TLS connector. See
 [HTTP Client](./13-client.md) and [TLS](./10-tls.md).
 
 ## Keeping a database pool in state
@@ -724,12 +724,12 @@ reachable from other machines.
 
 The plain listeners of an `HttpServer` share one application per worker: the
 factory runs once per worker for all of them, and once more for each
-`bind_secure` or `listen_secure` call. Do not assume mutable state constructed
+`bind_tls` or `listen_tls` call. Do not assume mutable state constructed
 inside that closure is shared between HTTP and HTTPS listeners. Put
 worker-wide resources in `HttpServer::with_config` state, or clone a
 process-wide `Arc` into every application.
 
-For HTTP and HTTPS together, keep a plain `bind` and add a `bind_secure` with
+For HTTP and HTTPS together, keep a plain `bind` and add a `bind_tls` with
 the TLS settings and backend. Certificate
 loading, backend features, and a complete compiling HTTPS example are in
 [TLS](./10-tls.md); keep those checks rather than disabling verification to

@@ -404,7 +404,7 @@ impl TestServer {
 
             let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
             Client::builder()
-                .secure(tls, Openssl)
+                .tls(tls, Openssl)
                 .expect("TLS client configuration")
                 .build(cfg)
         }
@@ -496,7 +496,7 @@ impl TestServer {
 
         let tls = TlsClientConfig::new().danger_accept_invalid_certs(true);
         WsClient::new(self.url(path), &self.cfg)
-            .secure(tls, Openssl)
+            .tls(tls, Openssl)
             .expect("TLS client configuration")
             .connect()
             .await

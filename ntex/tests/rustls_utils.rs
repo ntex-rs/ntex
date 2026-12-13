@@ -28,7 +28,7 @@ pub(crate) fn tls_connector() -> ClientConfig {
     insecure_rustls_client(tls_rustls::ALL_VERSIONS)
 }
 
-/// `secure` configuration that skips certificate verification and uses ring.
+/// `tls` configuration that skips certificate verification and uses ring.
 pub(crate) fn insecure_client_config() -> ntex::tls::client::TlsClientConfig {
     ntex::tls::client::TlsClientConfig::new()
         .danger_accept_invalid_certs(true)

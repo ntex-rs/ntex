@@ -29,7 +29,7 @@ async fn main() -> io::Result<()> {
             "127.0.0.1:8443",
             SharedCfg::new("EXAMPLE").add(HttpServiceConfig::new().set_client_timeout(Seconds(1))),
             async move |_| {
-                http::secure(
+                http::over_tls(
                     acceptor.clone(),
                     HttpService::new(async |req| {
                         info!("{:?}", req);

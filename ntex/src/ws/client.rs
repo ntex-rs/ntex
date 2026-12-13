@@ -79,7 +79,7 @@ impl WsClient<Base> {
     ///
     /// The default connector is plain TCP, so `wss` and `https` URIs fail with
     /// [`WsConfigError::TlsRequired`] unless TLS is installed with
-    /// [`secure`](WsClient::secure) or [`connector`](WsClient::connector).
+    /// [`tls`](WsClient::tls) or [`connector`](WsClient::connector).
     pub fn new<U>(uri: U, cfg: impl Into<Cfg<WsClientConfig>>) -> Self
     where
         Url: TryFrom<U>,
@@ -158,7 +158,7 @@ impl<F> WsClient<F> {
     /// async fn main() -> std::io::Result<()> {
     ///     // uses the process default rustls crypto provider
     ///     let client = WsClient::new("wss://localhost/socket", WsClientConfig::new())
-    ///         .secure(TlsClientConfig::new(), Rustls)?;
+    ///         .tls(TlsClientConfig::new(), Rustls)?;
     ///     let _con = client.connect().await;
     ///     Ok(())
     /// }
@@ -170,7 +170,7 @@ impl<F> WsClient<F> {
     ///
     /// Invalid settings and settings the backend can't honor return
     /// [`io::ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput).
-    pub fn secure<B: Backend>(
+    pub fn tls<B: Backend>(
         self,
         cfg: TlsClientConfig,
         backend: B,
@@ -186,7 +186,7 @@ impl<F> WsClient<F> {
     #[cfg(feature = "openssl")]
     #[deprecated(
         since = "4.13.0",
-        note = "use `secure` with `ntex::tls::client::Openssl`, or `connector`"
+        note = "use `tls` with `ntex::tls::client::Openssl`, or `connector`"
     )]
     /// Uses the supplied OpenSSL connector for secure connections.
     pub fn openssl(self, config: SslConnector) -> WsClient<Layer<openssl::SslFilter>> {
@@ -196,7 +196,7 @@ impl<F> WsClient<F> {
     #[cfg(feature = "rustls")]
     #[deprecated(
         since = "4.13.0",
-        note = "use `secure` with `ntex::tls::client::Rustls`, or `connector`"
+        note = "use `tls` with `ntex::tls::client::Rustls`, or `connector`"
     )]
     /// Uses the supplied rustls connector for secure connections.
     pub fn rustls(

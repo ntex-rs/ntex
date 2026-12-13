@@ -4,7 +4,7 @@
 use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
 
 use ntex::client::Client;
-use ntex::http::{HttpService, Version, secure, test::server as test_server};
+use ntex::http::{HttpService, Version, over_tls, test::server as test_server};
 use ntex::service::{cfg::SharedCfg, service};
 use ntex::web::{self, App, HttpResponse};
 use ntex_tls::schannel::{ClientConfig, TlsConnector};
@@ -87,7 +87,7 @@ async fn test_connection_reuse_h2() {
             num2.fetch_add(1, Ordering::Relaxed);
             Ok(io)
         })
-        .and_then(secure(
+        .and_then(over_tls(
             ntex::server::openssl::SslAcceptor::new(ssl_acceptor()),
             HttpService::h2(
                 App::new().service(web::resource("/").route(web::to(async || HttpResponse::Ok()))),
@@ -99,7 +99,7 @@ async fn test_connection_reuse_h2() {
         ClientConfig::new().danger_accept_invalid_certs(true),
     );
     let client = Client::builder()
-        .secure_connector(tls)
+        .tls_connector(tls)
         .build(SharedCfg::default());
 
     let response = client.get(srv.surl("/")).send().await.unwrap();

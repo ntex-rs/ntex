@@ -209,14 +209,13 @@ body.
 
 The client keeps two connectors, one for each kind of URL. `http` URLs go
 through the plain connector, which opens a TCP connection. `https` URLs go
-through the secure connector, which opens a TCP connection and then performs
+through the TLS connector, which opens a TCP connection and then performs
 the TLS handshake on it. The builder lets you replace each one separately:
-`connector()` sets the plain connector and `secure_connector()` the secure
-one.
+`connector()` sets the plain connector and `tls_connector()` the TLS one.
 
-You rarely need to set the secure connector by hand. TLS comes from the
+You rarely need to set the TLS connector by hand. TLS comes from the
 `openssl` or `rustls` feature of `ntex`. Enable one, and `Client::new()` and
-`Client::builder()` install a secure connector for you. Its default trust
+`Client::builder()` install a TLS connector for you. Its default trust
 roots depend on the backend.
 
 The rustls connector checks server certificates against the webpki roots.
@@ -228,11 +227,11 @@ rather than disabling verification.
 If both features are enabled, OpenSSL wins. If neither is, `https` requests
 fail with `ConnectError::SslIsNotSupported`.
 
-To change the TLS settings, call `secure(cfg, backend)` with a
+To change the TLS settings, call `tls(cfg, backend)` with a
 `ntex::tls::client::TlsClientConfig` and a backend: `Openssl`, `Rustls`, or
 `Schannel` on Windows. The same settings work with every backend: trust
 roots, a client identity, ALPN protocols and the minimum protocol version.
-If the configuration offers no ALPN protocols, `secure` offers `h2` and
+If the configuration offers no ALPN protocols, `tls` offers `h2` and
 `http/1.1`, so the client speaks HTTP/2 when the server supports it:
 
 ```rust
@@ -246,16 +245,16 @@ fn https_client() -> Result<Client, Box<dyn std::error::Error>> {
     let tls = TlsClientConfig::new().roots([root]);
 
     Ok(Client::builder()
-        .secure(tls, Rustls)?
+        .tls(tls, Rustls)?
         .build(SharedCfg::new("HTTPS-CLIENT")))
 }
 ```
 
 Without `roots`, a `TlsClientConfig` trusts the operating system's roots
-with every backend; rustls does not use the webpki roots here. `secure`
+with every backend; rustls does not use the webpki roots here. `tls`
 builds the backend configuration right away. Loading the system roots can
 block, so build the client once at startup. A setting the backend can't
-honor makes `secure` fail with `InvalidInput`.
+honor makes `tls` fail with `InvalidInput`.
 
 The rustls backend needs a crypto provider. It uses the one set with
 `TlsClientConfig::rustls_provider`, else the process default, else ring
@@ -265,7 +264,7 @@ when the `ntex-tls/rustls-ring` feature is enabled.
 configuration, are deprecated since 4.13.0.
 
 For settings that `TlsClientConfig` does not cover, such as a custom rustls
-certificate verifier, call `secure_connector()` with your own connector.
+certificate verifier, call `tls_connector()` with your own connector.
 `ntex::connect::rustls::TlsConnector::new(config)` and
 `ntex::connect::openssl::SslConnector::new(config)` wrap a native
 configuration and use it exactly as given, so set the ALPN protocols
