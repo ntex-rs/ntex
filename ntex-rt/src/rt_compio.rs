@@ -1,3 +1,4 @@
+use std::panic::Location;
 use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -117,12 +118,10 @@ pub fn set_stopping(stopping: bool) {
 /// without one no task callbacks are applied.
 ///
 /// If the runtime is shutting down, the future is dropped without running and
-/// the returned handle resolves to [`JoinError`].
-///
-/// # Panics
-///
-/// Panics if no Compio runtime is active when a task must be spawned.
+/// the returned handle resolves to [`JoinError`]. Outside a Compio runtime,
+/// the future is dropped the same way and a warning is logged.
 #[inline]
+#[track_caller]
 pub fn spawn<F>(f: F) -> JoinHandle<F::Output>
 where
     F: Future + 'static,
@@ -132,20 +131,25 @@ where
         return JoinHandle::new(None);
     }
 
-    JoinHandle::new(Some(compio_runtime::spawn(crate::task::wrap(f))))
+    match compio_runtime::Runtime::try_with_current(|rt| rt.spawn(crate::task::wrap(f))) {
+        Ok(task) => JoinHandle::new(Some(task)),
+        Err(spawn) => {
+            crate::task::no_runtime(Location::caller());
+            drop(spawn);
+            JoinHandle::new(None)
+        }
+    }
 }
 
 #[inline]
+#[track_caller]
 /// Spawns a future on the current thread without a join handle.
 ///
 /// Like [`spawn()`], this applies registered task callbacks and supports
 /// non-`Send` futures and outputs. The output is discarded on completion, and no
 /// ntex join handle is returned. If the runtime is shutting down, the future
-/// is dropped without running.
-///
-/// # Panics
-///
-/// Panics if no Compio runtime is active when a task must be spawned.
+/// is dropped without running. Outside a Compio runtime, the future is dropped
+/// the same way and a warning is logged.
 pub fn spawn_detached<F>(f: F)
 where
     F: Future + 'static,
@@ -154,7 +158,14 @@ where
         drop(f);
         return;
     }
-    compio_runtime::spawn(crate::task::wrap(f)).detach();
+
+    match compio_runtime::Runtime::try_with_current(|rt| rt.spawn(crate::task::wrap(f))) {
+        Ok(task) => task.detach(),
+        Err(spawn) => {
+            crate::task::no_runtime(Location::caller());
+            drop(spawn);
+        }
+    }
 }
 
 /// Error returned when a Compio-backed task ends without an output.
@@ -176,7 +187,8 @@ impl std::error::Error for JoinError {}
 ///
 /// Returned by [`spawn()`]. Dropping the handle detaches the task unless
 /// [`cancel_on_drop`](Self::cancel_on_drop) is enabled.
-/// Awaiting it returns the task output or [`JoinError`] if the task ends without one.
+/// Awaiting it returns the task output or [`JoinError`] if the task ends without one,
+/// including when it was spawned outside a Compio runtime.
 #[derive(Debug)]
 pub struct JoinHandle<T> {
     task: Option<compio_runtime::JoinHandle<T>>,
@@ -225,7 +237,8 @@ impl<T> JoinHandle<T> {
         self.cancel_on_drop = false;
     }
 
-    /// Returns `true` if the task has finished or was rejected during shutdown.
+    /// Returns `true` if the task has finished, or was rejected during shutdown
+    /// or because no Compio runtime was active.
     pub fn is_finished(&self) -> bool {
         match &self.task {
             Some(t) => t.is_finished(),

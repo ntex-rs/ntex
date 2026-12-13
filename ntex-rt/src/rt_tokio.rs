@@ -1,6 +1,6 @@
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
-use std::{fmt, future::Future, marker::PhantomData, pin::Pin, rc::Rc, sync::Arc};
+use std::{fmt, future::Future, marker::PhantomData, panic::Location, pin::Pin, rc::Rc, sync::Arc};
 
 use crate::arbiter::Arbiter;
 use crate::metrics::Histogram;
@@ -16,6 +16,7 @@ pub fn now() -> Instant {
 }
 
 #[inline]
+#[track_caller]
 /// Spawns a future on the current Tokio local task set and returns its join handle.
 ///
 /// The future and output need not be `Send`. The current system's
@@ -24,32 +25,51 @@ pub fn now() -> Instant {
 /// must keep being driven for it to make progress. An ntex system is not required,
 /// without one no task callbacks are applied.
 ///
+/// Outside a Tokio runtime, the future is dropped without running, a warning
+/// is logged, and the returned handle is finished and resolves to
+/// [`JoinError`]. This includes a [`LocalSet`](tok_io::task::LocalSet)
+/// entered with `LocalSet::enter()` outside a runtime.
+///
 /// # Panics
 ///
-/// Panics outside a Tokio context that supports local spawning, such as a
-/// [`LocalSet`](tok_io::task::LocalSet).
+/// Panics inside a Tokio runtime outside a context that supports local
+/// spawning, such as a [`LocalSet`](tok_io::task::LocalSet).
 pub fn spawn<F>(f: F) -> JoinHandle<F::Output>
 where
     F: Future + 'static,
 {
-    JoinHandle::new(tok_io::task::spawn_local(crate::task::wrap(f)))
+    if tok_io::runtime::Handle::try_current().is_err() {
+        crate::task::no_runtime(Location::caller());
+        drop(f);
+        return JoinHandle::new(None);
+    }
+    JoinHandle::new(Some(tok_io::task::spawn_local(crate::task::wrap(f))))
 }
 
 #[inline]
+#[track_caller]
 /// Spawns a future on the current thread without a join handle.
 ///
 /// Like [`spawn()`], this applies registered task callbacks and supports
 /// non-`Send` futures and outputs. The output is discarded when the task
 /// completes. No ntex join handle is returned.
 ///
+/// Outside a Tokio runtime, the future is dropped without running and a
+/// warning is logged.
+///
 /// # Panics
 ///
-/// Panics outside a Tokio context that supports local spawning, such as a
-/// [`LocalSet`](tok_io::task::LocalSet).
+/// Panics inside a Tokio runtime outside a context that supports local
+/// spawning, such as a [`LocalSet`](tok_io::task::LocalSet).
 pub fn spawn_detached<F>(f: F)
 where
     F: Future + 'static,
 {
+    if tok_io::runtime::Handle::try_current().is_err() {
+        crate::task::no_runtime(Location::caller());
+        drop(f);
+        return;
+    }
     drop(tok_io::task::spawn_local(crate::task::wrap(f)));
 }
 
@@ -71,7 +91,8 @@ impl std::error::Error for JoinError {}
 ///
 /// Returned by [`spawn()`]. Dropping the handle detaches the task unless
 /// [`cancel_on_drop`](Self::cancel_on_drop) is enabled.
-/// Awaiting it returns the task output or [`JoinError`] on cancellation or panic.
+/// Awaiting it returns the task output or [`JoinError`] on cancellation or panic,
+/// or if it was spawned outside a Tokio runtime.
 #[derive(Debug)]
 pub struct JoinHandle<T> {
     task: Option<tok_io::task::JoinHandle<T>>,
@@ -80,9 +101,9 @@ pub struct JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
-    fn new(task: tok_io::task::JoinHandle<T>) -> Self {
+    fn new(task: Option<tok_io::task::JoinHandle<T>>) -> Self {
         Self {
-            task: Some(task),
+            task,
             cancel_on_drop: false,
             _local: PhantomData,
         }
@@ -120,7 +141,8 @@ impl<T> JoinHandle<T> {
         self.cancel_on_drop = false;
     }
 
-    /// Returns `true` if the task completed, panicked, or finished cancellation.
+    /// Returns `true` if the task completed, panicked, finished cancellation, or
+    /// was not spawned because no Tokio runtime was active.
     pub fn is_finished(&self) -> bool {
         match &self.task {
             Some(t) => t.is_finished(),

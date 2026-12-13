@@ -98,6 +98,13 @@ impl Drop for Data {
     }
 }
 
+/// Reports a task spawned without a runtime; the caller drops its future.
+#[cold]
+#[inline(never)]
+pub(crate) fn no_runtime(location: &'static std::panic::Location<'static>) {
+    log::warn!("Task spawned at {location} outside of a runtime, the task is cancelled");
+}
+
 /// Spawns a local future and returns a [`SendableJoinHandle`] for its result.
 ///
 /// The task is spawned immediately on the current runtime, using
@@ -112,11 +119,14 @@ impl Drop for Data {
 ///
 /// Awaiting the handle yields the output or [`crate::JoinError`] if
 /// the task ends without one, for example on panic or runtime shutdown. Task
-/// panics follow the runtime's usual behavior.
+/// panics follow the runtime's usual behavior. Without a runtime on the
+/// current thread, the future is dropped without running, as with
+/// [`crate::spawn_detached`], and the handle yields [`crate::JoinError`].
 ///
 /// # Panics
 ///
-/// Panics outside a runtime context that supports [`crate::spawn_detached`].
+/// Panics where [`crate::spawn_detached`] panics, which happens only with
+/// the `tokio` feature.
 #[track_caller]
 pub fn spawn_sendable<F>(fut: F) -> SendableJoinHandle<F::Output>
 where

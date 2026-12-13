@@ -79,8 +79,11 @@ async fn main() {
 ```
 
 Neither the future nor its result needs to be `Send`. The future must be
-`'static`, so use `async move` when it captures owned values. Calling `spawn()`
-outside a running ntex runtime panics.
+`'static`, so use `async move` when it captures owned values. Outside a running
+runtime, `spawn()` does not panic: it drops the future without running it and
+logs a warning, and awaiting the returned handle gives a `JoinError`. With the
+Tokio backend, calling it inside a Tokio runtime but outside a `LocalSet` still
+panics; ntex systems always run one.
 
 Await the returned [`JoinHandle`] when you need the task's output. If you no
 longer need the work, call `cancel()`. Use `is_finished()` to check whether it

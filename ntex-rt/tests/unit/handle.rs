@@ -97,6 +97,54 @@ fn compio_spawn_while_stopping_drops_future() {
     });
 }
 
+/// STATEMENT: Spawning without a runtime drops the future instead of panicking, and its handle fails.
+///
+/// HOW:
+/// - On a test thread without a runtime, spawn futures that hold drop signals through
+///   `crate::spawn`, `crate::spawn_detached`, `crate::rt::spawn`, `crate::rt::spawn_detached`
+///   and `crate::spawn_sendable`, also calling `cancel_on_drop()` and `cancel()` on handles.
+/// - Check each call returned with its future already dropped and never polled.
+/// - Check the handles are finished and resolve to `JoinError` when polled with a no-op waker.
+#[test]
+fn spawn_without_runtime_drops_future() {
+    let drops = Rc::new(Cell::new(0));
+    let ran = Rc::new(Cell::new(false));
+    let future = || {
+        let (guard, _dropped) = drop_signal(&drops);
+        let ran = ran.clone();
+        async move {
+            let _guard = guard;
+            ran.set(true);
+        }
+    };
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+    let task = std::pin::pin!(crate::spawn(future()).cancel_on_drop());
+    assert_eq!(drops.get(), 1);
+    assert!(task.is_finished());
+    assert!(matches!(task.poll(&mut cx), std::task::Poll::Ready(Err(_))));
+    crate::spawn(future()).cancel();
+    crate::spawn_detached(future());
+    assert_eq!(drops.get(), 3);
+
+    let task = std::pin::pin!(crate::rt::spawn(future()).cancel_on_drop());
+    assert_eq!(drops.get(), 4);
+    assert!(task.is_finished());
+    assert!(matches!(task.poll(&mut cx), std::task::Poll::Ready(Err(_))));
+    crate::rt::spawn(future()).cancel();
+    crate::rt::spawn_detached(future());
+    assert_eq!(drops.get(), 6);
+
+    let result = std::pin::pin!(crate::spawn_sendable(future()));
+    assert_eq!(drops.get(), 7);
+    assert!(result.is_finished());
+    assert!(matches!(
+        result.poll(&mut cx),
+        std::task::Poll::Ready(Err(_))
+    ));
+    assert!(!ran.get());
+}
+
 /// STATEMENT: Cancellation-on-drop prevents an unpolled task from running and cleans up once.
 ///
 /// HOW:

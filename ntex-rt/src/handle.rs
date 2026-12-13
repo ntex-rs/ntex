@@ -13,15 +13,22 @@ pub(crate) type SpawnLocation = &'static Location<'static>;
 /// the handle detaches the task unless [`cancel_on_drop`](Self::cancel_on_drop)
 /// is enabled.
 /// Awaiting it yields the task's output, or an error if no output is available,
-/// for example after cancellation, a task panic, or runtime shutdown.
+/// for example after cancellation, a task panic, runtime shutdown, or spawning
+/// without a runtime.
 #[derive(Debug)]
 pub struct JoinHandle<T> {
-    task: Task<T>,
+    // `None` if the future was dropped because no runtime was active
+    task: Option<Task<T>>,
 }
 
 impl<T> JoinHandle<T> {
     pub(crate) fn new(task: Task<T>) -> Self {
-        JoinHandle { task }
+        JoinHandle { task: Some(task) }
+    }
+
+    /// Returns a finished handle without a task, it resolves to [`JoinError`].
+    pub(crate) fn empty() -> Self {
+        JoinHandle { task: None }
     }
 
     /// Requests cancellation when this handle is dropped instead of detaching the task.
@@ -31,7 +38,9 @@ impl<T> JoinHandle<T> {
     /// method still overrides this setting.
     #[must_use]
     pub fn cancel_on_drop(self) -> Self {
-        self.task.set_cancel_on_drop(true);
+        if let Some(task) = &self.task {
+            task.set_cancel_on_drop(true);
+        }
         self
     }
 
@@ -40,7 +49,9 @@ impl<T> JoinHandle<T> {
     /// The future is dropped when the runtime next processes the task, or
     /// during runtime shutdown. A running poll is not interrupted.
     pub fn cancel(self) {
-        self.task.cancel();
+        if let Some(task) = self.task {
+            task.cancel();
+        }
     }
 
     /// Detaches the task so it continues running independently.
@@ -51,12 +62,14 @@ impl<T> JoinHandle<T> {
         note = "Drop the handle instead if cancel_on_drop() is not enabled"
     )]
     pub fn detach(self) {
-        self.task.set_cancel_on_drop(false);
+        if let Some(task) = &self.task {
+            task.set_cancel_on_drop(false);
+        }
     }
 
     /// Returns `true` if the task completed or was closed without an output.
     pub fn is_finished(&self) -> bool {
-        self.task.is_finished()
+        self.task.as_ref().is_none_or(Task::is_finished)
     }
 }
 
@@ -64,7 +77,10 @@ impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.task.poll_join(cx).map(|out| out.ok_or(JoinError))
+        match &mut self.task {
+            Some(task) => task.poll_join(cx).map(|out| out.ok_or(JoinError)),
+            None => Poll::Ready(Err(JoinError)),
+        }
     }
 }
 

@@ -3,8 +3,9 @@
 //! This module always uses the native scheduler, regardless of which runtime
 //! backend is selected at the crate root. Its spawning functions and handles
 //! are re-exported at the crate root when neither `tokio` nor `compio` is enabled.
-//! The free spawning functions require an active [`Runtime`], not an active
-//! [`System`](crate::System).
+//! The free spawning functions use the active [`Runtime`], not the active
+//! [`System`](crate::System). Without one, they drop the future without
+//! running it.
 //!
 //! A [`Driver`] supplies the event loop and interprets the [`PollResult`]
 //! returned by [`Runtime::poll`]. [`Runtime::block_on`] installs the native
@@ -87,18 +88,23 @@ pub fn now() -> Instant {
 /// the join handle is held, the task stays pending instead. The Tokio and
 /// Compio adapters keep such tasks until the runtime shuts down.
 ///
-/// # Panics
-///
-/// Panics if no native runtime is active on the current thread.
+/// Without a native runtime on the current thread, or while the runtime shuts
+/// down, the future is dropped without running, a warning is logged, and the
+/// returned handle is finished and resolves to [`JoinError`].
 #[track_caller]
 pub fn spawn<F>(fut: F) -> JoinHandle<F::Output>
 where
     F: Future + 'static,
 {
     let location = Location::caller();
+    if !CURRENT_RUNTIME.is_set() {
+        crate::task::no_runtime(location);
+        drop(fut);
+        return JoinHandle::empty();
+    }
     let fut = crate::task::wrap(fut);
     // SAFETY: The current runtime is owner-local, and the wrapped future is `'static`.
-    Runtime::with_current(|rt| unsafe { rt.spawn_at(fut, location) })
+    CURRENT_RUNTIME.with(|rt| unsafe { rt.spawn_at(fut, location) })
 }
 
 /// Spawns a future on the current thread without a join handle.
@@ -108,18 +114,22 @@ where
 /// does not create a join handle. Without a handle, the task is cancelled as
 /// soon as it is pending and no clone of its waker is stored, see [`spawn()`].
 ///
-/// # Panics
-///
-/// Panics if no native runtime is active on the current thread.
+/// Without a native runtime on the current thread, or while the runtime shuts
+/// down, the future is dropped without running and a warning is logged.
 #[track_caller]
 pub fn spawn_detached<F>(fut: F)
 where
     F: Future + 'static,
 {
     let location = Location::caller();
+    if !CURRENT_RUNTIME.is_set() {
+        crate::task::no_runtime(location);
+        drop(fut);
+        return;
+    }
     let fut = crate::task::wrap(fut);
     // SAFETY: The current runtime is owner-local, and the wrapped future is `'static`.
-    Runtime::with_current(|rt| unsafe { rt.spawn_detached_at(fut, location) });
+    CURRENT_RUNTIME.with(|rt| unsafe { rt.spawn_detached_at(fut, location) });
 }
 
 /// Log target of the scheduler, also used by its submodules.

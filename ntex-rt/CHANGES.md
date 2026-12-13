@@ -1,5 +1,13 @@
 # Changes
 
+## [4.12.0] - 2026-12-14
+
+* `spawn()`, `spawn_detached()`, `rt::spawn()`, `rt::spawn_detached()` and
+  `spawn_sendable()` no longer panic without a runtime on the current thread.
+  They drop the future without running it and log a warning, and the returned
+  handle resolves to `JoinError`. With the `tokio` feature this applies outside
+  any Tokio runtime; inside one, spawning outside a `LocalSet` still panics
+
 ## [4.11.0] - 2026-12-03
 
 * Add a precise timer wheel with 1 ms precision at any delay,
