@@ -5,7 +5,9 @@
 //! thread, allowing tasks to use types that are not `Send`.
 //!
 //! Use [`System::build()`] to configure a system, [`spawn()`] to start a local
-//! task, and [`spawn_blocking()`] for blocking work.
+//! task, and [`spawn_blocking()`] for blocking work. Without a runtime on the
+//! current thread, [`spawn()`] drops the future without running it, and its
+//! handle resolves to [`JoinError`].
 //!
 //! Local [`JoinHandle`]s are neither `Send` nor `Sync`, even for `Send` outputs.
 //! They detach on drop by default. Use [`JoinHandle::cancel_on_drop()`] to
