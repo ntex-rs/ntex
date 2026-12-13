@@ -1483,13 +1483,14 @@ pub(crate) mod tests {
         assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
         // a runtime that samples latency on a timer is never idle
         if wrk.arbiter.latency().is_none_or(|l| l.deferred) {
-            for _ in 0..100 {
-                if wrk.is_idle() {
-                    break;
-                }
+            // the readiness checks run turns on a timer, so idleness observed once
+            // may be gone by a second check
+            let mut attempts = 0;
+            while !wrk.is_idle() {
+                attempts += 1;
+                assert!(attempts < 100, "worker not idle");
                 sleep(Millis(10)).await;
             }
-            assert!(wrk.is_idle());
         }
 
         assert!(h[1].send(&wrk, 101).is_ok());
