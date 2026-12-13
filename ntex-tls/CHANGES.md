@@ -1,5 +1,10 @@
 # Changes
 
+## [4.12.1] - 2026-12-13
+
+* x509: expose `OpensslCaCerts` (under the `openssl` feature) to use OpenSSL
+  `X509Store` trust verification explicitly even when `rustls` is also enabled
+
 ## [4.12.0] - 2026-12-12
 
 * new `server` module (openssl, rustls or Windows): engine-neutral server TLS

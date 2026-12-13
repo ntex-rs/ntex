@@ -9,20 +9,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use super::TrustError;
+use super::{BackendBuilder, BackendStore, TrustError};
 use crate::x509::{Certificate, PeerCerts, crypto};
 
 pub(super) struct Builder(Store);
 
-impl Builder {
-    pub(super) fn new() -> Self {
+impl BackendBuilder for Builder {
+    type Store = Store;
+
+    fn new() -> Self {
         Self(Store {
             certs: Vec::new(),
             cas: Vec::new(),
         })
     }
 
-    pub(super) fn add(&mut self, cert: &Certificate) -> Result<(), String> {
+    fn add(&mut self, cert: &Certificate) -> Result<(), String> {
         webpki::anchor_from_trusted_cert(&CertificateDer::from(cert.der().as_ref()))
             .map_err(|e| e.to_string())?;
         let (_, parsed) = X509Certificate::from_der(cert.der()).map_err(|e| e.to_string())?;
@@ -34,7 +36,7 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn build(self) -> Store {
+    fn build(self) -> Store {
         self.0
     }
 }
@@ -47,12 +49,8 @@ pub(super) struct Store {
     cas: Vec<Certificate>,
 }
 
-impl Store {
-    pub(super) fn verify(
-        &self,
-        peer: &PeerCerts,
-        now: SystemTime,
-    ) -> Result<SystemTime, TrustError> {
+impl BackendStore for Store {
+    fn verify(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         let rejected = |e: String| TrustError::Unauthenticated(e.into());
         let time = now.duration_since(UNIX_EPOCH).map_err(|_| {
             TrustError::Internal("WebPKI cannot verify at times before 1970".into())
