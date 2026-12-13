@@ -632,6 +632,9 @@ pub fn bind_addr<S: net::ToSocketAddrs>(
 }
 
 /// Creates and binds a TCP listener with the specified listen backlog.
+///
+/// On Windows, a backlog above 200 is requested with `SOMAXCONN_HINT`, which
+/// caps it at 65535.
 pub fn create_tcp_listener(addr: net::SocketAddr, backlog: i32) -> io::Result<net::TcpListener> {
     let builder = match addr {
         net::SocketAddr::V4(_) => Socket::new(Domain::IPV4, Type::STREAM, None)?,
@@ -645,6 +648,10 @@ pub fn create_tcp_listener(addr: net::SocketAddr, backlog: i32) -> io::Result<ne
     builder.set_reuse_address(true)?;
 
     builder.bind(&SockAddr::from(addr))?;
+    // Windows silently limits a plain backlog to 200, a larger one must be
+    // requested with `SOMAXCONN_HINT(n)`, which is `-n`
+    #[cfg(windows)]
+    let backlog = if backlog > 200 { -backlog } else { backlog };
     builder.listen(backlog)?;
     Ok(net::TcpListener::from(builder))
 }

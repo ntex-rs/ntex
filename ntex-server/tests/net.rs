@@ -1468,6 +1468,26 @@ fn test_bind_addr() {
     }
 }
 
+/// STATEMENT: On Windows, a listener created with a backlog above 200 queues more than 200
+/// connections, although Windows limits a plain `listen()` backlog to 200.
+///
+/// HOW:
+/// - Create a listener with `create_tcp_listener` and a backlog of 1000, and never accept.
+/// - Connect 300 clients with a 1 s timeout; expect every connect to succeed.
+#[cfg(windows)]
+#[test]
+fn test_create_tcp_listener_backlog_above_200() {
+    let lst = create_tcp_listener("127.0.0.1:0".parse().unwrap(), 1000).unwrap();
+    let addr = lst.local_addr().unwrap();
+    let clients: Vec<_> = (0..300)
+        .map(|n| {
+            net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+                .unwrap_or_else(|e| panic!("connect {n}: {e}"))
+        })
+        .collect();
+    assert_eq!(clients.len(), 300);
+}
+
 /// STATEMENT: A raw TCP client can talk to the test server.
 ///
 /// HOW:

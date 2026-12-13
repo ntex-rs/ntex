@@ -1,5 +1,12 @@
 # Changes
 
+## [4.8.1] - 2026-12-13
+
+* On Windows, `create_tcp_listener`, and with it `ServerBuilder::bind` and
+  `bind_addr`, requests a backlog above 200 with `SOMAXCONN_HINT`. Windows
+  silently limits a plain backlog to 200, so the default backlog of 2048
+  queued only 200 pending connections
+
 ## [4.8.0] - 2026-12-08
 
 * Add `cpu_count()`, the number of logical CPUs the process may use and the
