@@ -322,10 +322,10 @@ blocked.
   than 0.1, and otherwise the one with fewer open connections, as reported
   to the worker's metrics, plus queued items of all endpoints.
 - **`IncomingCpu`** (default): take the `LeastLoaded` choice, then look for a
-  local worker for the item's incoming CPU: the workers placed on that CPU, or
-  if there are none, the workers whose physical core contains it. The local
-  candidate is the eligible, not blocked one with the lowest utilization,
-  then the lowest load. It is used if its utilization is at most 0.2 higher
+  local worker for the item's incoming CPU: the workers placed on the
+  physical core that contains it. The local candidate is the least loaded of
+  the eligible workers that are not blocked, comparing two workers like
+  `LeastLoaded` does. It is used if its utilization is at most 0.2 higher
   than the other choice's and its load is at most 1.5 times the other's plus
   16. Applies only when some workers are placed on CPUs and the item has an
   incoming CPU; otherwise it works like `LeastLoaded`.

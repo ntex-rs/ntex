@@ -34,12 +34,13 @@ pub struct ServerMetrics {
     /// Number of accepted connections waiting in the accept loop for an
     /// available worker, the sum of the listeners' backlogs.
     pub accept_backlog: usize,
-    /// Number of items sent to the worker on their incoming CPU, see
+    /// Number of items sent to a worker on the physical core of their
+    /// incoming CPU, see
     /// [`LoadBalancing::IncomingCpu`](crate::LoadBalancing::IncomingCpu).
     pub incoming_cpu_hits: u64,
     /// Number of items with a known incoming CPU that were sent to another
-    /// worker, because no worker is placed on that CPU or its worker was
-    /// busier than other workers.
+    /// worker, because no worker is placed on the core of that CPU or its
+    /// workers were busier than other workers.
     pub incoming_cpu_misses: u64,
     /// Number of items taken from the queue of a failed, unavailable or
     /// blocked worker and sent to another worker.
@@ -340,8 +341,8 @@ impl Metrics {
         }
     }
 
-    /// An item with a known incoming CPU was sent to the worker on that CPU,
-    /// or to another worker.
+    /// An item with a known incoming CPU was sent to a worker on the core of
+    /// that CPU, or to another worker.
     pub(crate) fn incoming_cpu(&self, hit: bool) {
         let counter = if hit {
             &self.incoming_cpu_hits

@@ -2,6 +2,12 @@
 
 ## [4.8.1] - 2026-12-13
 
+* `LoadBalancing::IncomingCpu` treats every worker placed on the physical core
+  of the incoming CPU as local and uses the least loaded of them. Before, only
+  the worker on the incoming CPU itself was local. Windows uses one CPU of each
+  core for RSS, so with the default worker count, the workers on the other SMT
+  siblings got about a quarter of the connections of the worker on the RSS CPU
+
 * On Windows, `create_tcp_listener`, and with it `ServerBuilder::bind` and
   `bind_addr`, requests a backlog above 200 with `SOMAXCONN_HINT`. Windows
   silently limits a plain backlog to 200, so the default backlog of 2048
