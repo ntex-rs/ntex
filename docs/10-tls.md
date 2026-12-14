@@ -552,7 +552,7 @@ instead of the operating system's roots. See [HTTP client](#http-client).
 | `min_version` | Any version from TLS 1.0 to 1.3 | TLS 1.2 or 1.3; a lower minimum keeps TLS 1.2 | TLS 1.0, 1.1, or 1.2; a TLS 1.3 minimum is rejected |
 | Server certificate key usage | Checked | Not checked | Not checked |
 | Session resumption | No; every connection runs a full handshake | Yes | Yes |
-| Server-initiated TLS 1.2 renegotiation | Refused | Refused | Followed; a changed server certificate fails the connection |
+| Server-initiated TLS 1.2 renegotiation | Refused (OpenSSL 1.1.0h+, BoringSSL, aws-lc); LibreSSL and older OpenSSL keep the library's default, so a server can switch to another certificate that passes verification | Refused | Followed; a changed server certificate fails the connection |
 | Identity | Exportable key, so not Windows native keys | Any key the provider can load, or the CNG key on Windows | Persisted key |
 
 ## Engine-neutral TLS servers
