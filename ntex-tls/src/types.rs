@@ -9,10 +9,10 @@ use ntex_bytes::Bytes;
 
 /// The TLS engine of a connection.
 ///
-/// Every TLS filter of this crate answers this query, also through layers
-/// stacked on top of TLS and boxed I/O. Server backend markers report it as
-/// `server::Backend::ENGINE`. Variants exist whether or not the engine is
-/// compiled.
+/// Every TLS filter of this crate answers this query, including through layers
+/// stacked on top of TLS and through boxed I/O. Server backend markers report
+/// the engine as `server::Backend::ENGINE`. All variants exist whether or not
+/// their engine is compiled.
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Engine {
@@ -47,9 +47,10 @@ pub struct PskIdentity(
 
 /// The DNS server name carried in the TLS SNI extension.
 ///
-/// Server-side filters expose the name received from the client, when present.
-/// OpenSSL may also expose its configured client-side name. This is not the
-/// transport address or evidence that the peer is authorized to use the name.
+/// Server-side filters expose the name received from the client, if the client
+/// sent one. OpenSSL may also expose its configured client-side name. The value
+/// is not the transport address, and it does not prove that the peer is
+/// authorized to use the name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Servername(
     /// Owned server name without a port.
@@ -66,13 +67,16 @@ pub struct PeerCertDer(
     pub Bytes,
 );
 
-/// The certificates sent by the peer in DER encoding, the end-entity
+/// The certificates sent by the peer in DER encoding, with the end-entity
 /// certificate first.
 ///
 /// Supported by all TLS backends. OpenSSL normalizes its native chain to include
-/// the leaf on both sides; Schannel orders issuers after the leaf and retains
-/// unrelated supplied certificates at the end. The chain need not contain a
-/// root certificate and its presence does not establish trust.
+/// the leaf on both the client and the server side. Schannel orders issuers
+/// after the leaf and keeps unrelated certificates supplied by the peer at the
+/// end.
+///
+/// The chain need not contain a root certificate, and its presence does not
+/// establish trust.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerCertChainDer(
     /// DER-encoded certificates, with the peer's leaf first.

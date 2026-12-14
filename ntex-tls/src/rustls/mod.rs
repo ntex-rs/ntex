@@ -2,10 +2,12 @@
 //!
 //! [`TlsAcceptor`] and [`TlsConnector`] apply [`crate::TlsConfig`] to service
 //! handshakes. [`accept()`], [`TlsClientFilter::create`] and
-//! [`TlsServerFilter::create`] upgrade existing I/O directly; only the server
-//! constructor takes an explicit timeout. [`accept()`] holds a slot of the
-//! handshake limit set by [`crate::max_concurrent_ssl_accept`], waiting while it
-//! is reached; the filter constructors don't.
+//! [`TlsServerFilter::create`] upgrade existing I/O directly. Of these, only the
+//! server filter constructor takes an explicit timeout.
+//!
+//! [`accept()`] holds a slot of the handshake limit set by
+//! [`crate::max_concurrent_ssl_accept`] and waits while the limit is reached.
+//! The filter constructors don't take a slot.
 //!
 //! Configure certificates, verification, ALPN, and the crypto provider on the
 //! supplied rustls configuration. The filters do not install trust roots or
@@ -13,9 +15,9 @@
 //!
 //! Queries expose [`PeerCert`], [`PeerCertChain`], their backend-independent DER
 //! equivalents, [`crate::TlsVersion`], [`crate::TlsCipher`], and
-//! [`ntex_io::types::HttpProtocol`]. Server filters additionally expose received
-//! [`crate::Servername`]. Only `h2` selects HTTP/2; absent or other ALPN values
-//! report HTTP/1.
+//! [`ntex_io::types::HttpProtocol`]. Server filters also expose the
+//! [`crate::Servername`] received from the client. Only `h2` selects HTTP/2.
+//! Without ALPN, or with any other protocol, the filters report HTTP/1.
 use tls_rustls::pki_types::CertificateDer;
 
 mod accept;
@@ -44,14 +46,14 @@ pub(crate) use self::verify::{PinnedClient, PinnedServer, Roots};
 /// peer did not supply a certificate.
 #[derive(Debug)]
 pub struct PeerCert<'a>(
-    /// DER-encoded certificate; queried values own their bytes.
+    /// The DER-encoded certificate. Queried values own their bytes.
     pub CertificateDer<'a>,
 );
 
 /// The certificate chain presented by the peer, with its leaf first.
 ///
-/// Filter queries return owned certificate values. The chain is not necessarily
-/// complete through a trust root; verification follows the rustls configuration.
+/// Filter queries return owned certificate values. The chain does not necessarily
+/// extend to a trust root. Verification follows the rustls configuration.
 #[derive(Debug)]
 pub struct PeerCertChain<'a>(
     /// Certificates in the order reported by rustls.
@@ -316,7 +318,8 @@ mod tests {
     ///
     /// HOW:
     /// - Handshake with default protocols and check TLS 1.3, matching cipher IDs, and IANA names.
-    /// - Restrict the client to TLS 1.2 and check its version and both peers' matching cipher.
+    /// - Restrict the client to TLS 1.2, then check its version and that both peers report the
+    ///   same cipher.
     #[ntex::test]
     async fn version_and_cipher() {
         let (client, server) = handshake_pair(false, "localhost").await;
@@ -370,10 +373,10 @@ mod tests {
     /// STATEMENT: rustls services expose negotiated metadata and carry data through clean shutdown.
     ///
     /// HOW:
-    /// - Connect an in-memory client and acceptor with `h2`, checking ALPN, SNI, certificate
-    ///   representations, and absent client certificates and unsupported queries.
-    /// - Receive 256 KiB of patterned data on the server and check the bytes are intact
-    ///   and in order, check a reply, then verify shutdown yields peer EOF.
+    /// - Connect an in-memory client and acceptor with `h2`. Check ALPN, SNI and the certificate
+    ///   representations, and check that client certificates and unsupported queries are absent.
+    /// - Send 256 KiB of patterned data and check the server receives it intact and in order.
+    ///   Check a reply, then verify that client shutdown gives the server EOF.
     #[ntex::test]
     async fn acceptor_and_connector() {
         let (client, server) = pair();
@@ -482,7 +485,7 @@ mod tests {
         assert!(server.query::<Servername>().as_ref().is_none());
     }
 
-    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes transport without
+    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes the transport without
     /// replying with `close_notify`.
     ///
     /// HOW:
@@ -497,15 +500,17 @@ mod tests {
         client.shutdown().await.unwrap();
     }
 
-    /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails reads with
-    /// `UnexpectedEof` (both on a record boundary and mid-record), whereas a peer `close_notify`
-    /// produces a clean EOF.
+    /// STATEMENT: Reads fail with `UnexpectedEof` on an unauthenticated transport EOF without
+    /// `close_notify`, both on a record boundary and mid-record. A peer `close_notify` produces
+    /// a clean EOF.
     ///
     /// HOW:
     /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
     /// - Check the client receives the decrypted bytes first and then `UnexpectedEof`.
-    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
-    /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF, and check for
+    ///   `UnexpectedEof`.
+    /// - Repeat with a graceful `server.shutdown()`, which sends `close_notify`, and check for
+    ///   a clean `Ok(None)`.
     #[ntex::test]
     async fn unexpected_eof_without_close_notify() {
         // Record-boundary truncation after plaintext delivery.
@@ -522,7 +527,7 @@ mod tests {
         let err = client.recv(&BytesCodec).await.unwrap_err().into_inner();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
-        // Mid-record truncation (incomplete TLS record + transport EOF).
+        // Mid-record truncation: an incomplete TLS record followed by transport EOF.
         let (c, s) = pair();
         let raw_server = s.clone();
         let (client, server) = join(
@@ -539,7 +544,7 @@ mod tests {
         )
         .await;
         let (client, server) = (client.unwrap(), server.unwrap());
-        // Incomplete TLS 1.2 application_data record header claiming 16 bytes, only 4 sent.
+        // Incomplete TLS 1.2 application_data record: the header claims 16 bytes, only 4 follow.
         raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
         drop(server);
         drop(raw_server);
@@ -557,8 +562,8 @@ mod tests {
     ///
     /// HOW:
     /// - Close each side in turn using a transport with an inline wake hook.
-    /// - Check the hook sees no TLS borrow, pending data is delivered in both directions,
-    ///   and both transports reach closed status.
+    /// - Check that the hook sees no TLS borrow, that pending data arrives in both directions,
+    ///   and that both transports end up closed.
     #[ntex::test]
     async fn peer_close_inline_waker() {
         use crate::utils::testing;
@@ -591,7 +596,7 @@ mod tests {
     /// records does not report a transport EOF to rustls.
     ///
     /// HOW:
-    /// - Deliver only four header bytes first; check that processing acquires no page
+    /// - Deliver only the first four header bytes. Check that processing acquires no page
     ///   and publishes no plaintext.
     /// - Deliver the rest of each 100-byte and 40,000-byte message and verify the echo.
     /// - Read each drained session directly and check for `WouldBlock`, not `UnexpectedEof`.
@@ -749,10 +754,11 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// STATEMENT: Connector timeout errors use service configuration rather than I/O configuration.
+    /// STATEMENT: Connector timeouts and their errors follow the service configuration, not the
+    /// I/O configuration.
     ///
     /// HOW:
-    /// - Return an idle transport with its TLS timeout disabled from a custom connector.
+    /// - From a custom connector, return an idle transport whose TLS timeout is disabled.
     /// - Set a 50 ms service timeout and check the bounded call returns `TimedOut` with
     ///   the service's configured diagnostic identity.
     #[ntex::test]
@@ -859,8 +865,10 @@ mod tests {
     ///
     /// HOW:
     /// - Set capacity to one and start a stalled handshake through a bound acceptor.
-    /// - Check readiness becomes pending, close the peer, then check failure restores readiness.
-    /// - Poll another stalled call, drop it, and check cancellation releases its slot and readiness.
+    /// - Check readiness becomes pending, then close the peer and check the failed handshake
+    ///   restores readiness.
+    /// - Poll another stalled call, then drop it. Check that cancellation releases its slot and
+    ///   restores readiness.
     #[ntex::test]
     async fn acceptor_waits_for_capacity() {
         use std::future::Future;
@@ -905,7 +913,8 @@ mod tests {
     /// HOW:
     /// - Set capacity to one, start a handshake with a silent peer and check it holds the slot.
     /// - Poll a second handshake and check it stays pending without taking a slot.
-    /// - Close the first peer: it fails, the second takes the slot; dropping it releases it.
+    /// - Close the first peer and check its handshake fails and the second takes the slot.
+    ///   Then drop the second and check the slot is released.
     #[ntex::test]
     async fn accept_waits_for_slot() {
         use std::future::Future;
@@ -936,7 +945,7 @@ mod tests {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(256));
     }
 
-    /// STATEMENT: An acceptor call that finds the limit reached waits for a slot within its
+    /// STATEMENT: When the limit is reached, an acceptor call waits for a slot within its
     /// handshake timeout instead of exceeding the limit.
     ///
     /// HOW:
@@ -982,11 +991,12 @@ mod tests {
     /// and a fully consumed writable page can hold the ciphertext.
     ///
     /// HOW:
-    /// - Queue varied page layouts and tails, then verify a zero session limit preserves input.
-    /// - Enable bounded writes, check the queue drains with the expected record count,
-    ///   and compare the decrypted bytes with all original pages and their tail.
-    /// - Send a writable tail alone, both in one write and in parts; even a 12 KiB
-    ///   one-write tail needs no further page from the cache for its record.
+    /// - Queue varied page layouts and tails, then verify that a zero session limit keeps the
+    ///   input.
+    /// - Enable bounded writes and check that the queue drains with the expected record count.
+    ///   Compare the decrypted bytes with all original pages and their tail.
+    /// - Send a writable tail alone, both in one write and in parts. Even a 12 KiB tail sent in
+    ///   one write needs no further page from the cache for its record.
     #[test]
     #[allow(clippy::assert_is_empty)]
     fn write_gathers_pages_into_records() {

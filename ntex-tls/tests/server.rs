@@ -1,8 +1,8 @@
 //! Engine-neutral TLS server suite, run against every compiled server backend.
 //!
-//! Each backend module runs the common tests from `common_tests!` plus the settings
-//! only that backend supports. The test client is rustls when the `rustls` feature is
-//! enabled (always on Windows CI), OpenSSL otherwise.
+//! Each backend module runs the common tests from `common_tests!`, plus tests for the
+//! settings that only that backend supports. The test client is rustls when the
+//! `rustls` feature is enabled (always on Windows CI), and OpenSSL otherwise.
 #![cfg(all(feature = "testgen", any(feature = "openssl", feature = "rustls")))]
 
 use std::{any, cell::Cell, fmt, io, rc::Rc, task::Context, task::Poll};
@@ -296,8 +296,8 @@ async fn handshake<B: Backend>(
 
 /// In-memory transport through a relay that counts the bytes the server sends.
 ///
-/// With `split`, the first chunk from the client, its `ClientHello`, reaches the
-/// server in two parts, 20 ms apart. Returns the client and server ends.
+/// With `split`, the client's first chunk (its `ClientHello`) reaches the server in
+/// two parts, 20 ms apart. Returns the client and server ends.
 fn relay(split: bool) -> (IoTest, IoTest, Rc<Cell<usize>>) {
     let (client, near) = pair();
     let (far, server) = pair();
@@ -388,8 +388,8 @@ fn client_hello(version: [u8; 2]) -> Vec<u8> {
     record
 }
 
-/// Sends [`client_hello`] for `version` and returns the server's first reply, empty if
-/// the server closes without one.
+/// Sends [`client_hello`] for `version` and returns the server's first reply. The reply
+/// is empty if the server closes without sending one.
 async fn hello_reply<B: Backend>(acceptor: &TlsServerAcceptor<B>, version: [u8; 2]) -> Bytes {
     let (client, server) = pair();
     client.write(client_hello(version));
@@ -469,7 +469,7 @@ fn cipher_name<F: Filter>(io: &Io<F>) -> Option<&'static str> {
 /// Marker answered by [`Passthrough`].
 struct Below;
 
-/// Filter wrapping a whole chain, like an application's throughput filter; counts
+/// Filter that wraps a whole chain, like an application's throughput filter. It counts
 /// read callbacks and answers the [`Below`] query.
 struct Passthrough<F> {
     inner: F,
@@ -505,12 +505,13 @@ impl<F: Filter> Filter for Passthrough<F> {
 
 fn assert_shared<T: Clone + Send + Sync + fmt::Debug>() {}
 
-/// STATEMENT: The acceptor upgrades I/O with its engine: the result keeps the engine's
-/// native filter type and reports `B::ENGINE`, also when called as a service.
+/// STATEMENT: The acceptor upgrades I/O with its own engine. The result keeps the engine's
+/// native filter type and reports `B::ENGINE`, also when the acceptor is called as a
+/// service.
 ///
 /// HOW:
-/// - Accept a connection with default settings; `config()` is a `B::Config`,
-///   `filter()` is a `B::Filter`, and the `Engine` query returns `B::ENGINE`.
+/// - Accept a connection with default settings: `config()` is a `B::Config`, `filter()`
+///   is a `B::Filter`, and the `Engine` query returns `B::ENGINE`.
 /// - Exchange data.
 /// - Accept a second connection through `Pipeline::call` on a clone and exchange data.
 async fn handshake_round_trip<B: Backend>() {
@@ -548,7 +549,8 @@ async fn handshake_round_trip<B: Backend>() {
 ///
 /// HOW:
 /// - Check the trait bounds at compile time.
-/// - Compare the `Debug` output of the acceptor and of its clone with the engine.
+/// - Compare the `Debug` output of the acceptor and of its clone with the expected text,
+///   which names the engine.
 fn acceptor_traits<B: Backend>() {
     assert_shared::<TlsServerAcceptor<B>>();
     assert_shared::<TlsServerConfig>();
@@ -582,12 +584,13 @@ async fn alpn<B: Backend>() {
     assert_eq!(protocol(&client), Some(HttpProtocol::Http1));
 }
 
-/// STATEMENT: By default an ALPN mismatch fails the handshake with the
-/// `no_application_protocol` alert, and clients without ALPN are accepted.
+/// STATEMENT: By default, an ALPN mismatch fails the handshake with the
+/// `no_application_protocol` alert. Clients without ALPN are accepted.
 ///
 /// HOW:
-/// - Server `[h2]`, client `[mqtt]`: the server fails, and the client's error names the
-///   `no_application_protocol` alert, or its number 120 (OpenSSL 1.1.1 has no name for it).
+/// - Server `[h2]`, client `[mqtt]`: the server fails. The client's error names the
+///   `no_application_protocol` alert, or its number 120 (OpenSSL 1.1.1 has no name
+///   for it).
 /// - A client without ALPN exchanges data with the same acceptor.
 async fn alpn_reject<B: Backend>() {
     let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()).alpn(["h2"]));
@@ -611,12 +614,12 @@ async fn alpn_reject<B: Backend>() {
     round_trip(&client.unwrap(), &server.unwrap()).await;
 }
 
-/// STATEMENT: With `AlpnMismatch::Ignore` a mismatch continues without ALPN and a match
-/// is still selected, also when the `ClientHello` arrives in parts.
+/// STATEMENT: With `AlpnMismatch::Ignore`, a mismatch continues without ALPN and a match
+/// is still selected. This also holds when the `ClientHello` arrives in parts.
 ///
 /// HOW:
-/// - Server `[h2]` with `Ignore`; connect through a relay, delivering the
-///   `ClientHello` whole and split across two reads.
+/// - Server `[h2]` with `Ignore`. Connect through a relay that delivers the
+///   `ClientHello` whole, and then split across two reads.
 /// - Client `[mqtt]`: both ends report HTTP/1 and exchange data.
 /// - Client `[mqtt, h2]`: both ends report HTTP/2 and exchange data.
 async fn alpn_ignore<B: Backend>() {
@@ -639,13 +642,14 @@ async fn alpn_ignore<B: Backend>() {
     }
 }
 
-/// STATEMENT: `accept` rejects a client that isn't TLS, and returns `UnexpectedEof` for
-/// one that disconnects during its `ClientHello`, also with `AlpnMismatch::Ignore`,
-/// which parses the hello before the handshake.
+/// STATEMENT: `accept` rejects a client that doesn't speak TLS, and returns
+/// `UnexpectedEof` for one that disconnects during its `ClientHello`. Both hold with
+/// `AlpnMismatch::Ignore` too, which parses the hello before the handshake.
 ///
 /// HOW:
 /// - Build `[h2]` acceptors with `Reject` and with `Ignore`.
-/// - Send an HTTP request: `accept` fails with neither `UnexpectedEof` nor `TimedOut`.
+/// - Send an HTTP request: `accept` fails with an error other than `UnexpectedEof` or
+///   `TimedOut`.
 /// - Send the first 20 bytes of a `ClientHello` and close: `accept` fails with
 ///   `UnexpectedEof`.
 async fn accept_bad_hello<B: Backend>() {
@@ -711,14 +715,15 @@ fn invalid_alpn<B: Backend>() {
     }
 }
 
-/// STATEMENT: `ClientAuth::Required` accepts only clients with a certificate issued by
-/// a configured root, which may be an intermediate.
+/// STATEMENT: `ClientAuth::Required` accepts only clients whose certificate was issued by
+/// a configured root. That root may be an intermediate.
 ///
 /// HOW:
 /// - Roots `[root]`: a client without a certificate and a client with a self-signed
 ///   certificate fail on the server.
-/// - A client sending its leaf and intermediate succeeds, and so does one limited to
-///   TLS 1.2, which negotiates TLS 1.2; for both `PeerCertDer` is the leaf.
+/// - A client sending its leaf and intermediate succeeds, and so does the same client
+///   limited to TLS 1.2, which negotiates TLS 1.2. In both cases `PeerCertDer` is the
+///   leaf.
 /// - Roots `[intermediate]`: a client sending only its leaf succeeds.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn client_auth_required<B: Backend>() {
@@ -807,22 +812,22 @@ async fn client_auth_optional<B: Backend>() {
     assert!(server.is_err());
 }
 
-/// STATEMENT: A client certificate given as a root is trusted by itself if its extended key
-/// usage allows client authentication, never as the issuer of another certificate, and
-/// doesn't stop CA roots from issuing.
+/// STATEMENT: A client certificate given as a root is trusted on its own when its extended
+/// key usage allows client authentication. It is never trusted as the issuer of another
+/// certificate, and it doesn't stop CA roots from issuing.
 ///
 /// HOW:
-/// - `Required` with roots `[leaf]`, a leaf issued by the client intermediate: a client
-///   sending only the leaf succeeds and `PeerCertDer` is the leaf.
-/// - `Required` with roots `[pin, root]`, `pin` a self-signed client certificate: a client
-///   with `pin` succeeds, and so does a client with the leaf and intermediate; a client
+/// - `Required` with roots `[leaf]`, where `leaf` is issued by the client intermediate: a
+///   client sending only the leaf succeeds, and `PeerCertDer` is the leaf.
+/// - `Required` with roots `[pin, root]`, where `pin` is a self-signed client
+///   certificate: clients with `pin` or with the leaf and intermediate succeed. A client
 ///   without a certificate fails on the server.
-/// - A client whose certificate `pin` issued fails on the server, whether or not it also
-///   sends `pin`.
-/// - `Required` with roots `[server_auth]`, a self-signed certificate with only the
-///   `serverAuth` EKU: a client sending it fails on the server.
+/// - A client with a certificate issued by `pin` fails on the server, whether or not it
+///   also sends `pin`.
+/// - `Required` with roots `[server_auth]`, a self-signed certificate whose only EKU is
+///   `serverAuth`: a client sending it fails on the server.
 /// - `Optional` with roots `[pin]`: a client without a certificate succeeds, and the
-///   client whose certificate `pin` issued fails on the server.
+///   client with a certificate issued by `pin` fails on the server.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn client_auth_pinned_leaf<B: Backend>() {
     let ClientPki {
@@ -916,8 +921,8 @@ async fn client_auth_pinned_leaf<B: Backend>() {
 /// a valid root has the same name and key.
 ///
 /// HOW:
-/// - Make three self-signed CA roots with one name and key: valid now, expired and not
-///   yet valid, and a client leaf issued by that key; the client sends only the leaf.
+/// - Make three self-signed CA roots with one name and key: valid now, expired, and not
+///   yet valid. Issue a client leaf with that key. The client sends only the leaf.
 /// - `Required` with roots `[expired]` and with `[future]`: the client fails on the
 ///   server.
 /// - `Required` with roots `[expired, future, valid]`: the client succeeds and
@@ -1009,15 +1014,15 @@ impl tls_rustls::client::ResolvesClientCert for IssuerHints {
 }
 
 /// STATEMENT: A certificate request lists the subjects of the CA roots as acceptable
-/// issuers, never that of a pinned client certificate.
+/// issuers, but never the subject of a pinned client certificate.
 ///
 /// HOW:
-/// - `Optional` with roots `[pin, root]`, `pin` a self-signed client certificate and
-///   `root` a CA, and with roots `[pin]`.
-/// - A rustls client records the issuer names of the certificate request and sends no
-///   certificate; the handshake succeeds.
-/// - OpenSSL and rustls list the subject of `root` with `[pin, root]` and nothing with
-///   `[pin]`; Schannel never lists `pin`.
+/// - `Optional` with roots `[pin, root]` and with roots `[pin]`, where `pin` is a
+///   self-signed client certificate and `root` is a CA.
+/// - A rustls client records the issuer names in the certificate request and sends no
+///   certificate. The handshake succeeds.
+/// - OpenSSL and rustls list the subject of `root` with `[pin, root]`, and nothing with
+///   `[pin]`. Schannel never lists `pin`.
 #[cfg(feature = "rustls")]
 async fn client_auth_issuer_hints<B: Backend>() {
     use client::Rustls;
@@ -1109,15 +1114,15 @@ async fn handshake_timeout<B: Backend>() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
-/// STATEMENT: Layers stacked on the accepted typed I/O and then boxed carry data, and
+/// STATEMENT: Layers stacked on the accepted typed I/O still carry data once boxed, and
 /// TLS and wrapper queries pass through them.
 ///
 /// HOW:
 /// - Accept a client with a self-signed certificate under `RequestUnverified`.
-/// - On the server, add a WebSocket transport, wrap the chain with `Passthrough` and
-///   box it; the client adds a WebSocket transport in client mode.
-/// - Exchange data; `Passthrough` saw reads, and `TlsVersion`, `PeerCertDer`, `Engine`
-///   and `Below` are answered through the boxed I/O.
+/// - On the server, add a WebSocket transport, wrap the chain with `Passthrough`, and
+///   box it. The client adds a WebSocket transport in client mode.
+/// - Exchange data. `Passthrough` saw reads, and the boxed I/O answers `TlsVersion`,
+///   `PeerCertDer`, `Engine` and `Below`.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn typed_layers<B: Backend>() {
     use ntex::ws::{self, WsTransport};
@@ -1151,8 +1156,8 @@ async fn typed_layers<B: Backend>() {
 ///
 /// HOW:
 /// - Wrap the server transport with `Passthrough` before the handshake.
-/// - The result's filter is `B::Filter`; data round-trips, `Passthrough` saw reads, and
-///   `Below` and `Engine` are answered.
+/// - The result's filter is `B::Filter`. Data round-trips, `Passthrough` saw reads, and
+///   the `Below` and `Engine` queries are answered.
 async fn tls_over_filter<B: Backend>() {
     let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
     let reads = Rc::new(Cell::new(0));
@@ -1183,13 +1188,13 @@ async fn min_version_tls12<B: Backend>() {
     round_trip(&client, &server).await;
 }
 
-/// STATEMENT: TLS 1.0 and 1.1 are refused without a minimum and with a TLS 1.0, 1.1 or
-/// 1.2 minimum, also on Schannel where Windows policy enables them.
+/// STATEMENT: TLS 1.0 and 1.1 are refused with no minimum and with a TLS 1.0, 1.1 or 1.2
+/// minimum. This also holds on Schannel, where Windows policy enables them.
 ///
 /// HOW:
 /// - Build acceptors without a minimum and with each of these minimums.
-/// - Send each a hand-built `ClientHello` offering only TLS 1.2: the reply is a TLS 1.2
-///   `ServerHello`, so the hello is valid.
+/// - Send each one a hand-built `ClientHello` offering only TLS 1.2. The reply is a
+///   TLS 1.2 `ServerHello`, which shows the hello is valid.
 /// - Send the same hello offering only TLS 1.0, then only TLS 1.1: the reply is an alert
 ///   or nothing.
 async fn legacy_versions_refused<B: Backend>() {
@@ -1226,11 +1231,11 @@ async fn legacy_versions_refused<B: Backend>() {
 /// exposes the client certificate accepted by `RequestUnverified`.
 ///
 /// HOW:
-/// - Connect twice with the same connector and a self-signed client certificate,
-///   counting the bytes the server sends; once with TLS 1.3 and once limited to TLS 1.2.
+/// - For TLS 1.3 and for TLS 1.2, connect twice with the same connector and a
+///   self-signed client certificate, counting the bytes the server sends.
 /// - Both server connections report the client certificate.
-/// - The second handshake sends at least the server certificate's size less, as the
-///   server doesn't send its certificate when resuming.
+/// - The second handshake sends fewer bytes than the first by at least the server
+///   certificate's size, because the server doesn't send its certificate when resuming.
 #[cfg(feature = "rustls")]
 async fn resumption<B: Backend>() {
     let (identity, server_cert) = identity_cert();
@@ -1260,12 +1265,12 @@ async fn resumption<B: Backend>() {
 /// HOW:
 /// - `ClientAuth::Required` with a root whose client leaf expires 5 seconds after
 ///   it is generated.
-/// - For TLS 1.3 and TLS 1.2, each with its own connector: a first handshake
-///   succeeds, and so does a second one, which sends at least the server
-///   certificate's size less, so it resumed.
-/// - Once the leaf has expired, a third handshake fails on the server, also sending
-///   at least the server certificate's size less than the first, so the server
-///   rejected a resumed session.
+/// - For TLS 1.3 and TLS 1.2, each with its own connector, run two handshakes. Both
+///   succeed, and the second sends fewer bytes than the first by at least the server
+///   certificate's size, so it resumed.
+/// - Once the leaf has expired, a third handshake fails on the server. It also sends
+///   fewer bytes than the first by at least the server certificate's size, so the
+///   server rejected a resumed session.
 #[cfg(feature = "rustls")]
 async fn client_auth_resumed_expiry<B: Backend>() {
     use std::time::{Duration, SystemTime};
@@ -1329,10 +1334,10 @@ async fn client_auth_resumed_expiry<B: Backend>() {
     }
 }
 
-/// Connects a client without a certificate to `open`, then to `required`, which
-/// share sessions, with TLS 1.3 and TLS 1.2: the second server fails after sending
-/// at least the server certificate's size less than the first, so it rejected a
-/// resumed session.
+/// Connects a client without a certificate to `open`, then to `required`, with TLS 1.3
+/// and TLS 1.2. `open` and `required` share sessions. The second server fails after
+/// sending fewer bytes than the first by at least the server certificate's size, so it
+/// rejected a resumed session.
 #[cfg(feature = "rustls")]
 async fn resumed_without_cert<B: Backend>(
     open: &TlsServerConfig,
@@ -1372,18 +1377,19 @@ async fn min_version_tls13<B: Backend>() {
     round_trip(&client, &server).await;
 }
 
-/// STATEMENT: `cipher_suites` restricts the negotiated suites for TLS 1.3 and TLS 1.2,
-/// a list without a suite of one version disables that version, and a list without
+/// STATEMENT: `cipher_suites` restricts the negotiated suites for TLS 1.3 and TLS 1.2.
+/// A list with no suite for one version disables that version, and a list with no
 /// supported suites fails `new` with `InvalidInput`.
 ///
 /// HOW:
 /// - Allow one TLS 1.2 and one TLS 1.3 suite with AES-256-GCM.
-/// - A default client negotiates the TLS 1.3 suite, a TLS 1.2 client the TLS 1.2 suite.
+/// - A default client negotiates the TLS 1.3 suite, and a TLS 1.2 client the TLS 1.2
+///   suite.
 /// - A client offering only AES-128-GCM suites fails on the server.
 /// - Allow the TLS 1.3 suite and an unsupported TLS 1.2 suite: a default client
-///   succeeds, a TLS 1.2 client fails.
+///   succeeds, and a TLS 1.2 client fails.
 /// - Allow only the TLS 1.2 suite: default and TLS 1.2 clients negotiate it with
-///   TLS 1.2, and adding a TLS 1.3 minimum fails `new` with `InvalidInput`.
+///   TLS 1.2. Adding a TLS 1.3 minimum fails `new` with `InvalidInput`.
 /// - An unknown suite name alone fails `new` with `InvalidInput`.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn cipher_suites<B: Backend>() {
@@ -1435,8 +1441,8 @@ async fn cipher_suites<B: Backend>() {
 /// fails `new` with `InvalidInput`.
 ///
 /// HOW:
-/// - Allow only `secp384r1`: a default client succeeds, a client offering only X25519
-///   fails on the server.
+/// - Allow only `secp384r1`: a default client succeeds, and a client offering only
+///   X25519 fails on the server.
 /// - An unknown group name alone fails `new` with `InvalidInput`.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn groups<B: Backend>() {
@@ -1518,12 +1524,12 @@ impl TwoCerts {
 }
 
 /// STATEMENT: A certificate added by an engine hook is served with its own chain to
-/// clients that can only use it, also when an ALPN mismatch is ignored.
+/// clients that can only use it. This also holds when an ALPN mismatch is ignored.
 ///
 /// HOW:
 /// - `cfg` has the EC identity and a hook adding the RSA leaf with its intermediate.
-/// - A client accepting only RSA signatures receives `[RSA leaf, its intermediate]`, a
-///   default client `[EC leaf, its intermediate]`.
+/// - A client accepting only RSA signatures receives `[RSA leaf, its intermediate]`, and
+///   a default client receives `[EC leaf, its intermediate]`.
 /// - Repeat with ALPN `[h2]`, `AlpnMismatch::Ignore` and clients offering `[mqtt]`.
 #[cfg(not(windows))]
 async fn second_cert<B: Backend>(certs: &TwoCerts, cfg: TlsServerConfig) {
@@ -1663,7 +1669,7 @@ macro_rules! common_tests {
     };
 }
 
-/// Instantiates the tests of the portable settings OpenSSL and rustls implement.
+/// Instantiates the tests for the portable settings that OpenSSL and rustls implement.
 macro_rules! engine_tests {
     () => {
         #[ntex::test]
@@ -1730,7 +1736,7 @@ mod openssl {
     }
 
     /// STATEMENT: A certificate added with `openssl_hook` is served with its own chain,
-    /// next to the identity served with the identity's chain.
+    /// and the identity is still served with the identity's chain.
     ///
     /// HOW:
     /// - Run `second_cert` with a hook that adds the RSA leaf and its intermediate with
@@ -1742,8 +1748,8 @@ mod openssl {
         super::second_cert::<B>(&certs, cfg).await;
     }
 
-    /// STATEMENT: The OpenSSL hook runs after the portable settings and may replace them,
-    /// its errors fail `new`, and the rustls hook is not used.
+    /// STATEMENT: The OpenSSL hook runs after the portable settings and may replace them.
+    /// Its errors fail `new`, and the rustls hook is not used.
     ///
     /// HOW:
     /// - `cipher_suites` names AES-256-GCM and the hook sets ChaCha20: ChaCha20 is
@@ -1781,8 +1787,8 @@ mod openssl {
         }
     }
 
-    /// Hook installing the same session ticket keys on every acceptor it builds, and
-    /// the session ID context `sid` when given.
+    /// Hook that installs the same session ticket keys on every acceptor it builds. It
+    /// also sets the session ID context `sid` when given.
     #[cfg(feature = "rustls")]
     fn shared_tickets(
         sid: Option<&'static [u8]>,
@@ -1807,20 +1813,21 @@ mod openssl {
         }
     }
 
-    /// STATEMENT: Sessions don't resume on another acceptor, even with ticket keys
-    /// shared through `openssl_hook`, so a session from an acceptor without client
-    /// authentication doesn't skip it on another; a session ID context the hook sets
-    /// on both makes them resume.
+    /// STATEMENT: Sessions don't resume on another acceptor, even when `openssl_hook`
+    /// shares the ticket keys, so a session from an acceptor without client
+    /// authentication doesn't skip it on another. A session ID context that the hook
+    /// sets on both acceptors makes sessions resume.
     ///
     /// HOW:
     /// - Every acceptor is built with a hook that installs the same ticket keys.
     /// - A client without a certificate connects to a `ClientAuth::None` acceptor, then
     ///   to a `ClientAuth::Required` one: the second server fails.
     /// - The client connects to two `ClientAuth::None` acceptors, counting the bytes the
-    ///   server sends: the second handshake sends more than the first less the server
+    ///   server sends. The second handshake sends more than the first minus the server
     ///   certificate's size, so it is a full handshake.
     /// - When the hook also sets the same session ID context, the second handshake
-    ///   sends at least the server certificate's size less, so the session resumed.
+    ///   sends fewer bytes than the first by at least the server certificate's size, so
+    ///   the session resumed.
     /// - Each case runs with TLS 1.3 and TLS 1.2.
     #[cfg(feature = "rustls")]
     #[ntex::test]
@@ -1937,12 +1944,12 @@ mod rustls {
         }
     }
 
-    /// STATEMENT: A certificate added with `rustls_hook` is served with its own chain,
-    /// also by the copy without ALPN used when a mismatch is ignored.
+    /// STATEMENT: A certificate added with `rustls_hook` is served with its own chain.
+    /// The copy without ALPN that is used when a mismatch is ignored serves it too.
     ///
     /// HOW:
-    /// - Run `second_cert` with a hook that wraps the certificate resolver, picking the
-    ///   RSA leaf and its intermediate for clients without ECDSA schemes.
+    /// - Run `second_cert` with a hook that wraps the certificate resolver. The wrapper
+    ///   picks the RSA leaf and its intermediate for clients without ECDSA schemes.
     #[cfg(not(windows))]
     #[ntex::test]
     async fn second_cert() {
@@ -1959,13 +1966,13 @@ mod rustls {
         super::second_cert::<B>(&certs, cfg).await;
     }
 
-    /// STATEMENT: The rustls hook runs after the portable settings and may replace them,
-    /// its error fails `new` unchanged, and the OpenSSL hook is not used.
+    /// STATEMENT: The rustls hook runs after the portable settings and may replace them.
+    /// Its error fails `new` unchanged, and the OpenSSL hook is not used.
     ///
     /// HOW:
     /// - With ALPN `[h2]`, the hook records the ALPN list it sees and replaces it with
-    ///   `[http/1.1]`: it saw `[h2]`, the built configuration has `[http/1.1]`, and a
-    ///   client offering `[h2, http/1.1]` negotiates HTTP/1.
+    ///   `[http/1.1]`. The hook saw `[h2]`, the built configuration has `[http/1.1]`,
+    ///   and a client offering `[h2, http/1.1]` negotiates HTTP/1.
     /// - A hook returning a `PermissionDenied` error fails `new` with that kind.
     /// - With OpenSSL compiled, a failing OpenSSL hook doesn't affect the rustls acceptor.
     #[ntex::test]
@@ -2048,12 +2055,12 @@ mod rustls {
     /// HOW:
     /// - A ring provider reduced to `TLS13_AES_256_GCM_SHA384` and `secp384r1`, with an
     ///   identity loaded with the process default.
-    /// - A default client negotiates that suite; an X25519-only client fails on the
+    /// - A default client negotiates that suite, and an X25519-only client fails on the
     ///   server.
-    /// - Portable lists naming that suite and group among others negotiate the same
+    /// - Portable lists that name that suite and group among others negotiate the same
     ///   suite.
-    /// - Portable lists naming only a suite or only a group the provider lacks fail
-    ///   `new` with `InvalidInput`.
+    /// - A portable list naming only a suite or only a group that the provider lacks
+    ///   fails `new` with `InvalidInput`.
     #[ntex::test]
     async fn rustls_provider() {
         let cfg = TlsServerConfig::new(identity()).rustls_provider(reduced_provider());
@@ -2225,8 +2232,8 @@ mod rustls {
         (keys, Arc::new(provider))
     }
 
-    /// STATEMENT: The rustls backend signs with the configured provider, reuses the key of
-    /// an identity loaded with that same provider, and fails `new` with `InvalidInput`
+    /// STATEMENT: The rustls backend signs with the configured provider and reuses the key
+    /// of an identity loaded with that same provider. It fails `new` with `InvalidInput`
     /// when the provider can't load the key.
     ///
     /// HOW:
@@ -2276,8 +2283,9 @@ mod schannel {
 
     common_tests!(ntex_tls::server::Schannel);
 
-    /// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients on Windows with a TLS 1.3
-    /// server, and fails `new` with `InvalidInput` naming the engine on older Windows.
+    /// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients on Windows versions with a
+    /// TLS 1.3 server. On older Windows, it fails `new` with `InvalidInput` naming the
+    /// engine.
     ///
     /// HOW:
     /// - Build an acceptor with minimum TLS 1.3.
@@ -2298,8 +2306,8 @@ mod schannel {
         }
     }
 
-    /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput` naming the
-    /// engine.
+    /// STATEMENT: Settings that Schannel can't honor fail `new` with `InvalidInput` naming
+    /// the engine.
     ///
     /// HOW:
     /// - Build acceptors with `cipher_suites` and with `groups`.
@@ -2333,7 +2341,7 @@ async fn with_default_acceptor() {
     round_trip(&client.unwrap(), &server.unwrap()).await;
 }
 
-/// STATEMENT: `DefaultBackend` follows the precedence Schannel (Windows), rustls, OpenSSL.
+/// STATEMENT: `DefaultBackend` prefers Schannel (Windows), then rustls, then OpenSSL.
 ///
 /// HOW:
 /// - Compare `DefaultBackend::ENGINE` with the engine expected for the enabled features.
@@ -2445,10 +2453,10 @@ async fn cross_engine() {
 /// and a freed slot wakes a waiting readiness check.
 ///
 /// HOW:
-/// - Build the acceptor on the test thread and use it on a new thread whose limit is set
-///   to one with `max_concurrent_ssl_accept`; the global default is restored for other
-///   threads.
-/// - A bound pipeline is ready; a handshake with a silent client, polled once, takes
+/// - Build the acceptor on the test thread and use it on a new thread. That thread's
+///   limit is set to one with `max_concurrent_ssl_accept`, and the global default is
+///   restored for other threads.
+/// - A bound pipeline is ready. A handshake with a silent client, polled once, takes
 ///   the slot.
 /// - The pipeline is no longer ready, and readiness doesn't complete within 50 ms.
 /// - Dropping the handshake frees the slot and readiness completes.

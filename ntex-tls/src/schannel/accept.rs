@@ -1,4 +1,5 @@
-//! Server handshake service with shared per-thread capacity and an I/O-configured timeout.
+//! Server handshake service with a shared per-thread capacity limit and a
+//! timeout taken from I/O configuration.
 use std::{fmt, io};
 
 use ntex_io::{Filter, Io, Layer};
@@ -11,12 +12,14 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig};
 #[derive(Clone)]
 /// Upgrades existing I/O connections to server-side TLS using Windows Schannel.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
-/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
-/// without reserving it; each call takes a slot like [`super::accept()`], waiting
-/// within the handshake timeout if the limit is reached, and holds it until
-/// completion, error, timeout, or cancellation. Clones share the counter and
-/// server credentials.
+/// Reads [`TlsConfig`] from each connection's configuration. Clones share the
+/// handshake counter and server credentials.
+///
+/// Readiness waits for spare capacity of the per-thread limit set by
+/// [`crate::max_concurrent_ssl_accept`], but does not reserve it. Each call takes
+/// a slot like [`super::accept()`] and holds it until the handshake completes,
+/// fails, times out, or is cancelled. If the limit is reached, the call waits for
+/// a slot, and the wait counts toward the handshake timeout.
 ///
 /// Existing I/O filters are preserved. Plaintext handshake reassembly has the
 /// same input limits as [`super::accept()`].
@@ -28,7 +31,7 @@ pub struct TlsAcceptor {
 }
 
 impl TlsAcceptor {
-    /// Creates an acceptor using the supplied configuration and current thread's counter.
+    /// Creates an acceptor using the supplied configuration and the current thread's counter.
     pub fn new(config: ServerConfig) -> Self {
         MAX_SSL_ACCEPT_COUNTER.with(|conns| TlsAcceptor {
             config,
@@ -60,8 +63,8 @@ impl<F: Filter, St> Service<St, Io<F>> for TlsAcceptor {
         Ok(())
     }
 
-    /// Takes a slot and runs the handshake, both within the timeout from the
-    /// connection's registry.
+    /// Takes a slot and runs the handshake. Both count toward the timeout from
+    /// the connection's configuration.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();
 
@@ -169,10 +172,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Schannel exposes negotiated metadata and carries application data through clean shutdown.
+    /// STATEMENT: Schannel exposes negotiated metadata and carries application data through
+    /// clean shutdown.
     ///
     /// HOW:
-    /// - Handshake a pair and check HTTP/2, SNI, server certificate representations, and absent client certificates.
+    /// - Handshake a pair and check HTTP/2, SNI, server certificate representations, and absent
+    ///   client certificates.
     /// - Receive 256 KiB on the server, verify a reply, and check shutdown produces peer EOF.
     #[ntex::test]
     async fn test_accept() {
@@ -234,7 +239,8 @@ mod tests {
     ///
     /// HOW:
     /// - Vary client and server protocol order and check both peers' selected HTTP protocol.
-    /// - Disable server ALPN and connect to an IP host, checking no ALPN or SNI and an HTTP/1 fallback.
+    /// - Disable server ALPN and connect to an IP host. Check there is no ALPN or SNI and that
+    ///   HTTP/1 is used as the fallback.
     #[ntex::test]
     async fn test_accept_alpn() {
         let cert = identity();
@@ -292,13 +298,14 @@ mod tests {
     }
 
     /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails Schannel reads with
-    /// `UnexpectedEof` (both on a record boundary and mid-record), while locally initiated shutdown
-    /// and clean `close_notify` still succeed.
+    /// `UnexpectedEof`, both on a record boundary and mid-record. Locally initiated shutdown
+    /// and a clean `close_notify` still succeed.
     ///
     /// HOW:
     /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
     /// - Check the client receives `hello` first and then `UnexpectedEof`.
-    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF and check
+    ///   `UnexpectedEof`.
     /// - Start local client shutdown before dropping the server and check `shutdown()` succeeds.
     /// - Repeat with graceful `server.shutdown()` (`close_notify`) and check clean `Ok(None)`.
     #[ntex::test]
@@ -356,8 +363,10 @@ mod tests {
     /// STATEMENT: Requested client certificates are optional and are not sent when unrequested.
     ///
     /// HOW:
-    /// - Request a certificate and check the supplied certificate and chain, plus successful data transfer.
-    /// - Repeat without a client certificate and check absent certificate queries and successful transfer.
+    /// - Request a certificate and check the supplied certificate and chain, plus successful
+    ///   data transfer.
+    /// - Repeat without a client certificate and check absent certificate queries and
+    ///   successful transfer.
     /// - Configure a client certificate without requesting it and check the server sees none.
     #[ntex::test]
     async fn test_accept_client_cert() {
@@ -398,8 +407,10 @@ mod tests {
     /// STATEMENT: Peer certificate chains start with the leaf and order available issuers after it.
     ///
     /// HOW:
-    /// - Connect to an OpenSSL server that sends issuers out of order and compare the client's ordered DER chain.
-    /// - Accept an OpenSSL client sending its leaf and intermediate, then check the server's leaf and chain queries.
+    /// - Connect to an OpenSSL server that sends issuers out of order and compare the client's
+    ///   ordered DER chain.
+    /// - Accept an OpenSSL client sending its leaf and intermediate, then check the server's
+    ///   leaf and chain queries.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_peer_cert_chain() {
@@ -467,11 +478,13 @@ mod tests {
         assert_eq!(chain.0, der[..2]);
     }
 
-    /// STATEMENT: Failed certificate verification, non-TLS input, and handshake disconnects produce errors.
+    /// STATEMENT: Failed certificate verification, non-TLS input, and handshake disconnects
+    /// produce errors.
     ///
     /// HOW:
     /// - Check an untrusted fixture certificate fails both client and server handshakes.
-    /// - Send HTTP plaintext and check the accept error is not EOF, then close a peer and check `UnexpectedEof`.
+    /// - Send HTTP plaintext and check the accept error is not EOF. Then close a peer and check
+    ///   `UnexpectedEof`.
     #[ntex::test]
     async fn test_accept_handshake_failure() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -501,7 +514,8 @@ mod tests {
     /// STATEMENT: An empty handshake record fails immediately instead of waiting for more input.
     ///
     /// HOW:
-    /// - Send a complete zero-length handshake record and keep the peer connected without a handshake timeout.
+    /// - Send a complete zero-length handshake record and keep the peer connected, without a
+    ///   handshake timeout.
     /// - Bound the test wait and check for `InvalidData` with the empty-record diagnostic.
     #[ntex::test]
     async fn test_accept_empty_handshake_record() {
@@ -566,10 +580,12 @@ mod tests {
         assert_eq!(server.recv(&BytesCodec).await.unwrap().unwrap(), "hello");
     }
 
-    /// STATEMENT: A `ClientHello` delivered in separate transport reads still completes negotiation.
+    /// STATEMENT: A `ClientHello` delivered in separate transport reads still completes
+    /// negotiation.
     ///
     /// HOW:
-    /// - Send a rustls `ClientHello` in three delayed pieces and finish the handshake within a deadline.
+    /// - Send a rustls `ClientHello` in three delayed pieces and finish the handshake within a
+    ///   deadline.
     /// - Check HTTP/2, server SNI, and successful delivery of `hello`.
     #[ntex::test]
     async fn test_accept_split_client_hello() {
@@ -591,11 +607,13 @@ mod tests {
         check_rustls_session(&cli, conn, &server.unwrap()).await;
     }
 
-    /// STATEMENT: A `ClientHello` already buffered by the transport is consumed by the TLS handshake.
+    /// STATEMENT: A `ClientHello` already buffered by the transport is consumed by the TLS
+    /// handshake.
     ///
     /// HOW:
     /// - Write the rustls hello and await a read notification before starting server acceptance.
-    /// - Finish negotiation within a deadline and check HTTP/2, server SNI, and delivery of `hello`.
+    /// - Finish negotiation within a deadline and check HTTP/2, server SNI, and delivery of
+    ///   `hello`.
     #[ntex::test]
     async fn test_accept_buffered_client_hello() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -622,8 +640,10 @@ mod tests {
     /// STATEMENT: TLS 1.3 traffic-key updates preserve bidirectional application data.
     ///
     /// HOW:
-    /// - Complete a rustls-to-Schannel handshake and refresh client keys before each of three messages.
-    /// - Compare every received message and decrypted server reply with the expected round-specific bytes.
+    /// - Complete a rustls-to-Schannel handshake and refresh client keys before each of three
+    ///   messages.
+    /// - Compare every received message and decrypted server reply with the expected
+    ///   round-specific bytes.
     #[ntex::test]
     async fn test_accept_key_update() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -777,11 +797,14 @@ mod tests {
         .with_no_client_auth()
     }
 
-    /// STATEMENT: The Schannel acceptor interoperates with rustls over TCP using TLS 1.2 and TLS 1.3.
+    /// STATEMENT: The Schannel acceptor interoperates with rustls over TCP using TLS 1.2 and
+    /// TLS 1.3.
     ///
     /// HOW:
-    /// - Run an acceptor service that echoes a request and reports its negotiated HTTP protocol and SNI.
-    /// - Connect a rustls client for each TLS version and compare the version and complete response through EOF.
+    /// - Run an acceptor service that echoes a request and reports its negotiated HTTP protocol
+    ///   and SNI.
+    /// - Connect a rustls client for each TLS version. Compare the version and the complete
+    ///   response through EOF.
     #[ntex::test]
     async fn test_acceptor_rustls_client() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -888,7 +911,7 @@ mod tests {
         Rejected,
     }
 
-    /// Writes `data` in `chunk` sized pieces, the server reads each piece separately.
+    /// Writes `data` in `chunk`-sized pieces so that the server reads each piece separately.
     async fn deliver(cli: &IoTest, data: &[u8], chunk: usize) {
         for piece in data.chunks(chunk.max(1)) {
             cli.write(piece);
@@ -909,8 +932,8 @@ mod tests {
         out
     }
 
-    /// Drives a rustls client against `accept()`, the server must complete
-    /// with success or an error before the deadline.
+    /// Drives a rustls client against `accept()`. The server must complete with
+    /// success or an error before the deadline.
     ///
     /// Returns the server result, the client's end and the client's flights.
     async fn negotiate(
@@ -974,7 +997,7 @@ mod tests {
                     while !rd.is_empty() {
                         conn.read_tls(&mut rd).unwrap();
                         if conn.process_new_packets().is_err() {
-                            // the alert, the connection stays open
+                            // deliver the alert but keep the connection open
                             deliver(&cli, &flight(&mut conn), chunk).await;
                             return (ClientEnd::Rejected, flights);
                         }
@@ -1012,10 +1035,12 @@ mod tests {
         );
     }
 
-    /// STATEMENT: TLS handshakes tolerate transport fragmentation with optional client-certificate requests.
+    /// STATEMENT: TLS handshakes tolerate transport fragmentation with optional
+    /// client-certificate requests.
     ///
     /// HOW:
-    /// - Negotiate TLS 1.2 and TLS 1.3 with certificate requests on and off across eight chunk sizes.
+    /// - Negotiate TLS 1.2 and TLS 1.3 with certificate requests on and off across eight chunk
+    ///   sizes.
     /// - Check each client finishes and each server exposes HTTP/2 and the expected SNI.
     #[ntex::test]
     async fn test_negotiate_chunked() {
@@ -1058,10 +1083,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: TLS 1.3 negotiation succeeds with different client key-exchange group preferences.
+    /// STATEMENT: TLS 1.3 negotiation succeeds with different client key-exchange group
+    /// preferences.
     ///
     /// HOW:
-    /// - Try P-384-first and P-256-first client group lists with whole-flight and bytewise delivery.
+    /// - Try P-384-first and P-256-first client group lists with whole-flight and bytewise
+    ///   delivery.
     /// - Check client completion and the server's HTTP/2 and SNI queries.
     #[ntex::test]
     async fn test_negotiate_key_share() {
@@ -1095,7 +1122,8 @@ mod tests {
     ///
     /// HOW:
     /// - Use an empty client root store against the fixture certificate for TLS 1.2 and TLS 1.3.
-    /// - Check the client reports rejection and the server returns an error within the negotiation deadline.
+    /// - Check the client reports rejection and the server returns an error within the
+    ///   negotiation deadline.
     #[ntex::test]
     async fn test_negotiate_client_alert() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -1145,8 +1173,8 @@ mod tests {
         flights
     }
 
-    /// Positions of record lengths and plaintext handshake message lengths,
-    /// increasing one makes the peer wait for more data.
+    /// Positions of record lengths and plaintext handshake message lengths.
+    /// Increasing one of them makes the peer wait for more data.
     fn length_fields(data: &[u8]) -> Vec<usize> {
         let mut fields = Vec::new();
         let mut off = 0;
@@ -1160,10 +1188,12 @@ mod tests {
         fields
     }
 
-    /// STATEMENT: Disconnecting at any truncated client-flight boundary fails the server handshake without stalling.
+    /// STATEMENT: Disconnecting at any truncated client-flight boundary fails the server
+    /// handshake without stalling.
     ///
     /// HOW:
-    /// - Capture successful TLS 1.2 and TLS 1.3 flights, then truncate each at every byte offset and close.
+    /// - Capture successful TLS 1.2 and TLS 1.3 flights, then truncate each at every byte offset
+    ///   and close.
     /// - Run bounded negotiations and check client-closed status and a server error for every case.
     #[ntex::test]
     async fn test_negotiate_truncated() {
@@ -1184,12 +1214,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Corrupted client flights only leave negotiation waiting when a length field was changed.
+    /// STATEMENT: A corrupted client flight leaves negotiation waiting only when a length field
+    /// was changed.
     ///
     /// HOW:
-    /// - Flip every byte of TLS 1.2 and TLS 1.3 flights, both closing immediately and keeping the peer open.
-    /// - Check immediate-close cases finish, and any open-peer wait corresponds to a length field
-    ///   and ends with `UnexpectedEof` after the peer closes.
+    /// - Flip every byte of TLS 1.2 and TLS 1.3 flights. Run each case once closing immediately
+    ///   and once keeping the peer open.
+    /// - Check immediate-close cases finish. Any open-peer wait must correspond to a length field
+    ///   and end with `UnexpectedEof` after the peer closes.
     #[ntex::test]
     async fn test_negotiate_corrupted() {
         let config = ServerConfig::new(identity()).unwrap();
@@ -1241,9 +1273,9 @@ mod tests {
     struct Peer {
         io: IoTest,
         conn: tls_rustls::Connection,
-        /// Received plaintext
+        /// Received plaintext.
         data: Vec<u8>,
-        /// Length of `data` when `close_notify` arrived
+        /// Length of `data` when `close_notify` arrived.
         closed_at: Option<usize>,
     }
 
@@ -1267,7 +1299,7 @@ mod tests {
             }
         }
 
-        /// Processes the next read, returns `false` once the transport is closed.
+        /// Processes the next read and returns `false` once the transport is closed.
         async fn pump(&mut self) -> bool {
             let data = self.io.read().await.unwrap();
             if data.is_empty() {
@@ -1373,7 +1405,7 @@ mod tests {
         })
         .await
         .unwrap();
-        // TLS 1.3 session tickets
+        // wait for TLS 1.3 session tickets
         sleep(Millis(20)).await;
         (io.unwrap(), peer)
     }
@@ -1387,8 +1419,8 @@ mod tests {
         ]
     }
 
-    /// Shuts down the schannel side, it sends `close_notify` after pending
-    /// data and waits for the peer's `close_notify`.
+    /// Shuts down the schannel side. It sends `close_notify` after pending data
+    /// and waits for the peer's `close_notify`.
     async fn initiated_shutdown(
         io: SchannelIo,
         peer: &mut Peer,
@@ -1432,12 +1464,13 @@ mod tests {
         assert!(!peer.pump().await, "{case}");
     }
 
-    /// STATEMENT: Initiated shutdown sends all pending data before `close_notify` and waits for the peer's reply.
+    /// STATEMENT: Initiated shutdown sends all pending data before `close_notify` and waits for
+    /// the peer's reply.
     ///
     /// HOW:
     /// - Exercise both Schannel roles with TLS 1.2 and TLS 1.3 using small and 512 KiB payloads.
-    /// - Check the peer receives exact data before closure and shutdown stays pending until reciprocal
-    ///   `close_notify`, then succeeds and closes the transport.
+    /// - Check the peer receives the exact data before closure. Shutdown stays pending until the
+    ///   reciprocal `close_notify`, then succeeds and closes the transport.
     #[ntex::test]
     async fn test_close_notify_initiated() {
         for (server, version) in roles() {
@@ -1452,7 +1485,8 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Peer-initiated shutdown delivers pending plaintext and sends a reciprocal `close_notify`.
+    /// STATEMENT: Peer-initiated shutdown delivers pending plaintext and sends a reciprocal
+    /// `close_notify`.
     ///
     /// HOW:
     /// - For both roles and TLS versions, send `hello` followed by the peer's `close_notify`.
@@ -1550,11 +1584,14 @@ mod tests {
         assert!(srv_res.is_err());
     }
 
-    /// STATEMENT: TLS 1.3 key updates before or during shutdown do not substitute for the peer's `close_notify`.
+    /// STATEMENT: TLS 1.3 key updates before or during shutdown do not substitute for the peer's
+    /// `close_notify`.
     ///
     /// HOW:
-    /// - Exercise both Schannel roles with a key update before shutdown and after the local close alert.
-    /// - Check exact pending data, continued waiting for the peer's close alert, and eventual clean shutdown.
+    /// - Exercise both Schannel roles with a key update before shutdown and after the local close
+    ///   alert.
+    /// - Check the exact pending data, continued waiting for the peer's close alert, and the
+    ///   eventual clean shutdown.
     #[ntex::test]
     async fn test_close_notify_after_key_update() {
         for server in [true, false] {
@@ -1569,13 +1606,15 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A TLS 1.3 key update arriving in `State::Closed` returns to `State::Closed`
-    /// without reopening writes, while still decrypting trailing peer data before `close_notify`.
+    /// STATEMENT: A TLS 1.3 key update that arrives in `State::Closed` returns to `State::Closed`
+    /// without reopening writes. Trailing peer data before `close_notify` is still decrypted.
     ///
     /// HOW:
     /// - In both Schannel roles, initiate shutdown and wait until the peer receives `close_notify`.
-    /// - Send a TLS 1.3 key update, `after`, and `close_notify` from the peer while Schannel is closed.
-    /// - Check Schannel delivers `after`, completes shutdown cleanly, and emits no bytes after `close_notify`.
+    /// - Send a TLS 1.3 key update, `after`, and `close_notify` from the peer while Schannel is
+    ///   closed.
+    /// - Check Schannel delivers `after`, completes shutdown cleanly, and emits no bytes after
+    ///   `close_notify`.
     #[ntex::test]
     async fn test_closed_key_update_with_trailing_data() {
         for server in [true, false] {
@@ -1590,7 +1629,8 @@ mod tests {
                     assert_eq!(peer.closed_at, Some(3), "{case}");
                     assert_eq!(peer.data, b"bye", "{case}");
 
-                    // Peer sends KeyUpdate + application data + close_notify while Schannel is in State::Closed.
+                    // The peer sends KeyUpdate, application data, and close_notify while
+                    // Schannel is in State::Closed.
                     peer.key_update();
                     peer.send(b"after");
                     peer.close_notify();
@@ -1607,10 +1647,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A peer key update followed by shutdown preserves plaintext and the close-alert exchange.
+    /// STATEMENT: A peer key update followed by shutdown preserves plaintext and the close-alert
+    /// exchange.
     ///
     /// HOW:
-    /// - In both Schannel roles, send a TLS 1.3 key update, `hello`, and `close_notify` from the peer.
+    /// - In both Schannel roles, send a TLS 1.3 key update, `hello`, and `close_notify` from the
+    ///   peer.
     /// - Check `hello` precedes EOF and the peer receives a reciprocal `close_notify`.
     #[ntex::test]
     async fn test_close_notify_peer_after_key_update() {
@@ -1663,15 +1705,15 @@ mod tests {
         }
     }
 
-    /// A sans-IO openssl peer, a TLS 1.2 server unless created by `client`;
-    /// it can start a renegotiation.
+    /// A sans-IO openssl peer that can start a renegotiation. It is a TLS 1.2
+    /// server unless created by `client`.
     #[cfg(feature = "openssl")]
     struct SslPeer {
         io: IoTest,
         ssl: tls_openssl::ssl::SslStream<Mem>,
         data: Vec<u8>,
         closed_at: Option<usize>,
-        /// Output is kept in the buffer by `flush`
+        /// Whether `flush` keeps output in the buffer.
         hold: bool,
     }
 
@@ -1681,7 +1723,7 @@ mod tests {
             Self::server(io, |_| ())
         }
 
-        /// A server, `configure` adjusts its context.
+        /// Creates a server. `configure` adjusts its context.
         fn server(
             io: IoTest,
             configure: impl FnOnce(&mut tls_openssl::ssl::SslContextBuilder),
@@ -1703,7 +1745,7 @@ mod tests {
             Self::with_ssl(io, ssl)
         }
 
-        /// A client, `ssl` is configured by the caller.
+        /// Creates a client. The caller configures `ssl`.
         fn client(io: IoTest, mut ssl: tls_openssl::ssl::Ssl) -> Self {
             ssl.set_connect_state();
             Self::with_ssl(io, ssl)
@@ -1745,7 +1787,7 @@ mod tests {
             }
         }
 
-        /// Completes the handshake, or returns its error, e.g. a received alert.
+        /// Completes the handshake or returns its error, such as a received alert.
         async fn try_handshake(&mut self) -> Result<(), String> {
             loop {
                 match self.ssl.do_handshake() {
@@ -1762,7 +1804,7 @@ mod tests {
             }
         }
 
-        /// Processes buffered records, a renegotiation is driven by reads.
+        /// Processes buffered records. Reading also drives a renegotiation.
         fn process(&mut self) {
             let mut buf = [0; 16 * 1024];
             loop {
@@ -1779,7 +1821,7 @@ mod tests {
             self.flush();
         }
 
-        /// Sends `HelloRequest`, or a `ClientHello` from a client.
+        /// Sends `HelloRequest`, or a `ClientHello` when the peer is a client.
         fn renegotiate(&mut self) {
             use foreign_types_shared::ForeignTypeRef;
 
@@ -1809,7 +1851,7 @@ mod tests {
             self.flush();
         }
 
-        /// Replaces the certificate sent in the next handshake, `None` removes it.
+        /// Replaces the certificate sent in the next handshake. `None` removes it.
         fn set_cert(
             &mut self,
             cert: Option<&(
@@ -1823,7 +1865,7 @@ mod tests {
                 fn SSL_certs_clear(ssl: *mut openssl_sys::SSL);
             }
             let ssl = self.ssl.ssl().as_ptr();
-            // SAFETY: `self.ssl` owns a live `SSL`, `SSL_use_*` take their own
+            // SAFETY: `self.ssl` owns a live `SSL`. `SSL_use_*` take their own
             // references to the live certificate and key.
             unsafe {
                 SSL_certs_clear(ssl);
@@ -1835,12 +1877,15 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Shutdown during TLS 1.2 renegotiation flushes queued data before the close-alert exchange.
+    /// STATEMENT: Shutdown during TLS 1.2 renegotiation flushes queued data before the
+    /// close-alert exchange.
     ///
     /// HOW:
-    /// - Start OpenSSL server renegotiation, queue `bye` on the Schannel client, and initiate shutdown.
+    /// - Start OpenSSL server renegotiation, queue `bye` on the Schannel client, and initiate
+    ///   shutdown.
     /// - Finish negotiation and check the peer receives exactly `bye` before `close_notify`.
-    /// - Check shutdown remains pending until the peer replies with its own close alert, then succeeds.
+    /// - Check shutdown remains pending until the peer replies with its own close alert, then
+    ///   succeeds.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_close_notify_during_renegotiation() {
@@ -1902,8 +1947,8 @@ mod tests {
     /// HOW:
     /// - Complete a TLS 1.2 handshake between a Schannel client and an OpenSSL server.
     /// - Initiate client shutdown and wait until the server receives `close_notify`.
-    /// - Send a TLS 1.2 `HelloRequest` from the server and verify no bytes follow
-    ///   `close_notify` on the wire and the client closes with `InvalidData`.
+    /// - Send a TLS 1.2 `HelloRequest` from the server. Verify that no bytes follow
+    ///   `close_notify` on the wire and that the client closes with `InvalidData`.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_closed_rejects_tls12_renegotiation() {
@@ -1946,7 +1991,7 @@ mod tests {
 
         // Server sends HelloRequest after the client has already sent close_notify.
         peer.renegotiate();
-        // No ClientHello or alert may be sent after close_notify; transport closes.
+        // No ClientHello or alert may be sent after close_notify. The transport closes.
         assert!(!peer.recv().await, "unexpected record after close_notify");
         assert_eq!(peer.ssl.get_ref().rd, b"");
 
@@ -2001,7 +2046,7 @@ mod tests {
         );
     }
 
-    /// Writes `chunks` one by one, reads into the returned buffer.
+    /// Writes `chunks` one by one and reads into the returned buffer.
     fn stream(io: SchannelIo, chunks: Vec<Bytes>) -> std::rc::Rc<std::cell::RefCell<Vec<u8>>> {
         let ioref = io.get_ref();
         ntex::rt::spawn(async move {
@@ -2028,11 +2073,14 @@ mod tests {
         wire.extend(out);
     }
 
-    /// STATEMENT: Bidirectional data stays ordered across TLS 1.3 key updates and fragmented delivery.
+    /// STATEMENT: Bidirectional data stays ordered across TLS 1.3 key updates and fragmented
+    /// delivery.
     ///
     /// HOW:
-    /// - In both Schannel roles, stream tagged chunks in each direction and interleave peer key updates.
-    /// - Deliver peer ciphertext in pseudo-random pieces and compare both complete received byte streams.
+    /// - In both Schannel roles, stream tagged chunks in each direction and interleave peer key
+    ///   updates.
+    /// - Deliver peer ciphertext in pseudo-random pieces and compare both complete received byte
+    ///   streams.
     #[ntex::test]
     async fn test_order_key_updates() {
         for server in [true, false] {
@@ -2096,10 +2144,12 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Bidirectional data stays ordered across repeated server-initiated TLS 1.2 renegotiations.
+    /// STATEMENT: Bidirectional data stays ordered across repeated server-initiated TLS 1.2
+    /// renegotiations.
     ///
     /// HOW:
-    /// - Stream tagged data against an OpenSSL server, both allowing and holding its writes during renegotiation.
+    /// - Stream tagged data against an OpenSSL server. Run once allowing and once holding its
+    ///   writes during renegotiation.
     /// - Check four renegotiations occur and both received byte streams exactly match their inputs.
     #[cfg(feature = "openssl")]
     #[ntex::test]
@@ -2233,11 +2283,14 @@ mod tests {
         assert_eq!(after.unwrap().unwrap().unwrap(), "after", "{case}");
     }
 
-    /// STATEMENT: Application data around a TLS 1.2 `HelloRequest` is delivered in order without blocking renegotiation.
+    /// STATEMENT: Application data around a TLS 1.2 `HelloRequest` is delivered in order
+    /// without blocking renegotiation.
     ///
     /// HOW:
-    /// - Send `before`, start renegotiation, and send `during` with normal, coalesced, or bytewise delivery.
-    /// - Check `beforeduring`, complete renegotiation, and verify subsequent `ping` and `after` exchanges.
+    /// - Send `before`, start renegotiation, and send `during` with normal, coalesced, or
+    ///   bytewise delivery.
+    /// - Check `beforeduring`, complete renegotiation, and verify subsequent `ping` and `after`
+    ///   exchanges.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_renegotiation_app_data() {
@@ -2260,11 +2313,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Application data coalesced with a TLS 1.2 renegotiation flight is preserved in order.
+    /// STATEMENT: Application data coalesced with a TLS 1.2 renegotiation flight is preserved in
+    /// order.
     ///
     /// HOW:
-    /// - Send `before`, start renegotiation, and hold `during` until it can be flushed with the server flight.
-    /// - Check `beforeduring`, complete renegotiation, and verify subsequent `ping` and `after` exchanges.
+    /// - Send `before`, start renegotiation, and hold `during` until it can be flushed with the
+    ///   server flight.
+    /// - Check `beforeduring`, complete renegotiation, and verify subsequent `ping` and `after`
+    ///   exchanges.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_renegotiation_app_data_with_flight() {
@@ -2283,11 +2339,14 @@ mod tests {
         renegotiation_completes(&io, &mut peer, b"beforeduring", "flight").await;
     }
 
-    /// STATEMENT: Peer closure during TLS 1.2 renegotiation delivers pending data and permits clean shutdown.
+    /// STATEMENT: Peer closure during TLS 1.2 renegotiation delivers pending data and permits
+    /// clean shutdown.
     ///
     /// HOW:
-    /// - Close an OpenSSL peer during renegotiation, varying application data and whether the client flight is awaited.
-    /// - Check the exact `before` or `beforeduring` bytes precede EOF and shutdown succeeds within a deadline.
+    /// - Close an OpenSSL peer during renegotiation. Vary the application data and whether the
+    ///   client flight is awaited.
+    /// - Check the exact `before` or `beforeduring` bytes precede EOF and shutdown succeeds
+    ///   within a deadline.
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_renegotiation_peer_close_notify() {
@@ -2329,12 +2388,16 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A server refuses a client's TLS 1.2 renegotiation, so the client can't replace or drop a verified certificate.
+    /// STATEMENT: A server refuses a client's TLS 1.2 renegotiation. As a result, the client
+    /// cannot replace or drop a verified certificate.
     ///
     /// HOW:
-    /// - Accept OpenSSL TLS 1.2 clients without client auth, with an optional verifier and no certificate, and with a required verifier and a trusted leaf.
-    /// - Have each client send `hello`, switch to a leaf of another chain or to no certificate, and renegotiate.
-    /// - Check the server receives `hello`, then fails with `InvalidData` and no longer reports a peer certificate.
+    /// - Accept OpenSSL TLS 1.2 clients without client auth, with an optional verifier and no
+    ///   certificate, and with a required verifier and a trusted leaf.
+    /// - Have each client send `hello`, switch to a leaf of another chain or to no certificate,
+    ///   and renegotiate.
+    /// - Check the server receives `hello`, then fails with `InvalidData` and no longer reports
+    ///   a peer certificate.
     /// - Check the client receives a fatal `handshake_failure` alert.
     #[cfg(feature = "openssl")]
     #[ntex::test]
@@ -2441,12 +2504,18 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A server that rejects a client certificate fails a TLS 1.2 client's handshake with a fatal alert instead of its `Finished`, and alerts a TLS 1.3 client after its handshake.
+    /// STATEMENT: A server that rejects a client certificate fails a TLS 1.2 client's handshake by
+    /// sending a fatal alert instead of its own `Finished`. A TLS 1.3 client receives the alert
+    /// after its handshake.
     ///
     /// HOW:
-    /// - Accept OpenSSL TLS 1.2 and TLS 1.3 clients with a required verifier and no certificate, a required or optional verifier and a leaf of an untrusted chain, and a required verifier and a trusted leaf.
+    /// - Accept OpenSSL TLS 1.2 and TLS 1.3 clients with a required verifier and no certificate,
+    ///   with a required or optional verifier and a leaf of an untrusted chain, and with a
+    ///   required verifier and a trusted leaf.
     /// - Check the server fails with `InvalidData` for the rejected clients.
-    /// - Check a rejected TLS 1.2 client's handshake fails with a fatal alert, `handshake_failure` without a certificate and `unknown_ca` for an untrusted one, and a TLS 1.3 client receives that alert after its handshake.
+    /// - Check a rejected TLS 1.2 client's handshake fails with a fatal alert. The alert is
+    ///   `handshake_failure` without a certificate and `unknown_ca` for an untrusted one. A
+    ///   TLS 1.3 client receives that alert after its handshake.
     /// - Check the trusted clients' data reaches the server, which reports the leaf.
     #[cfg(feature = "openssl")]
     #[ntex::test]
@@ -2560,7 +2629,7 @@ mod tests {
         }
     }
 
-    /// A self-signed replacement for the `SslPeer` certificate, for the same
+    /// A self-signed replacement for the `SslPeer` certificate with the same
     /// name and key.
     #[cfg(feature = "openssl")]
     fn replacement_cert() -> (
@@ -2594,8 +2663,8 @@ mod tests {
         (builder.build(), key)
     }
 
-    /// Answers the client until the connection fails: the peer's error, e.g.
-    /// a received alert, or `None` once the client closes the connection.
+    /// Answers the client until the connection fails. Returns the peer's error,
+    /// such as a received alert, or `None` once the client closes the connection.
     #[cfg(feature = "openssl")]
     async fn answer(peer: &mut SslPeer) -> Option<String> {
         let mut buf = [0; 1024];
@@ -2613,13 +2682,17 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A client fails a TLS 1.2 renegotiation that changes the server certificate, also to one it trusts, and completes one that keeps it.
+    /// STATEMENT: A client fails a TLS 1.2 renegotiation that changes the server certificate,
+    /// even to one it trusts. A renegotiation that keeps the certificate completes.
     ///
     /// HOW:
-    /// - Connect clients that skip verification, and that pin both the initial certificate and a replacement for the same name and key, to an OpenSSL TLS 1.2 server that doesn't resume sessions on renegotiation.
+    /// - Use an OpenSSL TLS 1.2 server that doesn't resume sessions on renegotiation. Connect
+    ///   clients that skip verification and clients that pin both the initial certificate and a
+    ///   replacement for the same name and key.
     /// - Send `hello`, keep the server certificate or switch to the replacement, and renegotiate.
     /// - With the certificate kept, check data flows both ways after the renegotiation completes.
-    /// - With the replacement, check the client receives `hello`, then fails with `InvalidData` and no longer reports a peer certificate.
+    /// - With the replacement, check the client receives `hello`, then fails with `InvalidData`
+    ///   and no longer reports a peer certificate.
     /// - Check the server receives a fatal `bad_certificate` alert.
     #[cfg(feature = "openssl")]
     #[ntex::test]

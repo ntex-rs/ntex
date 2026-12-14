@@ -1,16 +1,17 @@
 //! TLS services and I/O filters backed by OpenSSL.
 //!
 //! [`SslAcceptor`] and [`SslConnector`] apply [`crate::TlsConfig`] to service
-//! handshakes. The free [`accept()`] and [`connect()`] functions instead accept a
-//! prepared OpenSSL session and apply no timeout; [`accept()`] holds a slot of
-//! the handshake limit set by [`crate::max_concurrent_ssl_accept`], waiting while
-//! it is reached. Certificates, verification, protocol versions, and ALPN follow
-//! the supplied OpenSSL configuration.
+//! handshakes. The free [`accept()`] and [`connect()`] functions take a prepared
+//! OpenSSL session instead and apply no timeout. [`accept()`] holds a slot of the
+//! handshake limit set by [`crate::max_concurrent_ssl_accept`], and waits while
+//! the limit is reached. Certificates, verification, protocol versions, and ALPN
+//! follow the supplied OpenSSL configuration.
 //!
-//! Filters expose native [`PeerCert`] and [`PeerCertChain`] values as well as
-//! backend-independent DER certificates, SNI, PSK identity, TLS version, and
-//! cipher metadata when available. [`ntex_io::types::HttpProtocol`] reports
-//! HTTP/2 only for negotiated `h2`, otherwise HTTP/1.
+//! Filters expose native [`PeerCert`] and [`PeerCertChain`] values. They also
+//! expose backend-independent DER certificates, SNI, PSK identity, TLS version,
+//! and cipher metadata. Each value is reported only when available.
+//! [`ntex_io::types::HttpProtocol`] reports HTTP/2 only when `h2` was negotiated,
+//! and HTTP/1 otherwise.
 use std::{any, borrow::ToOwned, cell::Cell, cell::RefCell, cmp, io, ptr, task::Poll};
 
 use foreign_types_shared::ForeignType;
@@ -38,8 +39,8 @@ pub use self::alloc::use_global_allocator;
 /// This does not change peer verification policy or include the self-signed root.
 ///
 /// # Errors
-/// Native non-exportable keys are unsupported. Other errors report chain ordering,
-/// key/certificate decoding, or OpenSSL configuration failures.
+/// Native keys that can't be exported are not supported. Other errors report chain
+/// ordering, key or certificate decoding, or OpenSSL configuration failures.
 pub fn set_identity(
     context: &mut ssl::SslContextBuilder,
     identity: &crate::x509::Identity,
@@ -87,10 +88,10 @@ pub struct PeerCert(
 
 /// The peer certificate chain with OpenSSL's native chain semantics.
 ///
-/// On a client connection the chain includes the server's leaf; on a server
+/// On a client connection the chain includes the server's leaf. On a server
 /// connection OpenSSL omits the client's leaf. Query [`PeerCertChainDer`] for a
 /// backend-independent, leaf-first chain instead. Reading either chain does not
-/// change certificate verification policy.
+/// change the certificate verification policy.
 #[derive(Debug)]
 pub struct PeerCertChain(
     /// Owned references to the certificates reported by OpenSSL.
@@ -99,24 +100,25 @@ pub struct PeerCertChain(
 
 /// Encrypts and decrypts either side of an OpenSSL TLS connection.
 ///
-/// Created by the handshake functions or services in this module. The filter
-/// preserves plaintext that OpenSSL cannot yet accept, including during
+/// The filter is created by the handshake functions or services in this module.
+/// It keeps plaintext that OpenSSL cannot accept yet, including during
 /// negotiation, and exchanges `close_notify` during shutdown.
 #[derive(Debug)]
 pub struct SslFilter {
     /// Stream accessed only within non-reentrant, single-threaded filter operations.
     inner: RefCell<SslStream<IoInner>>,
-    /// Set once the initial handshake completes. OpenSSL reports a handshake in
-    /// progress again while it receives a post-handshake message, such as a
-    /// session ticket, so its live state can't tell a truncation inside one
-    /// from an incomplete handshake.
+    /// Set to `true` once the initial handshake completes.
+    ///
+    /// While OpenSSL receives a post-handshake message, such as a session ticket,
+    /// it reports a handshake in progress again. Its live state therefore can't
+    /// tell a truncation inside such a message from an incomplete handshake.
     established: Cell<bool>,
 }
 
 /// In-memory transport adapter used by OpenSSL's BIO callbacks.
 ///
 /// Empty input reports `WouldBlock`, not EOF. Output is queued into pages for
-/// the lower I/O filter; flushing this adapter does not flush the transport.
+/// the lower I/O filter. Flushing this adapter does not flush the transport.
 #[derive(Debug)]
 struct IoInner {
     /// Ciphertext temporarily borrowed from the lower filter's read buffer.
@@ -191,12 +193,11 @@ impl SslFilter {
         self.with_buffers_inner(buf, true, f)
     }
 
-    /// Runs `f` for input processing.
+    /// Runs `f` for input processing without borrowing the current write page.
     ///
-    /// The current write page is not borrowed: putting it back would look
-    /// like output produced by reading, which pauses reads while the write
-    /// buffer is full. Output produced here, such as alerts or key updates,
-    /// is rare and small.
+    /// Putting the page back would look like output produced by reading, and
+    /// such output pauses reads while the write buffer is full. Output produced
+    /// here, such as alerts or key updates, is rare and small.
     fn with_read_buffers<F, R>(&self, buf: &FilterBuf<'_>, f: F) -> R
     where
         F: FnOnce(&mut SslStream<IoInner>, &FilterBuf<'_>) -> R,
@@ -206,9 +207,10 @@ impl SslFilter {
 
     /// Transfers ciphertext buffers into the adapter for one exclusive stream operation.
     ///
-    /// Returns unread input, including empty reusable storage, and generated
-    /// output afterward. `f` must not reenter this filter while it borrows the
-    /// stream; notifications that can do so must run after this method returns.
+    /// Afterwards it puts unread input, including empty reusable storage, back
+    /// into the read buffer and moves generated output to the write buffer.
+    /// `f` must not reenter this filter while it borrows the stream.
+    /// Notifications that can reenter it must run after this method returns.
     fn with_buffers_inner<F, R>(&self, buf: &FilterBuf<'_>, reuse_page: bool, f: F) -> R
     where
         F: FnOnce(&mut SslStream<IoInner>, &FilterBuf<'_>) -> R,
@@ -217,7 +219,7 @@ impl SslFilter {
         let _borrow = crate::utils::testing::TlsBorrow::new();
 
         // Neither the BIO callbacks nor the buffer operations below reenter
-        // the filter. User handshake callbacks may only query it, which
+        // the filter. User handshake callbacks may only query it, and a query
         // returns `None` while the stream is borrowed.
         let mut stream = self.inner.borrow_mut();
         let stream = &mut *stream;
@@ -251,9 +253,9 @@ impl SslFilter {
 impl FilterLayer for SslFilter {
     /// Produces owned metadata, normalizing the DER chain to include the peer leaf.
     ///
-    /// Returns `None` while the stream is busy, for example when a verify or
-    /// ALPN callback queries its own connection during the handshake;
-    /// [`Engine`] is always available.
+    /// [`Engine`] is always available. Other queries return `None` while the
+    /// stream is busy, for example when a verify or ALPN callback queries its
+    /// own connection during the handshake.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<Engine>() {
             return Some(Box::new(Engine::Openssl));
@@ -332,7 +334,7 @@ impl FilterLayer for SslFilter {
         };
 
         // Our close_notify has been sent, but the peer closed the connection
-        // without sending its own; it is never going to arrive.
+        // without sending its own. It is never going to arrive.
         if matches!(result, Ok(Poll::Pending)) && buf.io().is_read_eof() {
             return Ok(Poll::Ready(()));
         }
@@ -362,8 +364,8 @@ impl FilterLayer for SslFilter {
                                         self.established.set(true);
                                     }
                                     // Transport EOF without `close_notify` on an active
-                                    // post-handshake connection is a TLS truncation,
-                                    // also inside a post-handshake message.
+                                    // connection after the handshake is a TLS
+                                    // truncation, even inside a post-handshake message.
                                     if rb.io().is_read_eof()
                                         && rb.io().is_active()
                                         && self.established.get()
@@ -432,14 +434,14 @@ fn write_pages(stream: &mut SslStream<IoInner>, src: &mut BytePages) -> io::Resu
                     ssl::ErrorCode::WANT_READ | ssl::ErrorCode::WANT_WRITE
                 ) =>
             {
-                // nothing is consumed, e.g. a handshake is in
-                // progress, the write is retried later
+                // nothing is consumed, for example while a handshake is
+                // in progress, so the write is retried later
                 (0, true)
             }
             Err(e) => return Err(io::Error::other(e)),
         };
         if let Some(buf) = staged {
-            // the staging buffer is reused, a retry needs the same bytes
+            // the staging buffer will be reused, but a retry needs the same bytes
             if written < buf.len() {
                 src.prepend(BytesMut::copy_from_slice(&buf[written..]));
             }
@@ -454,17 +456,19 @@ fn write_pages(stream: &mut SslStream<IoInner>, src: &mut BytePages) -> io::Resu
     Ok(())
 }
 
-/// The thread's staging buffer, taken out of it while a write uses it.
+/// The thread's staging buffer, taken out of its thread-local slot while a write
+/// uses it.
 ///
-/// A nested write, e.g. from an OpenSSL callback, allocates a buffer of its own.
+/// A nested write, for example from an OpenSSL callback, allocates its own buffer.
 struct Staging(Option<Vec<u8>>);
 
 impl Staging {
-    /// Joins `page` with the following whole pages that fit into one record,
-    /// returns `None` if the next page does not fit.
+    /// Joins `page` with the following whole pages that fit into one record.
     ///
-    /// Every `ssl_write` call produces its own record, so a small page, e.g.
-    /// response headers in front of a body, would otherwise cost a record.
+    /// Returns `None` if there is no next page or the next page does not fit.
+    ///
+    /// Every `ssl_write` call produces its own record. Without gathering, a small
+    /// page, such as response headers in front of a body, would cost a record.
     fn gather(&mut self, page: &[u8], src: &mut BytePages) -> Option<&[u8]> {
         let next = src.take()?;
         if page.len() + next.len() > MAX_RECORD {
@@ -501,7 +505,7 @@ impl Drop for Staging {
 fn new_stream<F>(io: &Io<F>, ssl: ssl::Ssl) -> io::Result<SslStream<IoInner>> {
     // Let OpenSSL pull all buffered ciphertext in one BIO read, instead of
     // reading every record header and body separately.
-    // SAFETY: `ssl` owns a live `SSL`, this control takes no pointer argument.
+    // SAFETY: `ssl` owns a live `SSL`, and this control takes no pointer argument.
     unsafe {
         ffi::SSL_ctrl(
             ssl.as_ptr(),
@@ -520,13 +524,15 @@ fn new_stream<F>(io: &Io<F>, ssl: ssl::Ssl) -> io::Result<SslStream<IoInner>> {
 
 /// Installs a TLS filter and completes a server handshake.
 ///
-/// Unlike [`SslAcceptor`], the caller provides a prepared `Ssl`, so per
-/// connection settings such as the certificate can be selected before the
-/// handshake. No handshake timeout is applied. The handshake holds a slot of
-/// the per-thread limit set by [`crate::max_concurrent_ssl_accept`] until it
-/// completes, fails or is dropped; while the limit is reached, the call waits
-/// for a free slot before the handshake starts. The wait counts toward any
-/// timeout the caller applies. Existing I/O filters remain below TLS.
+/// Unlike [`SslAcceptor`], this function takes a prepared `Ssl` from the caller,
+/// so per-connection settings such as the certificate can be selected before the
+/// handshake. No handshake timeout is applied. Existing I/O filters remain below
+/// TLS.
+///
+/// The handshake holds a slot of the per-thread limit set by
+/// [`crate::max_concurrent_ssl_accept`] until it completes, fails or is dropped.
+/// While the limit is reached, the call waits for a free slot before the
+/// handshake starts. The wait counts toward any timeout the caller applies.
 ///
 /// # Errors
 ///
@@ -562,9 +568,10 @@ pub async fn connect<F: Filter>(
 /// Creates a client session for `host` with the connector's SNI and host name
 /// verification.
 ///
-/// A host OpenSSL rejects (empty, over 255 bytes, with a NUL byte or otherwise
-/// invalid) is [`io::ErrorKind::InvalidInput`]; a session OpenSSL fails to create
-/// is [`io::ErrorKind::Other`].
+/// Returns [`io::ErrorKind::InvalidInput`] for a host that OpenSSL rejects: one
+/// that is empty, longer than 255 bytes, contains a NUL byte, or is otherwise
+/// invalid. Returns [`io::ErrorKind::Other`] if OpenSSL fails to create the
+/// session.
 pub(crate) fn client_ssl(connector: &ssl::SslConnector, host: &str) -> io::Result<ssl::Ssl> {
     // `SslRef::set_hostname` panics on a NUL byte.
     if host.contains('\0') {
@@ -582,8 +589,8 @@ pub(crate) fn client_ssl(connector: &ssl::SslConnector, host: &str) -> io::Resul
 
 /// Selects the TLS role, installs the filter, and drives OpenSSL negotiation.
 ///
-/// Read notifications may carry both final handshake bytes and EOF, so EOF
-/// becomes an error only if another handshake step still needs input.
+/// A read notification may carry both the final handshake bytes and EOF. EOF
+/// therefore becomes an error only if another handshake step still needs input.
 async fn handshake<F: Filter>(
     io: Io<F>,
     mut ssl: ssl::Ssl,
@@ -610,12 +617,12 @@ async fn handshake<F: Filter>(
                     if eof {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected"));
                     }
-                    // The read that reports eof may also carry the peer's last
+                    // The read that reports EOF may also carry the peer's last
                     // handshake flight, so the handshake is stepped once more
-                    // before the eof is treated as a failure. If `process_read_buf`
+                    // before EOF is treated as a failure. If `process_read_buf`
                     // completed the handshake and then reported an unauthenticated
-                    // transport EOF, the handshake itself succeeded and the error
-                    // surfaces to subsequent reads.
+                    // transport EOF, the handshake itself succeeded. The error then
+                    // surfaces on later reads.
                     match io.read_notify().await {
                         Ok(Some(())) => {}
                         Ok(None) => eof = true,
@@ -919,8 +926,10 @@ pub(crate) mod tests {
     /// STATEMENT: `accept` uses the supplied `Ssl` configuration and exposes negotiated metadata.
     ///
     /// HOW:
-    /// - Supply a server `Ssl` with a generated certificate and request a different client certificate.
-    /// - Check both peer certificates, server SNI, TLS 1.3, and matching cipher metadata when supported.
+    /// - Supply a server `Ssl` with a generated certificate and request a different client
+    ///   certificate.
+    /// - Check both peer certificates, server SNI, TLS 1.3, and matching cipher metadata
+    ///   when supported.
     #[ntex::test]
     async fn accept_with_ssl() {
         let [leaf, intermediate, _] = cert_chain();
@@ -1003,11 +1012,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// STATEMENT: OpenSSL services expose negotiated metadata and carry data through clean shutdown.
+    /// STATEMENT: OpenSSL services expose negotiated metadata and carry data through a clean
+    /// shutdown.
     ///
     /// HOW:
-    /// - Connect in-memory services with `h2` and check ALPN, SNI, the server certificate,
-    ///   and absent PSK identity, client certificates, and unsupported query results.
+    /// - Connect in-memory services with `h2` and check ALPN, SNI, and the server
+    ///   certificate. Check that the PSK identity, client certificates, and an
+    ///   unsupported query return nothing.
     /// - Receive 256 KiB on the server and verify client shutdown yields peer EOF.
     #[ntex::test]
     async fn acceptor_and_connector() {
@@ -1078,8 +1089,8 @@ pub(crate) mod tests {
     /// STATEMENT: After a PSK handshake both ends report the client's PSK identity.
     ///
     /// HOW:
-    /// - Configure a TLS 1.2 PSK cipher suite without certificates; the client callback
-    ///   sends identity `ntex-client` and the server callback accepts only it.
+    /// - Configure a TLS 1.2 PSK cipher suite without certificates. The client callback
+    ///   sends the identity `ntex-client`, and the server callback accepts only that one.
     /// - Check `PskIdentity` on both ends and exchange data.
     #[ntex::test]
     async fn psk_identity() {
@@ -1167,8 +1178,8 @@ pub(crate) mod tests {
         assert!(server.query::<Servername>().as_ref().is_none());
     }
 
-    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes transport without
-    /// replying with `close_notify`.
+    /// STATEMENT: Locally initiated shutdown succeeds when the peer closes the transport
+    /// without replying with `close_notify`.
     ///
     /// HOW:
     /// - Complete a handshake, start client shutdown, then drop the server without `close_notify`.
@@ -1183,13 +1194,14 @@ pub(crate) mod tests {
     }
 
     /// STATEMENT: Unauthenticated transport EOF without `close_notify` fails reads with
-    /// `UnexpectedEof` (on a record boundary, mid-record, and in the read that completes the
-    /// handshake), whereas a peer `close_notify` produces a clean EOF.
+    /// `UnexpectedEof` on a record boundary, mid-record, and in the read that completes the
+    /// handshake. A peer `close_notify` produces a clean EOF instead.
     ///
     /// HOW:
     /// - Complete a handshake, send plaintext, and drop the server without `close_notify`.
     /// - Check the client receives the decrypted bytes first and then `UnexpectedEof`.
-    /// - Repeat with a truncated ciphertext record followed by transport EOF and check `UnexpectedEof`.
+    /// - Repeat with a truncated ciphertext record followed by transport EOF and check
+    ///   `UnexpectedEof`.
     /// - Close the transport right after the server's final handshake flight and check the
     ///   handshake succeeds and the first read returns `UnexpectedEof`.
     /// - Complete a handshake and check graceful `server.shutdown()` (`close_notify`) gives a
@@ -1265,8 +1277,8 @@ pub(crate) mod tests {
     ///
     /// HOW:
     /// - Complete a TLS 1.3 handshake between a client that presents a certificate and a
-    ///   raw OpenSSL server with 512-byte records, so the session tickets the server sends
-    ///   after the handshake carry the certificate and span several records.
+    ///   raw OpenSSL server limited to 512-byte records. The session tickets the server
+    ///   sends after the handshake then carry the certificate and span several records.
     /// - Forward only the first record of the tickets, then close the transport.
     /// - Check the client read fails with `UnexpectedEof` instead of a clean `Ok(None)`,
     ///   while OpenSSL reports the handshake as unfinished.
@@ -1297,7 +1309,7 @@ pub(crate) mod tests {
         // OpenSSL issues no tickets when it verifies clients without a session ID context
         acceptor.set_session_id_context(b"ntex").unwrap();
         let mut ssl = ssl::Ssl::new(acceptor.build().context()).unwrap();
-        // SAFETY: `ssl` owns a live `SSL`, this control takes no pointer argument.
+        // SAFETY: `ssl` owns a live `SSL`, and this control takes no pointer argument.
         let ret = unsafe {
             ffi::SSL_ctrl(
                 ssl.as_ptr(),
@@ -1335,7 +1347,8 @@ pub(crate) mod tests {
     /// STATEMENT: Invalid TLS records are rejected after a successful handshake.
     ///
     /// HOW:
-    /// - Handshake an in-memory pair, then inject plaintext garbage through the raw server transport.
+    /// - Handshake an in-memory pair, then inject plaintext garbage through the raw server
+    ///   transport.
     /// - Check that receiving on the TLS client returns an error.
     #[ntex::test]
     async fn invalid_data_after_handshake() {
@@ -1358,10 +1371,12 @@ pub(crate) mod tests {
         assert!(client.recv(&BytesCodec).await.is_err());
     }
 
-    /// STATEMENT: Connector timeout errors use service configuration rather than I/O configuration.
+    /// STATEMENT: The connector takes its handshake timeout and error identity from the service
+    /// configuration, not the I/O configuration.
     ///
     /// HOW:
-    /// - Return an idle transport with its TLS timeout disabled from a custom connector.
+    /// - Have a custom connector return an idle transport whose I/O configuration disables
+    ///   the TLS timeout.
     /// - Set a 50 ms service timeout and check the bounded call returns `TimedOut` with
     ///   the service's configured diagnostic identity.
     #[ntex::test]
@@ -1403,15 +1418,15 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
-    /// STATEMENT: Handshake failures preserve timeout and disconnect errors, reject non-TLS
-    /// data, and a session OpenSSL can't start fails at once.
+    /// STATEMENT: Handshake failures keep their timeout and disconnect error kinds, and non-TLS
+    /// data is rejected. A session that OpenSSL can't start fails at once.
     ///
     /// HOW:
     /// - Stall an acceptor with a 50 ms timeout and check for `TimedOut` and released capacity.
-    /// - Disconnect during server negotiation and check for `UnexpectedEof`; also check
+    /// - Disconnect during server negotiation and check for `UnexpectedEof`. Also check
     ///   that plain HTTP input and a disconnected connector peer produce errors.
     /// - Check a client handshake error flushes its alert to the server.
-    /// - Connect with a minimum version above the maximum to a peer that never answers
+    /// - Connect with a minimum version above the maximum to a peer that never answers,
     ///   and check `connect` returns `Other`.
     #[ntex::test]
     async fn handshake_errors() {
@@ -1512,8 +1527,10 @@ pub(crate) mod tests {
     ///
     /// HOW:
     /// - Set capacity to one and start a stalled handshake through a bound acceptor.
-    /// - Check readiness becomes pending, close the peer, then check failure restores readiness.
-    /// - Poll another stalled call, drop it, and check cancellation releases its slot and readiness.
+    /// - Check that readiness becomes pending. Close the peer, then check that the failed
+    ///   handshake restores readiness.
+    /// - Poll another stalled call, then drop it and check that cancellation releases its
+    ///   slot and restores readiness.
     #[ntex::test]
     async fn acceptor_waits_for_capacity() {
         use std::future::Future;
@@ -1561,7 +1578,8 @@ pub(crate) mod tests {
     /// HOW:
     /// - Set capacity to one, start a handshake with a silent peer and check it holds the slot.
     /// - Poll a second handshake and check it stays pending without taking a slot.
-    /// - Close the first peer: it fails, the second takes the slot; dropping it releases it.
+    /// - Close the first peer and check the first handshake fails and the second takes the
+    ///   slot. Drop the second and check the slot is released.
     #[ntex::test]
     async fn accept_waits_for_slot() {
         use std::future::Future;
@@ -1640,7 +1658,8 @@ pub(crate) mod tests {
     /// STATEMENT: Output queued before the TLS handshake finishes is not lost.
     ///
     /// HOW:
-    /// - Encode `hello` before driving the client handshake, then spawn a client read to progress it.
+    /// - Encode `hello` before driving the client handshake, then spawn a client read to
+    ///   progress it.
     /// - Complete the server handshake and check it receives `hello` within a bounded wait.
     #[ntex::test]
     async fn write_during_handshake_is_not_lost() {
@@ -1662,8 +1681,8 @@ pub(crate) mod tests {
         let server = Io::new(server, SharedCfg::new("SRV"));
         let client = Io::new(client, SharedCfg::new("CLI"));
 
-        // the handshake is not driven, `ssl_write` starts it and reports
-        // WANT_READ
+        // the handshake is not driven yet, so `ssl_write` starts it and
+        // reports WANT_READ
         let mut ssl = connector
             .configure()
             .unwrap()
@@ -1699,7 +1718,7 @@ pub(crate) mod tests {
     async fn drained_source_is_cached() {
         let (client, server) = handshake_pair().await;
 
-        // the transport reads into the top of the cache, decrypted data
+        // the transport reads into the top of the cache, and decrypted data
         // goes to the next buffer
         let page = server.cfg().read_size_min();
         let get = || BytesMut::with_page_size(page);
@@ -1722,11 +1741,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// STATEMENT: Already-buffered output does not pause incoming TLS reads under write backpressure.
+    /// STATEMENT: Under write backpressure, output that is already buffered does not pause
+    /// incoming TLS reads.
     ///
     /// HOW:
-    /// - Stop the peer reading and queue output above a 64-byte write watermark, including a partial page.
-    /// - Send three client messages and check direct server decoding receives each without lifting a read pause.
+    /// - Stop the peer from reading and queue output above a 64-byte write watermark,
+    ///   including a partial page.
+    /// - Send three client messages and check that direct server decoding receives each one
+    ///   without lifting a read pause.
     #[ntex::test]
     async fn read_is_not_paused_by_buffered_output() {
         let mut acceptor = ssl::SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
@@ -1765,12 +1787,12 @@ pub(crate) mod tests {
         .await;
         let (server, client) = (server.unwrap(), client.unwrap());
 
-        // the peer does not read, the output stays buffered above the high
-        // watermark
+        // the peer does not read, so the output stays buffered above the
+        // high watermark
         peer.remote_buffer_cap(0);
         server.encode_slice(&[b'a'; 256]).unwrap();
-        // the failed write moves the output to the page list, more output
-        // leaves a partial current page
+        // the failed write moves the output to the page list, and more
+        // output leaves a partial current page
         ntex_util::time::sleep(Millis(50)).await;
         server.encode_slice(b"b").unwrap();
 
@@ -1849,8 +1871,10 @@ pub(crate) mod tests {
     /// STATEMENT: Adjacent small pages are gathered into TLS records without changing plaintext.
     ///
     /// HOW:
-    /// - Queue varied page sizes and write them through a handshaken stream.
-    /// - Check the source drains, count the resulting records, and compare decrypted bytes with the input.
+    /// - Queue varied page sizes and write them through a stream that has completed its
+    ///   handshake.
+    /// - Check that the source drains, count the resulting records, and compare the
+    ///   decrypted bytes with the input.
     #[test]
     fn write_gathers_pages_into_records() {
         let (mut client, mut server) = stream_pair();
@@ -1887,7 +1911,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// STATEMENT: Gathered writes retain their bytes across handshake retries and staging-buffer reuse.
+    /// STATEMENT: Gathered writes keep their bytes across handshake retries and reuse of the
+    /// staging buffer.
     ///
     /// HOW:
     /// - Queue two pages before the handshake without `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`.

@@ -9,16 +9,18 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig};
 
 /// Upgrades existing I/O connections to server-side TLS with backend `B`.
 ///
-/// Built once from a [`TlsServerConfig`] and cloned into workers; clones share
-/// the native configuration, so sessions can be resumed across them. The
-/// acceptor is `Send` and `Sync`.
+/// The acceptor is built once from a [`TlsServerConfig`] and cloned into
+/// workers. Clones share the native configuration, so sessions can be resumed
+/// across them. The acceptor is `Send` and `Sync`.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration for the handshake
-/// timeout. Readiness waits for spare capacity of the per-thread limit set by
-/// [`crate::max_concurrent_ssl_accept`] of the thread that runs the service,
-/// without reserving it; each handshake takes a slot, waiting within the
-/// handshake timeout if the limit is reached, and holds it until the handshake
-/// completes, fails, times out, or is cancelled.
+/// The handshake timeout comes from the [`TlsConfig`] in each connection's
+/// configuration.
+///
+/// Readiness waits for spare capacity in the handshake limit of the thread that
+/// runs the service, without reserving it. [`crate::max_concurrent_ssl_accept`]
+/// sets this per-thread limit. Each handshake takes a slot and holds it until
+/// the handshake completes, fails, times out, or is cancelled. If the limit is
+/// reached, the handshake waits for a slot within the handshake timeout.
 ///
 /// The result keeps the engine's filter type: `Io<Layer<B::Filter, F>>`.
 /// Existing I/O filters remain below TLS.
@@ -29,12 +31,12 @@ pub struct TlsServerAcceptor<B: Backend> {
 impl TlsServerAcceptor<DefaultBackend> {
     /// Creates an acceptor with [`DefaultBackend`].
     ///
-    /// Same as [`new`](Self::new) with `DefaultBackend::default()`.
+    /// This is the same as [`new`](Self::new) with `DefaultBackend::default()`.
     ///
     /// # Errors
     ///
-    /// Invalid settings and settings the engine can't honor return
-    /// [`io::ErrorKind::InvalidInput`].
+    /// Returns [`io::ErrorKind::InvalidInput`] for invalid settings and for
+    /// settings the engine can't honor.
     pub fn with_default(cfg: &TlsServerConfig) -> io::Result<Self> {
         Self::new(cfg, DefaultBackend::default())
     }
@@ -43,13 +45,13 @@ impl TlsServerAcceptor<DefaultBackend> {
 impl<B: Backend> TlsServerAcceptor<B> {
     /// Creates an acceptor with `backend`.
     ///
-    /// Builds the engine configuration; this may block, so rebuild it off the
-    /// worker threads when reloading certificates.
+    /// This builds the engine configuration, which may block. When reloading
+    /// certificates, rebuild it off the worker threads.
     ///
     /// # Errors
     ///
-    /// Invalid settings and settings the engine can't honor return
-    /// [`io::ErrorKind::InvalidInput`]; engine failures return other kinds.
+    /// Returns [`io::ErrorKind::InvalidInput`] for invalid settings and for
+    /// settings the engine can't honor. Engine failures return other kinds.
     pub fn new(cfg: &TlsServerConfig, backend: B) -> io::Result<Self> {
         let _ = backend;
         Ok(TlsServerAcceptor {
@@ -64,14 +66,14 @@ impl<B: Backend> TlsServerAcceptor<B> {
 
     /// Completes a server handshake over existing I/O.
     ///
-    /// Takes a slot of the current thread's handshake limit, waiting while it
-    /// is reached. The wait and the handshake are bounded by the timeout of the
-    /// [`TlsConfig`] in the connection's configuration.
+    /// Takes a slot of the current thread's handshake limit, and waits while the
+    /// limit is reached. The timeout of the [`TlsConfig`] in the connection's
+    /// configuration bounds both the wait and the handshake.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::TimedOut`] when the timeout expires, and
-    /// negotiation or transport errors otherwise. Premature transport EOF
+    /// Returns [`io::ErrorKind::TimedOut`] when the timeout expires. Otherwise,
+    /// returns negotiation or transport errors. A premature transport EOF
     /// returns [`io::ErrorKind::UnexpectedEof`].
     pub async fn accept<F: Filter>(&self, io: Io<F>) -> io::Result<Io<Layer<B::Filter, F>>> {
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();

@@ -1,4 +1,4 @@
-//! Client service that composes transport establishment with a rustls handshake.
+//! Client service that opens a transport and then runs a rustls handshake on it.
 use std::{fmt, io, sync::Arc};
 
 use ntex_error::Error;
@@ -11,18 +11,21 @@ use crate::{TlsConfig, rustls::TlsClientFilter};
 
 /// Opens a transport and upgrades it to client-side TLS using rustls.
 ///
-/// The service accepts [`Connect`] requests with [`SharedCfg`] state. It strips
-/// ports and IPv6 brackets from the request host for rustls server-name handling.
-/// The supplied [`ClientConfig`] determines trust, client identity, and ALPN.
+/// The service accepts [`Connect`] requests with [`SharedCfg`] state. Before the
+/// request host is used as the rustls server name, the port and IPv6 brackets are
+/// stripped from it. The supplied [`ClientConfig`] determines trust, client
+/// identity, and ALPN.
 ///
 /// Binding, readiness, and shutdown are forwarded to the underlying connector.
-/// The [`TlsConfig`] timeout starts after that connector returns, so it does not
-/// bound DNS resolution or TCP connection establishment. Handshake errors are
-/// returned as [`ConnectError`] with the TLS configuration's service identity.
+///
+/// The [`TlsConfig`] timeout starts after that connector returns. It does not
+/// cover DNS resolution or TCP connection establishment. Handshake errors are
+/// returned as [`ConnectError`] with the service identity from the TLS
+/// configuration.
 pub struct TlsConnector<S> {
-    /// Service responsible for producing the underlying, possibly filtered, I/O.
+    /// The service that produces the underlying I/O, which may already be filtered.
     svc: S,
-    /// Shared TLS policy and session configuration.
+    /// The shared TLS policy and session configuration.
     config: Arc<ClientConfig>,
 }
 
@@ -92,7 +95,7 @@ where
     type Res = Io<Layer<TlsClientFilter, F>>;
     type Error = Error<ConnectError>;
 
-    /// Establishes transport first, then validates the server name and times the TLS handshake.
+    /// Opens the transport, then validates the server name and runs the timed TLS handshake.
     async fn call(
         &self,
         req: Connect<A>,

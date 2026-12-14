@@ -8,7 +8,7 @@ async fn main() -> Result<(), Error<ClientError>> {
     env_logger::init();
     println!("Connecting to openssl webserver: 127.0.0.1:8443");
 
-    // the example server uses a self-signed certificate; h2 alpn config
+    // accept the example server's self-signed certificate and offer h2 over ALPN
     let tls = TlsClientConfig::new()
         .danger_accept_invalid_certs(true)
         .alpn([ALPN_H2]);

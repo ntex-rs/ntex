@@ -1,20 +1,22 @@
 //! CNG client identity (Windows).
 //!
-//! The private key is never exported: it stays in its CNG key storage provider (software KSP,
-//! TPM, ...) and every TLS handshake signature is made in place with `NCryptSignHash`. The
-//! message is hashed with CNG (`BCrypt`), so no OpenSSL is involved on Windows.
+//! The private key is never exported. It stays in its CNG key storage provider (software KSP,
+//! TPM, and so on), and every TLS handshake signature is made in place with `NCryptSignHash`.
+//! The message is hashed with CNG (`BCrypt`), so OpenSSL isn't involved on Windows.
 //!
 //! Loading:
-//! - PKCS#12: `PFXImportCertStore` with `PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP`, the key
-//!   lives in memory only (nothing is written to the user key store), the first certificate
-//!   with a usable private key is the leaf;
-//! - system store: same selection rules as ntex-tls schannel (see [`crate::x509::identity`]), a
-//!   certificate is only selected if its private key can be acquired silently.
+//! - PKCS#12: the archive is imported by `PFXImportCertStore` with
+//!   `PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP`. The key lives in memory only, and
+//!   nothing is written to the user key store. The first certificate with a usable private key
+//!   is the leaf.
+//! - System store: the selection rules are the same as in ntex-tls schannel (see
+//!   [`crate::x509::identity`]). A certificate is selected only if its private key can be
+//!   acquired silently.
 //!
-//! The chain is built by the Windows chain engine (local machine engine for `LocalMachine`
-//! stores, current user otherwise) from the archive certificates and the system stores, with
-//! no network access. Trust errors are ignored: this is the chain we present, not a chain we
-//! verify. A self-signed root is not sent.
+//! The Windows chain engine builds the chain from the archive certificates and the system
+//! stores, without network access. It uses the local machine engine for `LocalMachine` stores
+//! and the current user engine otherwise. Trust errors are ignored, because this chain is
+//! presented to the peer, not verified. A self-signed root isn't sent.
 use std::{fmt, io, mem, ptr, sync::Arc};
 
 use windows_sys::Win32::Security::Cryptography::{
@@ -39,18 +41,19 @@ const HCCE_LOCAL_MACHINE: HCERTCHAINENGINE = 1 as HCERTCHAINENGINE;
 
 /// Private key of a [`ClientIdentity`](crate::x509::identity::ClientIdentity), kept in CNG.
 ///
-/// Clones share the key handle; the handle and its certificate context are released when the
-/// last clone drops.
+/// Clones share the key handle. The handle and its certificate context are released when the
+/// last clone is dropped.
 #[derive(Clone)]
 pub struct CngKey(Arc<KeyInner>);
 
-// Fields drop in order: the key before the context or provider it may belong to.
+// Fields drop in declaration order, so the key is released before the context or provider it
+// may belong to.
 struct KeyInner {
     key: KeyHandle,
     key_type: KeyType,
-    // keeps the key (PKCS#12 keys are bound to the context) and its store alive
+    // keeps the key and its store alive (PKCS#12 keys are bound to the context)
     ctx: CertContext,
-    // Imported keys retain their provider; Schannel keys retain their deletion owner.
+    // Imported keys keep their provider. Schannel keys keep the owner that deletes them.
     _provider: Option<NcryptHandle>,
     owner: Option<crate::schannel::Certificate>,
 }
@@ -62,11 +65,12 @@ impl CngKey {
         self.0.key_type
     }
 
-    /// Leaf certificate for Schannel, if Schannel can use the key.
+    /// Returns the leaf certificate for Schannel, if Schannel can use the key.
     ///
-    /// Schannel needs a persisted key: identities from `Identity` loaders keep
-    /// their Schannel certificate, store-loaded ones share the store context.
-    /// Ephemeral keys (PEM, DER, PKCS#12 client identities) return `None`.
+    /// Schannel needs a persisted key. Identities from `Identity` loaders keep
+    /// their Schannel certificate, and identities loaded from a store share the
+    /// store context. Ephemeral keys (PEM, DER, PKCS#12 client identities)
+    /// return `None`.
     pub(crate) fn schannel_cert(&self) -> Option<crate::schannel::Certificate> {
         self.0
             .owner
@@ -77,9 +81,9 @@ impl CngKey {
     /// Hashes `msg` and signs the digest with the CNG key.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] if `scheme` does not match the key type or, for ECDSA, its curve,
-    /// [`Error::Backend`] if CNG fails to sign (e.g. the key is not accessible or the provider
-    /// rejects the padding).
+    /// Returns [`Error::Unsupported`] if `scheme` doesn't match the key type, or for ECDSA, the
+    /// key's curve. Returns [`Error::Backend`] if CNG fails to sign, for example because the
+    /// key isn't accessible or the provider rejects the padding.
     pub fn sign(&self, scheme: SignScheme, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let rsa = self.0.key_type == KeyType::Rsa;
         let hash = scheme.hash_for(self.0.key_type).ok_or_else(|| {
@@ -114,8 +118,9 @@ impl CngKey {
         let flags = flags | NCRYPT_SILENT_FLAG;
 
         let sign = |out: *mut u8, cap: u32, written: &mut u32| {
-            // SAFETY: the key handle is live, `padding` points to a padding struct (or is null)
-            // valid for the call, `digest` is valid for its length and `out` for `cap` bytes.
+            // SAFETY: the key handle is live. `padding` is null or points to a padding struct
+            // that is valid for the call. `digest` is valid for its length and `out` for `cap`
+            // bytes.
             let hr = unsafe {
                 NCryptSignHash(
                     self.0.key.raw(),
@@ -156,10 +161,10 @@ impl fmt::Debug for CngKey {
     }
 }
 
-/// Checks that `der` is a PKCS#12 archive `PFXImportCertStore` accepts.
+/// Checks that `der` is a PKCS#12 archive that `PFXImportCertStore` accepts.
 ///
 /// # Errors
-/// [`Error::InvalidDer`] if `der` is not a PKCS#12 archive (same as the Unix decoder).
+/// Returns [`Error::InvalidDer`] if `der` isn't a PKCS#12 archive, as the Unix decoder does.
 pub(crate) fn check_pfx(der: &[u8]) -> Result<(), Error> {
     if u32::try_from(der.len()).is_err() {
         return Err(Error::InvalidIdentity(
@@ -172,7 +177,9 @@ pub(crate) fn check_pfx(der: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Loads the identity from a DER PKCS#12 archive: leaf-first chain without root, and its key.
+/// Loads the identity from a DER PKCS#12 archive.
+///
+/// Returns the chain, leaf first and without the root, and the leaf's key.
 pub(crate) fn from_pkcs12(der: &[u8], password: &str) -> Result<(Vec<Certificate>, CngKey), Error> {
     check_pfx(der)?;
     let flags = PKCS12_NO_PERSIST_KEY | PKCS12_ALWAYS_CNG_KSP;
@@ -193,7 +200,7 @@ pub(crate) fn from_pkcs12(der: &[u8], password: &str) -> Result<(Vec<Certificate
     identity(ctx, key, ptr::null_mut(), Some(&store), false, None)
 }
 
-/// Loads the identity from a Windows system certificate store, see [`crate::x509::identity`].
+/// Loads the identity from a Windows system certificate store. See [`crate::x509::identity`].
 pub(crate) fn from_store(
     location: StoreLocation,
     name: &str,
@@ -265,8 +272,8 @@ pub(crate) fn from_pkcs8(cert: &Certificate, der: &[u8]) -> Result<CngKey, Error
     let mut key = 0;
     let len = u32::try_from(der.len())
         .map_err(|_| Error::InvalidIdentity("private key is too large".into()))?;
-    // SAFETY: buffers are valid; no name or export policy is supplied, so the key is ephemeral
-    // and its private material is not exportable.
+    // SAFETY: the buffers are valid. No name or export policy is supplied, so the key is
+    // ephemeral and its private material isn't exportable.
     status(unsafe {
         NCryptImportKey(
             provider.as_raw(),
@@ -295,13 +302,13 @@ pub(crate) fn from_pkcs8(cert: &Certificate, der: &[u8]) -> Result<CngKey, Error
     })))
 }
 
-/// Exports only public `SubjectPublicKeyInfo`, never private key material.
+/// Exports only the public `SubjectPublicKeyInfo`, never private key material.
 fn public_key_der(key: NCRYPT_KEY_HANDLE) -> Result<Vec<u8>, Error> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptEncodeObjectEx, CryptExportPublicKeyInfo, X509_PUBLIC_KEY_INFO,
     };
     let mut len = 0;
-    // SAFETY: the key is live; null output queries the required allocation size.
+    // SAFETY: the key is live, and a null output queries the required allocation size.
     win32(unsafe {
         CryptExportPublicKeyInfo(
             key,
@@ -322,7 +329,7 @@ fn public_key_der(key: NCRYPT_KEY_HANDLE) -> Result<Vec<u8>, Error> {
             &raw mut len,
         )
     })?;
-    // SAFETY: info contains a live CERT_PUBLIC_KEY_INFO and output size is queried first.
+    // SAFETY: `info` holds a live CERT_PUBLIC_KEY_INFO, and the output size is queried first.
     win32(unsafe {
         CryptEncodeObjectEx(
             X509_ASN_ENCODING,
@@ -335,7 +342,7 @@ fn public_key_der(key: NCRYPT_KEY_HANDLE) -> Result<Vec<u8>, Error> {
         )
     })?;
     let mut der = vec![0; len as usize];
-    // SAFETY: output allocation is valid for len bytes; info remains alive.
+    // SAFETY: the output allocation is valid for `len` bytes, and `info` is still alive.
     win32(unsafe {
         CryptEncodeObjectEx(
             X509_ASN_ENCODING,
@@ -419,8 +426,8 @@ fn build_chain(
     // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no usage requested).
     let mut para: CERT_CHAIN_PARA = unsafe { mem::zeroed() };
     para.cbSize = u32::try_from(mem::size_of::<CERT_CHAIN_PARA>()).expect("fits u32");
-    // SAFETY: `engine` is the default (null) or the predefined local machine engine, `para`
-    // holds no pointers.
+    // SAFETY: `engine` is the default (null) engine or the predefined local machine engine,
+    // and `para` holds no pointers.
     let chain = unsafe {
         ChainContext::build(
             engine,
@@ -455,8 +462,8 @@ fn build_chain(
 
 /// Acquires the CNG private key of a certificate context without UI.
 ///
-/// Like .NET, a key imported with `PKCS12_NO_PERSIST_KEY` is taken from the context: it has
-/// no provider info, `CryptAcquireCertificatePrivateKey` doesn't find it.
+/// A key imported with `PKCS12_NO_PERSIST_KEY` is taken from the context, as .NET does. Such
+/// a key has no provider info, so `CryptAcquireCertificatePrivateKey` doesn't find it.
 fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
     if let Some(key) = ephemeral_key(cert) {
         return Some(KeyHandle::Borrowed(key));
@@ -464,7 +471,7 @@ fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
     let mut handle = 0;
     let mut spec: CERT_KEY_SPEC = 0;
     let mut free = 0;
-    // SAFETY: `cert` is live, the out pointers are valid.
+    // SAFETY: `cert` is live and the out pointers are valid.
     let ok = unsafe {
         windows_sys::Win32::Security::Cryptography::CryptAcquireCertificatePrivateKey(
             cert.as_ptr(),
@@ -479,10 +486,10 @@ fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
         return None;
     }
     if spec != CERT_NCRYPT_KEY_SPEC {
-        // not expected with `CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG`, a CAPI
-        // provider must not be released as a CNG key
+        // not expected with `CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG`, but a CAPI provider
+        // must not be released as a CNG key
         if free != 0 {
-            // SAFETY: `pfCallerFreeProvOrNCryptKey` set, the caller owns the provider.
+            // SAFETY: `pfCallerFreeProvOrNCryptKey` is set, so the caller owns the provider.
             unsafe { CryptReleaseContext(handle, 0) };
         }
         return None;
@@ -490,15 +497,16 @@ fn acquire_key(cert: &Cert) -> Option<KeyHandle> {
     Some(if free == 0 {
         KeyHandle::Borrowed(handle)
     } else {
-        // SAFETY: `pfCallerFreeProvOrNCryptKey` set, the caller owns the handle.
+        // SAFETY: `pfCallerFreeProvOrNCryptKey` is set, so the caller owns the handle.
         KeyHandle::Owned(unsafe { NcryptHandle::from_raw(handle) })
     })
 }
 
-/// CNG key handle of a context without provider info, owned by the context.
+/// Returns the CNG key handle of a context that has no provider info. The context owns the
+/// handle.
 fn ephemeral_key(cert: &Cert) -> Option<NCRYPT_KEY_HANDLE> {
     let mut len = 0u32;
-    // SAFETY: the context is live; null output queries the size.
+    // SAFETY: the context is live, and a null output queries the size.
     let persisted = unsafe {
         CertGetCertificateContextProperty(
             cert.as_ptr(),
@@ -512,7 +520,7 @@ fn ephemeral_key(cert: &Cert) -> Option<NCRYPT_KEY_HANDLE> {
     }
     let mut key: NCRYPT_KEY_HANDLE = 0;
     let mut len = u32::try_from(mem::size_of::<NCRYPT_KEY_HANDLE>()).expect("fits u32");
-    // SAFETY: the context is live, `key` is writable for `len` bytes.
+    // SAFETY: the context is live and `key` is writable for `len` bytes.
     let ok = unsafe {
         CertGetCertificateContextProperty(
             cert.as_ptr(),
@@ -524,7 +532,8 @@ fn ephemeral_key(cert: &Cert) -> Option<NCRYPT_KEY_HANDLE> {
     (ok && key != 0).then_some(key)
 }
 
-/// CNG key handle, owned or cached by its certificate context (`pfCallerFreeProvOrNCryptKey`).
+/// A CNG key handle, either owned by the caller or cached by its certificate context
+/// (`pfCallerFreeProvOrNCryptKey`).
 enum KeyHandle {
     Owned(NcryptHandle),
     Borrowed(NCRYPT_KEY_HANDLE),

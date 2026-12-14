@@ -12,8 +12,8 @@ async fn main() -> io::Result<()> {
 
     // load ssl keys
     let mut builder = ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    // request an optional client certificate, any certificate is accepted,
-    // add `SslVerifyMode::FAIL_IF_NO_PEER_CERT` to require one
+    // Request an optional client certificate and accept any certificate.
+    // Add `SslVerifyMode::FAIL_IF_NO_PEER_CERT` to require one.
     builder.set_verify_callback(SslVerifyMode::PEER, |_success, _ctx| true);
     builder
         .set_private_key_file(

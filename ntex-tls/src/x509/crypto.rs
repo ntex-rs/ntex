@@ -1,9 +1,10 @@
 //! Private certificate-signature operations for the selected X.509 backend.
 use super::{Certificate, Error};
 
-/// Uses the application's provider, or ring when explicitly enabled by this crate.
+/// Returns the application's provider, or ring when this crate explicitly enables it.
 ///
-/// Key loading on Unix and the rustls client backend use it; Windows keys stay in CNG.
+/// Key loading on Unix and the rustls client backend use this provider. Windows keys stay in
+/// CNG.
 #[cfg(feature = "rustls")]
 pub(crate) fn provider() -> Result<std::sync::Arc<tls_rustls::crypto::CryptoProvider>, Error> {
     let provider = tls_rustls::crypto::CryptoProvider::get_default().cloned();
@@ -23,9 +24,9 @@ pub(crate) fn provider() -> Result<std::sync::Arc<tls_rustls::crypto::CryptoProv
     })
 }
 
-/// Provider an identity is bound to: it loads the key and verifies the chain signatures.
+/// The provider an identity is bound to. It loads the key and verifies the chain signatures.
 ///
-/// Only the rustls backend outside Windows has one; OpenSSL and CNG need no provider.
+/// Only the rustls backend outside Windows has one. OpenSSL and CNG don't need a provider.
 #[derive(Clone)]
 pub(crate) struct Provider {
     #[cfg(all(not(windows), feature = "rustls"))]
@@ -33,7 +34,7 @@ pub(crate) struct Provider {
 }
 
 impl Provider {
-    /// The provider of [`provider`] on the rustls backend.
+    /// Returns the provider from [`provider`] on the rustls backend.
     // Only the rustls backend can fail.
     #[cfg_attr(
         not(all(not(windows), feature = "rustls")),
@@ -46,7 +47,7 @@ impl Provider {
         })
     }
 
-    /// An explicit rustls provider, ignored on Windows.
+    /// Uses an explicit rustls provider, which is ignored on Windows.
     #[cfg(feature = "rustls")]
     pub(crate) fn rustls(provider: std::sync::Arc<tls_rustls::crypto::CryptoProvider>) -> Self {
         #[cfg(windows)]
@@ -63,7 +64,7 @@ impl Provider {
     }
 }
 
-/// Checks a certificate signature, without imposing trust or validity policy.
+/// Checks that `issuer` signed `cert`, without applying any trust or validity policy.
 pub(crate) fn verify_signature(
     cert: &Certificate,
     issuer: &Certificate,
@@ -83,7 +84,7 @@ pub(crate) fn verify_signature(
         let issuer = X509::from_der(issuer.der()).map_err(invalid)?;
         let key = issuer.public_key().map_err(invalid)?;
         let verified = cert.verify(&key).unwrap_or(false);
-        // A bad signature leaves an error on the thread's queue; OpenSSL 3.x and older
+        // A bad signature leaves an error on the thread's queue. OpenSSL 3.x and older then
         // report it as a failure of the next TLS operation on this thread.
         drop(tls_openssl::error::ErrorStack::get());
         Ok(verified)
@@ -100,7 +101,7 @@ pub(crate) fn verify_signature(
         if parsed.signature_algorithm != parsed.tbs_certificate.signature {
             return Ok(false);
         }
-        // Keys and signatures are whole octets; webpki rejects a BIT STRING declaring
+        // Keys and signatures are whole octets, and webpki rejects a BIT STRING that declares
         // unused bits.
         if parsed.signature_value.unused_bits != 0
             || issuer.public_key().subject_public_key.unused_bits != 0
@@ -132,11 +133,12 @@ pub(crate) fn verify_signature(
     }
 }
 
-/// Matches issuer metadata before probing a signature; this is not trust verification.
+/// Checks whether `issuer` issued `cert`, matching issuer metadata before checking the
+/// signature. This isn't trust verification.
 ///
-/// OpenSSL's `X509_check_issued` is not used: it treats a self-issued parent with the
-/// child's issuer name and serial number as the child itself, and then rejects a parent
-/// that is not self-signed (for example a rollover CA signed by the previous root).
+/// OpenSSL's `X509_check_issued` isn't used. It treats a self-issued parent that has the
+/// child's issuer name and serial number as the child itself. It then rejects a parent that
+/// isn't self-signed, for example a rollover CA signed by the previous root.
 pub(crate) fn is_issuer(
     cert: &Certificate,
     issuer: &Certificate,
@@ -196,7 +198,7 @@ pub(crate) fn is_issuer(
     verify_signature(cert, issuer, provider)
 }
 
-/// Compares distinguished names like the selected backend does when it builds chains.
+/// Compares distinguished names the way the selected backend does when it builds chains.
 // Only the OpenSSL comparison can fail.
 #[cfg_attr(any(windows, feature = "rustls"), allow(clippy::unnecessary_wraps))]
 fn same_name(
@@ -205,7 +207,7 @@ fn same_name(
 ) -> Result<bool, Error> {
     #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
     {
-        // OpenSSL compares canonical encodings: case and whitespace insensitive.
+        // OpenSSL compares canonical encodings, which ignore case and whitespace.
         use tls_openssl::x509::X509Name;
         let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
         let a = X509Name::from_der(a.as_raw()).map_err(invalid)?;
@@ -218,12 +220,12 @@ fn same_name(
     }
 }
 
-/// Whether a trusted certificate may issue others, by OpenSSL's `X509_check_ca` rule
-/// without Netscape certificate types.
+/// Returns whether a trusted certificate may issue other certificates.
 ///
-/// A key usage extension must allow `keyCertSign`. Then basic constraints decide; without
-/// them, a certificate with key usage, or a self-issued X.509 v1 certificate, is a CA.
-/// A malformed extension makes it not a CA.
+/// This follows OpenSSL's `X509_check_ca` rule, without Netscape certificate types. A key
+/// usage extension must allow `keyCertSign`. Then basic constraints decide. Without them, a
+/// certificate with key usage, or a self-issued X.509 v1 certificate, is a CA. A malformed
+/// extension makes it not a CA.
 pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
     use x509_parser::{extensions::ParsedExtension, oid_registry::OID_X509_EXT_BASIC_CONSTRAINTS};
 
@@ -250,10 +252,10 @@ pub(crate) fn is_ca(cert: &x509_parser::prelude::X509Certificate<'_>) -> bool {
     }
 }
 
-/// Whether the extended key usage extension is absent or lists the purpose.
+/// Returns whether the extended key usage extension is absent or lists the purpose.
 ///
-/// `anyExtendedKeyUsage` alone doesn't allow it, as in `WebPKI` and OpenSSL's SSL purposes.
-/// A malformed extension allows nothing.
+/// `anyExtendedKeyUsage` alone doesn't allow the purpose, as in `WebPKI` and OpenSSL's SSL
+/// purposes. A malformed extension allows nothing.
 #[cfg(any(feature = "rustls", windows))]
 pub(crate) fn eku_allows(
     cert: &x509_parser::prelude::X509Certificate<'_>,
@@ -263,7 +265,7 @@ pub(crate) fn eku_allows(
         .is_ok_and(|eku| eku.is_none_or(|eku| purpose(eku.value)))
 }
 
-/// [`is_ca`] for a DER certificate; a certificate that doesn't parse is not a CA.
+/// [`is_ca`] for a DER certificate. A certificate that doesn't parse isn't a CA.
 #[cfg(any(windows, feature = "openssl"))]
 pub(crate) fn is_ca_der(der: &[u8]) -> bool {
     use x509_parser::prelude::{FromDer, X509Certificate};
@@ -271,7 +273,9 @@ pub(crate) fn is_ca_der(der: &[u8]) -> bool {
     X509Certificate::from_der(der).is_ok_and(|(_, cert)| is_ca(&cert))
 }
 
-/// Self-issuance is only a root candidate until its self-signature verifies.
+/// Returns whether the certificate is self-issued and its self-signature verifies.
+///
+/// A self-issued certificate is only a root candidate until its self-signature verifies.
 pub(crate) fn is_self_signed(cert: &Certificate, provider: &Provider) -> Result<bool, Error> {
     #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
     let self_issued = {
@@ -330,8 +334,8 @@ mod tests {
     ///
     /// HOW:
     /// - Sign a leaf with a CA key and require matching SKI/AKI and certificate-signing usage.
-    /// - Reject same-key candidates with the wrong SKI, key usage or subject name, despite
-    ///   valid signatures.
+    /// - Reject same-key candidates with the wrong SKI, key usage or subject name, even though
+    ///   their signatures are valid.
     /// - Reject signed leaves whose AKI serial or issuer name disagrees with the candidate.
     #[test]
     fn issuer_metadata() {
@@ -399,15 +403,15 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A self-issued rollover intermediate that is not self-signed is the issuer
-    /// of a leaf with the intermediate's issuer name and serial number.
+    /// STATEMENT: A self-issued rollover intermediate that isn't self-signed is accepted as the
+    /// issuer of a leaf that has the intermediate's issuer name and serial number.
     ///
     /// HOW:
-    /// - Sign an intermediate named like its root with the root key; its AKI names the root
-    ///   key, so OpenSSL does not consider it self-signed.
-    /// - Sign a leaf with the intermediate and give the leaf the intermediate's serial, which
+    /// - Sign an intermediate that has its root's name with the root key. Its AKI names the
+    ///   root key, so OpenSSL doesn't consider it self-signed.
+    /// - Sign a leaf with the intermediate and give the leaf the intermediate's serial. This
     ///   makes OpenSSL's `X509_check_issued` treat the intermediate as the leaf itself.
-    /// - Check the intermediate is accepted as the leaf's issuer and the root is not.
+    /// - Check that the intermediate is accepted as the leaf's issuer and the root isn't.
     #[test]
     fn self_issued_issuer_with_child_serial() {
         crate::x509::test_provider();
@@ -458,9 +462,9 @@ mod tests {
     ///   absent, duplicated, malformed) and key usage (`keyCertSign`, `digitalSignature`,
     ///   absent). The malformed extension has a path length above `u32::MAX`, which
     ///   x509-parser can't decode.
-    /// - Check `is_ca` against the rule: key usage must allow `keyCertSign`, then basic
-    ///   constraints decide, and without them key usage must be present. Duplicated or
-    ///   malformed basic constraints are not a CA.
+    /// - Check `is_ca` against the rule. Key usage must allow `keyCertSign`, then basic
+    ///   constraints decide. Without them, key usage must be present. Duplicated or malformed
+    ///   basic constraints make the certificate not a CA.
     #[cfg(feature = "rustls")]
     #[test]
     fn ca_rule() {
@@ -511,10 +515,11 @@ mod tests {
     /// even when its signature verifies.
     ///
     /// HOW:
-    /// - Re-sign a leaf's `TBSCertificate`, issued by a CA with a P-256 key, and check the
-    ///   rebuilt certificate verifies.
-    /// - Change the inner algorithm from ECDSA-SHA256 to ECDSA-SHA384, re-sign it with the same
-    ///   key and outer ECDSA-SHA256 algorithm, and check the signature is rejected.
+    /// - Re-sign the `TBSCertificate` of a leaf issued by a CA with a P-256 key, and check that
+    ///   the rebuilt certificate verifies.
+    /// - Change the inner algorithm from ECDSA-SHA256 to ECDSA-SHA384. Re-sign it with the
+    ///   same key and the outer ECDSA-SHA256 algorithm, and check that the signature is
+    ///   rejected.
     #[test]
     fn signature_algorithm_mismatch() {
         const SHA256: [u8; 10] = [0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
@@ -556,7 +561,8 @@ mod tests {
     ///
     /// HOW:
     /// - Sign a leaf with a key other than its issuer's.
-    /// - Check `verify_signature` rejects it against the issuer and the queue is then empty.
+    /// - Check that `verify_signature` rejects it against the issuer and that the queue is
+    ///   then empty.
     #[cfg(all(not(feature = "rustls"), feature = "openssl"))]
     #[test]
     fn rejected_signature_clears_openssl_errors() {
@@ -579,15 +585,16 @@ mod tests {
         assert!(ErrorStack::get().errors().is_empty());
     }
 
-    /// STATEMENT: A signature BIT STRING declaring unused bits does not verify, nor, with
-    /// rustls, an issuer key BIT STRING declaring them, even when the octets verify.
+    /// STATEMENT: A signature BIT STRING that declares unused bits doesn't verify, even when
+    /// the octets verify. With rustls, the same holds for an issuer key BIT STRING that
+    /// declares unused bits.
     ///
     /// HOW:
-    /// - Pick a P-256 CA key and a re-signed leaf signature whose last octets are even, so one
-    ///   unused bit is valid DER padding.
-    /// - Check the leaf verifies with 0 unused bits in its signature and not with 1.
-    /// - With rustls, mark one unused bit in the CA key of the parent and check the unmodified
-    ///   leaf no longer verifies against it; OpenSSL clears the padding and accepts the key.
+    /// - Pick a P-256 CA key and a re-signed leaf signature whose last octets are even, so that
+    ///   one unused bit is valid DER padding.
+    /// - Check that the leaf verifies with 0 unused bits in its signature and not with 1.
+    /// - With rustls, mark one unused bit in the parent's CA key and check that the unmodified
+    ///   leaf no longer verifies against it. OpenSSL clears the padding and accepts the key.
     #[test]
     fn bit_string_unused_bits() {
         crate::x509::test_provider();

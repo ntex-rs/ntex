@@ -11,25 +11,27 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig, rustls::TlsServerFilter};
 #[derive(Debug)]
 /// Upgrades existing I/O connections to server-side TLS using rustls.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
-/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
-/// without reserving it; each call takes a slot like [`super::accept()`], waiting
-/// within the handshake timeout if the limit is reached, and holds it until the
-/// handshake completes, fails, times out, or is cancelled.
+/// The acceptor reads [`TlsConfig`] from each connection's configuration.
+///
+/// Readiness waits until the per-thread limit set by
+/// [`crate::max_concurrent_ssl_accept`] has spare capacity, but does not reserve it.
+/// Each call takes a slot the same way as [`super::accept()`]. If the limit is
+/// reached, the call waits for a slot within the handshake timeout. It holds the
+/// slot until the handshake completes, fails, times out, or is cancelled.
 ///
 /// Existing I/O filters remain below the returned [`TlsServerFilter`].
 pub struct TlsAcceptor {
-    /// Shared certificate, protocol, and client-authentication policy.
+    /// The shared certificate, protocol, and client-authentication policy.
     cfg: Arc<ServerConfig>,
-    /// Thread-local handshake counter also used by other backend acceptors.
+    /// The thread-local handshake counter, also used by the acceptors of other backends.
     conns: Counter,
 }
 
 impl TlsAcceptor {
     /// Creates an acceptor using the supplied rustls server configuration.
     ///
-    /// Captures the current thread's handshake counter; the timeout is resolved
-    /// separately for each accepted connection.
+    /// Captures the handshake counter of the current thread. The timeout is
+    /// resolved separately for each accepted connection.
     pub fn new(cfg: Arc<ServerConfig>) -> Self {
         MAX_SSL_ACCEPT_COUNTER.with(|conns| TlsAcceptor {
             cfg,
@@ -61,7 +63,7 @@ impl<F: Filter, St> Service<St, Io<F>> for TlsAcceptor {
         Ok(())
     }
 
-    /// Takes a slot and runs the handshake, both within the timeout from the
+    /// Takes a slot and runs the handshake. Both steps share the timeout from the
     /// connection's registry.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();

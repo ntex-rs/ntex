@@ -10,26 +10,30 @@ use crate::{Engine, Servername, rustls::Stream};
 #[derive(Debug)]
 /// Encrypts and decrypts a server connection using rustls.
 ///
-/// Construct through [`accept()`], [`Self::create`] or [`super::TlsAcceptor`].
-/// In addition to the shared TLS metadata, the filter exposes the client's SNI
-/// as [`Servername`]. Shutdown exchanges `close_notify`, accepting transport EOF
-/// when the peer has already disconnected.
+/// Construct it with [`accept()`], [`Self::create`] or [`super::TlsAcceptor`].
+/// Besides the shared TLS metadata, the filter exposes the client's SNI as
+/// [`Servername`].
+///
+/// Shutdown exchanges `close_notify`, but accepts transport EOF when the peer
+/// has already disconnected.
 pub struct TlsServerFilter {
-    /// Single-threaded session; mutable access is scoped to `stream` calls.
+    /// The single-threaded session. Mutable access is limited to `stream` calls.
     session: RefCell<ServerConnection>,
 }
 
 /// Installs a server filter and completes the handshake.
 ///
-/// No handshake timeout is applied. The handshake holds a slot of the per-thread
-/// limit set by [`crate::max_concurrent_ssl_accept`] until it completes, fails or
-/// is dropped; while the limit is reached, the call waits for a free slot before
-/// the handshake starts. The wait counts toward any timeout the caller applies.
-/// [`super::TlsAcceptor`] adds the service-configured timeout and readiness
-/// backpressure. Existing filters remain below TLS.
+/// The handshake holds a slot of the per-thread limit set by
+/// [`crate::max_concurrent_ssl_accept`] until it completes, fails or is dropped.
+/// While the limit is reached, the call waits for a free slot before the
+/// handshake starts. This wait counts toward any timeout the caller applies.
 ///
-/// The session's buffering limit is initialized from the I/O write-page
-/// capacity; certificates and client authentication follow `cfg`.
+/// No handshake timeout is applied here. [`super::TlsAcceptor`] adds the
+/// service-configured timeout and readiness backpressure.
+///
+/// Existing filters remain below TLS. The session's buffering limit is
+/// initialized from the I/O write-page capacity. Certificates and client
+/// authentication follow `cfg`.
 ///
 /// # Errors
 ///
@@ -44,9 +48,10 @@ pub async fn accept<F: Filter>(
 }
 
 impl FilterLayer for TlsServerFilter {
-    /// Returns `None` while the session is busy, for example when a
-    /// certificate resolver queries its own connection during the handshake;
-    /// [`Engine`] is always available.
+    /// Returns `None` while the session is busy. [`Engine`] is always available.
+    ///
+    /// The session is busy, for example, when a certificate resolver queries its
+    /// own connection during the handshake.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<Engine>() {
             return Some(Box::new(Engine::Rustls));
@@ -83,16 +88,17 @@ impl FilterLayer for TlsServerFilter {
 impl TlsServerFilter {
     /// Installs a server filter and completes the handshake within `timeout`.
     ///
-    /// Zero disables the deadline. The timeout is supplied directly, not read
-    /// from [`crate::TlsConfig`], and this constructor does not acquire a slot of
-    /// the handshake limit; [`accept()`] does. Existing filters remain below TLS.
+    /// A zero `timeout` disables the deadline. The timeout is passed in directly
+    /// rather than read from [`crate::TlsConfig`].
     ///
-    /// The session's buffering limit is initialized from the I/O write-page
-    /// capacity; certificates and client authentication follow `cfg`.
+    /// Unlike [`accept()`], this constructor does not take a slot of the handshake
+    /// limit. Existing filters remain below TLS. The session's buffering limit is
+    /// initialized from the I/O write-page capacity. Certificates and client
+    /// authentication follow `cfg`.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::TimedOut`] on expiration, or an error from
+    /// Returns [`io::ErrorKind::TimedOut`] if the timeout expires, or an error from
     /// session creation, negotiation, or transport I/O. Premature transport EOF
     /// returns [`io::ErrorKind::UnexpectedEof`].
     pub fn create<F: Filter>(
@@ -121,7 +127,7 @@ impl TlsServerFilter {
         Ok(io)
     }
 
-    /// Observes handshake completion outside any mutable session borrow.
+    /// Checks whether the handshake is still running, outside any mutable session borrow.
     fn is_handshaking(&self) -> bool {
         self.session.borrow().is_handshaking()
     }
@@ -133,8 +139,8 @@ impl TlsServerFilter {
 
     /// Gives `f` exclusive access to the session through the shared stream adapter.
     ///
-    /// The callback must not reenter this filter or trigger a notification that
-    /// does so while the session is borrowed; reentrant I/O operations panic.
+    /// The session stays borrowed while `f` runs. The callback must not reenter this
+    /// filter or trigger a notification that does so. Reentrant I/O operations panic.
     pub(super) fn stream<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut Stream<'_, ServerConnection>) -> R,

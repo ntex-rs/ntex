@@ -5,9 +5,9 @@ use crate::x509::{Certificate, Error};
 
 /// Leaf certificate and additional chain certificates presented by a TLS peer.
 ///
-/// Built from `PeerCertDer` / `PeerCertChainDer` (moved out of the io query with
-/// `QueryItem::into_inner`). Presence of a chain does **not** imply trust,
-/// use [`crate::x509::trust::CaCerts::is_trusted`].
+/// Built from `PeerCertDer` and `PeerCertChainDer`, which are moved out of the io query with
+/// `QueryItem::into_inner`. A chain being present does **not** imply trust. Use
+/// [`crate::x509::trust::CaCerts::is_trusted`] to verify trust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCerts {
     leaf: Certificate,
@@ -17,13 +17,13 @@ pub struct PeerCerts {
 impl PeerCerts {
     /// Parses the peer leaf certificate and chain, taking ownership of the buffers.
     ///
-    /// `chain` is expected leaf-first in the order sent by the peer. If its first element is
-    /// the leaf itself (ntex-tls OpenSSL server side) it is removed, so [`Self::chain`]
-    /// never contains the leaf. Trailing data after either copy is ignored, as in
-    /// [`Certificate::from_der`].
+    /// `chain` is expected leaf first, in the order sent by the peer. If its first element is
+    /// the leaf itself, as on the ntex-tls OpenSSL server side, it is removed. [`Self::chain`]
+    /// therefore never contains the leaf. Trailing data after either copy of the leaf is
+    /// ignored, as in [`Certificate::from_der`].
     ///
     /// # Errors
-    /// [`Error::InvalidDer`] if the leaf or any chain certificate cannot be parsed.
+    /// Returns [`Error::InvalidDer`] if the leaf or any chain certificate cannot be parsed.
     pub fn from_der(leaf: Bytes, chain: Vec<Bytes>) -> Result<Self, Error> {
         let leaf = Certificate::from_der(leaf)?;
         let mut chain = chain.into_iter().peekable();
@@ -41,7 +41,7 @@ impl PeerCerts {
 
     /// Creates peer certificates from already parsed certificates.
     ///
-    /// `chain` must not contain the leaf, leaf issuer first.
+    /// `chain` must not contain the leaf and must list the leaf's issuer first.
     #[must_use]
     pub fn new(leaf: Certificate, chain: Vec<Certificate>) -> Self {
         PeerCerts { leaf, chain }
@@ -53,7 +53,8 @@ impl PeerCerts {
         &self.leaf
     }
 
-    /// Additional certificates sent by the peer, leaf excluded, leaf issuer first.
+    /// Additional certificates sent by the peer, without the leaf and with the leaf's issuer
+    /// first.
     #[must_use]
     pub fn chain(&self) -> &[Certificate] {
         &self.chain

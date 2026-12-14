@@ -1,11 +1,11 @@
 //! Backend-neutral client TLS configuration and connector.
 //!
 //! [`TlsClientConfig`] describes client TLS settings (verification, trust roots,
-//! ALPN, minimum protocol version, client identity) without naming a backend;
-//! backend-specific hooks (OpenSSL builder hook, rustls crypto provider) are
-//! ignored by the other backends.
-//! A [`Backend`] maps the settings to its native configuration, and
-//! [`TlsClientConnector`] opens a transport and runs the client handshake with it.
+//! ALPN, minimum protocol version, client identity) without naming a backend.
+//! Backend-specific hooks (OpenSSL builder hook, rustls crypto provider) are
+//! ignored by the other backends. A [`Backend`] maps the settings to its native
+//! configuration, and [`TlsClientConnector`] opens a transport and runs the
+//! client handshake with it.
 //!
 //! The backend is a type parameter, so the connector result keeps the concrete
 //! filter type, `Io<Layer<B::Filter, F>>`. Further layers (for example a
@@ -64,12 +64,12 @@ pub trait Backend: private::Sealed + Default + Copy + 'static {
 
     /// Builds the native configuration.
     ///
-    /// May block (for example while loading system trust roots).
+    /// This may block, for example while loading system trust roots.
     ///
     /// # Errors
     ///
-    /// Settings the backend can't honor or invalid settings return
-    /// [`io::ErrorKind::InvalidInput`]; backend failures return other kinds.
+    /// Invalid settings and settings the backend can't honor return
+    /// [`io::ErrorKind::InvalidInput`]. Backend failures return other kinds.
     fn build(cfg: &TlsClientConfig) -> io::Result<Self::Config>;
 
     /// Runs a client handshake over `io` for server name `host`.
@@ -86,7 +86,7 @@ pub trait Backend: private::Sealed + Default + Copy + 'static {
 /// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
-/// Name a backend explicitly when the choice matters; enabling another backend
+/// Name a backend explicitly when the choice matters. Enabling another backend
 /// feature elsewhere in the build may change this alias.
 #[cfg(windows)]
 pub type DefaultBackend = Schannel;
@@ -94,7 +94,7 @@ pub type DefaultBackend = Schannel;
 /// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
-/// Name a backend explicitly when the choice matters; enabling another backend
+/// Name a backend explicitly when the choice matters. Enabling another backend
 /// feature elsewhere in the build may change this alias.
 #[cfg(all(not(windows), feature = "rustls"))]
 pub type DefaultBackend = Rustls;
@@ -102,7 +102,7 @@ pub type DefaultBackend = Rustls;
 /// Backend used by [`TlsClientConnector::with_default`].
 ///
 /// Precedence among compiled backends: Schannel (Windows), rustls, OpenSSL.
-/// Name a backend explicitly when the choice matters; enabling another backend
+/// Name a backend explicitly when the choice matters. Enabling another backend
 /// feature elsewhere in the build may change this alias.
 #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
 pub type DefaultBackend = Openssl;
@@ -120,7 +120,7 @@ type OpensslHook = std::sync::Arc<
 /// minimum protocol version, no client identity, no backend hooks.
 ///
 /// With rustls, a system trust root that is not valid when
-/// [`TlsClientConnector::new`] runs is ignored; one that expires later stays
+/// [`TlsClientConnector::new`] runs is ignored. A root that expires later stays
 /// trusted until a new connector is built. OpenSSL and Schannel check the
 /// validity of system roots at every handshake.
 ///
@@ -163,7 +163,7 @@ impl TlsClientConfig {
 
     /// Disables or re-enables server certificate and hostname verification.
     ///
-    /// With `true` any server certificate is accepted. Use for tests only.
+    /// With `true`, any server certificate is accepted. Use for tests only.
     #[must_use]
     pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.verify = !accept;
@@ -172,19 +172,21 @@ impl TlsClientConfig {
 
     /// Trusts only the given certificates.
     ///
-    /// Replaces the system trust roots. Every CA certificate is a trust anchor,
-    /// so it can be an intermediate CA: the server's chain has to reach one of
-    /// them, not a self-signed root.
+    /// Replaces the system trust roots. Every CA certificate given here is a
+    /// trust anchor, so it can be an intermediate CA. The server's chain has to
+    /// reach one of them and does not need to reach a self-signed root.
     ///
     /// A certificate given here that is not a CA, such as the server's own
-    /// certificate, is trusted only when the server presents exactly it; it
-    /// never issues other certificates. The host name is checked either way.
+    /// certificate, is trusted only when the server presents exactly that
+    /// certificate. It is never accepted as the issuer of other certificates.
+    /// The host name is checked either way.
     ///
     /// A certificate given here is trusted only within its validity period.
     ///
-    /// With OpenSSL, a server certificate, pinned or not, whose key usage
-    /// extension allows none of `digitalSignature`, `keyEncipherment` and
-    /// `keyAgreement` is rejected; rustls and Schannel don't check key usage.
+    /// With OpenSSL, a server certificate is rejected if its key usage extension
+    /// allows none of `digitalSignature`, `keyEncipherment` and `keyAgreement`.
+    /// This applies whether or not the certificate is pinned. The rustls and
+    /// Schannel backends don't check key usage.
     #[must_use]
     pub fn roots(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
         self.roots = Some(roots.into_iter().collect());
@@ -241,12 +243,13 @@ impl TlsClientConfig {
 
     /// Sets the crypto provider used by the rustls backend.
     ///
-    /// Without it the rustls backend uses the process default provider, or ring
+    /// Without it, the rustls backend uses the process default provider, or ring
     /// when none is installed and the `rustls-ring` feature is enabled. Other
     /// backends ignore it.
     ///
-    /// Outside Windows the client identity signs with this provider too: its key is
-    /// loaded again with it, unless the identity was loaded with the same `Arc`, see
+    /// Outside Windows, the client identity signs with this provider too. Its key
+    /// is loaded again with this provider unless the identity was loaded with the
+    /// same `Arc`. See
     /// [`ClientIdentity::from_der_with_provider`](crate::x509::ClientIdentity::from_der_with_provider).
     /// A key the provider can't load fails [`TlsClientConnector::new`] with
     /// `InvalidInput`.

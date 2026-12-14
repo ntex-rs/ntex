@@ -1,4 +1,4 @@
-//! Client service that composes transport establishment with an OpenSSL handshake.
+//! Client service that opens a transport and then runs an OpenSSL handshake over it.
 use ntex_error::Error;
 use ntex_io::{Filter, Io, Layer};
 use ntex_net::connect::{Address, Connect, ConnectError, Connector};
@@ -12,16 +12,16 @@ use crate::{TlsConfig, openssl::SslFilter};
 ///
 /// Accepts [`Connect`] requests with [`SharedCfg`] service state. Binding,
 /// readiness, and shutdown are forwarded to the underlying transport connector.
-/// The [`TlsConfig`] timeout covers TLS negotiation after transport establishment,
-/// not DNS resolution or TCP connection setup.
+/// The [`TlsConfig`] timeout covers TLS negotiation after the transport is
+/// established, but not DNS resolution or TCP connection setup.
 ///
-/// The service strips ports and IPv6 brackets before configuring the OpenSSL
-/// session's host. Verification, client identity, and ALPN otherwise follow the
-/// supplied OpenSSL connector.
+/// The service strips the port and IPv6 brackets from the request host before
+/// setting it on the OpenSSL session. Apart from the host, verification, client
+/// identity, and ALPN follow the supplied OpenSSL connector.
 ///
 /// TLS sessions are not resumed, so every connection runs a full handshake.
-/// A client session cache mode on the OpenSSL connector does not change this:
-/// OpenSSL does not look up client sessions by itself.
+/// Setting a client session cache mode on the OpenSSL connector does not change
+/// this, because OpenSSL does not look up client sessions by itself.
 pub struct SslConnector<S> {
     /// Service responsible for producing the underlying I/O.
     svc: S,
@@ -56,17 +56,20 @@ impl<A: Address> SslConnector<Connector<A>> {
 impl<S> SslConnector<S> {
     /// Completes a client handshake over existing I/O using this connector's TLS policy.
     ///
-    /// Does not call the underlying transport service. `host` is passed directly
-    /// to OpenSSL for server-name and verification configuration: supply a DNS
-    /// name or IP address without a port or IPv6 brackets. Existing filters are
-    /// preserved, and the handshake timeout comes from `cfg`'s [`TlsConfig`].
+    /// The underlying transport service is not called. Existing filters are
+    /// preserved, and the handshake timeout comes from the [`TlsConfig`] in `cfg`.
+    ///
+    /// `host` is passed directly to OpenSSL to configure the server name and
+    /// verification. Supply a DNS name or IP address without a port or IPv6
+    /// brackets.
     ///
     /// # Errors
     ///
-    /// A `host` OpenSSL rejects (empty, over 255 bytes, with a NUL byte or
-    /// otherwise invalid) becomes [`std::io::ErrorKind::InvalidInput`].
-    /// Configuration, handshake, timeout, and transport failures are wrapped as
-    /// [`ConnectError`] and tagged with the TLS configuration's service identity.
+    /// Returns [`std::io::ErrorKind::InvalidInput`] for a `host` that OpenSSL
+    /// rejects: one that is empty, longer than 255 bytes, contains a NUL byte, or
+    /// is otherwise invalid. Configuration, handshake, timeout, and transport
+    /// failures are wrapped as [`ConnectError`] and tagged with the TLS
+    /// configuration's service identity.
     pub async fn connect<F: Filter>(
         &self,
         io: Io<F>,
@@ -89,7 +92,7 @@ where
     type Res = Io<Layer<SslFilter, F>>;
     type Error = Error<ConnectError>;
 
-    /// Establishes transport, then upgrades it using the normalized request host.
+    /// Establishes the transport, then upgrades it using the normalized request host.
     async fn call(
         &self,
         req: Connect<A>,
@@ -135,13 +138,13 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// STATEMENT: `SslConnector::connect` rejects a host OpenSSL can't use with
-    /// `InvalidInput` instead of panicking.
+    /// STATEMENT: `SslConnector::connect` returns `InvalidInput` for a host that OpenSSL
+    /// can't use, instead of panicking.
     ///
     /// HOW:
     /// - Connect an in-memory transport with an empty host and with a host containing
     ///   a NUL byte.
-    /// - Each call fails with `ConnectError::Io` of kind `InvalidInput`.
+    /// - Check that each call fails with `ConnectError::Io` of kind `InvalidInput`.
     #[ntex::test]
     async fn test_openssl_connect_invalid_host() {
         let ssl = OpensslConnector::builder(SslMethod::tls()).unwrap();

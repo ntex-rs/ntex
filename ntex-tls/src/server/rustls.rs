@@ -22,8 +22,9 @@ use crate::{Engine, Rustls, TlsVersion};
 
 /// rustls server configuration built by the [`Rustls`] backend.
 ///
-/// With [`AlpnMismatch::Ignore`] and ALPN protocols configured, it also holds a
-/// copy without ALPN, used for clients that offer no matching protocol.
+/// When ALPN protocols are configured with [`AlpnMismatch::Ignore`], it also
+/// holds a copy without ALPN. That copy serves clients that offer no matching
+/// protocol.
 #[derive(Clone)]
 pub struct RustlsConfig {
     config: Arc<ServerConfig>,
@@ -91,7 +92,7 @@ impl Backend for Rustls {
                 builder.with_client_cert_verifier(verifier)
             }
         };
-        // the app's `Arc`, so an identity loaded with it keeps its key
+        // use the app's `Arc`, so an identity loaded with it keeps its key
         let key = crate::rustls::certified_key_with(&cfg.identity, &app).map_err(|e| err(&e))?;
         let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
         config.alpn_protocols.clone_from(&cfg.alpn);
@@ -140,9 +141,9 @@ impl Backend for Rustls {
 /// Verifies the client certificate of a resumed session again, as a full
 /// handshake does.
 ///
-/// rustls takes the certificate from the session without verifying it, and
-/// a resumed session issues new tickets with it, so a client could otherwise
-/// keep resuming with a certificate that has expired.
+/// rustls takes the certificate from the session without verifying it, and a
+/// resumed session issues new tickets with it. Without this check, a client
+/// could keep resuming with a certificate that has expired.
 fn check_resumed(
     session: &ServerConnection,
     verifier: &PinnedClient,
@@ -217,8 +218,8 @@ fn filter_provider(
 
 /// Whether the client offers no ALPN protocols or one of `protocols`.
 ///
-/// Parses a copy of the buffered `ClientHello`, reading more as needed;
-/// nothing is consumed. Returns `true` if the hello can't be parsed, so that
+/// Parses a copy of the buffered `ClientHello` and reads more data as needed.
+/// Nothing is consumed. If the hello can't be parsed, returns `true` so that
 /// the handshake reports the error.
 async fn offers_alpn<F: Filter>(io: &Io<F>, protocols: &[Vec<u8>]) -> io::Result<bool> {
     let mut acceptor = Acceptor::default();
@@ -254,8 +255,9 @@ async fn offers_alpn<F: Filter>(io: &Io<F>, protocols: &[Vec<u8>]) -> io::Result
     }
 }
 
-/// Requests a client certificate and accepts any, or none; handshake
-/// signatures are still checked.
+/// Requests a client certificate and accepts any, or none.
+///
+/// Handshake signatures are still checked.
 #[derive(Debug)]
 struct AnyClientCert(Arc<CryptoProvider>);
 
@@ -323,9 +325,9 @@ mod tests {
     /// holds more trailing bytes than rustls's deframer buffer cap.
     ///
     /// HOW:
-    /// - Build a `ClientHello` offering `mqtt` and append 24 KiB of trailing bytes
-    ///   in a single write to an `IoTest` read buffer.
-    /// - Check `offers_alpn` returns `false` for `[h2]` and `true` for `[mqtt]`.
+    /// - Build a `ClientHello` offering `mqtt`, append 24 KiB of trailing bytes,
+    ///   and write the result to an `IoTest` read buffer in a single write.
+    /// - Check that `offers_alpn` returns `false` for `[h2]` and `true` for `[mqtt]`.
     #[ntex::test]
     async fn offers_alpn_with_large_buffered_input() {
         #[allow(deprecated)]

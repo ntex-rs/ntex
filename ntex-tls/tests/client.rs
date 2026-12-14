@@ -1,8 +1,8 @@
 //! Backend-neutral TLS client suite, run against every compiled client backend.
 //!
-//! Each backend module runs the common tests from `common_tests!` plus the settings
-//! only that backend supports. The test server is rustls when the `rustls` feature is
-//! enabled (always on Windows CI), OpenSSL otherwise.
+//! Each backend module runs the common tests from `common_tests!`, plus tests for the
+//! settings that only that backend supports. The test server uses rustls when the `rustls`
+//! feature is enabled (always on Windows CI) and OpenSSL otherwise.
 #![cfg(all(feature = "testgen", any(feature = "openssl", feature = "rustls")))]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -44,7 +44,8 @@ fn pki() -> Pki {
     pki_under(None)
 }
 
-/// Like [`pki`], with the CA issued by the CA of `parent` (an intermediate) when given.
+/// Like [`pki`], but when `parent` is given, the CA is an intermediate issued by the CA of
+/// `parent`.
 fn pki_under(parent: Option<&Pki>) -> Pki {
     init();
     let ca_key = testgen::key();
@@ -147,7 +148,8 @@ struct Seen {
     sni: Vec<String>,
 }
 
-/// Test server: certificate `localhost` from the private CA, ALPN `h2`, `http/1.1`.
+/// Test server with a `localhost` certificate from the private CA. It supports ALPN `h2`
+/// and `http/1.1`.
 struct Server {
     acceptor: imp::Acceptor,
     seen: Arc<Mutex<Seen>>,
@@ -171,8 +173,8 @@ impl Server {
     }
 
     // A client answering a `HelloRetryRequest` repeats its hello, so consecutive equal
-    // entries are counted once. rustls servers send one to OpenSSL clients since 0.23.49:
-    // they choose `secp384r1`, which OpenSSL offers without a key share.
+    // entries are counted once. Since 0.23.49, rustls servers send one to OpenSSL clients
+    // because they choose `secp384r1`, which OpenSSL offers without a key share.
     fn alpn(&self) -> Vec<Vec<Vec<u8>>> {
         let mut alpn = self.seen.lock().unwrap().alpn.clone();
         alpn.dedup();
@@ -410,7 +412,7 @@ async fn round_trip<F: Filter, T: Filter>(client: &Io<F>, server: &Io<T>) {
 /// HOW:
 /// - Connect with a default `TlsClientConfig` to a server whose certificate is issued by
 ///   a private CA.
-/// - Check the client handshake fails. rustls may already fail `new` with `NotFound`
+/// - Check that the client handshake fails. rustls may already fail `new` with `NotFound`
 ///   when the system has no usable roots.
 async fn default_config_rejects_private_ca<B: Backend>() {
     let pki = pki();
@@ -423,13 +425,13 @@ async fn default_config_rejects_private_ca<B: Backend>() {
     }
 }
 
-/// STATEMENT: `danger_accept_invalid_certs(true)` skips certificate and host name checks,
-/// with TLS 1.3 and TLS 1.2.
+/// STATEMENT: `danger_accept_invalid_certs(true)` skips certificate and host name checks
+/// with both TLS 1.3 and TLS 1.2.
 ///
 /// HOW:
 /// - Connect to a server with a private CA certificate using a host name the
 ///   certificate doesn't cover, then to a TLS 1.2-only server.
-/// - Check both sides finish the handshake and exchange data, and the second
+/// - Check that both sides finish the handshake and exchange data, and that the second
 ///   connection negotiates TLS 1.2.
 async fn accept_invalid_certs<B: Backend>() {
     let pki = pki();
@@ -472,9 +474,11 @@ async fn alpn_case<B: Backend>(protocols: &[&str]) -> (Vec<Vec<Vec<u8>>>, HttpPr
 /// STATEMENT: ALPN protocols are offered in order and the negotiated one is reported.
 ///
 /// HOW:
-/// - Record the protocol lists the server receives; it prefers `h2`, then `http/1.1`.
-/// - `["h2", "http/1.1"]` -> offered as is, `HttpProtocol::Http2`;
-///   `["http/1.1"]` -> `HttpProtocol::Http1`; no ALPN -> nothing offered, `Http1`.
+/// - Record the protocol lists the server receives. The server prefers `h2`, then
+///   `http/1.1`.
+/// - Check that `["h2", "http/1.1"]` is offered as is and gives `HttpProtocol::Http2`.
+/// - Check that `["http/1.1"]` gives `HttpProtocol::Http1`.
+/// - Check that without ALPN nothing is offered and the protocol is `Http1`.
 async fn alpn<B: Backend>() {
     let (seen, protocol) = alpn_case::<B>(&["h2", "http/1.1"]).await;
     assert_eq!(seen, [vec![b"h2".to_vec(), b"http/1.1".to_vec()]]);
@@ -510,14 +514,14 @@ fn invalid_alpn<B: Backend>() {
     }
 }
 
-/// STATEMENT: The result keeps the backend filter type, so further layers stack on it,
-/// and the backend's metadata stays available through them.
+/// STATEMENT: The client result keeps the backend filter type, so further layers stack on
+/// it. The backend's metadata stays available through those layers.
 ///
 /// HOW:
 /// - Access the backend filter of the client result through `Io::filter`.
 /// - Stack a WebSocket transport on both TLS ends and exchange data through it.
-/// - Check the client's `Engine` query, answered through the WebSocket layer, names the
-///   backend.
+/// - Check that the client's `Engine` query names the backend when answered through the
+///   WebSocket layer.
 async fn typed_filter_layering<B: Backend>() {
     let pki = pki();
     let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
@@ -593,8 +597,9 @@ fn prepared(
 ///
 /// HOW:
 /// - Replace the transport with one returning a prepared in-memory io.
-/// - Call the connector with `localhost:443`: the server sees SNI `localhost`, and
-///   verification against `localhost` with custom roots succeeds.
+/// - Call the connector with `localhost:443`.
+/// - Check that the server sees SNI `localhost` and that verification against `localhost`
+///   with custom roots succeeds.
 async fn service_call_normalizes_host<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
@@ -640,8 +645,8 @@ impl Service<SharedCfg, Connect<&'static str>> for NeverReady {
 /// STATEMENT: Readiness is forwarded to the transport connector.
 ///
 /// HOW:
-/// - Use a transport that never becomes ready and check the connector's readiness
-///   doesn't complete within 50 ms.
+/// - Use a transport that never becomes ready.
+/// - Check that the connector's readiness doesn't complete within 50 ms.
 async fn readiness_forwarded<B: Backend>() {
     let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
     let connector = connector::<B>(&cfg).connector(NeverReady);
@@ -653,8 +658,9 @@ async fn readiness_forwarded<B: Backend>() {
 ///
 /// HOW:
 /// - Return an idle transport whose own TLS timeout is disabled.
-/// - Set a 1 s service timeout and check the call fails with `TimedOut`, tagged
-///   with the service's diagnostic identity.
+/// - Set a 1 s service timeout.
+/// - Check that the call fails with `TimedOut`, tagged with the service's diagnostic
+///   identity.
 async fn handshake_timeout<B: Backend>() {
     let (client, _server) = pair();
     let io = Io::new(
@@ -689,7 +695,7 @@ async fn handshake_timeout<B: Backend>() {
 /// HOW:
 /// - Connect over an in-memory transport with an empty host, a 256-byte host, a host
 ///   with a NUL byte and the backend-specific `extra` hosts.
-/// - Each call fails within 5 s with `ConnectError::Io` of kind `InvalidInput`.
+/// - Check that each call fails within 5 s with `ConnectError::Io` of kind `InvalidInput`.
 async fn invalid_host<B: Backend>(extra: &[&str]) {
     let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
     let long = "a".repeat(256);
@@ -710,13 +716,13 @@ async fn invalid_host<B: Backend>(extra: &[&str]) {
     }
 }
 
-/// STATEMENT: Custom roots replace the system roots and the host name is verified.
+/// STATEMENT: Custom roots replace the system roots, and the host name is verified.
 ///
 /// HOW:
-/// - Trust the private CA and connect to `localhost`: the handshake succeeds and
-///   `PeerCertDer` is the server's certificate.
-/// - Connect with a host name the certificate doesn't cover: rejected.
-/// - Trust only another CA: rejected.
+/// - Trust the private CA and connect to `localhost`. Check that the handshake succeeds
+///   and `PeerCertDer` is the server's certificate.
+/// - Check that a host name the certificate doesn't cover is rejected.
+/// - Trust only another CA and check that the connection is rejected.
 async fn custom_roots<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
@@ -736,14 +742,15 @@ async fn custom_roots<B: Backend>() {
     assert!(client.is_err());
 }
 
-/// STATEMENT: A custom CA root is trusted only within its validity period, also when a
+/// STATEMENT: A custom CA root is trusted only within its validity period, even when a
 /// valid root has the same name and key.
 ///
 /// HOW:
-/// - Make two more self-signed roots with the private CA's name and key, one expired and
-///   one not yet valid; the server sends only its certificate.
-/// - Trust only the expired root, then only the future one: rejected.
-/// - Trust `[expired, future, ca]`: the handshake succeeds.
+/// - Make two more self-signed roots with the private CA's name and key: one expired and
+///   one not yet valid. The server sends only its certificate.
+/// - Trust only the expired root, then only the future one, and check that both
+///   connections are rejected.
+/// - Trust `[expired, future, ca]` and check that the handshake succeeds.
 async fn custom_root_validity<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
@@ -809,15 +816,15 @@ async fn ip_target<B: Backend>() {
 }
 
 /// STATEMENT: A server certificate given as a custom root is trusted by itself on every
-/// backend, it can't issue other certificates, and the host name is still checked.
+/// backend. It can't issue other certificates, and the host name is still checked.
 ///
 /// HOW:
-/// - Trust only the server certificate, which the private CA issued: connecting to
+/// - Trust only the server certificate, which the private CA issued. Connecting to
 ///   `localhost` succeeds whether the server sends only that certificate or the CA too.
-/// - Trust only a self-signed `localhost` server certificate: connecting to `localhost`
-///   succeeds.
-/// - A server whose `localhost` certificate the pinned self-signed certificate issued is
-///   rejected, whether or not it also sends the pinned certificate.
+/// - Trust only a self-signed `localhost` server certificate and check that connecting to
+///   `localhost` succeeds.
+/// - Check that a server is rejected when the pinned self-signed certificate issued its
+///   `localhost` certificate, whether or not it also sends the pinned certificate.
 /// - Connecting as `example.com` is rejected for each accepted server.
 async fn pinned_leaf<B: Backend>() {
     let pki = pki();
@@ -881,8 +888,8 @@ async fn pinned_leaf<B: Backend>() {
 /// HOW:
 /// - Make self-signed `localhost` certificates valid now, expired since yesterday and
 ///   valid from tomorrow.
-/// - A client trusting only one of them accepts a server presenting the current one
-///   and rejects the others.
+/// - For each one, trust only that certificate and connect to a server presenting it.
+/// - Check that only the currently valid certificate is accepted.
 async fn pinned_leaf_validity<B: Backend>() {
     let san = San {
         dns: &["localhost"],
@@ -911,10 +918,10 @@ async fn pinned_leaf_validity<B: Backend>() {
 ///
 /// HOW:
 /// - Issue an intermediate from the private CA and a `localhost` certificate from the
-///   intermediate; trust only the intermediate.
-/// - The handshake succeeds when the server sends its certificate and the intermediate,
-///   and when it sends only its certificate.
-/// - A server whose certificate the private CA issued directly is rejected.
+///   intermediate. Trust only the intermediate.
+/// - Check that the handshake succeeds whether the server sends its certificate with the
+///   intermediate or only its certificate.
+/// - Check that a server with a certificate issued directly by the private CA is rejected.
 /// - A client that trusts only the private CA accepts the server only when it sends
 ///   the intermediate.
 async fn intermediate_root<B: Backend>() {
@@ -945,8 +952,8 @@ async fn intermediate_root<B: Backend>() {
 /// HOW:
 /// - Issue `localhost` certificates from the trusted CA with an extended key usage of
 ///   server-auth and of client-auth only.
-/// - Connect with the CA as the custom root: server-auth is accepted, client-auth only is
-///   rejected.
+/// - Connect with the CA as the custom root. Check that the server-auth certificate is
+///   accepted and the client-auth-only one is rejected.
 async fn server_auth_usage<B: Backend>() {
     let mut pki = pki();
     let san = San {
@@ -975,8 +982,9 @@ async fn server_auth_usage<B: Backend>() {
 /// STATEMENT: The minimum protocol version is enforced.
 ///
 /// HOW:
-/// - The server supports at most TLS 1.2.
-/// - Minimum TLS 1.3 fails; minimum TLS 1.2 succeeds and `TlsVersion` reports TLS 1.2.
+/// - Use a server that supports at most TLS 1.2.
+/// - Check that a minimum of TLS 1.3 fails.
+/// - Check that a minimum of TLS 1.2 succeeds and `TlsVersion` reports TLS 1.2.
 async fn min_version<B: Backend>() {
     let pki = pki();
     let opts = ServerOpts {
@@ -1011,10 +1019,10 @@ fn client_auth_server(pki: &Pki, client: &ClientPki) -> Server {
 /// that requires client certificates.
 ///
 /// HOW:
-/// - Issue a client leaf through an intermediate; the server trusts only the root.
-/// - With the identity the server accepts, its `PeerCertDer` is the leaf and its
-///   `PeerCertChainDer` is `[leaf, intermediate]`.
-/// - Without an identity the server's handshake fails.
+/// - Issue a client leaf through an intermediate. The server trusts only the root.
+/// - Connect with the identity and check that the server accepts it. The server's
+///   `PeerCertDer` is the leaf and its `PeerCertChainDer` is `[leaf, intermediate]`.
+/// - Connect without an identity and check that the server's handshake fails.
 #[cfg(any(feature = "rustls", not(windows)))]
 async fn client_identity<B: Backend>() {
     let pki = pki();
@@ -1043,7 +1051,7 @@ async fn client_identity<B: Backend>() {
     assert!(srv.is_err());
 }
 
-/// STATEMENT: `DefaultBackend` follows the precedence Schannel (Windows), rustls, OpenSSL.
+/// STATEMENT: `DefaultBackend` prefers Schannel (Windows), then rustls, then OpenSSL.
 ///
 /// HOW:
 /// - Compare `DefaultBackend::NAME` with the backend expected for the enabled features.
@@ -1178,11 +1186,11 @@ mod openssl {
     /// STATEMENT: OpenSSL rejects a host it can't use as a server name with `InvalidInput`.
     ///
     /// HOW:
-    /// - Run `invalid_host` with the OpenSSL backend; on OpenSSL 4 and later also
-    ///   with a host containing a space.
+    /// - Run `invalid_host` with the OpenSSL backend. On OpenSSL 4 and later, also
+    ///   include a host containing a space.
     #[ntex::test]
     async fn invalid_host() {
-        // OpenSSL 3.x checks only the length of a host name and for NUL bytes;
+        // OpenSSL 3.x checks only a host name's length and NUL bytes.
         // 4.0 also validates its characters.
         let extra: &[&str] = if tls_openssl::version::number() >= 0x4000_0000 {
             &["a b"]
@@ -1199,8 +1207,8 @@ mod openssl {
         super::client_identity::<B>().await;
     }
 
-    /// STATEMENT: OpenSSL trusts a server certificate given as a custom root by itself,
-    /// never as the issuer of another certificate, and still checks the host name.
+    /// STATEMENT: OpenSSL trusts a server certificate given as a custom root by itself, but
+    /// never as the issuer of another certificate. It still checks the host name.
     ///
     /// HOW:
     /// - Run `pinned_leaf` with the OpenSSL backend.
@@ -1209,12 +1217,14 @@ mod openssl {
         super::pinned_leaf::<B>().await;
     }
 
-    /// STATEMENT: The OpenSSL hook runs after the neutral settings and its errors fail `new`.
+    /// STATEMENT: The OpenSSL hook runs after the neutral settings, and its errors fail `new`.
     ///
     /// HOW:
     /// - Combine `danger_accept_invalid_certs(true)` with a hook that turns verification
-    ///   back on: a private CA server is rejected, so the hook ran last.
-    /// - A hook setting an unknown cipher list fails `new` with `ErrorKind::Other`.
+    ///   back on.
+    /// - Check that a private CA server is rejected, which shows the hook ran last.
+    /// - Check that a hook setting an unknown cipher list fails `new` with
+    ///   `ErrorKind::Other`.
     #[ntex::test]
     async fn openssl_hook() {
         let pki = pki();
@@ -1276,8 +1286,8 @@ mod rustls {
         super::client_identity::<B>().await;
     }
 
-    /// STATEMENT: rustls trusts a server certificate given as a custom root by itself,
-    /// never as the issuer of another certificate, and still checks the host name.
+    /// STATEMENT: rustls trusts a server certificate given as a custom root by itself, but
+    /// never as the issuer of another certificate. It still checks the host name.
     ///
     /// HOW:
     /// - Run `pinned_leaf` with the rustls backend.
@@ -1300,11 +1310,12 @@ mod rustls {
     /// process default.
     ///
     /// HOW:
-    /// - The process default is the full ring provider; the server supports TLS 1.2 and
-    ///   1.3, so a connector without a provider negotiates TLS 1.3.
-    /// - A provider without TLS 1.3 cipher suites negotiates TLS 1.2, with verification
-    ///   on and with `danger_accept_invalid_certs(true)`.
-    /// - The same provider with minimum TLS 1.3 fails `new` with `InvalidInput`.
+    /// - Check that a connector without a provider negotiates TLS 1.3. The process default
+    ///   is the full ring provider, and the server supports TLS 1.2 and 1.3.
+    /// - Check that a provider without TLS 1.3 cipher suites negotiates TLS 1.2, both with
+    ///   verification on and with `danger_accept_invalid_certs(true)`.
+    /// - Check that the same provider with a minimum of TLS 1.3 fails `new` with
+    ///   `InvalidInput`.
     #[ntex::test]
     async fn rustls_provider() {
         let pki = pki();
@@ -1421,12 +1432,12 @@ mod rustls {
     /// provider, and reuses the key of an identity loaded with that same provider.
     ///
     /// HOW:
-    /// - A ring provider whose key provider counts loaded keys and signatures; the server
-    ///   requires a client certificate.
-    /// - An identity loaded with the process default: building the connector loads the key
-    ///   once with the configured provider, and the handshake signs once with it.
-    /// - An identity loaded with `from_der_with_provider` and the same `Arc`: the key is
-    ///   loaded once when the identity is built, not again by the connector, and the
+    /// - Use a ring provider whose key provider counts loaded keys and signatures, and a
+    ///   server that requires a client certificate.
+    /// - Use an identity loaded with the process default. Building the connector loads the
+    ///   key once with the configured provider, and the handshake signs once with it.
+    /// - Use an identity loaded with `from_der_with_provider` and the same `Arc`. The key
+    ///   is loaded once when the identity is built and not again by the connector. The
     ///   handshake signs once with it.
     /// - In both cases the server sees the chain `[leaf, intermediate]`.
     #[cfg(not(windows))]
@@ -1481,10 +1492,11 @@ mod rustls {
     /// with `InvalidIdentity` and connector construction with `InvalidInput`.
     ///
     /// HOW:
-    /// - A ring provider whose key provider refuses every key.
-    /// - `ClientIdentity::from_der_with_provider` with it returns `InvalidIdentity`.
-    /// - A connector with an identity loaded with the process default and that provider
-    ///   fails `new` with `InvalidInput`.
+    /// - Use a ring provider whose key provider refuses every key.
+    /// - Check that `ClientIdentity::from_der_with_provider` with it returns
+    ///   `InvalidIdentity`.
+    /// - Check that a connector with that provider and an identity loaded with the process
+    ///   default fails `new` with `InvalidInput`.
     #[cfg(not(windows))]
     #[test]
     fn rustls_provider_refuses_identity_key() {
@@ -1538,11 +1550,12 @@ mod schannel {
         super::invalid_host::<B>(&["a b"]).await;
     }
 
-    /// STATEMENT: Minimum TLS 1.2 connects to TLS 1.2-only and default servers.
+    /// STATEMENT: A minimum of TLS 1.2 connects to both TLS 1.2-only and default servers.
     ///
     /// HOW:
     /// - Configure `min_version(TlsVersion::Tls12)` with custom roots.
-    /// - Connect to a TLS 1.2-only server (negotiates TLS 1.2) and a default server.
+    /// - Connect to a TLS 1.2-only server and check that it negotiates TLS 1.2, then
+    ///   connect to a default server.
     #[ntex::test]
     async fn min_version_tls12() {
         let pki = pki();
@@ -1570,16 +1583,16 @@ mod schannel {
         round_trip(&client.unwrap(), &srv.unwrap()).await;
     }
 
-    /// STATEMENT: Custom-roots verification rejects an untrusted server before sending
-    /// the client's certificate or `Finished` in both TLS 1.3 and TLS 1.2.
+    /// STATEMENT: With custom roots, the client rejects an untrusted server before it sends
+    /// its certificate or `Finished`, with both TLS 1.3 and TLS 1.2.
     ///
     /// HOW:
     /// - Configure a rustls server with a spy `ClientCertVerifier` that counts every
-    ///   client certificate presented, once with TLS 1.3 only and once with TLS 1.2 only.
-    /// - Connect with a persisted Schannel client identity and an unrelated custom root:
-    ///   both sides fail and the spy sees zero client certificates.
-    /// - Connect with the server's CA as custom root: both sides succeed and the spy sees
-    ///   one client certificate.
+    ///   client certificate presented. Run once with TLS 1.3 only and once with TLS 1.2 only.
+    /// - Connect with a persisted Schannel client identity and an unrelated custom root.
+    ///   Check that both sides fail and the spy sees zero client certificates.
+    /// - Connect with the server's CA as the custom root. Check that both sides succeed and
+    ///   the spy sees one client certificate.
     #[cfg(feature = "rustls")]
     #[ntex::test]
     async fn custom_roots_reject_hides_client_cert() {
@@ -1763,11 +1776,11 @@ mod schannel {
         super::pinned_leaf::<B>().await;
     }
 
-    /// STATEMENT: Settings Schannel can't honor fail `new` with `InvalidInput`.
+    /// STATEMENT: Settings that Schannel can't honor fail `new` with `InvalidInput`.
     ///
     /// HOW:
-    /// - Build connectors with minimum TLS 1.3 and a client identity with an ephemeral key
-    ///   (`testgen::client` loads it through the DER path).
+    /// - Build one connector with a minimum of TLS 1.3 and one with a client identity that
+    ///   has an ephemeral key (`testgen::client` loads it through the DER path).
     #[test]
     fn unsupported_settings() {
         let client = client_pki();
@@ -1793,8 +1806,9 @@ mod schannel {
     ///
     /// HOW:
     /// - Load the leaf and intermediate with `Identity::from_der`, which persists the key.
-    /// - The server, trusting only the client root, accepts and sees the leaf, so the
-    ///   intermediate published to the CA store for Schannel is sent.
+    /// - Check that the server, which trusts only the client root, accepts the client and
+    ///   sees the leaf. This shows the intermediate, published to the CA store for
+    ///   Schannel, is sent.
     #[ntex::test]
     async fn persisted_identity() {
         let pki = pki();

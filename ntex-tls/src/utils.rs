@@ -13,7 +13,7 @@ use crate::TlsConfig;
 /// Runs a handshake with a deadline, preserving its original result.
 ///
 /// Zero disables the deadline. The deadline starts on the first poll.
-/// Expiration returns `TimedOut`; dropping the returned future drops the
+/// Expiration returns `TimedOut`. Dropping the returned future drops the
 /// handshake, so no separate background handshake is left running.
 pub(crate) fn with_timeout<F, R>(timeout: Millis, fut: F) -> WithTimeout<F>
 where
@@ -65,7 +65,7 @@ where
 /// Runs a client handshake with timeout and configuration-scoped diagnostics.
 ///
 /// Maps TLS and timeout errors into `ConnectError` and attaches the TLS service
-/// identity. Transport establishment must already have completed.
+/// identity. The transport must already be established.
 pub(crate) fn connect<'a, F, R>(cfg: &Cfg<TlsConfig>, host: &'a str, fut: F) -> TlsConnect<'a, F>
 where
     F: Future<Output = io::Result<R>>,
@@ -116,15 +116,17 @@ where
 
 /// Drives a handshake performed by the filter.
 ///
-/// The filter processes handshake records as they are read and written,
-/// `state` returns `true` while negotiation is in progress and `false` on success.
-/// The callback must release backend state borrows before returning.
+/// The filter processes handshake records as they are read and written. The
+/// `state` callback returns `true` while negotiation is in progress and `false`
+/// on success. It must release backend state borrows before returning.
 ///
-/// Flushes pending output before checking state, and attempts a full alert flush
-/// before returning a reported handshake error. A read carrying EOF gets one
-/// final state check because it may also contain the last handshake flight.
-/// This helper imposes neither a timeout nor a handshake-capacity limit; see
-/// [`accept_slot`].
+/// Pending output is flushed before each state check. Before returning a
+/// handshake error reported by `state`, the helper tries to flush the whole
+/// alert. A read carrying EOF gets one final state check, because it may also
+/// contain the last handshake flight.
+///
+/// This helper applies neither a timeout nor a handshake-capacity limit. See
+/// [`accept_slot`] for the limit.
 pub(crate) async fn handshake<F>(
     io: &Io<F>,
     state: impl Fn() -> io::Result<bool>,
@@ -157,10 +159,10 @@ pub(crate) async fn handshake<F>(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected"));
         }
         // The read that reports eof may also carry the peer's last handshake
-        // flight, so the handshake state is checked once more before the eof
-        // is treated as a failure. If `process_read_buf` completed the handshake
-        // and then reported an unauthenticated transport EOF, the handshake
-        // itself succeeded and the error surfaces to subsequent reads.
+        // flight, so check the handshake state once more before treating the
+        // eof as a failure. If `process_read_buf` completed the handshake and
+        // then reported an unauthenticated transport EOF, the handshake itself
+        // succeeded, and the error surfaces on later reads.
         match io.read_notify().await {
             Ok(Some(())) => {}
             Ok(None) => eof = true,
@@ -180,17 +182,17 @@ pub(crate) async fn handshake<F>(
 /// Takes a slot of the per-thread handshake limit, waiting while it is full.
 ///
 /// Used by the server handshake functions, which acceptor services call too.
-/// The slot is taken in the poll that observes free capacity; cancelling the
+/// The slot is taken in the poll that observes free capacity. Cancelling the
 /// wait takes nothing.
 pub(crate) async fn accept_slot() -> CounterGuard {
     match crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.try_get().ok_or_else(|| c.clone())) {
         Ok(guard) => guard,
-        // the clone registers its own waker, concurrent waiters don't overwrite each other
+        // the clone registers its own waker, so concurrent waiters don't overwrite each other
         Err(conns) => conns.acquire().await,
     }
 }
 
-/// Maps exactly `h2` to HTTP/2; absent or other ALPN values fall back to HTTP/1.
+/// Maps exactly `h2` to HTTP/2. Other ALPN values, or no value, fall back to HTTP/1.
 pub(crate) fn http_protocol(alpn: Option<&[u8]>) -> HttpProtocol {
     if alpn == Some(crate::ALPN_H2.as_bytes()) {
         HttpProtocol::Http2
@@ -201,8 +203,8 @@ pub(crate) fn http_protocol(alpn: Option<&[u8]>) -> HttpProtocol {
 
 /// Encodes ALPN protocols in wire format (length-prefixed).
 ///
-/// Each protocol must be 1 to 255 bytes long and the list at most 65535 bytes;
-/// otherwise fails with `InvalidInput`.
+/// Each protocol must be 1 to 255 bytes long, and the encoded list at most
+/// 65535 bytes. Otherwise this fails with `InvalidInput`.
 pub(crate) fn alpn_wire(protocols: &[Vec<u8>]) -> io::Result<Vec<u8>> {
     let mut wire = Vec::new();
     for proto in protocols {
@@ -230,7 +232,8 @@ pub(crate) fn alpn_wire(protocols: &[Vec<u8>]) -> io::Result<Vec<u8>> {
 /// Strips the port and IPv6 brackets from a connect host.
 ///
 /// Accepts `host`, `host:port`, `[v6]`, `[v6]:port` and a bare `v6` address.
-/// This is syntactic normalization, not hostname, port, or certificate validation.
+/// This only normalizes the syntax. It does not validate the host name, port,
+/// or certificate.
 pub(crate) fn server_name(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
         rest.split_once(']').map_or(host, |(ip, _)| ip)
@@ -285,8 +288,8 @@ pub(crate) mod testing {
         }
     }
 
-    /// Registers an io for handshake callbacks, which must be `Send + Sync`
-    /// and therefore refer to it by the returned index.
+    /// Registers an io for handshake callbacks and returns its index. The
+    /// callbacks must be `Send + Sync`, so they refer to the io by this index.
     pub(crate) fn callback_io(io: IoRef) -> usize {
         CALLBACK_IO.with_borrow_mut(|ios| {
             ios.push(io);
@@ -308,8 +311,8 @@ pub(crate) mod testing {
         CALLBACK_QUERIES.take()
     }
 
-    /// Tracks TLS reference scopes so a regression fails before reentrant
-    /// shutdown could create an aliased mutable reference.
+    /// Tracks TLS reference scopes, so a regression fails the test before a
+    /// reentrant shutdown could create an aliased mutable reference.
     pub(crate) struct TlsBorrow;
 
     impl TlsBorrow {
@@ -470,10 +473,11 @@ mod tests {
 
     use super::*;
 
-    /// STATEMENT: Clean transport EOF succeeds only if the final handshake state is complete.
+    /// STATEMENT: A clean transport EOF succeeds only if the final handshake state is complete.
     ///
     /// HOW:
-    /// - Poll a handshake until it waits for input, then report EOF with completed or pending state.
+    /// - Poll a handshake until it waits for input, then report EOF with a completed or
+    ///   pending state.
     /// - Check completed negotiation succeeds and incomplete negotiation returns `UnexpectedEof`.
     #[ntex::test]
     async fn handshake_final_state_at_eof() {
@@ -534,7 +538,7 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A handshake error waits for its alert to flush and survives a flush failure.
+    /// STATEMENT: A handshake error waits for its alert to flush, and is kept if the flush fails.
     ///
     /// HOW:
     /// - Queue alert bytes, report a negotiation error, and check the handshake waits for delivery.
@@ -590,7 +594,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
-    /// STATEMENT: Only the `h2` ALPN value selects HTTP/2; other values default to HTTP/1.
+    /// STATEMENT: Only the `h2` ALPN value selects HTTP/2. Other values default to HTTP/1.
     ///
     /// HOW:
     /// - Compare `http_protocol` results for `h2`, `http/1.1`, `h2c`, and no ALPN value.
@@ -602,7 +606,7 @@ mod tests {
         assert_eq!(http_protocol(None), HttpProtocol::Http1);
     }
 
-    /// STATEMENT: Server names discard ports and IPv6 brackets without damaging host literals.
+    /// STATEMENT: Server names drop ports and IPv6 brackets and keep host literals intact.
     ///
     /// HOW:
     /// - Check DNS names, IPv4, bracketed and bare IPv6, a scoped IPv6 address, and empty input.

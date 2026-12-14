@@ -1,7 +1,7 @@
 //! Portable private-key ownership and signing.
 //!
-//! Exportable PKCS#8 material is zeroized when its final owner drops. Windows keys remain
-//! in CNG, including keys imported from PEM/DER, and cannot be exported through this API.
+//! Exportable PKCS#8 material is zeroized when its last owner is dropped. On Windows, keys
+//! stay in CNG, even keys imported from PEM or DER, and this API can't export them.
 use std::fmt;
 #[cfg(not(windows))]
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub enum HashAlg {
 pub enum SignScheme {
     /// RSASSA-PKCS1-v1_5.
     RsaPkcs1(HashAlg),
-    /// RSASSA-PSS, matching MGF1 hash and digest-length salt.
+    /// RSASSA-PSS. MGF1 uses the same hash, and the salt is as long as the digest.
     RsaPss(HashAlg),
     /// ECDSA with DER-encoded `(r, s)`. The hash must match the curve: SHA-256 for P-256,
     /// SHA-384 for P-384 and SHA-512 for P-521.
@@ -33,7 +33,8 @@ pub enum SignScheme {
 }
 
 impl SignScheme {
-    /// Hash to sign with for a `key` of this type, `None` if the scheme doesn't apply to it.
+    /// Returns the hash to sign with for a key of type `key`, or `None` if the scheme doesn't
+    /// apply to that key type.
     pub(crate) fn hash_for(self, key: KeyType) -> Option<HashAlg> {
         match (self, key) {
             (Self::RsaPkcs1(hash) | Self::RsaPss(hash), KeyType::Rsa)
@@ -45,7 +46,7 @@ impl SignScheme {
     }
 }
 
-/// A matching certificate/private-key pair; clones share the underlying key.
+/// A certificate and its matching private key. Clones share the underlying key.
 #[derive(Clone)]
 pub struct PrivateKey {
     cert: Certificate,
@@ -127,7 +128,8 @@ impl PrivateKey {
         }
     }
 
-    /// The public key's recognized algorithm, or `None` for other provider-supported types.
+    /// Returns the public key's algorithm if it's recognized, or `None` for other key types
+    /// that the provider supports.
     #[must_use]
     pub fn key_type(&self) -> Option<KeyType> {
         self.cert.key_type()
@@ -139,10 +141,10 @@ impl PrivateKey {
         self.cert.public_key_der()
     }
 
-    /// Borrows unencrypted PKCS#8 material. Never log the returned bytes.
+    /// Borrows the unencrypted PKCS#8 key material. Never log the returned bytes.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] for opaque native keys.
+    /// Returns [`Error::Unsupported`] for opaque native keys.
     pub fn export_pkcs8_der(&self) -> Result<&[u8], Error> {
         #[cfg(not(windows))]
         {
@@ -159,9 +161,9 @@ impl PrivateKey {
     /// Hashes and signs a message using `scheme`.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] for a scheme that doesn't match the key type or, for ECDSA, its
-    /// curve, or [`Error::Backend`] when signing fails. Supported algorithms depend on the
-    /// selected provider.
+    /// Returns [`Error::Unsupported`] if the scheme doesn't match the key type, or for ECDSA,
+    /// the key's curve. Returns [`Error::Backend`] if signing fails. Supported algorithms
+    /// depend on the selected provider.
     pub fn sign(&self, scheme: SignScheme, message: &[u8]) -> Result<Vec<u8>, Error> {
         #[cfg(windows)]
         {
@@ -170,7 +172,7 @@ impl PrivateKey {
         #[cfg(all(not(windows), feature = "rustls"))]
         {
             let unsupported = || Error::Unsupported(format!("signature scheme {scheme:?}"));
-            // the provider's key may accept more pairs; apply the same rule on every build
+            // the provider's key may accept more pairs, so apply the same rule on every build
             self.key_type()
                 .and_then(|key| scheme.hash_for(key))
                 .ok_or_else(unsupported)?;
@@ -297,13 +299,13 @@ mod tests {
         }
     }
 
-    /// STATEMENT: EC identities require the matching key and produce interoperable DER signatures,
-    /// only with the hash of their curve.
+    /// STATEMENT: An EC identity requires its matching key and signs only with the hash of its
+    /// curve, producing interoperable DER signatures.
     ///
     /// HOW:
-    /// - Generate P-256 and P-384 identities, rejecting a different key on the same curve.
-    /// - Verify each signature and reject RSA schemes and the other hashes for EC keys.
-    /// - Export/reload the key, then exercise its rustls adapter when available.
+    /// - Generate P-256 and P-384 identities, and reject a different key on the same curve.
+    /// - Verify each signature, and reject RSA schemes and the other hashes for EC keys.
+    /// - Export and reload the key, then exercise its rustls adapter when available.
     #[cfg(not(windows))]
     #[test]
     fn ec_identity_signatures() {

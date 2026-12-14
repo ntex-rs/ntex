@@ -1,25 +1,29 @@
 //! TLS services and I/O filters backed by Windows Schannel.
 //!
 //! Available on Windows with the `schannel` feature. [`TlsAcceptor`] and
-//! [`TlsConnector`] apply [`crate::TlsConfig`] to service handshakes; the free
-//! [`accept()`] and [`connect()`] functions do not impose a timeout, and
+//! [`TlsConnector`] apply [`crate::TlsConfig`] to service handshakes. The free
+//! [`accept()`] and [`connect()`] functions do not impose a timeout.
 //! [`accept()`] holds a slot of the handshake limit set by
 //! [`crate::max_concurrent_ssl_accept`]. All entry points preserve existing I/O
 //! filters below TLS.
 //!
 //! [`ClientConfig`] verifies server certificates and names by default using
 //! Windows policy. Custom trust roots are available through
-//! [`crate::client::TlsClientConfig::roots`]. [`ServerConfig::request_client_cert`] requests an optional
-//! certificate but leaves its trust validation to the application. Certificate
-//! identities come from a PFX archive or an existing Windows certificate store;
-//! [`set_chain_publishing`] selects where imported identities add their chain
-//! for Schannel to send it.
+//! [`crate::client::TlsClientConfig::roots`].
+//! [`ServerConfig::request_client_cert`] requests an optional certificate but
+//! leaves its trust validation to the application.
+//!
+//! Certificate identities come from a PFX archive or an existing Windows
+//! certificate store. [`set_chain_publishing`] selects where imported identities
+//! add their chain so that Schannel can send it.
 //!
 //! Protocol versions and cipher suites follow system policy and OS support.
-//! Both configurations offer `h2` and `http/1.1` by default. Metadata queries
-//! expose [`PeerCert`], the backend-independent DER certificate types, received
-//! SNI, TLS version, cipher, and [`ntex_io::types::HttpProtocol`]. Only negotiated
-//! `h2` reports HTTP/2; absent or other ALPN values report HTTP/1.
+//! Both configurations offer `h2` and `http/1.1` by default.
+//!
+//! Metadata queries expose [`PeerCert`], the backend-independent DER certificate
+//! types, received SNI, TLS version, cipher, and
+//! [`ntex_io::types::HttpProtocol`]. Only a negotiated `h2` reports HTTP/2.
+//! Absent or other ALPN values report HTTP/1.
 #![cfg(windows)]
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{any, cell::UnsafeCell, io, mem, ptr, task::Poll};
@@ -57,30 +61,31 @@ pub use self::connect::TlsConnector;
 /// Windows Schannel client configuration.
 ///
 /// Clones share the credentials handle, so connections made with the same
-/// configuration can resume TLS sessions.
-/// Changing the certificate or verification mode creates a separate credential
-/// cache for the modified configuration; existing clones keep their old cache.
+/// configuration can resume TLS sessions. Changing the certificate or
+/// verification mode creates a separate credential cache for the modified
+/// configuration. Existing clones keep their old cache.
 ///
-/// Schannel offers a cached session's protocol version only. After a TLS 1.2
-/// session with a server, the next connection to the same server name offers
-/// TLS 1.2 only and fails if the server no longer supports it. The cache
-/// expires after 10 hours by default (`ClientCacheTime`); a new configuration
-/// starts with an empty cache.
+/// Schannel offers only the protocol version of a cached session. After a
+/// TLS 1.2 session with a server, the next connection to the same server name
+/// offers only TLS 1.2, and it fails if the server no longer supports it. The
+/// cache expires after 10 hours by default (`ClientCacheTime`). A new
+/// configuration starts with an empty cache.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// Whether server certificates and names are validated.
     verify: bool,
-    /// Exclusive trust roots, validated by [`ServerVerifier`] instead of Schannel.
+    /// Trust roots that replace the Windows store, checked by [`ServerVerifier`]
+    /// instead of Schannel.
     roots: Option<Arc<[crate::x509::Certificate]>>,
-    /// Minimum TLS protocol version, defaults to TLS 1.2.
+    /// Minimum TLS protocol version. Defaults to TLS 1.2.
     min_version: TlsVersion,
-    /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer, `None` disables ALPN.
+    /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer. `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
     cert: Option<Certificate>,
-    /// Lazily acquired credentials, Schannel caches sessions per credentials handle.
+    /// Lazily acquired credentials. Schannel caches sessions per credentials handle.
     cred: Arc<Mutex<Option<Arc<Credentials>>>>,
-    /// Lazily built verifier for `roots`, shared like the credentials.
+    /// Lazily built verifier for `roots`, shared between clones like the credentials.
     verifier: Arc<Mutex<Option<Arc<ServerVerifier>>>>,
 }
 
@@ -112,9 +117,9 @@ impl ClientConfig {
     /// Controls whether invalid server certificates and hostnames are accepted.
     ///
     /// Passing `true` disables automatic peer authentication and permits
-    /// impersonation; use only when authentication is handled separately.
-    /// Passing `false` restores validation. Either call detaches the credential
-    /// cache, leaving other clones unchanged.
+    /// impersonation. Use it only when authentication is handled separately.
+    /// Passing `false` restores validation. Either call starts a separate
+    /// credential cache for this configuration and leaves other clones unchanged.
     #[must_use]
     pub fn danger_accept_invalid_certs(mut self, accept_invalid_certs: bool) -> Self {
         self.verify = !accept_invalid_certs;
@@ -126,9 +131,9 @@ impl ClientConfig {
 
     /// Replaces the Windows trust store with `roots` for server validation.
     ///
-    /// Schannel validation is disabled; [`ServerVerifier`] checks the server
-    /// certificate before the client's final handshake flight is sent. Ignored
-    /// while verification is off.
+    /// Schannel validation is disabled, and [`ServerVerifier`] checks the server
+    /// certificate instead. The check runs before the client sends its final
+    /// handshake flight. The roots are ignored while verification is off.
     pub(crate) fn set_roots(mut self, roots: &[crate::x509::Certificate]) -> Self {
         self.roots = Some(roots.into());
         // credentials depend on the validation mode
@@ -170,10 +175,10 @@ impl ClientConfig {
     /// are retained by the configuration and acquired credentials. This creates
     /// a fresh credential cache without changing other clones.
     ///
-    /// For a certificate imported with [`Certificate::from_pkcs12`], the archive
-    /// certificates the system stores need to complete its chain are added to
-    /// an intermediate CA store here, once per certificate, see
-    /// [`set_chain_publishing`].
+    /// For a certificate imported with [`Certificate::from_pkcs12`], this call
+    /// adds archive certificates to an intermediate CA store, once per
+    /// certificate. These are the certificates that the system stores need to
+    /// complete its chain. See [`set_chain_publishing`].
     #[must_use]
     pub fn set_client_cert(mut self, cert: Certificate) -> Self {
         // publish before the first connection, not under the credentials lock
@@ -184,9 +189,10 @@ impl ClientConfig {
         self
     }
 
-    /// Acquires credentials once per shared cache, retaining only successful acquisitions.
+    /// Acquires credentials once per shared cache and keeps only successful
+    /// acquisitions.
     ///
-    /// The lock serializes initialization across clones and threads; session
+    /// The lock serializes initialization across clones and threads. Session
     /// resumption state stays attached to the resulting Schannel handle.
     fn credentials(&self) -> io::Result<Arc<Credentials>> {
         let mut cred = self.cred.lock().unwrap_or_else(PoisonError::into_inner);
@@ -202,9 +208,11 @@ impl ClientConfig {
         Ok(new)
     }
 
-    /// Verifier for custom roots, `None` if Schannel validates or verification is off.
+    /// Returns the verifier for custom roots.
     ///
-    /// Built once per shared cache, like the credentials.
+    /// Returns `None` if Schannel validates the server certificate or
+    /// verification is off. The verifier is built once per shared cache, like
+    /// the credentials.
     pub(crate) fn verifier(&self) -> io::Result<Option<Arc<ServerVerifier>>> {
         let Some(roots) = self.roots.as_ref().filter(|_| self.verify) else {
             return Ok(None);
@@ -223,13 +231,15 @@ impl ClientConfig {
 ///
 /// Clones share the credentials handle, so Schannel can resume TLS sessions
 /// of connections accepted with the same configuration.
-/// A client certificate is not requested by default, and protocol versions and
+///
+/// A client certificate is not requested by default. Protocol versions and
 /// cipher suites follow Windows policy.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer, `None` disables ALPN.
+    /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer. `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
-    /// Requests proof of client key possession, not certificate trust validation.
+    /// Requests proof that the client holds the certificate's key, without
+    /// validating trust in the certificate.
     request_client_cert: bool,
     /// Verifies client certificates once Schannel completes the handshake.
     client_verifier: Option<Arc<ClientVerifier>>,
@@ -239,17 +249,17 @@ pub struct ServerConfig {
     cred: Arc<Credentials>,
 }
 
-/// Client certificate check of a server, Schannel only requests the certificate.
+/// Server-side check of client certificates. Schannel only requests the certificate.
 #[derive(Debug)]
 struct ClientVerifier {
     /// Trust anchors of client certificates.
     roots: crate::x509::CaCerts,
-    /// A client without a certificate is rejected.
+    /// Whether a client without a certificate is rejected.
     required: bool,
 }
 
 impl ServerConfig {
-    /// Construct Schannel server configuration with the server certificate.
+    /// Constructs a Schannel server configuration with the server certificate.
     ///
     /// ALPN accepts `h2` and `http/1.1`, in that order. Client certificates are
     /// not requested. Credentials are acquired immediately and retain `cert`
@@ -263,11 +273,12 @@ impl ServerConfig {
         Self::with_min_version(cert, None)
     }
 
-    /// Like [`new`](Self::new); a `min_version` disables older protocols on the
-    /// credentials, which Windows policy can't enable again.
+    /// Like [`new`](Self::new), with an optional minimum protocol version.
     ///
-    /// A TLS 1.3 minimum needs `SCH_CREDENTIALS` (Windows 10 1809 and later) and
-    /// a Windows version with a TLS 1.3 server, see [`supports_tls13_server`].
+    /// A `min_version` disables older protocols on the credentials, and Windows
+    /// policy can't enable them again. A TLS 1.3 minimum needs `SCH_CREDENTIALS`
+    /// (Windows 10 1809 and later) and a Windows version with a TLS 1.3 server.
+    /// See [`supports_tls13_server`].
     pub(crate) fn with_min_version(
         cert: Certificate,
         min_version: Option<TlsVersion>,
@@ -283,8 +294,8 @@ impl ServerConfig {
 
     /// Set ALPN protocols accepted from clients, in preference order.
     ///
-    /// An empty list disables ALPN. A client that offers ALPN protocols, none
-    /// of them configured, is rejected with a fatal `no_application_protocol`
+    /// An empty list disables ALPN. A client that offers ALPN protocols but none
+    /// of the configured ones is rejected with a fatal `no_application_protocol`
     /// alert.
     ///
     /// # Panics
@@ -302,17 +313,18 @@ impl ServerConfig {
     /// The handshake completes without one if the client does not send it.
     /// A certificate sent by the client is available as [`PeerCert`].
     ///
-    /// Schannel checks that the client owns the certificate's private key,
-    /// but does not validate the certificate, the application must check it.
+    /// Schannel checks that the client owns the certificate's private key but
+    /// does not validate the certificate. The application must check it.
     #[must_use]
     pub fn request_client_cert(mut self, request: bool) -> Self {
         self.request_client_cert = request;
         self
     }
 
-    /// Requests a client certificate and verifies it against `roots` once
-    /// Schannel completes the handshake; `required` also rejects clients
-    /// without one.
+    /// Requests a client certificate and verifies it against `roots`.
+    ///
+    /// Verification runs once Schannel completes the handshake. With `required`,
+    /// clients without a certificate are rejected as well.
     pub(crate) fn verify_client_cert(
         mut self,
         roots: crate::x509::CaCerts,
@@ -335,20 +347,20 @@ impl ServerConfig {
 struct Credentials {
     /// Initialized handle owned by this value and freed by `FreeCredentialsHandle`.
     handle: SecHandle,
-    /// Keeps the certificate alive
+    /// Keeps the certificate alive.
     _cert: Option<Certificate>,
 }
 
 // SAFETY: Schannel credentials handles can be used from multiple threads,
 // and `Certificate` only holds a reference-counted certificate context.
 unsafe impl Send for Credentials {}
-// SAFETY: see `Send`, the handle is only read after acquisition.
+// SAFETY: see `Send`. The handle is only read after acquisition.
 unsafe impl Sync for Credentials {}
 
 impl Credentials {
     /// Acquires client credentials.
     ///
-    /// Without `auto_validation` Schannel checks neither the certificate nor the name.
+    /// Without `auto_validation`, Schannel checks neither the certificate nor the name.
     fn outbound(
         auto_validation: bool,
         cert: Option<Certificate>,
@@ -371,10 +383,12 @@ impl Credentials {
         Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert), min_version)
     }
 
-    /// Acquires inbound or outbound credentials using the OS-supported configuration structure.
+    /// Acquires inbound or outbound credentials with the configuration structure
+    /// the OS supports.
     ///
-    /// Retains the certificate alongside the handle. Failure is reported
-    /// directly; a modern-credentials error does not trigger a legacy retry.
+    /// The certificate is retained alongside the handle. Failures are reported
+    /// directly: an error with `SCH_CREDENTIALS` does not trigger a retry with
+    /// the legacy `SCHANNEL_CRED`.
     fn acquire(
         direction: u32,
         flags: u32,
@@ -437,7 +451,8 @@ impl Credentials {
         let mut handle = SecHandle::default();
         let mut expiry = 0i64;
         // SAFETY: `auth_data` points to an initialized credentials structure whose
-        // certificate array and TLS parameters outlive the call; the out pointers are locals.
+        // certificate array and TLS parameters outlive the call. The out pointers
+        // are locals.
         let status = unsafe {
             AcquireCredentialsHandleW(
                 ptr::null(),
@@ -503,8 +518,8 @@ fn disabled_protocols(direction: u32, min_version: TlsVersion) -> u32 {
 
 /// Protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for `min_version`.
 ///
-/// `None` for TLS 1.3, which `SCHANNEL_CRED` can't enable; zero would enable
-/// the system default protocols instead.
+/// Returns `None` for TLS 1.3, which `SCHANNEL_CRED` can't enable. Returning
+/// zero instead would enable the system default protocols.
 fn enabled_protocols(direction: u32, min_version: TlsVersion) -> Option<u32> {
     let [_, _, tls10, tls11, tls12] = protocol_flags(direction);
     match min_version {
@@ -528,17 +543,17 @@ fn os_version() -> (u32, u32) {
     (info.dwMajorVersion, info.dwBuildNumber)
 }
 
-/// `SCH_CREDENTIALS` is supported since Windows 10 1809, earlier versions
-/// support `SCHANNEL_CRED` only.
+/// `SCH_CREDENTIALS` is supported since Windows 10 1809.
 ///
-/// Errors of `SCH_CREDENTIALS` are reported as is, a fallback to
-/// `SCHANNEL_CRED` would hide them and offer older protocols only.
+/// Earlier versions support only `SCHANNEL_CRED`. Errors with `SCH_CREDENTIALS`
+/// are reported as is. A fallback to `SCHANNEL_CRED` would hide them and offer
+/// only older protocols.
 fn supports_sch_credentials() -> bool {
     os_version() >= (10, 17763)
 }
 
-/// Schannel has a TLS 1.3 server since Windows Server 2022 (build 20348),
-/// which Windows 11 includes.
+/// Schannel has had a TLS 1.3 server since Windows Server 2022 (build 20348).
+/// Windows 11 includes it as well.
 pub(crate) fn supports_tls13_server() -> bool {
     os_version() >= (10, 20348)
 }
@@ -561,8 +576,8 @@ impl Drop for Credentials {
 /// The peer's end-entity certificate in DER encoding.
 ///
 /// Equivalent to querying [`PeerCertDer`]. No value is returned if the peer
-/// supplied no certificate. In particular, a requested client certificate
-/// still requires application-level trust validation.
+/// supplied no certificate. A requested client certificate still requires
+/// trust validation by the application.
 #[derive(Clone, Debug)]
 pub struct PeerCert(
     /// Owned DER-encoded certificate bytes.
@@ -572,12 +587,14 @@ pub struct PeerCert(
 #[derive(Debug)]
 /// Encrypts and decrypts either side of a Windows Schannel TLS connection.
 ///
-/// Created by this module's handshake functions and services. Application
-/// writes wait during post-handshake negotiation. A server refuses TLS 1.2
-/// renegotiation: it would skip client certificate verification. A client
-/// fails a TLS 1.2 renegotiation that changes the server certificate. Shutdown
-/// sends `close_notify` after pending writes and waits for peer closure or
-/// transport EOF.
+/// Created by this module's handshake functions and services.
+///
+/// Application writes wait during post-handshake negotiation. A server refuses
+/// TLS 1.2 renegotiation because it would skip client certificate verification.
+/// A client fails a TLS 1.2 renegotiation that changes the server certificate.
+///
+/// Shutdown sends `close_notify` after pending writes, then waits for peer
+/// closure or transport EOF.
 pub struct SchannelFilter {
     /// Single-threaded state, borrowed only within non-reentrant filter operations.
     inner: UnsafeCell<Schannel>,
@@ -590,33 +607,37 @@ struct Schannel {
     ctx: Context,
     /// Controls when records may be decrypted, application writes encrypted, or closure sent.
     state: State,
-    /// Handshake error, reported by `connect()` or `accept()` after the alert is flushed
+    /// Handshake error, reported by `connect()` or `accept()` after the alert is flushed.
     error: Option<io::Error>,
-    /// Peer sent `close_notify`
+    /// Whether the peer sent `close_notify`.
     peer_closed: bool,
 }
 
-/// Lifecycle governing handshake driving, application writes, and close-alert generation.
+/// Connection lifecycle that governs handshake driving, application writes, and
+/// close alerts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Initial negotiation; application writes remain queued.
+    /// Initial negotiation. Application writes stay queued.
     Handshaking,
     /// Established connection able to encrypt application writes.
     Streaming,
-    /// `close_notify` has been queued
+    /// `close_notify` has been queued.
     Closed,
     /// The handshake failed and an alert has been queued, or a
-    /// post-handshake exchange failed
+    /// post-handshake exchange failed.
     Failed,
-    /// Post-handshake exchange, writes wait until it completes
+    /// Post-handshake exchange. Writes wait until it completes.
     Renegotiating,
-    /// Post-handshake exchange after `close_notify` was queued; completes back to `Closed`
+    /// Post-handshake exchange after `close_notify` was queued. Returns to
+    /// `Closed` when it completes.
     ClosedRenegotiating,
 }
 
 impl FilterLayer for SchannelFilter {
-    /// Exposes established-session metadata; initial and failed handshakes expose
-    /// none except [`Engine`], which is always available.
+    /// Exposes metadata of the established session.
+    ///
+    /// [`Engine`] is always available. Nothing else is exposed during the
+    /// initial handshake or after a failed one.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<Engine>() {
             return Some(Box::new(Engine::Schannel));
@@ -646,7 +667,8 @@ impl FilterLayer for SchannelFilter {
         }
     }
 
-    /// Defers closure during renegotiation, otherwise sends the alert once and waits for the peer.
+    /// Sends the close alert once and waits for the peer. Closure is deferred
+    /// during renegotiation.
     fn shutdown(&self, buf: &FilterBuf<'_>) -> io::Result<Poll<()>> {
         let inner = self.inner_mut();
         if inner.state == State::Streaming {
@@ -654,10 +676,10 @@ impl FilterLayer for SchannelFilter {
             inner.state = State::Closed;
             buf.with_write_buffers(|_, dst| inner.ctx.close_notify(dst))?;
         }
-        // wait for the peer's close_notify, or for a post-handshake exchange
-        // to complete, writes are held back until then and close_notify is
-        // sent once streaming resumes, unless the peer already closed
-        // the connection and it is never going to arrive
+        // Wait for the peer's close_notify or for a post-handshake exchange to
+        // complete. Writes are held back until then, and close_notify is sent
+        // once streaming resumes. Don't wait if the peer already closed the
+        // connection, because its close_notify is never going to arrive.
         if matches!(
             inner.state,
             State::Closed | State::Renegotiating | State::ClosedRenegotiating
@@ -692,7 +714,8 @@ impl FilterLayer for SchannelFilter {
         result
     }
 
-    /// Encrypts application data only in the streaming state, preserving it otherwise.
+    /// Encrypts application data only in the streaming state and leaves it
+    /// queued otherwise.
     fn process_write_buf(&self, wb: &FilterBuf<'_>) -> io::Result<()> {
         let inner = self.inner_mut();
         if inner.state != State::Streaming {
@@ -755,12 +778,12 @@ impl Schannel {
         }
     }
 
-    /// Drives the handshake with buffered input, returns `true` once it is done.
+    /// Drives the handshake with buffered input and returns `true` once it is done.
     ///
-    /// Initial failures that generated an alert are saved until the outer
-    /// handshake driver can flush it. Post-handshake failures propagate
-    /// immediately and fail the connection, its peer certificate is no longer
-    /// reported. Completing renegotiation also resumes queued writes unless
+    /// An initial failure that generated an alert is saved until the outer
+    /// handshake driver can flush the alert. Post-handshake failures propagate
+    /// immediately and fail the connection, which then no longer reports its peer
+    /// certificate. Completing renegotiation also resumes queued writes, unless
     /// `close_notify` has already been queued.
     fn handshake(&mut self, rb: &FilterBuf<'_>) -> io::Result<bool> {
         let closed = self.state == State::ClosedRenegotiating;
@@ -815,13 +838,15 @@ impl Schannel {
         Ok(true)
     }
 
-    /// Decrypts buffered records, during a post-handshake exchange up to the
-    /// peer's next handshake message.
+    /// Decrypts buffered records.
     ///
-    /// During a TLS 1.2 renegotiation Schannel decrypts records only after
-    /// the `ClientHello` has been generated. A server refuses a TLS 1.2
-    /// renegotiation, it fails the connection after a fatal alert. Either
-    /// role refuses TLS 1.2 renegotiation after `close_notify`.
+    /// During a post-handshake exchange, decryption stops at the peer's next
+    /// handshake message. During a TLS 1.2 renegotiation, Schannel decrypts
+    /// records only after the `ClientHello` has been generated.
+    ///
+    /// A server refuses a TLS 1.2 renegotiation and fails the connection after
+    /// a fatal alert. Either role refuses TLS 1.2 renegotiation after
+    /// `close_notify`.
     fn decrypt(&mut self, rb: &FilterBuf<'_>) -> io::Result<Decrypted> {
         let closed = matches!(self.state, State::Closed | State::ClosedRenegotiating);
         let renegotiating = matches!(
@@ -876,19 +901,22 @@ impl SchannelFilter {
         unsafe { &*self.inner.get() }
     }
 
-    /// Borrows state exclusively; callers must release it before reentrant I/O notifications.
+    /// Borrows state exclusively. Callers must release it before reentrant I/O
+    /// notifications.
     #[allow(clippy::mut_from_ref)]
     fn inner_mut(&self) -> &mut Schannel {
         // SAFETY: see inner().
         unsafe { &mut *self.inner.get() }
     }
 
-    /// Reports only initial negotiation; post-handshake exchanges are driven by the filter.
+    /// Reports only the initial negotiation. The filter drives post-handshake
+    /// exchanges itself.
     fn is_handshaking(&self) -> bool {
         self.inner().state == State::Handshaking
     }
 
-    /// Transfers a deferred initial-handshake error to the outer driver for alert flushing.
+    /// Hands a deferred initial-handshake error to the outer driver, which
+    /// flushes the alert.
     fn take_error(&self) -> Option<io::Error> {
         self.inner_mut().error.take()
     }
@@ -896,15 +924,18 @@ impl SchannelFilter {
 
 /// Performs a client TLS handshake over `io`.
 ///
-/// `domain` is passed to Schannel as the target name for authentication and SNI;
-/// supply a DNS name or IP address without a port or IPv6 brackets. Existing
-/// filters are preserved. No handshake timeout or concurrency limit is applied;
-/// [`TlsConnector`] adds the service-configured timeout.
+/// `domain` is passed to Schannel as the target name for authentication and
+/// SNI. Pass a DNS name or IP address without a port or IPv6 brackets. Existing
+/// filters are preserved.
+///
+/// No handshake timeout or concurrency limit is applied. [`TlsConnector`] adds
+/// the service-configured timeout.
 ///
 /// # Errors
 ///
-/// Returns credential-acquisition, verification, negotiation, or transport
-/// errors. Premature transport EOF returns [`io::ErrorKind::UnexpectedEof`].
+/// Returns an error if credential acquisition, verification, negotiation, or
+/// the transport fails. Premature transport EOF returns
+/// [`io::ErrorKind::UnexpectedEof`].
 pub async fn connect<F: Filter>(
     io: Io<F>,
     domain: &str,
@@ -915,16 +946,19 @@ pub async fn connect<F: Filter>(
 
 /// Performs a server TLS handshake over `io`.
 ///
-/// Preserves existing filters and applies no handshake timeout. The handshake
-/// holds a slot of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
-/// until it completes, fails or is dropped; while the limit is reached, the call
-/// waits for a free slot before the handshake starts. The wait counts toward any
-/// timeout the caller applies. [`TlsAcceptor`] adds the service-configured timeout
-/// and readiness backpressure.
+/// Existing filters are preserved, and no handshake timeout is applied.
+/// [`TlsAcceptor`] adds the service-configured timeout and readiness
+/// backpressure.
 ///
-/// Plaintext handshake reassembly is limited to 64 KiB per message, including
-/// its four-byte header, and 1024 records. Exceeding either limit or receiving an
-/// empty plaintext handshake record fails with [`io::ErrorKind::InvalidData`].
+/// The handshake holds a slot of the per-thread limit set by
+/// [`crate::max_concurrent_ssl_accept`] until it completes, fails or is dropped.
+/// While the limit is reached, the call waits for a free slot before the
+/// handshake starts. The wait counts toward any timeout the caller applies.
+///
+/// Plaintext handshake reassembly is limited to 64 KiB and 1024 records per
+/// message. The size limit includes the four-byte message header. Exceeding
+/// either limit fails with [`io::ErrorKind::InvalidData`], as does receiving an
+/// empty plaintext handshake record.
 ///
 /// # Errors
 ///
@@ -948,8 +982,8 @@ async fn handshake<F: Filter>(io: Io<F>, ctx: Context) -> io::Result<Io<Layer<Sc
             peer_closed: false,
         }),
     };
-    // the filter starts the handshake with the buffered input when it is
-    // added, a client queues its ClientHello
+    // adding the filter starts the handshake with the buffered input, and a
+    // client queues its ClientHello
     let io = io.add_filter(filter);
     crate::utils::handshake(&io, || match io.filter().take_error() {
         Some(err) => Err(err),
@@ -968,8 +1002,9 @@ const ALPN_BUFFER_HEADER: usize = 4 + 4 + 2;
 
 /// Encodes ALPN wire names inside a native-endian SSPI application-protocols buffer.
 ///
-/// An empty list disables ALPN. Panics for empty or oversized protocol names,
-/// or when the length-prefixed wire list cannot fit in a `u16`.
+/// An empty list returns `None`, which disables ALPN. Panics if a protocol name
+/// is empty or oversized, or if the length-prefixed wire list doesn't fit in a
+/// `u16`.
 fn alpn_buffer<T: AsRef<[u8]>>(protocols: &[T]) -> Option<Arc<[u8]>> {
     // Layout for SECBUFFER_APPLICATION_PROTOCOLS:
     // u32 ProtocolListsSize, then one or more protocol lists.
@@ -1029,7 +1064,8 @@ mod tests {
     ///
     /// HOW:
     /// - Generate and import a client certificate using `PKCS12_NO_PERSIST_KEY`.
-    /// - Request outbound credentials and check the underlying `SspiError` is `SEC_E_UNKNOWN_CREDENTIALS`.
+    /// - Request outbound credentials and check the underlying `SspiError` is
+    ///   `SEC_E_UNKNOWN_CREDENTIALS`.
     #[cfg(feature = "openssl")]
     #[test]
     fn test_credentials_error_is_reported() {
@@ -1084,11 +1120,13 @@ mod tests {
         );
     }
 
-    /// STATEMENT: Client configurations share cached credentials until certificate-validation settings change.
+    /// STATEMENT: Client configurations share cached credentials until
+    /// certificate-validation settings change.
     ///
     /// HOW:
     /// - Compare credential pointers across repeated calls and a configuration clone.
-    /// - Disable validation in a clone and check only that clone gets a different credential allocation.
+    /// - Disable validation in a clone and check that only that clone gets a different
+    ///   credential allocation.
     #[test]
     fn test_shared_credentials() {
         let cfg = ClientConfig::new();
@@ -1119,7 +1157,8 @@ mod tests {
     ///
     /// HOW:
     /// - Check an empty protocol list produces no buffer.
-    /// - Encode `h2` and `http/1.1` and compare header fields, native-endian lengths, and protocol bytes.
+    /// - Encode `h2` and `http/1.1` and compare header fields, native-endian lengths,
+    ///   and protocol bytes.
     #[test]
     fn test_alpn_buffer() {
         assert!(alpn_buffer::<&[u8]>(&[]).is_none());

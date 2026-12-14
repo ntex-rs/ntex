@@ -1,21 +1,22 @@
 //! Client certificate trust verification against a set of registered CA certificates.
 //!
-//! [`CaCerts::is_trusted`] semantics (all targets):
-//! - an empty store never trusts anything;
-//! - every registered CA certificate is a trust anchor, it does not have to be self-signed
-//!   (OpenSSL `X509_V_FLAG_PARTIAL_CHAIN`);
-//! - a registered certificate that is not a CA (OpenSSL's `X509_check_ca` rule) pins itself:
-//!   a peer presenting exactly that leaf is trusted, and no certificate it issued is;
-//! - certificates sent by the peer ([`PeerCerts::chain`]) are untrusted intermediates;
-//! - a leaf, including a pinned one, and the intermediates sent by the peer must not have an
-//!   extended key usage extension without `clientAuth`;
-//! - validity periods of all certificates on the verified path, including the anchor, are
-//!   checked against `now`;
-//! - name constraints of the CAs on the path bound the leaf's SAN entries, not its subject
-//!   CN: a name-constrained CA can issue a leaf with any CN (see below for OpenSSL before 4.0);
-//! - on success the earliest `not_after` of the verified path (leaf, intermediates and
-//!   anchor) is returned, the session must not outlive it;
-//! - no revocation checking.
+//! [`CaCerts::is_trusted`] follows these rules on all targets:
+//! - An empty store never trusts anything.
+//! - Every registered CA certificate is a trust anchor and does not have to be self-signed
+//!   (OpenSSL `X509_V_FLAG_PARTIAL_CHAIN`).
+//! - A registered certificate that is not a CA (by OpenSSL's `X509_check_ca` rule) pins
+//!   itself. A peer presenting exactly that leaf is trusted, but no certificate it issued is.
+//! - Certificates sent by the peer ([`PeerCerts::chain`]) are untrusted intermediates.
+//! - The leaf, including a pinned one, and the intermediates sent by the peer must not have an
+//!   extended key usage extension without `clientAuth`.
+//! - The validity periods of all certificates on the verified path, including the anchor, are
+//!   checked against `now`.
+//! - The name constraints of the CAs on the path bound the leaf's SAN entries but not its
+//!   subject CN, so a name-constrained CA can issue a leaf with any CN. See below for OpenSSL
+//!   before 4.0.
+//! - On success, the earliest `not_after` of the verified path (leaf, intermediates and
+//!   anchor) is returned. The session must not outlive it.
+//! - Revocation is not checked.
 //!
 //! # Backends
 //!
@@ -25,26 +26,29 @@
 //! | OpenSSL only, non-Windows | OpenSSL `X509Store` with `PARTIAL_CHAIN` and the `sslclient` purpose |
 //! | windows | Crypt32 private chain engine (exclusive roots)                  |
 //!
-//! OpenSSL applies the `sslclient` purpose, as libssl does for a TLS server, so it also
-//! checks the extended key usage of the anchor, and the key usage of the leaf, pinned or
-//! not: it must allow `digitalSignature` or `keyAgreement` if present. OpenSSL, `WebPKI`
-//! and the pinned-leaf check of every backend don't accept `anyExtendedKeyUsage` in place
-//! of `clientAuth`. OpenSSL before 4.0 also applies DNS name constraints to a leaf CN that
-//! contains a dot when the leaf has no DNS SAN; OpenSSL 4.0, `WebPKI` and Crypt32 don't.
+//! OpenSSL applies the `sslclient` purpose, as libssl does for a TLS server. It therefore
+//! also checks the extended key usage of the anchor and the key usage of the leaf, pinned or
+//! not. If present, the leaf's key usage must allow `digitalSignature` or `keyAgreement`.
+//!
+//! OpenSSL, `WebPKI` and the pinned-leaf check of every backend don't accept
+//! `anyExtendedKeyUsage` in place of `clientAuth`.
+//!
+//! OpenSSL before 4.0 also applies DNS name constraints to a leaf CN that contains a dot when
+//! the leaf has no DNS SAN. OpenSSL 4.0, `WebPKI` and Crypt32 don't.
 //!
 //! The Crypt32 backend (Windows) differs from OpenSSL in these accepted ways:
-//! - weak signature algorithms (e.g. SHA-1) follow the Windows weak crypto policy;
-//! - basic constraints of certificates sent by the peer, X.509 v1 and critical extension
-//!   handling follow Crypt32 rules, and so do the extended key usage of the anchor and
-//!   `anyExtendedKeyUsage` on a chain that isn't a pinned leaf;
-//! - a pinned leaf skips the chain engine, only its validity and extended key usage are
-//!   checked;
-//! - error strings in [`TrustError`] differ.
+//! - Weak signature algorithms, such as SHA-1, follow the Windows weak crypto policy.
+//! - Crypt32 rules apply to the basic constraints of certificates sent by the peer, to X.509
+//!   v1 and to critical extension handling. They also apply to the extended key usage of the
+//!   anchor and to `anyExtendedKeyUsage` on a chain that isn't a pinned leaf.
+//! - A pinned leaf skips the chain engine. Only its validity and extended key usage are
+//!   checked.
+//! - The error strings in [`TrustError`] differ.
 //!
-//! `WebPKI` also enforces its own encoding/algorithm policy. It ignores the path length
-//! constraint and EKU of a registered CA, and the key usage of the leaf. It does not
-//! support verification times before 1970. SHA-1 thumbprints remain supported even when
-//! the crypto provider rejects SHA-1 certificate signatures.
+//! `WebPKI` also enforces its own encoding and algorithm policy. It ignores the path length
+//! constraint and EKU of a registered CA, as well as the key usage of the leaf. It does not
+//! support verification times before 1970. SHA-1 thumbprints remain supported even when the
+//! crypto provider rejects SHA-1 certificate signatures.
 use std::{fmt, time::SystemTime};
 
 use ntex_bytes::ByteString;
@@ -155,9 +159,9 @@ impl CaCerts {
 
     /// Builds a trust store from certificates, each paired with an error handler.
     ///
-    /// The handler is called with the backend error if the certificate is refused; the
-    /// certificate is then skipped. Duplicates are added once and their handler is not called.
-    /// Lets callers report refusals with their own context (e.g. a configured name).
+    /// If the backend refuses a certificate, its handler is called with the backend error and
+    /// the certificate is skipped. This lets callers report refusals with their own context,
+    /// such as a configured name. Duplicates are added once and their handler is not called.
     pub fn from_certs_with<I, F>(certs: I) -> Self
     where
         I: IntoIterator<Item = (Certificate, F)>,
@@ -171,12 +175,15 @@ impl CaCerts {
     /// Sets the rustls crypto provider that verifies the chain signatures.
     ///
     /// Outside Windows, [`is_trusted`](Self::is_trusted) accepts the signature algorithms of
-    /// this provider. Without it, each verification uses the process default provider, or
-    /// ring when none is installed and the `rustls-ring` feature is enabled. Pass the
-    /// provider of the TLS acceptor, see
-    /// [`TlsServerConfig::rustls_provider`](crate::server::TlsServerConfig::rustls_provider),
-    /// so the handshake and this check accept the same algorithms, for example when a FIPS
-    /// provider is not the process default. Windows verifies with Crypt32 and ignores it.
+    /// this provider. Without it, each verification uses the process default provider. If none
+    /// is installed and the `rustls-ring` feature is enabled, it uses ring.
+    ///
+    /// Pass the provider of the TLS acceptor (see
+    /// [`TlsServerConfig::rustls_provider`](crate::server::TlsServerConfig::rustls_provider))
+    /// so the handshake and this check accept the same algorithms. This matters, for example,
+    /// when a FIPS provider is not the process default.
+    ///
+    /// Windows verifies with Crypt32 and ignores the provider.
     #[cfg(feature = "rustls")]
     #[cfg_attr(windows, allow(unused_mut))]
     #[must_use]
@@ -213,11 +220,11 @@ impl CaCerts {
 
     /// Verifies the peer certificates against the registered CA certificates at time `now`.
     ///
-    /// Returns the earliest `not_after` of the verified path, see the module docs.
+    /// Returns the earliest `not_after` of the verified path (see the module docs).
     ///
     /// # Errors
     /// - [`TrustError::Unauthenticated`] if no CA certificates are registered or the peer
-    ///   certificate is rejected;
+    ///   certificate is rejected.
     /// - [`TrustError::Internal`] if the verification could not be performed.
     pub fn is_trusted(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         self.0.is_trusted(peer, now)
@@ -238,9 +245,9 @@ impl fmt::Debug for CaCerts {
 
 /// Registered CA certificates (trust anchors) backed explicitly by OpenSSL `X509Store`.
 ///
-/// Uses OpenSSL with `PARTIAL_CHAIN` and the `sslclient` purpose regardless of whether
-/// `rustls` is also enabled or the target is Windows. See the module docs for OpenSSL
-/// verification semantics.
+/// It uses OpenSSL with `PARTIAL_CHAIN` and the `sslclient` purpose, even when `rustls` is
+/// also enabled or the target is Windows. See the module docs for the OpenSSL verification
+/// semantics.
 #[doc(hidden)]
 #[cfg(feature = "openssl")]
 pub struct OpensslCaCerts(Inner<openssl::Store>);
@@ -261,9 +268,9 @@ impl OpensslCaCerts {
 
     /// Builds a trust store from certificates, each paired with an error handler.
     ///
-    /// The handler is called with the OpenSSL error if the certificate is refused; the
-    /// certificate is then skipped. Duplicates are added once and their handler is not called.
-    /// Lets callers report refusals with their own context (e.g. a configured name).
+    /// If OpenSSL refuses a certificate, its handler is called with the OpenSSL error and the
+    /// certificate is skipped. This lets callers report refusals with their own context, such
+    /// as a configured name. Duplicates are added once and their handler is not called.
     pub fn from_certs_with<I, F>(certs: I) -> Self
     where
         I: IntoIterator<Item = (Certificate, F)>,
@@ -292,11 +299,11 @@ impl OpensslCaCerts {
 
     /// Verifies the peer certificates against the registered CA certificates at time `now`.
     ///
-    /// Returns the earliest `not_after` of the verified path, see the module docs.
+    /// Returns the earliest `not_after` of the verified path (see the module docs).
     ///
     /// # Errors
     /// - [`TrustError::Unauthenticated`] if no CA certificates are registered or the peer
-    ///   certificate is rejected;
+    ///   certificate is rejected.
     /// - [`TrustError::Internal`] if the verification could not be performed.
     pub fn is_trusted(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         self.0.is_trusted(peer, now)
@@ -327,11 +334,11 @@ mod tests {
     use crate::x509::testgen::{self, San};
 
     /// Fixed-date fixtures (P-256, SHA-256) so the tests run on every backend:
-    /// - `root` 2020..2120 -> `inter` (CA) 2021..2110 -> `leaf` 2022..2100;
-    /// - `other` 2020..2120, unrelated self-signed CA;
-    /// - `shortroot` 2020..2060 -> `shortleaf` 2022..2100;
-    /// - `badbc` 2020..2120 -> `badbcleaf` 2022..2100: `badbc` has key usage
-    ///   `digitalSignature, keyCertSign` and basic constraints with a path length of 2^32
+    /// - `root` 2020..2120 -> `inter` (CA) 2021..2110 -> `leaf` 2022..2100.
+    /// - `other` 2020..2120, an unrelated self-signed CA.
+    /// - `shortroot` 2020..2060 -> `shortleaf` 2022..2100.
+    /// - `badbc` 2020..2120 -> `badbcleaf` 2022..2100. `badbc` has key usage
+    ///   `digitalSignature, keyCertSign`. Its basic constraints have a path length of 2^32
     ///   (shown as `CA:FALSE`), which x509-parser can't decode.
     fn c(name: &str) -> Certificate {
         crate::x509::test_provider();
@@ -365,7 +372,8 @@ mod tests {
 
     const NOW: u64 = 2050;
 
-    /// STATEMENT: Trust store diagnostics list registered certificates once without exposing backend internals.
+    /// STATEMENT: The trust store's debug output lists each registered certificate once and
+    /// doesn't expose backend internals.
     ///
     /// HOW:
     /// - Format an empty store and a store constructed with a duplicate root.
@@ -378,10 +386,12 @@ mod tests {
         assert_eq!(format!("{store:?}"), format!("CaCerts([{root:?}])"));
     }
 
-    /// STATEMENT: Generated EC and RSA private keys are redacted in normal and pretty diagnostics.
+    /// STATEMENT: Generated EC and RSA private keys are redacted in normal and pretty debug
+    /// output.
     ///
     /// HOW:
-    /// - Generate both supported key kinds and check both formatting modes against the redacted label.
+    /// - Generate both supported key kinds and check both formatting modes against the
+    ///   redacted label.
     #[test]
     fn debug_generated_keys_are_redacted() {
         for key in [testgen::key(), testgen::rsa_key()] {
@@ -393,7 +403,7 @@ mod tests {
     /// STATEMENT: Empty stores reject every peer.
     ///
     /// HOW:
-    /// - Verify the fixed leaf/intermediate against an empty store and check its error.
+    /// - Verify the fixed leaf and intermediate against an empty store and check the error.
     #[test]
     fn empty_store() {
         let peer = PeerCerts::new(c("leaf"), vec![c("inter")]);
@@ -410,7 +420,9 @@ mod tests {
     /// STATEMENT: A root trusts its complete chain but not missing or unrelated issuers.
     ///
     /// HOW:
-    /// - Register duplicate roots and verify the fixed chain, then remove or replace its issuer.
+    /// - Register duplicate roots and verify the fixed chain.
+    /// - Verify again without the intermediate, and against a store with only an unrelated
+    ///   root.
     #[test]
     fn chain_to_root() {
         let store = CaCerts::from_certs([c("root"), c("root")]);
@@ -441,7 +453,8 @@ mod tests {
     /// STATEMENT: Intermediates and exact leaves can be registered as anchors.
     ///
     /// HOW:
-    /// - Verify a leaf against its intermediate and itself; reject its expired pin.
+    /// - Verify a leaf against its intermediate and against itself as a pin.
+    /// - Reject the pin after it expires.
     #[test]
     fn partial_chain() {
         // intermediate as anchor, expiry is min(leaf, inter)
@@ -518,7 +531,8 @@ mod tests {
         ));
     }
 
-    /// STATEMENT: `WebPKI` reports unsupported historical verification times explicitly.
+    /// STATEMENT: `WebPKI` rejects verification times before the Unix epoch with an explicit
+    /// error.
     ///
     /// HOW:
     /// - Attempt verification one second before the Unix epoch and check the internal error.
@@ -537,7 +551,8 @@ mod tests {
     ///
     /// HOW:
     /// - Generate a chain whose intermediate expires before its leaf and root.
-    /// - Require the intermediate's expiry now and reject the chain a day after it.
+    /// - Check that verification now returns the intermediate's expiry, and that the chain is
+    ///   rejected a day after it.
     #[test]
     fn intermediate_expiry() {
         let san = San::default();
@@ -567,9 +582,10 @@ mod tests {
     /// STATEMENT: CA trust and exact leaf pins both enforce client-auth EKU.
     ///
     /// HOW:
-    /// - Issue leaves without EKU, with client-auth, with both, and server-auth only.
-    /// - Verify each under the CA and as its own pin; only the server-auth leaf is rejected,
-    ///   and an accepted pin expires with the leaf.
+    /// - Issue leaves with no EKU, with client-auth, with both server-auth and client-auth,
+    ///   and with server-auth only.
+    /// - Verify each under the CA and as its own pin. Only the server-auth-only leaf is
+    ///   rejected, and an accepted pin expires with the leaf.
     /// - Reject a client-auth leaf issued by a server-auth-only intermediate.
     #[test]
     fn client_auth_usage() {
@@ -625,8 +641,8 @@ mod tests {
     /// HOW:
     /// - Register a self-signed certificate without basic constraints and issue a child
     ///   with its key.
-    /// - The registered certificate is trusted; the child is rejected whether or not the
-    ///   peer also sends the registered certificate.
+    /// - Check that the registered certificate is trusted, and that the child is rejected
+    ///   whether or not the peer also sends the registered certificate.
     #[test]
     fn pinned_leaf_does_not_issue() {
         let san = San::default();
@@ -654,13 +670,13 @@ mod tests {
     }
 
     /// STATEMENT: A registered certificate with malformed basic constraints is not a CA on
-    /// any backend: it pins itself but can't issue, even with key usage `keyCertSign`.
+    /// any backend. It pins itself but can't issue, even with key usage `keyCertSign`.
     ///
     /// HOW:
     /// - Register the `badbc` fixture, whose basic constraints OpenSSL shows as `CA:FALSE`
     ///   but x509-parser can't decode, and check the store keeps it.
-    /// - `badbc` itself is trusted; `badbcleaf`, signed with its key, is rejected whether or
-    ///   not the peer also sends `badbc`.
+    /// - Check that `badbc` itself is trusted, and that `badbcleaf`, signed with its key, is
+    ///   rejected whether or not the peer also sends `badbc`.
     #[test]
     fn malformed_basic_constraints_do_not_issue() {
         let now = year(NOW);
@@ -686,8 +702,8 @@ mod tests {
     ///   either the root (the peer sends the CA) or the CA itself.
     /// - Trust a leaf with DNS SAN `x.partner.example` and CN `admin.corp.example`, and check
     ///   `auth::field` returns that CN as the subject.
-    /// - Reject a leaf with DNS SAN `admin.corp.example`, with the backend's name constraint
-    ///   error.
+    /// - Check that a leaf with DNS SAN `admin.corp.example` is rejected with the backend's
+    ///   name constraint error.
     #[test]
     fn dns_name_constraints_bound_san_not_cn() {
         use crate::x509::auth::{NameField, field};
@@ -771,11 +787,13 @@ mod tests {
         assert!(ErrorStack::get().errors().is_empty());
     }
 
-    /// STATEMENT: Rejected anchors invoke their callback and do not displace valid deduplicated anchors.
+    /// STATEMENT: Rejected anchors invoke their callback and do not displace valid
+    /// deduplicated anchors.
     ///
     /// HOW:
     /// - Supply a CA with duplicate basic constraints between two copies of a valid root.
-    /// - Check its callback fires once and the remaining store still authenticates the fixture chain.
+    /// - Check that its callback fires once and the remaining store still authenticates the
+    ///   fixture chain.
     #[cfg(all(not(windows), feature = "rustls"))]
     #[test]
     fn rejected_anchor_callback() {
@@ -810,11 +828,13 @@ mod tests {
         );
     }
 
-    /// STATEMENT: `OpensslCaCerts` formats registered certificates once, rejects every peer when
-    /// empty, and enforces OpenSSL `X509Store` trust semantics even when `rustls` is also enabled.
+    /// STATEMENT: `OpensslCaCerts` enforces OpenSSL `X509Store` trust semantics even when
+    /// `rustls` is also enabled. It formats registered certificates once and rejects every
+    /// peer when empty.
     ///
     /// HOW:
-    /// - Format an empty store and a deduplicated store, and reject a peer against the empty store.
+    /// - Format an empty store and a deduplicated store, and reject a peer against the empty
+    ///   store.
     /// - Verify complete chains, partial chains, pinned leaves, path expiry, `now` bounds,
     ///   expired anchors, malformed basic constraints, and OpenSSL DNS name constraint errors.
     /// - Reject a forged signature and check the thread's OpenSSL error queue is drained.

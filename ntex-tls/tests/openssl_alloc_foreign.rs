@@ -42,8 +42,8 @@ unsafe extern "C" fn foreign_realloc(
 /// Foreign deallocation hook backed by the C allocator, counting calls.
 unsafe extern "C" fn foreign_free(p: *mut c_void, _: *const c_char, _: c_int) {
     FREES.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: OpenSSL passes a null pointer or a live block from these C-allocator hooks, freed
-    // once.
+    // SAFETY: OpenSSL passes a null pointer or a live block from these C-allocator hooks, and
+    // each block is freed once.
     unsafe { libc::free(p) }
 }
 
@@ -52,15 +52,15 @@ unsafe extern "C" fn foreign_free(p: *mut c_void, _: *const c_char, _: c_int) {
 ///
 /// HOW:
 /// - Install C-allocator hooks before OpenSSL use, then allocate through OpenSSL.
-/// - Confirm `CRYPTO_set_mem_functions` still accepts the foreign hooks, so only
+/// - Confirm that `CRYPTO_set_mem_functions` still accepts the foreign hooks, so only
 ///   the hook check prevents replacement.
-/// - Confirm `use_global_allocator` returns `false`, the installed hooks are unchanged,
-///   and freeing the earlier block goes through the foreign hook.
+/// - Confirm that `use_global_allocator` returns `false`, the installed hooks are
+///   unchanged, and freeing the earlier block goes through the foreign hook.
 #[test]
 fn foreign_hooks_are_not_replaced() {
-    // SAFETY: This sole test installs hooks before OpenSSL use; hook queries use valid output
-    // slots.
-    // The allocated block is freed once through the same unchanged C-allocator hooks.
+    // SAFETY: This sole test installs hooks before OpenSSL use, and hook queries use valid
+    // output slots. The allocated block is freed once through the same unchanged C-allocator
+    // hooks.
     unsafe {
         assert_eq!(
             CRYPTO_set_mem_functions(foreign_malloc, foreign_realloc, foreign_free),

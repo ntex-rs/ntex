@@ -13,8 +13,8 @@ use crate::TlsConfig;
 ///
 /// Accepts [`Connect`] requests with [`SharedCfg`] service state. Binding,
 /// readiness, and shutdown are forwarded to the underlying transport connector.
-/// The [`TlsConfig`] timeout covers TLS negotiation after transport
-/// establishment, not DNS resolution or TCP connection setup.
+/// The [`TlsConfig`] timeout covers only TLS negotiation after the transport is
+/// established. It does not cover DNS resolution or TCP connection setup.
 ///
 /// The result keeps the backend filter type: `Io<Layer<B::Filter, F>>`, where
 /// `Io<F>` is the transport's I/O.
@@ -40,7 +40,7 @@ impl<A: Address> TlsClientConnector<DefaultBackend, Connector<A>> {
 impl<B: Backend, A: Address> TlsClientConnector<B, Connector<A>> {
     /// Creates a connector with `backend` and the default network connector.
     ///
-    /// Builds the backend configuration; this may block.
+    /// Builds the backend configuration, which may block.
     ///
     /// # Errors
     ///
@@ -75,10 +75,10 @@ impl<B: Backend, A: Address> TlsClientConnector<B, Connector<A>> {
 impl<B: Backend, S> TlsClientConnector<B, S> {
     /// Completes a client handshake over existing I/O.
     ///
-    /// Does not call the underlying transport service. `host` is the server
-    /// name used for SNI and verification: a DNS name or IP address without a
-    /// port or IPv6 brackets. Existing filters are preserved, and the handshake
-    /// timeout comes from `cfg`'s [`TlsConfig`].
+    /// The underlying transport service is not called. `host` is the server
+    /// name used for SNI and verification. It is a DNS name or IP address
+    /// without a port or IPv6 brackets. Existing filters are preserved. The
+    /// handshake timeout comes from the [`TlsConfig`] in `cfg`.
     ///
     /// # Errors
     ///
@@ -121,7 +121,7 @@ where
     type Res = Io<Layer<B::Filter, F>>;
     type Error = Error<ConnectError>;
 
-    /// Establishes transport, then upgrades it using the normalized request host.
+    /// Establishes the transport, then upgrades it using the normalized request host.
     async fn call(
         &self,
         req: Connect<A>,

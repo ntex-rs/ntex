@@ -12,14 +12,15 @@ use crate::{MAX_SSL_ACCEPT_COUNTER, TlsConfig, openssl::SslFilter};
 #[derive(Clone)]
 /// Upgrades existing I/O connections to server-side TLS using OpenSSL.
 ///
-/// Reads [`TlsConfig`] from each connection's configuration. Readiness waits for
-/// spare capacity of the per-thread limit set by [`crate::max_concurrent_ssl_accept`]
-/// without reserving it; each call takes a slot like [`super::accept()`], waiting
-/// within the handshake timeout if the limit is reached, and holds it until
-/// completion, error, timeout, or cancellation. Clones share both the OpenSSL
-/// context and counter.
+/// Reads [`TlsConfig`] from each connection's configuration. Clones share both
+/// the OpenSSL context and the handshake counter. Existing filters remain below
+/// the returned [`SslFilter`].
 ///
-/// Existing filters remain below the returned [`SslFilter`].
+/// The per-thread handshake limit is set by [`crate::max_concurrent_ssl_accept`].
+/// Readiness waits for spare capacity under this limit, without reserving it.
+/// Each call takes a slot like [`super::accept()`] and holds it until
+/// completion, error, timeout, or cancellation. If the limit is reached, the
+/// call waits for a slot within the handshake timeout.
 pub struct SslAcceptor {
     /// Certificate and TLS policy used to create each connection's session.
     acceptor: ssl::SslAcceptor,
@@ -30,8 +31,8 @@ pub struct SslAcceptor {
 impl SslAcceptor {
     /// Creates a service from a prepared OpenSSL acceptor.
     ///
-    /// Captures the current thread's handshake counter without changing the
-    /// supplied certificate, verification, or protocol settings.
+    /// Captures the current thread's handshake counter. The supplied certificate,
+    /// verification, and protocol settings are left unchanged.
     pub fn new(acceptor: ssl::SslAcceptor) -> Self {
         MAX_SSL_ACCEPT_COUNTER.with(|conns| SslAcceptor {
             acceptor,
@@ -57,8 +58,9 @@ impl<F: Filter, St> Service<St, Io<F>> for SslAcceptor {
         Ok(())
     }
 
-    /// Creates the session, then takes a slot and runs the handshake, both within
-    /// the I/O-configured timeout.
+    /// Creates the session, then takes a slot and runs the handshake.
+    ///
+    /// The I/O-configured timeout covers both the wait for a slot and the handshake.
     async fn call(&self, io: Io<F>, _: Ctx<'_, Self, St>) -> Result<Self::Res, Self::Error> {
         let ssl = ssl::Ssl::new(self.acceptor.context()).map_err(io::Error::other)?;
         let cfg: Cfg<TlsConfig> = io.cfg().ctx().get();
