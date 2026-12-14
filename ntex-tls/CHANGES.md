@@ -25,6 +25,16 @@
   with a bad signature or an expired issuer. The `ChainPublishing` docs
   recommend `UserOnly` or `Off` for archives from untrusted sources
 
+* schannel: corrected the client docs on custom roots: the server certificate
+  is checked before the client sends a requested client certificate, so a
+  rejected server never receives it; they said it was checked once the
+  handshake completed
+
+* openssl: documented that the client refuses server-initiated TLS 1.2
+  renegotiation only with OpenSSL 1.1.0h+, BoringSSL and aws-lc; with LibreSSL
+  and older OpenSSL a server can renegotiate to another verified certificate,
+  which peer certificate queries then return
+
 ## [4.12.1] - 2026-12-13
 
 * x509: expose `OpensslCaCerts` (under the `openssl` feature) to use OpenSSL

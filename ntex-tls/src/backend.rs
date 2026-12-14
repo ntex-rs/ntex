@@ -13,6 +13,14 @@
 /// the session to resume must be set on each connection. The rustls and
 /// Schannel backends resume sessions with servers they connected to before.
 ///
+/// Server-initiated TLS 1.2 renegotiation is refused with OpenSSL 1.1.0h+,
+/// BoringSSL and aws-lc. With LibreSSL and older OpenSSL the library's default
+/// applies: a server can renegotiate and switch to another certificate that
+/// passes the same verification, and peer certificate queries such as
+/// [`PeerCertDer`](crate::PeerCertDer) then return the new one. The rustls
+/// backend refuses renegotiation too, and the Schannel backend fails one that
+/// changes the server certificate.
+///
 /// # Server
 ///
 /// Starts from Mozilla's intermediate profile (TLS 1.2 and 1.3), see the
@@ -35,6 +43,9 @@ pub struct Openssl;
 ///
 /// Without custom roots, the operating system trust store is loaded when the
 /// configuration is built.
+///
+/// Server-initiated TLS 1.2 renegotiation is refused with a `no_renegotiation`
+/// warning alert; a second request fails the connection.
 ///
 /// # Server
 ///
@@ -71,8 +82,12 @@ pub struct Rustls;
 /// store or turns this off.
 ///
 /// With custom trust roots, Schannel's own validation is disabled and the
-/// server certificate is checked once the handshake completes; a failure sends
-/// a fatal alert and fails the handshake with [`std::io::ErrorKind::InvalidData`]:
+/// server certificate is checked when the server sends it, before the client
+/// sends its next handshake flight, which carries a requested client
+/// certificate and its signature. A failure sends a fatal alert instead of
+/// that flight and fails the handshake with
+/// [`std::io::ErrorKind::InvalidData`], so a rejected server never receives
+/// the client identity:
 /// - only the configured roots are trusted, the Windows trust store is not
 ///   used; a configured intermediate CA is a trust anchor too (partial chain),
 ///   and so is a configured server certificate, which is then trusted by
@@ -86,18 +101,12 @@ pub struct Rustls;
 /// - revocation is not checked;
 /// - a TLS 1.2 renegotiation can't change the certificate, see below.
 ///
-/// Because of this late check, a server that asks for a client certificate
-/// receives the client identity's certificate chain and handshake signature
-/// before its own certificate is checked. An impostor server learns which
-/// identity the client holds, but the signature covers only that handshake
-/// and cannot be reused to log in elsewhere.
-///
 /// The client follows a server's TLS 1.2 renegotiation, for example to send
 /// a requested client certificate, but a renegotiation that changes the
 /// server certificate fails the connection with
 /// [`std::io::ErrorKind::InvalidData`] and a fatal `bad_certificate` alert,
-/// also with verification turned off. As with the late check above, the
-/// change is detected only once the renegotiation completes, after a
+/// also with verification turned off. Unlike the custom-roots check above,
+/// the change is detected only once the renegotiation completes, after a
 /// requested client certificate was sent.
 ///
 /// # Server
