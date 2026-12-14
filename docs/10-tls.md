@@ -1775,8 +1775,8 @@ application accepts. Some helpers also check certificate validity:
 
 | Helper | Behavior |
 | --- | --- |
-| `name_matches` | Matches any SAN of the chosen kind, or the first subject common name (CN); names are compared case-insensitively |
-| `field` | Extracts one identity field; rejects multiple SAN values of the chosen kind |
+| `name_matches` | Matches any SAN of the chosen kind, or the first subject common name (CN); ASCII letters are compared case-insensitively, other characters must match exactly |
+| `field` | Extracts one identity field with ASCII letters lowercased; rejects multiple SAN values of the chosen kind |
 | `validity` | Checks the certificate's validity window |
 | `thumbprint_matches` | Matches an allow-list without checking dates |
 | `verify_thumbprint` | Checks both the allow-list and validity |

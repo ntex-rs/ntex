@@ -6,7 +6,9 @@
 //! own error codes.
 //!
 //! Decisions:
-//! - Name comparison is case-insensitive (Unicode lowercase of both sides).
+//! - Name comparison is case-insensitive for ASCII letters only; other characters must
+//!   match exactly. Unicode lowercasing would merge distinct names, e.g. U+212A KELVIN SIGN
+//!   lowercases to `k`.
 //! - Subject matching uses the **first** CN attribute only.
 //! - Name constraints of the CAs that issued the certificate bound its SAN entries, not its
 //!   CN, so behind a name-constrained CA match a SAN kind instead of [`NameField::Subject`]
@@ -63,7 +65,7 @@ pub enum Failure {
 /// [`Failure::Mismatch`], or [`Failure::InvalidClientIp`] if `field` is [`NameField::Ip`] and
 /// `name` is not an IP address.
 pub fn name_matches(cert: &Certificate, field: NameField, name: &str) -> Result<(), Failure> {
-    let eq = |v: &str| v.to_lowercase() == name.to_lowercase();
+    let eq = |v: &str| v.eq_ignore_ascii_case(name);
     let san = cert.san();
     let matched = match field {
         NameField::Subject => cert.subject_cn().is_some_and(eq),
@@ -82,7 +84,7 @@ pub fn name_matches(cert: &Certificate, field: NameField, name: &str) -> Result<
     }
 }
 
-/// Returns the client name stored in the certificate `field`, lowercased.
+/// Returns the client name stored in the certificate `field`, with ASCII letters lowercased.
 ///
 /// `None` if the field is absent. IP addresses are formatted with [`IpAddr`]'s `Display`.
 ///
@@ -99,10 +101,10 @@ pub fn field(cert: &Certificate, field: NameField) -> Result<Option<String>, Fai
     }
     let san = cert.san();
     Ok(match field {
-        NameField::Subject => cert.subject_cn().map(str::to_lowercase),
-        NameField::Dns => single(&san.dns, field)?.map(|v| v.to_lowercase()),
-        NameField::Uri => single(&san.uri, field)?.map(|v| v.to_lowercase()),
-        NameField::Email => single(&san.email, field)?.map(|v| v.to_lowercase()),
+        NameField::Subject => cert.subject_cn().map(str::to_ascii_lowercase),
+        NameField::Dns => single(&san.dns, field)?.map(|v| v.to_ascii_lowercase()),
+        NameField::Uri => single(&san.uri, field)?.map(|v| v.to_ascii_lowercase()),
+        NameField::Email => single(&san.email, field)?.map(|v| v.to_ascii_lowercase()),
         NameField::Ip => match single(&san.ip, field)? {
             Some(ip) => Some(ip.addr().ok_or(Failure::MalformedSanIp)?.to_string()),
             None => None,
@@ -208,6 +210,39 @@ mod tests {
         );
         assert_eq!(field(&c, NameField::Ip), Ok(Some("::1".into())));
         assert_eq!(field(&c, NameField::Email), Ok(Some("x@y".into())));
+    }
+
+    /// STATEMENT: Name matching and extraction fold only ASCII case, so a non-ASCII name
+    /// can't match or extract as a different name.
+    ///
+    /// HOW:
+    /// - Use a subject CN with U+212A KELVIN SIGN, which Unicode lowercases to `k`, and
+    ///   check it doesn't match `kevin`, still matches with other ASCII letters in another
+    ///   case, and is extracted with the sign kept.
+    /// - Check a CN with `Ä` doesn't match `ä` and is extracted unchanged.
+    #[test]
+    fn names_fold_ascii_case_only() {
+        let subject =
+            |cn| testgen::cert(cn, false, None, &testgen::key(), &San::default(), (-1, 1));
+
+        let c = subject("\u{212A}evin");
+        assert_eq!(
+            name_matches(&c, NameField::Subject, "kevin"),
+            Err(Failure::Mismatch(NameField::Subject))
+        );
+        assert_eq!(name_matches(&c, NameField::Subject, "\u{212A}EVIN"), Ok(()));
+        assert_eq!(
+            field(&c, NameField::Subject),
+            Ok(Some("\u{212A}evin".into()))
+        );
+
+        let c = subject("Ärger");
+        assert_eq!(
+            name_matches(&c, NameField::Subject, "ärger"),
+            Err(Failure::Mismatch(NameField::Subject))
+        );
+        assert_eq!(name_matches(&c, NameField::Subject, "ÄRGER"), Ok(()));
+        assert_eq!(field(&c, NameField::Subject), Ok(Some("Ärger".into())));
     }
 
     /// STATEMENT: Thumbprint authorization requires both a matching digest and valid dates.
