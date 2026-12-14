@@ -1,5 +1,13 @@
 # Changes
 
+## [4.12.2] - 2026-12-14
+
+* x509: `auth::name_matches` and `auth::field` fold case for ASCII letters
+  only, other characters must match exactly and are returned unchanged;
+  before, Unicode lowercasing merged distinct names, so a certificate with
+  the subject CN `\u{212A}evin` (KELVIN SIGN) matched `kevin` and was
+  extracted as `kevin`
+
 ## [4.12.1] - 2026-12-13
 
 * x509: expose `OpensslCaCerts` (under the `openssl` feature) to use OpenSSL
