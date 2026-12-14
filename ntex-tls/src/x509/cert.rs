@@ -738,6 +738,7 @@ pub(crate) mod tests {
     /// HOW:
     /// - Replace the fixture's `notBefore` with dates in 1500, 1601, and 1960.
     /// - Check pre-1601 dates are rejected on Windows and representable dates retain their value.
+    /// - Check that the `Debug` output shows the year of representable dates.
     #[test]
     fn validity_time_range() {
         for date in [b"15000101000000Z", b"16010101000000Z", b"19600101000000Z"] {
@@ -763,9 +764,16 @@ pub(crate) mod tests {
             if cfg!(windows) && date == b"15000101000000Z" {
                 assert!(matches!(result, Err(Error::InvalidDer(_))));
             } else {
+                let cert = result.unwrap();
                 assert_eq!(
-                    result.unwrap().not_before(),
+                    cert.not_before(),
                     SystemTime::UNIX_EPOCH - Duration::from_secs(seconds)
+                );
+                let year = std::str::from_utf8(&date[..4]).unwrap();
+                let dbg = format!("{cert:?}");
+                assert!(
+                    dbg.contains(&format!("not_before: Jan  1 00:00:00 {year} ")),
+                    "{dbg}"
                 );
             }
         }

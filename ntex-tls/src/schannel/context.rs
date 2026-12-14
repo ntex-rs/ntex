@@ -2680,4 +2680,36 @@ mod tests {
         assert_eq!(parse(&[22, 3, 3, 0, 1, 20, 3, 3]), [(CONTENT_HANDSHAKE, 1)]);
         assert_eq!(parse(&[22, 3, 3, 0, 2, 20]), []);
     }
+
+    /// STATEMENT: The buffered server handshake is capped at `MAX_SERVER_HANDSHAKE`, holds
+    /// only handshake records, and stops growing after `ChangeCipherSpec`.
+    ///
+    /// HOW:
+    /// - Feed handshake records that fill the buffer exactly, mixed with an application data
+    ///   record. Check that only the handshake bytes are kept.
+    /// - Feed one more handshake byte and check that it fails with `InvalidData`.
+    /// - On a new buffer, feed `ChangeCipherSpec` followed by a handshake record, then
+    ///   another handshake record in a later call. Check that the buffer stays empty.
+    #[test]
+    fn test_server_handshake_limit() {
+        let full = vec![0; MAX_RECORD];
+        let mut hs = ServerHandshake::default();
+        hs.feed(&record(CONTENT_APPLICATION_DATA, &[1; 10]))
+            .unwrap();
+        for _ in 0..MAX_SERVER_HANDSHAKE / MAX_RECORD {
+            hs.feed(&record(CONTENT_HANDSHAKE, &full)).unwrap();
+        }
+        assert_eq!(hs.buf.len(), MAX_SERVER_HANDSHAKE);
+        let err = hs.feed(&record(CONTENT_HANDSHAKE, &[0])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(hs.buf.len(), MAX_SERVER_HANDSHAKE);
+
+        let mut hs = ServerHandshake::default();
+        let ccs = record(CONTENT_CHANGE_CIPHER_SPEC, &[1]);
+        let cert = record(CONTENT_HANDSHAKE, &message(HANDSHAKE_CERTIFICATE, 12));
+        hs.feed(&[ccs, cert.clone()].concat()).unwrap();
+        hs.feed(&cert).unwrap();
+        assert_eq!(hs.buf.len(), 0);
+        assert!(hs.certificates().is_none());
+    }
 }
