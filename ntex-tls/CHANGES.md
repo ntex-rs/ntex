@@ -1,5 +1,16 @@
 # Changes
 
+## [4.14.0] - Unreleased
+
+* experimental `rustls24` feature: `rustls24::{TlsClientFilter, TlsServerFilter,
+  accept}` for the rustls 0.24 prerelease (`=0.24.0-dev.3`), built on its
+  unbuffered connection API: records are decrypted in place in the transport
+  read buffer, and large writes are encrypted into buffers that become output
+  pages without another copy; `rustls24-ring` enables the `rustls-ring`
+  provider crate. There are no acceptor or connector services, no
+  rustls-typed `PeerCert`/`PeerCertChain` queries, and the response to a
+  peer's TLS 1.3 key update is sent with the next write
+
 ## [4.13.0] - 2026-12-19
 
 * schannel: imported identities send their chain from the certificates

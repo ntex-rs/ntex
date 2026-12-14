@@ -29,6 +29,11 @@ openssl = ["x509", "dep:tls_openssl", "dep:openssl-sys", "dep:foreign-types-shar
 rustls = ["x509", "dep:tls_rustls", "tls_rustls/std", "tls_rustls/tls12", "dep:rustls-webpki", "dep:rustls-native-certs", "dep:sha1", "dep:sha2", "ntex/rustls"]
 rustls-ring = ["rustls", "tls_rustls/ring"]
 
+# Experimental filter for the rustls 0.24 prerelease; its API may change with rustls.
+rustls24 = ["dep:tls_rustls24", "tls_rustls24/std"]
+# The rustls 0.24 ring provider crate; the `rustls24` tests require it.
+rustls24-ring = ["rustls24", "dep:rustls24-ring"]
+
 # Requires OpenSSL, rustls, or the native Windows backend.
 x509 = []
 
@@ -64,6 +69,10 @@ libc = { workspace = true, optional = true }
 tls_rustls = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+
+# rustls 0.24 prerelease
+tls_rustls24 = { workspace = true, optional = true }
+rustls24-ring = { workspace = true, optional = true }
 
 # x509
 base64 = { workspace = true }

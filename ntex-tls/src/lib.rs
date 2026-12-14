@@ -13,6 +13,9 @@
 //!   with TLS 1.2 and 1.3. Supply a crypto provider through the rustls
 //!   configuration. The `rustls-ring` feature enables the ring provider and also
 //!   enables `rustls`.
+//! - `rustls24` exposes experimental client/server filters for the rustls 0.24
+//!   prerelease, without services. The `rustls24-ring` feature adds its ring
+//!   provider crate.
 //! - `schannel` is kept for compatibility. Windows Schannel support is always
 //!   compiled on Windows, because `x509` requires it. Protocols, cipher suites,
 //!   and trust defaults depend on the operating system.
@@ -76,6 +79,9 @@ pub mod openssl;
 
 #[cfg(feature = "rustls")]
 pub mod rustls;
+
+#[cfg(feature = "rustls24")]
+pub mod rustls24;
 
 #[cfg(any(feature = "openssl", feature = "rustls", windows))]
 pub mod client;

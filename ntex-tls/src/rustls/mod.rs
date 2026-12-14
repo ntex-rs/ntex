@@ -63,7 +63,7 @@ pub struct PeerCertChain<'a>(
 #[cfg(test)]
 // rustls deprecates the ring provider for lacking post-quantum key exchange
 #[allow(deprecated)]
-mod tests {
+pub(crate) mod tests {
     use std::{cell::RefCell, io, rc::Rc, sync::Arc};
 
     use ntex::codec::BytesCodec;
@@ -125,7 +125,7 @@ mod tests {
         }
     }
 
-    fn server_config(alpn: bool) -> Arc<ServerConfig> {
+    pub(crate) fn server_config(alpn: bool) -> Arc<ServerConfig> {
         let certs = rustls_pemfile::certs(&mut &CERT[..])
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -144,7 +144,7 @@ mod tests {
         Arc::new(cfg)
     }
 
-    fn client_config(alpn: bool) -> Arc<ClientConfig> {
+    pub(crate) fn client_config(alpn: bool) -> Arc<ClientConfig> {
         let mut cfg = ClientConfig::builder_with_provider(
             tls_rustls::crypto::ring::default_provider().into(),
         )
