@@ -14,7 +14,7 @@ use ntex::http::HttpServiceConfig;
 use ntex::web::WebAppConfig;
 use ntex::web::{self, App, HttpResponse, HttpServer};
 use ntex::{SharedCfg, io::IoConfig, server::Affinity, server::TestServer, time::Seconds};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ntex::{rt, time::sleep};
 use ntex_tls::TlsConfig;
 
@@ -223,30 +223,54 @@ async fn test_rustls() {
     sys.stop();
 }
 
-/// STATEMENT: `HttpServer::bind_uds` serves HTTP over a Unix-domain socket.
+/// STATEMENT: `HttpServer::bind_uds` replaces an existing file at its path and serves HTTP over
+/// a Unix-domain socket with the given I/O configuration; on Windows without runtime support
+/// it fails with `Unsupported` and keeps the file.
 ///
 /// HOW:
-/// - Bind a Unix-domain endpoint and configure a client connector using `rt::unix_connect`.
-/// - Send GET through that connector, assert success, then stop the server and system.
+/// - Write a stale file at a path in the temp directory.
+/// - On Windows, when `rt::is_unix_socket_supported()` is `false` (tokio, compio), check that
+///   `bind_uds` returns `io::ErrorKind::Unsupported` and the file still exists, then return.
+/// - Otherwise start a one-worker server with `bind_uds` tagged `U` and a route that returns
+///   the tag of the connection's configuration.
+/// - Send GET through a client connector using `rt::unix_connect`, check the tag, then stop
+///   the server and system.
 #[ntex::test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn test_bind_uds() {
-    let (tx, rx) = mpsc::channel();
+    let path = std::env::temp_dir().join("ntex-uds-test");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, b"").unwrap();
 
+    #[cfg(windows)]
+    if !rt::is_unix_socket_supported() {
+        let res = HttpServer::new(async |_| {
+            App::new().service(web::resource("/").route(web::to(conn_tag)))
+        })
+        .bind_uds(&path, SharedCfg::new("U"));
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let srv_path = path.clone();
     thread::spawn(move || {
         let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
 
         sys.run(move || {
             let srv = HttpServer::new(async |_| {
-                App::new().service(
-                    web::resource("/").route(web::to(async || HttpResponse::Ok().body("test"))),
-                )
+                App::new().service(web::resource("/").route(web::to(conn_tag)))
             })
             .workers(1)
             .graceful_shutdown_timeout(Seconds(1))
             .stop_runtime()
             .disable_signals()
-            .bind_uds("/tmp/uds-test", SharedCfg::default())
+            .bind_uds(&srv_path, SharedCfg::new("U"))
             .unwrap()
             .run();
             let _ = tx.send((srv, ntex::rt::System::current()));
@@ -255,17 +279,14 @@ async fn test_bind_uds() {
     });
     let (srv, sys) = rx.recv().unwrap();
 
-    use ntex::client;
-
-    let client = client::Client::builder()
-        .connector(async |st: &SharedCfg, _| {
-            Ok(rt::unix_connect("/tmp/uds-test", st.clone())
+    let client = ntex::client::Client::builder()
+        .connector(async move |st: &SharedCfg, _| {
+            Ok(rt::unix_connect(&path, st.clone())
                 .await
                 .map_err(ntex::connect::ConnectError::from)?)
         })
         .build(SharedCfg::default());
-    let response = client.get("http://localhost").send().await.unwrap();
-    assert!(response.status().is_success());
+    assert_tag(&client, "http://localhost".to_string(), "U").await;
 
     // stop
     srv.stop(false).await;
@@ -609,13 +630,13 @@ async fn test_listen_rustls() {
 }
 
 /// Responds with the tag of the connection's I/O configuration.
-#[cfg(any(unix, all(feature = "openssl", feature = "rustls")))]
+#[cfg(any(unix, windows, all(feature = "openssl", feature = "rustls")))]
 async fn conn_tag(req: web::HttpRequest) -> HttpResponse {
     HttpResponse::Ok().body(req.io().map_or("none", |io| io.tag()))
 }
 
 /// Sends GET `url` with `client` and checks the connection's configuration tag.
-#[cfg(any(unix, all(feature = "openssl", feature = "rustls")))]
+#[cfg(any(unix, windows, all(feature = "openssl", feature = "rustls")))]
 async fn assert_tag(client: &ntex::client::Client, url: String, tag: &str) {
     let response = client.get(url.clone()).send().await.unwrap();
     assert!(response.status().is_success(), "{url}");

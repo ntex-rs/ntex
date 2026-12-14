@@ -11,6 +11,9 @@ pub enum Stream {
     /// Unix domain socket stream.
     #[cfg(unix)]
     Uds(std::os::unix::net::UnixStream),
+    /// Unix domain socket stream.
+    #[cfg(windows)]
+    Uds(std::os::windows::io::OwnedSocket),
 }
 
 impl Stream {
@@ -44,6 +47,9 @@ impl Stream {
                     ntex_net::from_unix_stream(stream, cfg)
                 }
             }
+            // ntex-net has no prepared variant for Windows Unix sockets
+            #[cfg(windows)]
+            Stream::Uds(sock) => ntex_net::from_unix_socket(sock, cfg),
         }
     }
 }
@@ -69,7 +75,7 @@ impl Connection {
     pub(crate) fn incoming_cpu(&self) -> Option<usize> {
         match self.io {
             Stream::Tcp(ref stream) => crate::affinity::incoming_cpu(stream),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Stream::Uds(_) => None,
         }
     }
@@ -79,6 +85,13 @@ pub enum Listener {
     Tcp(net::TcpListener),
     #[cfg(unix)]
     Uds(std::os::unix::net::UnixListener),
+    /// `socket2` can't read the path of an `AF_UNIX` socket on Windows, so
+    /// the listener keeps it.
+    #[cfg(windows)]
+    Uds {
+        lst: socket2::Socket,
+        path: std::path::PathBuf,
+    },
 }
 
 impl fmt::Debug for Listener {
@@ -87,6 +100,15 @@ impl fmt::Debug for Listener {
             Listener::Tcp(ref lst) => write!(f, "{lst:?}"),
             #[cfg(unix)]
             Listener::Uds(ref lst) => write!(f, "{lst:?}"),
+            #[cfg(windows)]
+            Listener::Uds { ref lst, ref path } => {
+                use std::os::windows::io::AsRawSocket;
+
+                f.debug_struct("UnixListener")
+                    .field("socket", &lst.as_raw_socket())
+                    .field("local", path)
+                    .finish()
+            }
         }
     }
 }
@@ -99,6 +121,8 @@ impl fmt::Display for Listener {
             Listener::Uds(ref lst) => {
                 write!(f, "{:?}", lst.local_addr().ok().unwrap())
             }
+            #[cfg(windows)]
+            Listener::Uds { ref path, .. } => write!(f, "{}", path.display()),
         }
     }
 }
@@ -107,6 +131,8 @@ pub(crate) enum SocketAddr {
     Tcp(net::SocketAddr),
     #[cfg(unix)]
     Uds(std::os::unix::net::SocketAddr),
+    #[cfg(windows)]
+    Uds(std::path::PathBuf),
 }
 
 impl fmt::Display for SocketAddr {
@@ -115,6 +141,8 @@ impl fmt::Display for SocketAddr {
             SocketAddr::Tcp(ref addr) => write!(f, "{addr}"),
             #[cfg(unix)]
             SocketAddr::Uds(ref addr) => write!(f, "{addr:?}"),
+            #[cfg(windows)]
+            SocketAddr::Uds(ref path) => write!(f, "{}", path.display()),
         }
     }
 }
@@ -123,7 +151,7 @@ impl fmt::Debug for SocketAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SocketAddr::Tcp(ref addr) => write!(f, "{addr:?}"),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             SocketAddr::Uds(ref addr) => write!(f, "{addr:?}"),
         }
     }
@@ -145,8 +173,8 @@ impl Listener {
     pub(crate) fn nodelay(&self) -> bool {
         match self {
             Listener::Tcp(lst) => tcp_nodelay(lst),
-            #[cfg(unix)]
-            Listener::Uds(_) => false,
+            #[cfg(any(unix, windows))]
+            Listener::Uds { .. } => false,
         }
     }
 
@@ -160,8 +188,8 @@ impl Listener {
             && match self {
                 Listener::Tcp(lst) => tcp_no_linger(lst),
                 // Closing a Unix stream never waits
-                #[cfg(unix)]
-                Listener::Uds(_) => true,
+                #[cfg(any(unix, windows))]
+                Listener::Uds { .. } => true,
             }
     }
 
@@ -173,11 +201,21 @@ impl Listener {
         Listener::Uds(lst)
     }
 
+    /// Wraps a bound and listening `AF_UNIX` socket, `path` is the path it is
+    /// bound to.
+    #[cfg(windows)]
+    pub(super) fn from_uds_socket(lst: socket2::Socket, path: std::path::PathBuf) -> Self {
+        let _ = lst.set_nonblocking(true);
+        Listener::Uds { lst, path }
+    }
+
     pub(crate) fn local_addr(&self) -> SocketAddr {
         match self {
             Listener::Tcp(lst) => SocketAddr::Tcp(lst.local_addr().unwrap()),
             #[cfg(unix)]
             Listener::Uds(lst) => SocketAddr::Uds(lst.local_addr().unwrap()),
+            #[cfg(windows)]
+            Listener::Uds { path, .. } => SocketAddr::Uds(path.clone()),
         }
     }
 
@@ -201,6 +239,11 @@ impl Listener {
             Listener::Uds(ref lst) => lst
                 .accept()
                 .map(|(stream, _)| Some((Stream::Uds(stream), None))),
+            // Unix sockets on Windows have no peer address
+            #[cfg(windows)]
+            Listener::Uds { ref lst, .. } => lst
+                .accept()
+                .map(|(sock, _)| Some((Stream::Uds(sock.into()), None))),
         }
     }
 
@@ -215,6 +258,10 @@ impl Listener {
                 {
                     let _ = std::fs::remove_file(path);
                 }
+            }
+            #[cfg(windows)]
+            Listener::Uds { ref path, .. } => {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -274,8 +321,9 @@ fn nosigpipe<T: std::os::fd::AsRawFd>(sock: &T) -> io::Result<bool> {
 }
 
 /// Accepted sockets inherit the properties of the listener, including the
-/// non-blocking mode set by [`Listener::from_tcp`] and the handle
-/// inheritance flag, `std` and `socket2` create sockets not inheritable.
+/// non-blocking mode set by [`Listener::from_tcp`] and
+/// `Listener::from_uds_socket`, and the handle inheritance flag, `std` and
+/// `socket2` create sockets not inheritable.
 #[cfg(windows)]
 fn accepts_prepared(_: &Listener) -> bool {
     true
@@ -343,6 +391,7 @@ mod listener_impl {
         fn as_socket(&self) -> BorrowedSocket<'_> {
             match *self {
                 super::Listener::Tcp(ref lst) => lst.as_socket(),
+                super::Listener::Uds { ref lst, .. } => lst.as_socket(),
             }
         }
     }
@@ -351,6 +400,7 @@ mod listener_impl {
         fn as_raw_socket(&self) -> RawSocket {
             match *self {
                 super::Listener::Tcp(ref lst) => lst.as_raw_socket(),
+                super::Listener::Uds { ref lst, .. } => lst.as_raw_socket(),
             }
         }
     }
@@ -415,8 +465,8 @@ mod tests {
     /// HOW:
     /// - Connect a client to a TCP listener wrapped with `Listener::from_tcp`, accept it and
     ///   compare the returned address with the client's local address.
-    /// - On Unix, accept a connection on a listener wrapped with `Listener::from_uds` and
-    ///   expect no address.
+    /// - On Unix and Windows, accept a connection on a Unix listener wrapped with
+    ///   `Listener::from_uds` or `Listener::from_uds_socket` and expect no address.
     #[test]
     fn accept_returns_peer_address() {
         let tcp = net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -438,14 +488,40 @@ mod tests {
             assert_eq!(peer, None);
             let _ = std::fs::remove_file(&path);
         }
+        #[cfg(windows)]
+        {
+            use socket2::{Domain, SockAddr, Socket, Type};
+
+            let path =
+                std::env::temp_dir().join(format!("ntex-srv-addr-{}.sock", std::process::id()));
+            let lst = uds_listener(&path);
+            let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            client.connect(&SockAddr::unix(&path).unwrap()).unwrap();
+            let (stream, peer) = accept(&lst);
+            assert!(matches!(stream, Stream::Uds(_)));
+            assert_eq!(peer, None);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     fn sock_ref(stream: &Stream) -> socket2::SockRef<'_> {
         match stream {
             Stream::Tcp(s) => socket2::SockRef::from(s),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Stream::Uds(s) => socket2::SockRef::from(s),
         }
+    }
+
+    /// Binds a listening `AF_UNIX` socket at `path`, replacing a stale socket file.
+    #[cfg(windows)]
+    fn uds_listener(path: &std::path::Path) -> Listener {
+        use socket2::{Domain, SockAddr, Socket, Type};
+
+        let _ = std::fs::remove_file(path);
+        let sock = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        sock.bind(&SockAddr::unix(path).unwrap()).unwrap();
+        sock.listen(1).unwrap();
+        Listener::from_uds_socket(sock, path.to_path_buf())
     }
 
     /// Accepts a connection that is already queued on `lst`.
@@ -584,5 +660,32 @@ mod tests {
             assert!(format!("{lst:?}").contains("/tmp/sock.xxxxx"));
             assert!(format!("{lst}").contains("/tmp/sock.xxxxx"));
         }
+    }
+
+    /// STATEMENT: On Windows, a Unix `Listener` reports the path it was bound to, which the
+    /// socket itself can't, and removes the socket file as its source.
+    ///
+    /// HOW:
+    /// - Bind a `socket2` `AF_UNIX` socket in the temp directory and wrap it with
+    ///   `Listener::from_uds_socket`.
+    /// - Expect the path in `Debug` and `Display` of its local address and of the listener.
+    /// - Call `remove_source`; expect the socket file to be gone.
+    #[test]
+    #[cfg(windows)]
+    fn uds_windows() {
+        let path = std::env::temp_dir().join(format!("ntex-srv-uds-{}.sock", std::process::id()));
+        let lst = uds_listener(&path);
+        let shown = path.display().to_string();
+        let debug = format!("{path:?}");
+
+        let addr = lst.local_addr();
+        assert_eq!(format!("{addr:?}"), debug);
+        assert_eq!(format!("{addr}"), shown);
+        assert!(format!("{lst:?}").contains(&debug), "{lst:?}");
+        assert_eq!(format!("{lst}"), shown);
+
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+        lst.remove_source();
+        assert!(std::fs::symlink_metadata(&path).is_err());
     }
 }

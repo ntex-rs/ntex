@@ -1,5 +1,14 @@
 # Changes
 
+## [4.9.0] - 2026-12-15
+
+* `ServerBuilder::bind_uds`, `Listeners::bind_uds` and `Listeners::bind_uds_cfg`
+  work on Windows 10 1803 or later with the neon runtime; with tokio or compio
+  they fail with `io::ErrorKind::Unsupported` before touching the path. On
+  Windows the socket uses the builder's backlog, its path must be valid UTF-8
+  and shorter than 108 bytes, and connections have no peer address.
+  `listen_uds` stays Unix-only
+
 ## [4.8.1] - 2026-12-13
 
 * `LoadBalancing::IncomingCpu` treats every worker placed on the physical core

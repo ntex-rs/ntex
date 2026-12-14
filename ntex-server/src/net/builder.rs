@@ -127,8 +127,10 @@ where
     /// Generally set in the 64-2048 range. Default value is 2048.
     ///
     /// It applies to listeners created by later [`bind`](Self::bind) and
-    /// [`configure`](Self::configure) calls. It does not affect listeners
-    /// passed to [`listen`](Self::listen) or `listen_uds`.
+    /// [`configure`](Self::configure) calls, and on Windows also to Unix
+    /// domain sockets created by later [`bind_uds`](Self::bind_uds) calls. It
+    /// does not affect listeners passed to [`listen`](Self::listen) or
+    /// `listen_uds`.
     pub fn backlog(mut self, num: i32) -> Self {
         self.backlog = num;
         self.accept.backlog(num);
@@ -307,12 +309,17 @@ where
         self.listeners(name, Listeners::with_cfg(cfg).bind(addr)?, factory)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     /// Binds a Unix domain socket and registers a service factory.
     ///
     /// Any existing file at `addr` is removed before binding. The socket file
     /// is removed again when the server stops. See [`bind`](Self::bind) for
     /// `cfg` and `factory`.
+    ///
+    /// On Windows, Unix domain sockets need Windows 10 1803 or later and the
+    /// neon runtime. With another runtime, this fails with
+    /// [`io::ErrorKind::Unsupported`] before `addr` is touched. See
+    /// [`Listeners::bind_uds`] for the other Windows limits.
     pub fn bind_uds<F, I, S>(
         self,
         name: impl AsRef<str>,
@@ -531,8 +538,8 @@ where
                             match copy {
                                 Listener::Tcp(copy) => slots[n + 1].push((idx, ep, copy)),
                                 // replicate() creates tcp listeners only
-                                #[cfg(unix)]
-                                Listener::Uds(_) => {}
+                                #[cfg(any(unix, windows))]
+                                Listener::Uds { .. } => {}
                             }
                         }
                         continue;
@@ -648,12 +655,20 @@ pub fn create_tcp_listener(addr: net::SocketAddr, backlog: i32) -> io::Result<ne
     builder.set_reuse_address(true)?;
 
     builder.bind(&SockAddr::from(addr))?;
-    // Windows silently limits a plain backlog to 200, a larger one must be
-    // requested with `SOMAXCONN_HINT(n)`, which is `-n`
     #[cfg(windows)]
-    let backlog = if backlog > 200 { -backlog } else { backlog };
+    let backlog = listen_backlog(backlog);
     builder.listen(backlog)?;
     Ok(net::TcpListener::from(builder))
+}
+
+/// Returns the `listen` argument for a backlog of `backlog` connections.
+///
+/// Windows silently limits a plain backlog to 200, for TCP and Unix domain
+/// sockets alike. A larger one must be requested with `SOMAXCONN_HINT(n)`,
+/// which is `-n`.
+#[cfg(windows)]
+pub(super) fn listen_backlog(backlog: i32) -> i32 {
+    if backlog > 200 { -backlog } else { backlog }
 }
 
 #[cfg(test)]

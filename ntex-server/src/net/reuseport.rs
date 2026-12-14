@@ -395,7 +395,7 @@ mod tests {
     fn local_addr(con: &Connection) -> net::SocketAddr {
         match con.io {
             IoStream::Tcp(ref stream) => stream.local_addr().unwrap(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             IoStream::Uds(_) => panic!("reuseport accepts tcp connections"),
         }
     }

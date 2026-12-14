@@ -1,5 +1,12 @@
 # Changes
 
+## [4.15.0] - 2026-12-15
+
+* Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
+  convert a connected Unix domain stream socket, for example one accepted from
+  a listener, into an `Io`. The `Reactor` trait has matching methods whose
+  defaults report no support; only the IOCP reactor (neon) implements them
+
 ## [4.14.2] - 2026-12-12
 
 * iocp: Report socket operations that fail with a pipe or end-of-file status
