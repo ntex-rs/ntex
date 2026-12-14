@@ -21,7 +21,7 @@
 //!
 //! | Target  | Backend                                                         |
 //! |---------|-----------------------------------------------------------------|
-//! | rustls, non-Windows | `WebPKI` with the rustls crypto provider |
+//! | rustls, non-Windows | `WebPKI` with the rustls crypto provider (`CaCerts::rustls_provider`, else the process default) |
 //! | OpenSSL only, non-Windows | OpenSSL `X509Store` with `PARTIAL_CHAIN` and the `sslclient` purpose |
 //! | windows | Crypt32 private chain engine (exclusive roots)                  |
 //!
@@ -166,6 +166,31 @@ impl CaCerts {
         Self(Inner::from_certs_with::<default_backend::Builder, _, _>(
             certs,
         ))
+    }
+
+    /// Sets the rustls crypto provider that verifies the chain signatures.
+    ///
+    /// Outside Windows, [`is_trusted`](Self::is_trusted) accepts the signature algorithms of
+    /// this provider. Without it, each verification uses the process default provider, or
+    /// ring when none is installed and the `rustls-ring` feature is enabled. Pass the
+    /// provider of the TLS acceptor, see
+    /// [`TlsServerConfig::rustls_provider`](crate::server::TlsServerConfig::rustls_provider),
+    /// so the handshake and this check accept the same algorithms, for example when a FIPS
+    /// provider is not the process default. Windows verifies with Crypt32 and ignores it.
+    #[cfg(feature = "rustls")]
+    #[cfg_attr(windows, allow(unused_mut))]
+    #[must_use]
+    pub fn rustls_provider(
+        mut self,
+        provider: std::sync::Arc<tls_rustls::crypto::CryptoProvider>,
+    ) -> Self {
+        #[cfg(windows)]
+        drop(provider);
+        #[cfg(not(windows))]
+        {
+            self.0.store.provider = Some(provider);
+        }
+        self
     }
 
     /// Number of registered certificates (duplicates are counted once).

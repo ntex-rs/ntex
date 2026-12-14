@@ -4,8 +4,10 @@
 //! any anchor can issue. Only CA certificates ([`crypto::is_ca`]) become anchors; every
 //! registered certificate also pins itself, checked for validity and client-auth extended
 //! key usage like a `WebPKI` leaf.
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tls_rustls::crypto::CryptoProvider;
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -21,6 +23,7 @@ impl BackendBuilder for Builder {
         Self(Store {
             certs: Vec::new(),
             cas: Vec::new(),
+            provider: None,
         })
     }
 
@@ -47,6 +50,9 @@ pub(super) struct Store {
     certs: Vec<(Certificate, bool)>,
     /// Registered CA certificates, the `WebPKI` anchors.
     cas: Vec<Certificate>,
+    /// Provider that verifies the chain signatures, else [`crypto::provider`] at each
+    /// verification.
+    pub(super) provider: Option<Arc<CryptoProvider>>,
 }
 
 impl BackendStore for Store {
@@ -68,8 +74,10 @@ impl BackendStore for Store {
                 Ok(leaf.not_after())
             };
         }
-        let provider =
-            crypto::provider().map_err(|e| TrustError::Internal(e.to_string().into()))?;
+        let provider = match &self.provider {
+            Some(provider) => provider.clone(),
+            None => crypto::provider().map_err(|e| TrustError::Internal(e.to_string().into()))?,
+        };
         // WebPKI trust anchors omit dates. Only offer currently valid anchors to path building.
         let valid: Vec<_> = self
             .cas
