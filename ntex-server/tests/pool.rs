@@ -1,4 +1,5 @@
 //! Worker pool and worker integration tests.
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,9 +12,14 @@ use ntex_server::{
 };
 use ntex_service::{Ctx, Service};
 
+/// Items from this value on have no incoming CPU.
+const NO_CPU: usize = 1_000_000;
+
 #[derive(Clone, Default)]
 struct Counters {
     created: Arc<AtomicUsize>,
+    /// Dropped services.
+    dropped: Arc<AtomicUsize>,
     create_failures: Arc<AtomicUsize>,
     ready_failures: Arc<AtomicUsize>,
     pause: Arc<AtomicUsize>,
@@ -60,7 +66,7 @@ struct Cfg {
     panic_on: Option<usize>,
     /// Block the worker thread when processing this item.
     block_on: Option<(usize, Duration)>,
-    /// The incoming CPU of items is `item % 1000`.
+    /// The incoming CPU of items below [`NO_CPU`] is `item % 1000`.
     incoming_cpu: bool,
     /// Duration of each call, after the item is recorded.
     call_delay: Millis,
@@ -99,6 +105,12 @@ impl Srv {
         {
             std::thread::sleep(dur);
         }
+    }
+}
+
+impl Drop for Srv {
+    fn drop(&mut self) {
+        self.cfg.c.dropped.fetch_add(1, Relaxed);
     }
 }
 
@@ -188,7 +200,7 @@ impl Endpoint for Cfg {
     }
 
     fn incoming_cpu(&self, item: &usize) -> Option<usize> {
-        self.incoming_cpu.then_some(item % 1000)
+        (self.incoming_cpu && *item < NO_CPU).then_some(item % 1000)
     }
 }
 
@@ -609,29 +621,55 @@ async fn pool_incoming_cpu() {
 /// CPU once the workers restart.
 ///
 /// HOW:
-/// - Start 2 CPU-pinned workers, then, from a helper thread that blocks the command loop,
-///   panic both workers and submit one item per allowed CPU.
+/// - Start 2 CPU-pinned workers and process items without an incoming CPU until both
+///   workers have handled one, so both receive items.
+/// - From a helper thread that blocks the command loop, panic one worker and wait until it
+///   drops its service, do the same for the other, then submit one item per allowed CPU.
+/// - Expect no incoming-CPU hit or miss yet, as every item waits in the backlog.
 /// - Expect every item to be processed and each worker restarted once.
-/// - On platforms with incoming CPU, expect the backlog items counted with some hits;
-///   otherwise expect no hits or misses.
+/// - On platforms with incoming CPU, expect each backlog item counted once with some
+///   hits; otherwise expect no hits or misses.
 #[ntex::test]
 async fn pool_incoming_cpu_backlog() {
-    const PANIC: usize = 1_000_000;
+    const PANIC: usize = NO_CPU;
+    const WARMUP: usize = NO_CPU + 1;
     let c = Counters::default();
     let mut cfg = Cfg::new(&c);
     cfg.incoming_cpu = true;
     cfg.panic_on = Some(PANIC);
     let (srv, h) = start(pool().workers(2).affinity(Affinity::Cpu), cfg);
     wait_for(|| c.created.load(Relaxed) == 2).await;
-    wait_status(&srv, ServerStatus::Ready).await;
+
+    // the server is ready once one worker is, items would wait in the backlog
+    // while the other worker is not routed
+    let mut warmup = 0;
+    loop {
+        let workers: HashSet<_> = c.threads().into_iter().map(|(_, name)| name).collect();
+        if workers.len() == 2 {
+            break;
+        }
+        assert!(warmup < 100, "items are not sent to both workers");
+        process(&h, WARMUP).await;
+        warmup += 1;
+        wait_for(|| c.items().len() == warmup).await;
+    }
 
     // blocks the command loop, the failed workers are not restarted and the
     // server stays ready, the items that find no worker wait in the backlog
-    let h2 = h.clone();
+    let (h2, c2) = (h.clone(), c.clone());
     let total = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for n in 1..=2 {
             assert_eq!(h2.process(PANIC), Ok(()));
-            std::thread::sleep(Duration::from_millis(200));
+            // the panic hook can take long, it prints a backtrace with
+            // `RUST_BACKTRACE`, the worker stops receiving items right after
+            // it drops its service
+            let mut tries = 0;
+            while c2.dropped.load(Relaxed) < n {
+                assert!(tries < 1000, "worker does not fail");
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         allowed_cpus()
             .into_iter()
@@ -642,12 +680,15 @@ async fn pool_incoming_cpu_backlog() {
     .unwrap();
     assert_eq!(total, allowed_cpus().len());
     let m = srv.metrics();
-    let (hits0, misses0) = (m.incoming_cpu_hits, m.incoming_cpu_misses);
-    wait_for(|| c.items().len() == total).await;
+    // every item waits in the backlog
+    assert_eq!((m.incoming_cpu_hits, m.incoming_cpu_misses), (0, 0));
+    wait_for(|| c.items().len() == warmup + total).await;
+    // a restarted worker can take the backlog before the other one restarts
+    wait_for(|| srv.metrics().workers.iter().all(|w| w.restarts > 0)).await;
 
     let m = srv.metrics();
     assert!(m.workers.iter().all(|w| w.restarts == 1));
-    let (hits, misses) = (m.incoming_cpu_hits - hits0, m.incoming_cpu_misses - misses0);
+    let (hits, misses) = (m.incoming_cpu_hits, m.incoming_cpu_misses);
     if cfg!(any(windows, target_os = "linux", target_os = "android")) {
         assert_eq!(hits + misses, total as u64);
         assert!(hits > 0);
