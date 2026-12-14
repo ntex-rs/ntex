@@ -587,56 +587,65 @@ async fn test_app_config_error() {
 /// socket files are removed on stop.
 ///
 /// HOW:
-/// - Create a stale file at one path, `bind_uds` there and `listen_uds` on a bound listener.
+/// - Skip unless `bind_uds` is supported (on Windows, the neon runtime).
+/// - Create a stale file at one path and `bind_uds` there; on Unix, also `listen_uds` on a
+///   bound listener.
 /// - Connect to each path and expect its tag.
-/// - Stop the server and expect both socket files removed.
-#[cfg(unix)]
+/// - Stop the server and expect the socket files removed.
 #[ntex::test]
 async fn test_uds() {
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    let dir = std::env::temp_dir();
-    let path1 = dir.join(format!("ntex-server-{}-1.sock", std::process::id()));
-    let path2 = dir.join(format!("ntex-server-{}-2.sock", std::process::id()));
+    if !uds_supported() {
+        return;
+    }
+    let path1 = uds_path("1");
     // stale socket file is removed
     std::fs::write(&path1, b"").unwrap();
-    let _ = std::fs::remove_file(&path2);
-    let lst = UnixListener::bind(&path2).unwrap();
+    #[cfg(unix)]
+    let path2 = uds_path("2");
+    #[cfg(unix)]
+    let lst = {
+        let _ = std::fs::remove_file(&path2);
+        std::os::unix::net::UnixListener::bind(&path2).unwrap()
+    };
 
     let p1 = path1.clone();
     let srv = build_test_server(ntex_server::NoConfig, async move |builder| {
-        builder
+        let builder = builder
             .bind_uds("uds1", &p1, SharedCfg::default(), async |_: &()| {
                 fn_service(async |io| write_tag(io, b"uds1").await)
             })
-            .unwrap()
+            .unwrap();
+        #[cfg(unix)]
+        let builder = builder
             .listen_uds("uds2", lst, SharedCfg::default(), async |_: &()| {
                 fn_service(async |io| write_tag(io, b"uds2").await)
             })
-            .unwrap()
+            .unwrap();
+        builder
     });
 
-    for (path, tag) in [(&path1, &b"uds1"[..]), (&path2, &b"uds2"[..])] {
-        let mut conn = UnixStream::connect(path).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut buf = Vec::new();
-        conn.read_to_end(&mut buf).unwrap();
-        assert_eq!(buf, tag);
-    }
+    assert_eq!(read_uds_tag(&path1).unwrap(), b"uds1");
+    #[cfg(unix)]
+    assert_eq!(read_uds_tag(&path2).unwrap(), b"uds2");
 
     // socket files are removed on stop
     srv.server().stop(true).await;
-    wait_for(|| !path1.exists() && !path2.exists()).await;
+    wait_for(|| !path1.exists()).await;
+    #[cfg(unix)]
+    wait_for(|| !path2.exists()).await;
 }
 
 /// STATEMENT: `bind_uds` fails when the path is a non-empty directory.
 ///
 /// HOW:
+/// - Skip unless `bind_uds` is supported (on Windows, the neon runtime).
 /// - Create a directory with a subdirectory and call `bind_uds` on it.
 /// - Expect an error.
-#[cfg(unix)]
 #[ntex::test]
 async fn test_bind_uds_error() {
+    if !uds_supported() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("ntex-server-{}-dir", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     // the path is a non-empty directory
@@ -647,8 +656,66 @@ async fn test_bind_uds_error() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Returns a socket path in the temporary directory, unique to this process.
+/// STATEMENT: On Windows, `bind_uds` fails with `Unsupported` on a runtime without Unix domain
+/// socket support, and leaves an existing file at the path untouched.
+///
+/// HOW:
+/// - Skip under neon, which supports Unix domain sockets.
+/// - Write a file at a socket path and call `bind_uds` there.
+/// - Expect `ErrorKind::Unsupported` and the file kept with its content.
+#[cfg(windows)]
+#[ntex::test]
+async fn test_bind_uds_unsupported() {
+    if uds_supported() {
+        return;
+    }
+    let path = uds_path("unsupported");
+    std::fs::write(&path, b"keep").unwrap();
+    let res = build().bind_uds("uds", &path, SharedCfg::default(), async |_: &()| {
+        fn_service(echo)
+    });
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// STATEMENT: On Windows, `bind_uds` fails with `InvalidInput` for a path of 108 bytes or more,
+/// and leaves an existing file at the path untouched.
+///
+/// HOW:
+/// - Skip unless the runtime supports Unix domain sockets (neon).
+/// - Write a file at a path longer than 108 bytes and call `bind_uds` there.
+/// - Expect `ErrorKind::InvalidInput` and the file kept with its content.
+#[cfg(windows)]
+#[ntex::test]
+async fn test_bind_uds_long_path() {
+    if !uds_supported() {
+        return;
+    }
+    let path = uds_path(&"x".repeat(108));
+    assert!(path.as_os_str().len() > 108);
+    std::fs::write(&path, b"keep").unwrap();
+    let res = build().bind_uds("uds", &path, SharedCfg::default(), async |_: &()| {
+        fn_service(echo)
+    });
+    assert_eq!(res.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Returns whether `bind_uds` is supported, which is always the case on Unix.
 #[cfg(unix)]
+fn uds_supported() -> bool {
+    true
+}
+
+/// Returns whether `bind_uds` is supported, which on Windows needs the neon runtime.
+#[cfg(windows)]
+fn uds_supported() -> bool {
+    ntex_net::is_unix_socket_supported()
+}
+
+/// Returns a socket path in the temporary directory, unique to this process.
 fn uds_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("ntex-server-{}-{name}.sock", std::process::id()))
 }
@@ -664,14 +731,44 @@ fn read_uds_tag(path: &std::path::Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Reads the reply of the Unix domain socket server at `path` until it
+/// closes the connection.
+///
+/// Polls a non-blocking socket: on Windows, a blocking read of an `AF_UNIX`
+/// socket can miss the peer's close and wait for its timeout.
+#[cfg(windows)]
+fn read_uds_tag(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let mut conn = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    conn.connect(&SockAddr::unix(path)?)?;
+    conn.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 64]);
+    loop {
+        match conn.read(&mut chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// STATEMENT: The listeners of a `Listeners` set are one endpoint, served on a worker by one
 /// service.
 ///
 /// HOW:
-/// - Register a set of a bound address, an existing TCP listener and, on Unix, a socket path
-///   and an existing Unix listener, with one worker and a factory that counts its calls.
+/// - Register a set of a bound address, an existing TCP listener, a socket path if `bind_uds`
+///   is supported and, on Unix, an existing Unix listener, with one worker and a factory that
+///   counts its calls.
 /// - The service replies with the number of connections it has served; connect to each
-///   listener in turn and expect the replies 1, 2, 3 and 4 (1 and 2 without Unix sockets).
+///   listener in turn and expect the replies 1, 2, 3 and so on, one per listener.
 /// - Expect one factory call, and metrics with one endpoint named `set` that every listener
 ///   belongs to.
 #[ntex::test]
@@ -679,13 +776,16 @@ async fn test_listeners_one_endpoint() {
     let addr1 = TestServer::unused_addr();
     let (lst, addr2) = local_listener();
     let set = Listeners::new().bind(addr1).unwrap().listen(lst);
+    let uds = uds_supported();
+    let path1 = uds_path("set1");
+    let set = if uds { set.bind_uds(&path1) } else { set };
     #[cfg(unix)]
-    let (path1, path2) = (uds_path("set1"), uds_path("set2"));
+    let path2 = uds_path("set2");
     #[cfg(unix)]
     let set = {
         let _ = std::fs::remove_file(&path2);
         let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
-        set.bind_uds(&path1).listen_uds(lst)
+        set.listen_uds(lst)
     };
 
     let created = Arc::new(AtomicUsize::new(0));
@@ -711,16 +811,19 @@ async fn test_listeners_one_endpoint() {
 
     assert_eq!(read_tag(addr1).unwrap(), b"1");
     assert_eq!(read_tag(addr2).unwrap(), b"2");
-    #[cfg(unix)]
-    {
+    if uds {
         assert_eq!(read_uds_tag(&path1).unwrap(), b"3");
-        assert_eq!(read_uds_tag(&path2).unwrap(), b"4");
     }
+    #[cfg(unix)]
+    assert_eq!(read_uds_tag(&path2).unwrap(), b"4");
     assert_eq!(created.load(Relaxed), 1);
     let m = srv.metrics();
     assert_eq!(m.endpoints.len(), 1);
     assert_eq!(m.endpoints[0].name, "set");
-    assert_eq!(m.listeners.len(), if cfg!(unix) { 4 } else { 2 });
+    assert_eq!(
+        m.listeners.len(),
+        2 + usize::from(uds) + usize::from(cfg!(unix))
+    );
     assert!(
         m.listeners
             .iter()
@@ -732,60 +835,66 @@ async fn test_listeners_one_endpoint() {
 }
 
 /// STATEMENT: Registering a `Listeners` set fails if the set is empty or one of its listeners
-/// cannot be created, and a failed registration removes only the socket files it created.
+/// cannot be created, and a failed registration removes only the socket files the set created.
 ///
 /// HOW:
 /// - Register an empty set; expect `InvalidInput`.
-/// - On Unix, register a set of an existing Unix listener, a socket path and an address that
-///   is in use; expect an error, the socket path removed and the existing listener's socket
-///   file kept.
+/// - If `bind_uds` is supported, register a set of a socket path and an address that is in
+///   use, with an existing Unix listener on Unix, or a socket bound with `bind_uds_now_cfg` on
+///   Windows; expect an error and the socket path's file removed.
+/// - Expect the existing Unix listener's file kept, and the file of the socket bound with
+///   `bind_uds_now_cfg` removed: the set created it.
 #[ntex::test]
 async fn test_listeners_errors() {
     let res = build().listeners("set", Listeners::new(), async |_: &()| fn_service(echo));
     assert_eq!(res.err().unwrap().kind(), io::ErrorKind::InvalidInput);
 
-    #[cfg(unix)]
-    {
-        let (path1, path2) = (uds_path("err1"), uds_path("err2"));
-        let _ = std::fs::remove_file(&path2);
-        let lst = std::os::unix::net::UnixListener::bind(&path2).unwrap();
-        let (_used, addr) = local_listener();
-        let set = Listeners::new()
-            .listen_uds(lst)
-            .bind_uds(&path1)
-            .bind(addr)
-            .unwrap();
-        let res = build().listeners("set", set, async |_: &()| fn_service(echo));
-        assert!(res.is_err());
-        assert!(!path1.exists());
-        assert!(path2.exists());
-        std::fs::remove_file(&path2).unwrap();
+    if !uds_supported() {
+        return;
     }
+    let (path1, path2) = (uds_path("err1"), uds_path("err2"));
+    let set = Listeners::new();
+    #[cfg(unix)]
+    let set = {
+        let _ = std::fs::remove_file(&path2);
+        set.listen_uds(std::os::unix::net::UnixListener::bind(&path2).unwrap())
+    };
+    #[cfg(windows)]
+    let set = set
+        .bind_uds_now_cfg(&path2, 16, SharedCfg::default())
+        .unwrap();
+    assert!(path2.exists());
+    let (_used, addr) = local_listener();
+    let set = set.bind_uds(&path1).bind(addr).unwrap();
+    let res = build().listeners("set", set, async |_: &()| fn_service(echo));
+    assert!(res.is_err());
+    assert!(!path1.exists());
+    assert_eq!(path2.exists(), cfg!(unix));
+    let _ = std::fs::remove_file(&path2);
 }
 
 /// STATEMENT: In `configure`, a `Listeners` set and other listeners registered under the same
 /// name are one endpoint, served by the name's service.
 ///
 /// HOW:
-/// - In `configure`, register a set of an existing TCP listener and, on Unix, a socket path
-///   under `app`, bind another address under `app` and attach a tag service to `app`.
+/// - In `configure`, register a set of an existing TCP listener and, if `bind_uds` is
+///   supported, a socket path under `app`, bind another address under `app` and attach a tag
+///   service to `app`.
 /// - Expect the tag from every listener, and metrics with one endpoint that every listener
 ///   belongs to.
 #[ntex::test]
 async fn test_configure_listeners() {
     let (lst, addr1) = local_listener();
     let addr2 = TestServer::unused_addr();
-    #[cfg(unix)]
+    let uds = uds_supported();
     let path = uds_path("cfg");
-    #[cfg(unix)]
     let p = path.clone();
     let srv = build()
         .workers(1)
         .disable_signals()
         .configure(async move |cfg| {
             let set = Listeners::new().listen(lst);
-            #[cfg(unix)]
-            let set = set.bind_uds(&p);
+            let set = if uds { set.bind_uds(&p) } else { set };
             cfg.listeners("app", set)?
                 .bind("app", addr2)?
                 .on_worker_start(async |rt| {
@@ -805,11 +914,12 @@ async fn test_configure_listeners() {
 
     assert_eq!(read_tag(addr1).unwrap(), b"app");
     assert_eq!(read_tag(addr2).unwrap(), b"app");
-    #[cfg(unix)]
-    assert_eq!(read_uds_tag(&path).unwrap(), b"app");
+    if uds {
+        assert_eq!(read_uds_tag(&path).unwrap(), b"app");
+    }
     let m = srv.metrics();
     assert_eq!(m.endpoints.len(), 1);
-    assert_eq!(m.listeners.len(), if cfg!(unix) { 3 } else { 2 });
+    assert_eq!(m.listeners.len(), 2 + usize::from(uds));
     assert!(
         m.listeners.iter().all(|l| l.endpoint == 0),
         "{:?}",
@@ -831,10 +941,11 @@ async fn reply_tag(io: Io) -> Result<(), ()> {
 ///
 /// HOW:
 /// - Register, with one worker, a set created with the configuration `SET` of a bound
-///   address, an address bound with `OWN-BIND`, a TCP listener with `OWN-LISTEN` and, on
-///   Unix, a socket path with `OWN-UDS`, a Unix listener, and a Unix listener with
-///   `OWN-ULISTEN`; next to it a set created with `Listeners::new` of a bound address. The
-///   services reply with the connection's tag, the first set's factory counts its calls.
+///   address, an address bound with `OWN-BIND`, a TCP listener with `OWN-LISTEN`, a socket
+///   path with `OWN-UDS` if `bind_uds` is supported and, on Unix, a Unix listener, and a Unix
+///   listener with `OWN-ULISTEN`; next to it a set created with `Listeners::new` of a bound
+///   address. The services reply with the connection's tag, the first set's factory counts
+///   its calls.
 /// - Expect each listener's own tag, `SET` from the members without one and the default tag
 ///   from the other set.
 /// - Expect one factory call, two endpoints, and bytes written in the worker's I/O metrics
@@ -851,16 +962,22 @@ async fn test_listeners_cfg() {
         .bind_cfg(addr2, SharedCfg::new("OWN-BIND"))
         .unwrap()
         .listen_cfg(lst, SharedCfg::new("OWN-LISTEN"));
+    let uds = uds_supported();
+    let path1 = uds_path("lcfg1");
+    let set = if uds {
+        set.bind_uds_cfg(&path1, SharedCfg::new("OWN-UDS"))
+    } else {
+        set
+    };
     #[cfg(unix)]
-    let (path1, path2, path3) = (uds_path("lcfg1"), uds_path("lcfg2"), uds_path("lcfg3"));
+    let (path2, path3) = (uds_path("lcfg2"), uds_path("lcfg3"));
     #[cfg(unix)]
     let set = {
         let listen = |path: &std::path::Path| {
             let _ = std::fs::remove_file(path);
             std::os::unix::net::UnixListener::bind(path).unwrap()
         };
-        set.bind_uds_cfg(&path1, SharedCfg::new("OWN-UDS"))
-            .listen_uds(listen(&path2))
+        set.listen_uds(listen(&path2))
             .listen_uds_cfg(listen(&path3), SharedCfg::new("OWN-ULISTEN"))
     };
 
@@ -890,21 +1007,20 @@ async fn test_listeners_cfg() {
         read_tag(addr3).unwrap(),
         SharedCfg::default().tag().as_bytes()
     );
+    if uds {
+        assert_eq!(read_uds_tag(&path1).unwrap(), b"OWN-UDS");
+    }
     #[cfg(unix)]
     {
-        assert_eq!(read_uds_tag(&path1).unwrap(), b"OWN-UDS");
         assert_eq!(read_uds_tag(&path2).unwrap(), b"SET");
         assert_eq!(read_uds_tag(&path3).unwrap(), b"OWN-ULISTEN");
     }
-    let tags = [
-        "SET",
-        "OWN-BIND",
-        "OWN-LISTEN",
-        #[cfg(unix)]
-        "OWN-UDS",
-        #[cfg(unix)]
-        "OWN-ULISTEN",
-    ];
+    let mut tags = vec!["SET", "OWN-BIND", "OWN-LISTEN"];
+    if uds {
+        tags.push("OWN-UDS");
+    }
+    #[cfg(unix)]
+    tags.push("OWN-ULISTEN");
     assert_eq!(created.load(Relaxed), 1);
     assert_eq!(srv.metrics().endpoints.len(), 2);
     let written = |tag: &str| {

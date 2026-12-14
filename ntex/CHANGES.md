@@ -1,5 +1,11 @@
 # Changes
 
+## [4.14.0] - unreleased
+
+* web: `HttpServer::bind_uds` works on Windows 10 1803 or later with the neon
+  runtime, with the limits of ntex-server's `bind_uds`; on Windows the socket
+  uses the server's `backlog()`
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a

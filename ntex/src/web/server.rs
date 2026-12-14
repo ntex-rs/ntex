@@ -144,7 +144,8 @@ where
     ///
     /// Generally set in the 64-2048 range. Default value is 1024.
     ///
-    /// This method should be called before `bind()` method call.
+    /// This method should be called before `bind()` and, on Windows,
+    /// `bind_uds()` calls.
     pub fn backlog(mut self, backlog: i32) -> Self {
         self.backlog = backlog;
         self.builder = self.builder.backlog(backlog);
@@ -312,21 +313,21 @@ where
     /// The listener is served with the other plain HTTP listeners, see
     /// [`bind`](Self::bind).
     pub fn listen(self, lst: net::TcpListener, cfg: impl Into<SharedCfg>) -> io::Result<Self> {
-        Ok(self.add_plain(cfg.into(), |set, cfg| set.listen_cfg(lst, cfg)))
+        self.add_plain(cfg.into(), |set, cfg| Ok(set.listen_cfg(lst, cfg)))
     }
 
     /// Adds a listener with the I/O configuration `cfg` to the plain HTTP set.
     fn add_plain(
         mut self,
         cfg: SharedCfg,
-        add: impl FnOnce(Listeners, SharedCfg) -> Listeners,
-    ) -> Self {
+        add: impl FnOnce(Listeners, SharedCfg) -> io::Result<Listeners>,
+    ) -> io::Result<Self> {
         let (name, set) = self
             .plain
             .take()
             .unwrap_or_else(|| (endpoint_name(&cfg), Listeners::new()));
-        self.plain = Some((name, add(set, cfg)));
-        self
+        self.plain = Some((name, add(set, cfg)?));
+        Ok(self)
     }
 
     #[cfg(any(feature = "openssl", feature = "rustls", windows))]
@@ -577,28 +578,45 @@ where
         lst: std::os::unix::net::UnixListener,
         cfg: impl Into<SharedCfg>,
     ) -> io::Result<Self> {
-        Ok(self.add_plain(cfg.into(), |set, cfg| set.listen_uds_cfg(lst, cfg)))
+        self.add_plain(cfg.into(), |set, cfg| Ok(set.listen_uds_cfg(lst, cfg)))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     /// Start listening for incoming unix domain connections.
     ///
     /// Any existing file at `addr` is removed before binding. The listener is
     /// created now and served with the other plain HTTP listeners, see
-    /// [`bind`](Self::bind). This method is available only on Unix.
+    /// [`bind`](Self::bind).
+    ///
+    /// On Windows, Unix domain sockets need Windows 10 1803 or later and the
+    /// neon runtime. With another runtime, this fails with
+    /// [`io::ErrorKind::Unsupported`] before `addr` is touched. The socket
+    /// uses the server's [`backlog`](Self::backlog). See
+    /// [`Listeners::bind_uds`] for the other Windows limits.
     pub fn bind_uds<A>(self, addr: A, cfg: impl Into<SharedCfg>) -> io::Result<Self>
     where
         A: AsRef<std::path::Path>,
     {
-        let path = addr.as_ref();
-        // the path must not exist when binding, NotFound is expected
-        if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != io::ErrorKind::NotFound
+        #[cfg(unix)]
         {
-            return Err(e);
+            let path = addr.as_ref();
+            // the path must not exist when binding, NotFound is expected
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+            let lst = std::os::unix::net::UnixListener::bind(path)?;
+            self.listen_uds(lst, cfg)
         }
-        let lst = std::os::unix::net::UnixListener::bind(path)?;
-        self.listen_uds(lst, cfg)
+        // bound now, `run()` expects the plain set to hold created listeners
+        #[cfg(windows)]
+        {
+            let backlog = self.backlog;
+            self.add_plain(cfg.into(), |set, cfg| {
+                set.bind_uds_now_cfg(addr, backlog, cfg)
+            })
+        }
     }
 }
 

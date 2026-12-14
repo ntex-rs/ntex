@@ -82,12 +82,18 @@ at least one address binds. Use a concrete `SocketAddr` when you need exactly
 one listener.
 
 The builder's `backlog()` setting applies only to listeners created by later
-`bind()`, `listeners()` and `configure()` calls. It cannot change an existing
-listener's backlog.
+`bind()`, `listeners()` and `configure()` calls, and on Windows also to
+`bind_uds()`. It cannot change an existing listener's backlog.
 
-On Unix, `bind_uds()` creates a Unix domain socket, while `listen_uds()` uses
-an existing listener. Before binding, `bind_uds()` removes any existing file
-at the socket path. It removes the socket file again when the server stops.
+`bind_uds()` creates a Unix domain socket, while `listen_uds()` uses an
+existing listener. Before binding, `bind_uds()` removes any existing file at
+the socket path. It removes the socket file again when the server stops.
+
+`listen_uds()` is available only on Unix. On Windows, `bind_uds()` needs
+Windows 10 1803 or later and the neon runtime. With tokio or compio it fails
+with `io::ErrorKind::Unsupported` before touching the path. Windows socket
+paths must be valid UTF-8 and shorter than 108 bytes, and accepted
+connections have no peer address.
 
 You can register several listeners and protocols on one server. Keep service
 names clear and unique when using modular `configure()` callbacks. Those
@@ -102,7 +108,7 @@ does not delay the connections of the others.
 
 To serve several listeners with one service, collect them in a `Listeners`
 set and register it with `listeners()`. A set can mix addresses, existing TCP
-listeners and, on Unix, socket paths and existing Unix domain listeners. Each
+listeners, socket paths and, on Unix, existing Unix domain listeners. Each
 worker then has one service for all of them.
 
 Each listener has an I/O configuration for its connections. `bind_cfg()`,

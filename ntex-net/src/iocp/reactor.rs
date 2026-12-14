@@ -1,5 +1,7 @@
 use std::ops::{Deref, DerefMut};
-use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, OwnedSocket, RawHandle,
+};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock, atomic::AtomicU8, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ use ntex_rt::{DriverType, Notify, PollResult, Runtime, syscall};
 use ntex_service::cfg::SharedCfg;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use super::{Overlapped, TcpStream, connect, stream::StreamOps};
+use super::{Overlapped, TcpStream, UnixStream, connect, stream::StreamOps};
 use crate::channel::Receiver;
 
 pub(crate) trait Handler {
@@ -301,6 +303,21 @@ impl crate::Reactor for Reactor {
             None => stream.peer_addr()?,
         };
         self.attach_tcp_stream(stream, addr, true, cfg)
+    }
+
+    fn from_unix_socket(&self, sock: OwnedSocket, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
+        self.reactor
+            .attach_stream(sock.as_raw_socket() as _, Domain::UNIX)?;
+
+        Ok(Io::new(
+            UnixStream(Socket::from(sock), StreamOps::get(self)),
+            cfg,
+        ))
+    }
+
+    fn is_unix_socket_supported(&self) -> bool {
+        true
     }
 }
 
@@ -1255,7 +1272,8 @@ mod tests {
     /// HOW:
     /// - Create the stream and connect handlers, then shut the reactor down.
     /// - Convert an accepted stream with `from_tcp_stream` and
-    ///   `from_prepared_tcp_stream`; expect both to fail.
+    ///   `from_prepared_tcp_stream`, and an accepted Unix socket with
+    ///   `from_unix_socket`; expect all three to fail.
     /// - Connect over TCP to a live listener and over a Unix socket; expect
     ///   both to resolve to the error right away, and the listener to see no
     ///   connection.
@@ -1281,6 +1299,24 @@ mod tests {
         let err =
             crate::Reactor::from_prepared_tcp_stream(&reactor, stream2, None, SharedCfg::default())
                 .expect_err("prepared stream was registered after shutdown");
+        assert_eq!(err.to_string(), "reactor is stopped");
+
+        let uds_path = std::env::temp_dir().join(format!(
+            "ntex-iocp-stopped-reactor-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&uds_path);
+        let uds_addr = SockAddr::unix(&uds_path).unwrap();
+        let uds_listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        uds_listener.bind(&uds_addr).unwrap();
+        uds_listener.listen(1).unwrap();
+        let uds_client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        uds_client.connect(&uds_addr).unwrap();
+        let (uds_stream, _) = uds_listener.accept().unwrap();
+        let _ = std::fs::remove_file(&uds_path);
+        let err =
+            crate::Reactor::from_unix_socket(&reactor, uds_stream.into(), SharedCfg::default())
+                .expect_err("unix socket was registered after shutdown");
         assert_eq!(err.to_string(), "reactor is stopped");
 
         let err = timeout(

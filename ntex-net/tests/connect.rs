@@ -234,6 +234,75 @@ async fn from_unix_stream() {
     echo(&io).await;
 }
 
+/// STATEMENT: `from_unix_socket` registers an accepted Unix domain socket with the IOCP
+/// reactor, and the Tokio and Compio reactors reject it.
+///
+/// HOW:
+/// - Accept a connection on a blocking `socket2` `AF_UNIX` listener.
+/// - IOCP: expect `is_unix_socket_supported` to be true; convert the accepted socket with
+///   `from_unix_socket`; expect no `PeerAddr`, the echo to round-trip, and the client to
+///   read EOF after the `Io` is dropped.
+/// - Tokio and Compio: expect `is_unix_socket_supported` to be false and the conversion
+///   to fail with `Unsupported`.
+#[cfg(windows)]
+#[ntex::test]
+async fn from_unix_socket() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let path = std::env::temp_dir().join(format!("ntex-net-uds-from-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let addr = SockAddr::unix(&path).unwrap();
+    let lst = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    lst.bind(&addr).unwrap();
+    lst.listen(1).unwrap();
+    let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    client.connect(&addr).unwrap();
+    let (sock, _) = lst.accept().unwrap();
+    drop(lst);
+    let _ = std::fs::remove_file(&path);
+
+    let supported = cfg!(not(any(feature = "tokio", feature = "compio")));
+    assert_eq!(ntex_net::is_unix_socket_supported(), supported);
+    let res = ntex_net::from_unix_socket(sock.into(), SharedCfg::default());
+    if !supported {
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        return;
+    }
+    let io = res.unwrap();
+    // unix sockets have no peer socket address
+    assert!(io.query::<PeerAddr>().get().is_none());
+
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let n = (&client).read(&mut buf).unwrap();
+        (&client).write_all(&buf[..n]).unwrap();
+        // a blocking read of an `AF_UNIX` socket can miss the peer's close, poll for EOF
+        client.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match (&client).read(&mut buf) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+                res => return res.unwrap(),
+            }
+        }
+    });
+    echo(&io).await;
+    drop(io);
+    // the close runs on the runtime, keep polling it until the peer is done
+    while !peer.is_finished() {
+        ntex::time::sleep(ntex::time::Millis(10)).await;
+    }
+    assert_eq!(peer.join().unwrap(), 0, "peer did not read EOF");
+}
+
 /// STATEMENT: Registering a stream outside a runtime panics.
 ///
 /// HOW:

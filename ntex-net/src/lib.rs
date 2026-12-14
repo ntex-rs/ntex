@@ -77,6 +77,25 @@ pub trait Reactor: Driver {
     /// Converts a standard-library Unix stream into an [`Io`] value.
     fn from_unix_stream(&self, _: std::os::unix::net::UnixStream, _: SharedCfg) -> io::Result<Io>;
 
+    #[cfg(windows)]
+    /// Converts a connected Unix domain stream socket into an [`Io`] value,
+    /// see [`from_unix_socket`].
+    ///
+    /// The default implementation closes the socket and returns an
+    /// [`io::ErrorKind::Unsupported`] error.
+    fn from_unix_socket(
+        &self,
+        sock: std::os::windows::io::OwnedSocket,
+        cfg: SharedCfg,
+    ) -> io::Result<Io> {
+        let _ = cfg;
+        drop(sock);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unix domain sockets are not supported by the reactor",
+        ))
+    }
+
     #[doc(hidden)]
     /// Converts a TCP stream that is ready for the reactor, see
     /// [`from_prepared_tcp_stream`](crate::from_prepared_tcp_stream).
@@ -122,6 +141,15 @@ pub trait Reactor: Driver {
     ///
     /// The default implementation returns `false`.
     fn is_tcp_listener_supported(&self) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    /// Returns `true` if [`from_unix_socket`](Self::from_unix_socket) is
+    /// supported.
+    ///
+    /// The default implementation returns `false`.
+    fn is_unix_socket_supported(&self) -> bool {
         false
     }
 }
@@ -314,6 +342,33 @@ pub fn from_unix_stream(stream: std::os::unix::net::UnixStream, cfg: SharedCfg) 
     with_current(|driver| driver.from_unix_stream(stream, cfg))
 }
 
+#[cfg(windows)]
+#[inline]
+/// Converts a connected Unix domain stream socket into an [`Io`] value.
+///
+/// The standard library has no Unix domain sockets on Windows, so this
+/// function takes the socket itself, for example one accepted from an
+/// `AF_UNIX` listener created with `socket2`, converted with
+/// `OwnedSocket::from`.
+///
+/// The socket must be a connected `AF_UNIX` stream socket that is not
+/// associated with an I/O completion port. It may be in blocking or
+/// non-blocking mode, the reactor switches it to the mode it needs. Unix
+/// domain sockets on Windows have no peer address.
+///
+/// Only the IOCP reactor supports Unix domain sockets. The Tokio and Compio
+/// reactors return an [`io::ErrorKind::Unsupported`] error. The socket is
+/// closed on error.
+///
+/// # Panics
+///
+/// Panics if called outside an ntex runtime, for example from a plain thread
+/// or a runtime from another crate. Call it from code running under
+/// `#[ntex::main]`, `#[ntex::test]`, or an ntex `System`.
+pub fn from_unix_socket(sock: std::os::windows::io::OwnedSocket, cfg: SharedCfg) -> io::Result<Io> {
+    with_current(|driver| driver.from_unix_socket(sock, cfg))
+}
+
 #[doc(hidden)]
 #[inline]
 /// Converts a TCP stream that is ready for the reactor into an [`Io`] value.
@@ -387,6 +442,15 @@ pub fn tcp_listener(sock: net::TcpListener) -> io::Result<Listener> {
 /// listeners if the kernel supports the `Accept` and `PollAdd` operations.
 pub fn is_tcp_listener_supported() -> bool {
     CURRENT_DRIVER.is_set() && CURRENT_DRIVER.with(|d| d.is_tcp_listener_supported())
+}
+
+#[cfg(windows)]
+/// Returns `true` if the current reactor supports [`from_unix_socket`].
+///
+/// Returns `false` outside an ntex runtime. Only the IOCP reactor supports
+/// Unix domain sockets.
+pub fn is_unix_socket_supported() -> bool {
+    CURRENT_DRIVER.is_set() && CURRENT_DRIVER.with(|d| d.is_unix_socket_supported())
 }
 
 fn with_current<T, F: FnOnce(&dyn Reactor) -> T>(f: F) -> T {
