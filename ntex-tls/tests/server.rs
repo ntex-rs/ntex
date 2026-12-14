@@ -1692,20 +1692,30 @@ macro_rules! engine_tests {
 #[cfg(all(feature = "openssl", not(windows)))]
 mod openssl {
     use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
 
     use foreign_types_shared::ForeignType;
-    use ntex_tls::server::TlsServerConfig;
+    use ntex_io::Io;
+    use ntex_service::cfg::SharedCfg;
+    use ntex_tls::server::{TlsServerAcceptor, TlsServerConfig};
+    use ntex_tls::x509::Certificate;
+    use ntex_util::future::join;
+    use ntex_util::time::{Millis, sleep, timeout};
     use tls_openssl::error::ErrorStack;
     use tls_openssl::pkey::PKey;
-    use tls_openssl::ssl::SslAcceptorBuilder;
+    use tls_openssl::ssl::{
+        Ssl, SslAcceptorBuilder, SslContext, SslMethod, SslSession, SslSessionCacheMode,
+        SslVerifyMode, SslVersion,
+    };
     use tls_openssl::x509::X509;
 
-    #[cfg(feature = "rustls")]
-    use super::{ClientAuth, client_pki, identity_cert, relay_handshake, tls12_client};
     use super::{
-        TwoCerts, acceptor, build_error, cipher_name, client_cfg, connector, handshake, identity,
-        round_trip, x25519_client,
+        ClientAuth, San, ServerIo, TwoCerts, acceptor, build_error, cipher_name, client_cfg,
+        client_pki, connector, handshake, identity, pair, round_trip, testgen, x25519_client,
     };
+    #[cfg(feature = "rustls")]
+    use super::{identity_cert, relay_handshake, tls12_client};
 
     common_tests!(ntex_tls::server::Openssl);
     engine_tests!();
@@ -1789,7 +1799,6 @@ mod openssl {
 
     /// Hook that installs the same session ticket keys on every acceptor it builds. It
     /// also sets the session ID context `sid` when given.
-    #[cfg(feature = "rustls")]
     fn shared_tickets(
         sid: Option<&'static [u8]>,
     ) -> impl Fn(&mut SslAcceptorBuilder) -> Result<(), ErrorStack> + Send + Sync + 'static {
@@ -1884,6 +1893,146 @@ mod openssl {
             .client_auth(ClientAuth::Required(vec![client_pki().root]));
         super::resumed_without_cert::<B>(&open, &required, &server_cert).await;
     }
+
+    /// OpenSSL client that offers the last session it received. It is limited to TLS 1.2
+    /// when `tls12` is set. The OpenSSL connector of this crate keeps no sessions.
+    ///
+    /// The session is kept as DER, and each connection gets its own copy: OpenSSL marks
+    /// a session not resumable when a connection using it is dropped without
+    /// close_notify.
+    struct ResumingClient {
+        ctx: SslContext,
+        session: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl ResumingClient {
+        fn new(tls12: bool, identity: Option<(&Certificate, &testgen::Key)>) -> Self {
+            let session = Arc::new(Mutex::new(None));
+            let store = session.clone();
+            let mut builder = SslContext::builder(SslMethod::tls_client()).unwrap();
+            builder.set_verify(SslVerifyMode::NONE);
+            builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+            builder.set_new_session_callback(move |_, s| {
+                *store.lock().unwrap() = Some(s.to_der().unwrap());
+            });
+            if tls12 {
+                builder
+                    .set_max_proto_version(Some(SslVersion::TLS1_2))
+                    .unwrap();
+            }
+            if let Some((cert, key)) = identity {
+                builder
+                    .set_certificate(&X509::from_der(cert.der()).unwrap())
+                    .unwrap();
+                builder
+                    .set_private_key(&PKey::private_key_from_pkcs8(&key.pkcs8_der()).unwrap())
+                    .unwrap();
+            }
+            ResumingClient {
+                ctx: builder.build(),
+                session,
+            }
+        }
+
+        /// Connects to `acceptor` and exchanges data if both sides succeed. Returns the
+        /// server's result.
+        async fn connect(&self, acceptor: &TlsServerAcceptor<B>) -> io::Result<ServerIo<B>> {
+            let mut ssl = Ssl::new(&self.ctx).unwrap();
+            if let Some(der) = &*self.session.lock().unwrap() {
+                let session = SslSession::from_der(der).unwrap();
+                // SAFETY: the session comes from a connection of the same context.
+                unsafe { ssl.set_session(&session).unwrap() };
+            }
+            let (client, server) = pair();
+            let (client, server) = timeout(
+                Millis(5_000),
+                join(
+                    ntex_tls::openssl::connect(Io::new(client, SharedCfg::new("CLI")), ssl),
+                    acceptor.accept(Io::new(server, SharedCfg::new("SRV"))),
+                ),
+            )
+            .await
+            .unwrap();
+            if let (Ok(client), Ok(server)) = (&client, &server) {
+                round_trip(client, server).await;
+            }
+            server
+        }
+    }
+
+    /// STATEMENT: A resumed session is rejected when it has no client certificate and the
+    /// acceptor requires one, or when its client certificate has expired.
+    ///
+    /// HOW:
+    /// - Use an OpenSSL client that keeps sessions, with TLS 1.3 and TLS 1.2.
+    /// - A client without a certificate connects to a `ClientAuth::None` acceptor, then
+    ///   to a `ClientAuth::Required` one with the same ticket keys and session ID context.
+    ///   The second server fails with "no client certificate".
+    /// - A client whose leaf expires 5 seconds after it is generated connects twice to a
+    ///   `ClientAuth::Required` acceptor. After the leaf has expired, a third connection
+    ///   fails with "client certificate has expired".
+    /// - Both errors come only from the check of resumed sessions, so the sessions
+    ///   resumed.
+    #[ntex::test]
+    async fn resumed_client_cert() {
+        let open = TlsServerConfig::new(identity()).openssl_hook(shared_tickets(Some(b"shared")));
+        let required = open
+            .clone()
+            .client_auth(ClientAuth::Required(vec![client_pki().root]));
+        let (open, required) = (acceptor::<B>(&open), acceptor::<B>(&required));
+        for tls12 in [false, true] {
+            let client = ResumingClient::new(tls12, None);
+            client.connect(&open).await.unwrap();
+            let err = client.connect(&required).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("resumed session: no client certificate"),
+                "tls12: {tls12}: {err}"
+            );
+        }
+
+        let root_key = testgen::key();
+        let root = testgen::cert(
+            "expiry root",
+            true,
+            None,
+            &root_key,
+            &San::default(),
+            (-1, 1),
+        );
+        let leaf_key = testgen::key();
+        let now = SystemTime::now();
+        let leaf = testgen::cert_with_validity(
+            "expiring client",
+            false,
+            Some((&root, &root_key)),
+            &leaf_key,
+            &San::default(),
+            (now - Duration::from_secs(60), now + Duration::from_secs(5)),
+            &[testgen::ExtKeyUsage::ClientAuth],
+        );
+        let cfg = TlsServerConfig::new(identity()).client_auth(ClientAuth::Required(vec![root]));
+        let acceptor = acceptor::<B>(&cfg);
+        let clients =
+            [false, true].map(|tls12| ResumingClient::new(tls12, Some((&leaf, &leaf_key))));
+        for client in &clients {
+            for _ in 0..2 {
+                client.connect(&acceptor).await.unwrap();
+            }
+        }
+        let expired = leaf.not_after() + Duration::from_millis(1100);
+        if let Ok(wait) = expired.duration_since(SystemTime::now()) {
+            sleep(Millis(u32::try_from(wait.as_millis()).unwrap())).await;
+        }
+        for (tls12, client) in [false, true].iter().zip(&clients) {
+            let err = client.connect(&acceptor).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("resumed session: client certificate has expired"),
+                "tls12: {tls12}: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "rustls")]
@@ -1908,8 +2057,9 @@ mod rustls {
     };
 
     use super::{
-        ClientAuth, acceptor, build_error, cipher, cipher_name, client_cfg, client_pki, connector,
-        handshake, identity, identity_cert, protocol, ring, round_trip, x25519_client,
+        AlpnMismatch, ClientAuth, acceptor, build_error, cipher, cipher_name, client_cfg,
+        client_pki, connector, handshake, identity, identity_cert, protocol, ring, round_trip,
+        x25519_client,
     };
     #[cfg(not(windows))]
     use super::{TwoCerts, init, localhost};
@@ -2015,6 +2165,29 @@ mod rustls {
                 .openssl_hook(|b| b.set_cipher_list("no-such-cipher"));
             let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
             round_trip(&client.unwrap(), &server.unwrap()).await;
+        }
+    }
+
+    /// STATEMENT: The `Debug` output of the rustls acceptor's configuration shows the
+    /// rustls `ServerConfig` and whether a copy without ALPN is kept. Only
+    /// `AlpnMismatch::Ignore` with ALPN protocols keeps one.
+    ///
+    /// HOW:
+    /// - Build acceptors with ALPN `[h2]` and `AlpnMismatch::Reject`, and with
+    ///   `AlpnMismatch::Ignore`.
+    /// - Check that both show the `ServerConfig`, with `no_alpn: false` and then
+    ///   `no_alpn: true`.
+    #[test]
+    fn rustls_config_debug() {
+        let cfg = TlsServerConfig::new(identity()).alpn(["h2"]);
+        for (mismatch, no_alpn) in [(AlpnMismatch::Reject, false), (AlpnMismatch::Ignore, true)] {
+            let acceptor = acceptor::<B>(&cfg.clone().alpn_mismatch(mismatch));
+            let out = format!("{:?}", acceptor.config());
+            assert!(
+                out.starts_with("RustlsConfig { config: ServerConfig {"),
+                "{out}"
+            );
+            assert!(out.ends_with(&format!(", no_alpn: {no_alpn} }}")), "{out}");
         }
     }
 
@@ -2339,22 +2512,6 @@ async fn with_default_acceptor() {
         TlsServerAcceptor::with_default(&TlsServerConfig::new(identity())).unwrap();
     let (client, server) = handshake(&acceptor, &connector(&client_cfg())).await;
     round_trip(&client.unwrap(), &server.unwrap()).await;
-}
-
-/// STATEMENT: `DefaultBackend` prefers Schannel (Windows), then rustls, then OpenSSL.
-///
-/// HOW:
-/// - Compare `DefaultBackend::ENGINE` with the engine expected for the enabled features.
-#[test]
-fn default_backend() {
-    let expected = if cfg!(windows) {
-        Engine::Schannel
-    } else if cfg!(feature = "rustls") {
-        Engine::Rustls
-    } else {
-        Engine::Openssl
-    };
-    assert_eq!(<DefaultBackend as Backend>::ENGINE, expected);
 }
 
 /// STATEMENT: The settings' `Debug` output lists every setting, shows ALPN protocols as

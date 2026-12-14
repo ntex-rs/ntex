@@ -1153,6 +1153,27 @@ mod tests {
         assert!(format!("{cfg:?}").contains("Credentials { .. }"), "{cfg:?}");
     }
 
+    /// STATEMENT: Debug output of the custom-roots verifier shows only the number of roots.
+    ///
+    /// HOW:
+    /// - Set two custom roots, build the verifier, and format it and its configuration.
+    /// - Check the verifier is printed as `ServerVerifier { roots: 2 }`.
+    #[test]
+    fn test_verifier_debug() {
+        let roots = ["root 1", "root 2"].map(|cn| {
+            let key = crate::x509::testgen::key();
+            let san = crate::x509::testgen::San::default();
+            crate::x509::testgen::cert(cn, true, None, &key, &san, (-1, 1))
+        });
+        let cfg = ClientConfig::new().set_roots(&roots);
+        let verifier = cfg.verifier().unwrap().unwrap();
+        assert_eq!(format!("{verifier:?}"), "ServerVerifier { roots: 2 }");
+        assert!(
+            format!("{cfg:?}").contains("ServerVerifier { roots: 2 }"),
+            "{cfg:?}"
+        );
+    }
+
     /// STATEMENT: ALPN encoding produces the Schannel header and length-prefixed protocol list.
     ///
     /// HOW:

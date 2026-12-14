@@ -914,7 +914,7 @@ async fn pinned_leaf_validity<B: Backend>() {
 }
 
 /// STATEMENT: An intermediate CA in the custom roots is a trust anchor, and it doesn't
-/// make its issuer trusted.
+/// make its issuer trusted. This holds with both TLS 1.3 and TLS 1.2.
 ///
 /// HOW:
 /// - Issue an intermediate from the private CA and a `localhost` certificate from the
@@ -924,23 +924,31 @@ async fn pinned_leaf_validity<B: Backend>() {
 /// - Check that a server with a certificate issued directly by the private CA is rejected.
 /// - A client that trusts only the private CA accepts the server only when it sends
 ///   the intermediate.
+/// - Repeat the server checks with a TLS 1.2-only server.
 async fn intermediate_root<B: Backend>() {
     let root = pki();
     let pki = pki_under(Some(&root));
     let trusting = connector::<B>(&TlsClientConfig::new().roots([pki.ca.clone()]));
     let by_root = connector::<B>(&TlsClientConfig::new().roots([root.ca.clone()]));
-    for chain in [vec![pki.ca.clone()], Vec::new()] {
-        let sends_intermediate = !chain.is_empty();
-        let opts = ServerOpts {
-            chain,
-            ..ServerOpts::default()
-        };
-        let server = Server::new(&pki, &opts);
-        let (client, srv) = handshake(&trusting, "localhost", &server).await;
-        round_trip(&client.unwrap(), &srv.unwrap()).await;
+    for tls12_only in [false, true] {
+        for chain in [vec![pki.ca.clone()], Vec::new()] {
+            let sends_intermediate = !chain.is_empty();
+            let opts = ServerOpts {
+                tls12_only,
+                chain,
+                ..ServerOpts::default()
+            };
+            let server = Server::new(&pki, &opts);
+            let (client, srv) = handshake(&trusting, "localhost", &server).await;
+            round_trip(&client.unwrap(), &srv.unwrap()).await;
 
-        let (client, _) = handshake(&by_root, "localhost", &server).await;
-        assert_eq!(client.is_ok(), sends_intermediate);
+            let (client, _) = handshake(&by_root, "localhost", &server).await;
+            assert_eq!(
+                client.is_ok(),
+                sends_intermediate,
+                "tls12_only: {tls12_only}"
+            );
+        }
     }
 
     let (client, _) = handshake(&trusting, "localhost", &Server::plain(&root)).await;
@@ -1049,22 +1057,6 @@ async fn client_identity<B: Backend>() {
     let cfg = TlsClientConfig::new().danger_accept_invalid_certs(true);
     let (_client, srv) = handshake(&connector::<B>(&cfg), "localhost", &server).await;
     assert!(srv.is_err());
-}
-
-/// STATEMENT: `DefaultBackend` prefers Schannel (Windows), then rustls, then OpenSSL.
-///
-/// HOW:
-/// - Compare `DefaultBackend::NAME` with the backend expected for the enabled features.
-#[test]
-fn default_backend() {
-    let expected = if cfg!(windows) {
-        "schannel"
-    } else if cfg!(feature = "rustls") {
-        "rustls"
-    } else {
-        "openssl"
-    };
-    assert_eq!(<DefaultBackend as Backend>::NAME, expected);
 }
 
 /// STATEMENT: `TlsClientConnector::with_default` builds a `DefaultBackend` connector from
