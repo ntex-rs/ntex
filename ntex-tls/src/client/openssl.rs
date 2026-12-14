@@ -108,15 +108,17 @@ mod tests {
 
     use super::*;
 
-    /// STATEMENT: Default OpenSSL client rejects deprecated TLS 1.1 and non-PFS/CBC ciphers,
-    /// while connecting with modern TLS 1.2 PFS+AEAD suites.
+    /// STATEMENT: The default OpenSSL client rejects deprecated TLS 1.1 and non-PFS or CBC
+    /// ciphers, and connects with modern TLS 1.2 PFS+AEAD suites.
     ///
     /// HOW:
     /// - Build a default `TlsClientConfig` with `danger_accept_invalid_certs(true)`.
-    /// - Check a server restricted to non-PFS RSA (`AES128-GCM-SHA256`) or CBC+SHA1
-    ///   (`ECDHE-RSA-AES128-SHA`) fails the handshake.
-    /// - Check a TLS 1.1-only server (when supported by OpenSSL at SECLEVEL=0) fails the handshake.
-    /// - Check a modern TLS 1.2 `ECDHE-RSA-AES128-GCM-SHA256` server succeeds.
+    /// - Check that the handshake fails with a server restricted to non-PFS RSA
+    ///   (`AES128-GCM-SHA256`) or CBC+SHA1 (`ECDHE-RSA-AES128-SHA`).
+    /// - Check that the handshake fails with a TLS 1.1-only server (when OpenSSL supports
+    ///   it at SECLEVEL=0).
+    /// - Check that the handshake succeeds with a modern TLS 1.2
+    ///   `ECDHE-RSA-AES128-GCM-SHA256` server.
     #[ntex::test]
     async fn default_min_version_and_ciphers() {
         use tls_openssl::pkey::PKey;
@@ -265,8 +267,8 @@ mod tests {
         unsafe {
             assert_eq!(SSL_renegotiate(server.ssl().as_ptr()), 1);
         }
-        // Server `do_handshake()` sends HelloRequest and returns `Ok(())`;
-        // subsequent `ssl_read` waits for the client's ClientHello (or alert).
+        // The server's `do_handshake()` sends a HelloRequest and returns `Ok(())`.
+        // The following `ssl_read` waits for the client's ClientHello or alert.
         server.do_handshake().unwrap();
         transfer(&mut server, &mut client);
         let mut buf = [0; 1024];

@@ -1,4 +1,4 @@
-//! Windows Schannel echo client, connects to the `server`, `rustls-server` or
+//! Windows Schannel echo client. It connects to the `server`, `rustls-server` or
 //! `schannel-server` example.
 //!
 //! Set `CLIENT_CERT_SUBJECT` to send a client certificate from the current

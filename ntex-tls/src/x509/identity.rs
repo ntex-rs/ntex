@@ -1,62 +1,70 @@
-//! Server/client identity (certificate + private key) loading.
+//! Loading of server and client identities (a certificate and its private key).
 //!
-//! PEM/DER loading accepts a leaf-first certificate list and an unencrypted PKCS#8 key.
-//! The key must match the leaf. Loading does not establish certificate trust.
+//! PEM and DER loading accepts a list of certificates, leaf first, and an unencrypted PKCS#8
+//! key. The key must match the leaf. Loading doesn't establish trust in the certificates.
 //!
-//! PKCS#12 uses native Windows import or, on Unix, the `openssl` feature, independently
-//! of the selected trust backend. Without that capability it returns [`Error::Unsupported`].
-//! System certificate stores are available only on Windows.
+//! PKCS#12 archives are imported natively on Windows, and with the `openssl` feature on Unix,
+//! regardless of the selected trust backend. Otherwise, PKCS#12 loading returns
+//! [`Error::Unsupported`]. System certificate stores are available only on Windows.
 //!
-//! [`IdentitySource`] is parsed from the existing string configuration values: a plain value
-//! is a PKCS#12 file path (empty password), a value starting with `cert:` selects a Windows
-//! system store, see [`IdentitySource::from_str`](std::str::FromStr). Store sources are
-//! rejected when parsed on non-Windows targets.
+//! [`IdentitySource`] is parsed from the existing string configuration values. A plain value
+//! is the path of a PKCS#12 file with an empty password. A value starting with `cert:` selects
+//! a Windows system store (see [`IdentitySource::from_str`](std::str::FromStr)). Store sources
+//! are rejected when parsed on non-Windows targets.
 //!
 //! Store selection semantics:
-//! - the existing store is opened read-only, a missing store is not created;
-//! - by thumbprint (40 hex chars, SHA-1 of DER): validity dates are ignored;
-//! - by subject: case-insensitive substring of the subject attribute values joined by `", "`
-//!   (attribute names such as `CN=` do not match), an empty subject is rejected; only
-//!   currently valid certificates whose private key the process can open are considered. As
-//!   with Kestrel, a certificate whose simple name (its CN, or another name attribute without
-//!   one) equals the subject, case-insensitively, wins over one that only contains it, then
-//!   the one that expires last wins; a better match skipped because its key can't be opened
-//!   is logged as a warning;
-//! - no chain trust validation is performed, the private key must be accessible to the
+//! - The existing store is opened read-only. A missing store isn't created.
+//! - By thumbprint (40 hex characters, the SHA-1 of the DER encoding): validity dates are
+//!   ignored.
+//! - By subject: the subject must be a case-insensitive substring of the subject attribute
+//!   values joined by `", "`. Attribute names such as `CN=` don't match, and an empty subject
+//!   is rejected. Only certificates that are currently valid, and whose private key the
+//!   process can open, are considered.
+//!
+//!   As with Kestrel, a certificate whose simple name equals the subject, ignoring case, wins
+//!   over one that only contains it. The simple name is the CN, or another name attribute if
+//!   there is no CN. After that, the certificate that expires last wins. A better match that
+//!   is skipped because its key can't be opened is logged as a warning.
+//! - No chain trust validation is performed. The private key must be accessible to the
 //!   service account.
 //!
-//! [`PrivateKey`] supports signing on every backend and fallible PKCS#8 export. On Windows,
-//! keys remain in CNG. [`Identity`] imports persist an isolated key for Schannel compatibility
-//! and delete it on final drop; abnormal exits may leave the temporary key behind.
-//! [`ClientIdentity`] imports use ephemeral keys instead.
+//! [`PrivateKey`] supports signing on every backend. Exporting it as PKCS#8 can fail. On
+//! Windows, keys stay in CNG. [`Identity`] imports persist an isolated key so that Schannel
+//! can use it, and delete the key when the last owner is dropped. If the process exits
+//! abnormally, the temporary key may be left behind. [`ClientIdentity`] imports use ephemeral
+//! keys instead.
 //!
-//! Schannel sends the chain it builds from the system stores. When they can't complete it,
-//! the certificates of an [`Identity`] import that are on its chain are added to an
-//! intermediate CA store, as .NET does, when the identity is first used by a Schannel client
-//! or server configuration, unless that chain fails to verify for a reason other than a
-//! missing or untrusted root; the local machine's store is used, or the current user's when
-//! access to it is denied. They stay there. On Windows, `schannel::set_chain_publishing`
-//! selects the store or turns this off; for archives from untrusted sources, select the
-//! current user's store under a dedicated account, or turn it off.
+//! Schannel doesn't send the imported chain. It builds its own from the Windows certificate
+//! stores. If the stores can't complete the chain, the certificates of an [`Identity`] import
+//! that are on its chain are added to an intermediate CA store, as .NET does. This happens the
+//! first time a Schannel client or server configuration uses the identity. The local
+//! machine's store is used, or the current user's if access to it is denied, and the
+//! certificates stay there. Nothing is added when the chain fails to verify, unless the only
+//! problems are a missing or untrusted root or the leaf's validity period.
 //!
-//! Key material is never logged, `Debug` redacts the key.
+//! On Windows, use `schannel::set_chain_publishing` to choose the store or turn this off. For
+//! archives from untrusted sources, turn it off or use the current user's store under a
+//! dedicated account.
+//!
+//! Key material is never logged, and `Debug` redacts the key.
 //!
 //! # Client identity
 //!
-//! [`ClientIdentity`] is the identity presented by outbound TLS clients (rustls). Its chain is
-//! leaf first, ordered by issuer, without a self-signed root.
+//! [`ClientIdentity`] is the identity that outbound TLS clients (rustls) present. Its chain
+//! starts with the leaf, is ordered by issuer, and has no self-signed root.
 //!
-//! Chain ordering checks issuer metadata and signatures, but does not check trust or dates.
-//! Rustls adapters are provided in `crate::rustls` when that feature is enabled.
+//! Ordering the chain checks issuer metadata and signatures, but not trust or dates. Rustls
+//! adapters are provided in `crate::rustls` when that feature is enabled.
 //!
 //! # Crypto provider
 //!
 //! On the rustls backend outside Windows, an identity is bound to the rustls `CryptoProvider`
-//! it was loaded with: it loads the key, signs and verifies the chain signatures. The
-//! constructors without a provider use the process default provider (or ring with the
-//! `rustls-ring` feature); the `*_with_provider` constructors take one explicitly, for
-//! applications that install no default provider. Windows keys stay in CNG and the provider
-//! is ignored there.
+//! it was loaded with. The provider loads the key, signs, and verifies the chain signatures.
+//!
+//! Constructors without a provider use the process default provider, or ring if none is
+//! installed and the `rustls-ring` feature is enabled. The `*_with_provider` constructors take
+//! a provider explicitly, for applications that don't install a default one. On Windows, keys
+//! stay in CNG and the provider is ignored.
 use std::{fmt, str::FromStr};
 
 use base64::Engine;
@@ -75,9 +83,9 @@ pub use crate::x509::key::{HashAlg, SignScheme};
 /// Location of a Windows system certificate store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreLocation {
-    /// `Cert:\CurrentUser`
+    /// The `Cert:\CurrentUser` location.
     CurrentUser,
-    /// `Cert:\LocalMachine`
+    /// The `Cert:\LocalMachine` location.
     LocalMachine,
 }
 
@@ -86,23 +94,23 @@ pub enum StoreLocation {
 pub enum StoreSelector {
     /// SHA-1 thumbprint of the DER certificate.
     Thumbprint([u8; 20]),
-    /// Subject simple name, or attribute value substring, see the module docs.
+    /// The subject's simple name, or a substring of its attribute values. See the module docs.
     Subject(String),
 }
 
 /// Where an identity is loaded from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentitySource {
-    /// PKCS#12 file with an empty password.
+    /// A PKCS#12 file with an empty password.
     Pkcs12File(String),
-    /// PEM certificate chain and unencrypted PKCS#8 private-key files.
+    /// A PEM certificate chain file and an unencrypted PKCS#8 private key file.
     PemFiles {
         /// Leaf-first PEM certificate chain.
         certificates: String,
-        /// PEM `PRIVATE KEY` file; loaded into a zero-on-drop buffer.
+        /// PEM `PRIVATE KEY` file, loaded into a buffer that is zeroed on drop.
         private_key: String,
     },
-    /// Windows system certificate store, e.g. `cert:LocalMachine\MY\<thumbprint>`.
+    /// A Windows system certificate store, for example `cert:LocalMachine\MY\<thumbprint>`.
     Store {
         location: StoreLocation,
         store: String,
@@ -119,10 +127,10 @@ impl FromStr for IdentitySource {
     /// - `cert:<CurrentUser|LocalMachine>\<store>\subject=<subject>`
     /// - anything else is a PKCS#12 file path.
     ///
-    /// `/` may be used instead of `\`; `cert:` and the location are case-insensitive.
+    /// `/` may be used instead of `\`. `cert:` and the location are case-insensitive.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] for store sources on non-Windows targets,
+    /// Returns [`Error::Unsupported`] for store sources on non-Windows targets, and
     /// [`Error::InvalidIdentity`] for malformed store sources.
     fn from_str(s: &str) -> Result<Self, Error> {
         let Some(rest) = s
@@ -181,13 +189,13 @@ impl IdentitySource {
     /// Loads the identity.
     ///
     /// # Errors
-    /// [`Error::NotFound`] if the file cannot be read, otherwise see [`Identity::from_pkcs12`]
-    /// or [`Identity::from_pem`]. Store loading is Windows-only.
+    /// Returns [`Error::NotFound`] if a file can't be read. For other errors, see
+    /// [`Identity::from_pkcs12`] or [`Identity::from_pem`]. Store loading is Windows-only.
     pub fn load(&self) -> Result<Identity, Error> {
         self.load_with(None)
     }
 
-    /// Loads the identity with `provider`, see [`Identity::from_pem_with_provider`].
+    /// Loads the identity with `provider`. See [`Identity::from_pem_with_provider`].
     ///
     /// # Errors
     /// See [`Self::load`].
@@ -226,7 +234,7 @@ impl IdentitySource {
     }
 }
 
-/// Certificate with its private key, see the module docs.
+/// A certificate with its private key. See the module docs.
 #[derive(Clone)]
 pub struct Identity {
     cert: Certificate,
@@ -237,21 +245,23 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Loads a leaf-first DER certificate list and an unencrypted PKCS#8 private key.
+    /// Loads a list of DER certificates, leaf first, and an unencrypted PKCS#8 private key.
     ///
     /// # Errors
-    /// Rejects empty chains, invalid certificates/keys, mismatched keys and unsupported key
-    /// algorithms. On the rustls backend, [`Error::Backend`] without a default provider:
-    /// install one, enable `rustls-ring` or use `Identity::from_der_with_provider`.
+    /// Rejects empty chains, invalid certificates or keys, mismatched keys and unsupported key
+    /// algorithms. On the rustls backend, returns [`Error::Backend`] if there is no default
+    /// provider. In that case, install one, enable `rustls-ring` or use
+    /// `Identity::from_der_with_provider`.
     pub fn from_der(certificates: &[&[u8]], private_key: &[u8]) -> Result<Self, Error> {
         Self::der(certificates, private_key, None)
     }
 
-    /// Like [`Self::from_der`], with the key loaded and the chain signatures verified by
-    /// `provider` instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_der`], but `provider` loads the key and verifies the chain signatures
+    /// instead of the default provider. See the [module docs](self).
     ///
     /// # Errors
-    /// See [`Self::from_der`]; [`Error::InvalidIdentity`] if `provider` cannot load the key.
+    /// See [`Self::from_der`]. Also returns [`Error::InvalidIdentity`] if `provider` can't load
+    /// the key.
     #[cfg(feature = "rustls")]
     pub fn from_der_with_provider(
         certificates: &[&[u8]],
@@ -278,13 +288,13 @@ impl Identity {
     /// The two slices may reference the same combined PEM document.
     ///
     /// # Errors
-    /// See [`Self::from_der`]; malformed PEM or multiple private keys are rejected.
+    /// See [`Self::from_der`]. Malformed PEM and multiple private keys are also rejected.
     pub fn from_pem(certificates: &[u8], private_key: &[u8]) -> Result<Self, Error> {
         Self::pem(certificates, private_key, None)
     }
 
-    /// Like [`Self::from_pem`], with the key loaded and the chain signatures verified by
-    /// `provider` instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_pem`], but `provider` loads the key and verifies the chain signatures
+    /// instead of the default provider. See the [module docs](self).
     ///
     /// # Errors
     /// See [`Self::from_der_with_provider`].
@@ -306,7 +316,8 @@ impl Identity {
         Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key, provider)
     }
 
-    /// `provider`, or the default provider resolved after the input is parsed.
+    /// Builds the identity with `provider`, or with the default provider, which is resolved
+    /// after the input is parsed.
     fn from_certificates(
         mut certs: Vec<Certificate>,
         key: &[u8],
@@ -334,7 +345,7 @@ impl Identity {
             drop(private_key);
             let schannel = crate::schannel::Certificate::from_pkcs8(&certs, key)
                 .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
-            // The input remains the source of additional certificates, not the system stores.
+            // Additional certificates still come from the input, not from the system stores.
             let mut identity = Self::from_schannel(schannel)?;
             certs.remove(0);
             identity.chain = certs;
@@ -345,21 +356,25 @@ impl Identity {
     /// Loads an identity from a DER encoded PKCS#12 archive.
     ///
     /// # Errors
-    /// [`Error::InvalidDer`] if the input is not a PKCS#12 archive or a certificate is not valid
-    /// DER;
-    /// [`Error::InvalidIdentity`] if `password` contains a NUL character, or the archive cannot
-    /// be decrypted with it or has no certificate/private key (on Windows also for malformed
-    /// archive contents);
-    /// [`Error::Unsupported`] outside Windows unless Unix and `openssl` are enabled.
+    /// Returns [`Error::InvalidDer`] if the input isn't a PKCS#12 archive or a certificate
+    /// isn't valid DER.
+    ///
+    /// Returns [`Error::InvalidIdentity`] if `password` contains a NUL character, if the
+    /// archive can't be decrypted with it, or if the archive has no certificate or private
+    /// key. On Windows, malformed archive contents also return this error.
+    ///
+    /// Returns [`Error::Unsupported`] outside Windows, unless the target is Unix and the
+    /// `openssl` feature is enabled.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
         Self::pkcs12(der, password, None)
     }
 
-    /// Like [`Self::from_pkcs12`], with the key loaded and the chain signatures verified by
-    /// `provider` instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_pkcs12`], but `provider` loads the key and verifies the chain
+    /// signatures instead of the default provider. See the [module docs](self).
     ///
     /// # Errors
-    /// See [`Self::from_pkcs12`]; [`Error::InvalidIdentity`] if `provider` cannot load the key.
+    /// See [`Self::from_pkcs12`]. Also returns [`Error::InvalidIdentity`] if `provider` can't
+    /// load the key.
     #[cfg(feature = "rustls")]
     pub fn from_pkcs12_with_provider(
         der: &[u8],
@@ -369,7 +384,7 @@ impl Identity {
         Self::pkcs12(der, password, Some(Provider::rustls(provider)))
     }
 
-    // CNG loads the key on Windows, the provider is unused there.
+    // CNG loads the key on Windows, so the provider is unused there.
     #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
     fn pkcs12(der: &[u8], password: &str, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(all(unix, feature = "openssl"))]
@@ -377,7 +392,7 @@ impl Identity {
             let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
             let pkcs12 = tls_openssl::pkcs12::Pkcs12::from_der(der)
                 .map_err(|e| Error::InvalidDer(e.to_string()))?;
-            // `parse2` panics on a NUL, as on Windows the password is rejected
+            // `parse2` panics on a NUL, so the password is rejected, as on Windows
             if password.contains('\0') {
                 return Err(Error::InvalidIdentity(
                     "PKCS #12 password contains a NUL character".into(),
@@ -385,7 +400,7 @@ impl Identity {
             }
             let parsed = pkcs12.parse2(password).map_err(invalid)?;
             // OpenSSL returns `cert` only when it matches the private key, so the key is
-            // checked first: a certificate without a key ends up in `ca`.
+            // checked first. A certificate without a key ends up in `ca`.
             let key = parsed
                 .pkey
                 .ok_or_else(|| Error::InvalidIdentity("Private key is missing".into()))?;
@@ -425,9 +440,9 @@ impl Identity {
     /// Loads an identity from a Windows system certificate store (Windows only).
     ///
     /// # Errors
-    /// [`Error::NotFound`] if the store or a matching certificate is not found,
-    /// [`Error::InvalidIdentity`] if the subject is empty, `store` or the subject contains a NUL
-    /// character, or the certificate has no accessible private key,
+    /// Returns [`Error::NotFound`] if the store or a matching certificate isn't found. Returns
+    /// [`Error::InvalidIdentity`] if the subject is empty, if `store` or the subject contains a
+    /// NUL character, or if the certificate has no accessible private key. Returns
     /// [`Error::Unsupported`] on non-Windows platforms.
     pub fn from_store(
         location: StoreLocation,
@@ -476,13 +491,14 @@ impl Identity {
         })
     }
 
-    /// Leaf certificate.
+    /// Returns the leaf certificate.
     #[must_use]
     pub fn cert(&self) -> &Certificate {
         &self.cert
     }
 
-    /// Additional certificates, in input order or selected by the native chain engine.
+    /// Returns the additional certificates, in input order or as selected by the native chain
+    /// engine.
     ///
     /// See [`Identity::ordered_chain`] for the chain to present.
     #[must_use]
@@ -490,16 +506,18 @@ impl Identity {
         &self.chain
     }
 
-    /// Chain to present after the leaf: the archive certificates ordered from the leaf's
-    /// issuer upwards.
+    /// Returns the chain to present after the leaf: the archive certificates, ordered from the
+    /// leaf's issuer upwards.
     ///
-    /// Self-signed certificates are set aside first: clients must already trust a root, and a
-    /// CA's cross-signed certificate has the same subject as its self-signed root, so the
-    /// root could otherwise end the walk early. Each step takes the first remaining
-    /// certificate, in archive order, that issued the previous one (issuer metadata matches
-    /// and the signature verifies) and the walk stops when none did. A self-issued
-    /// certificate whose signature doesn't verify with its own key (a key rollover link) is
-    /// not self-signed and stays in the walk.
+    /// Self-signed certificates are set aside first, because clients must already trust a
+    /// root. Also, a CA's cross-signed certificate has the same subject as its self-signed
+    /// root, so the root could otherwise end the walk early.
+    ///
+    /// Each step of the walk takes the first remaining certificate, in archive order, that
+    /// issued the previous one: its issuer metadata matches and the signature verifies. The
+    /// walk stops when no certificate did. A self-issued certificate whose signature doesn't
+    /// verify with its own key is a key rollover link. It isn't self-signed and stays in the
+    /// walk.
     ///
     /// If `include_root` is set, the first self-signed certificate that issued the last
     /// presented certificate (or the leaf) is appended. Certificates the walk doesn't reach
@@ -510,7 +528,7 @@ impl Identity {
     /// loaded with.
     ///
     /// # Errors
-    /// Certificate decoding errors. Unsupported signatures cannot establish an issuer
+    /// Returns certificate decoding errors. Unsupported signatures can't establish an issuer
     /// relationship.
     pub fn ordered_chain(&self, include_root: bool) -> Result<Vec<Certificate>, Error> {
         order_chain(
@@ -521,20 +539,21 @@ impl Identity {
         )
     }
 
-    /// Portable signing key; native keys need not be exportable.
+    /// Returns the portable signing key. Native keys don't have to be exportable.
     #[must_use]
     pub fn private_key(&self) -> &PrivateKey {
         &self.key
     }
 
-    /// PKCS#8 DER private key (non-Windows compatibility accessor). Never log it.
+    /// Returns the PKCS#8 DER private key, as a compatibility accessor outside Windows. Never
+    /// log it.
     #[cfg(not(windows))]
     #[must_use]
     pub fn private_key_pkcs8_der(&self) -> &[u8] {
         &self.key.der
     }
 
-    /// Schannel identity for `crate::schannel::ServerConfig::new` (Windows only).
+    /// Returns the Schannel identity for `crate::schannel::ServerConfig::new` (Windows only).
     #[cfg(windows)]
     #[must_use]
     pub fn schannel(&self) -> &crate::schannel::Certificate {
@@ -552,7 +571,7 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// Outbound TLS client identity, see the module docs.
+/// An outbound TLS client identity. See the module docs.
 #[derive(Clone)]
 pub struct ClientIdentity {
     chain: Vec<Certificate>,
@@ -560,7 +579,7 @@ pub struct ClientIdentity {
 }
 
 impl ClientIdentity {
-    /// Loads a leaf-first DER certificate list and an unencrypted PKCS#8 key.
+    /// Loads a list of DER certificates, leaf first, and an unencrypted PKCS#8 key.
     ///
     /// # Errors
     /// See [`Identity::from_der`]. The resulting chain omits the self-signed root.
@@ -568,8 +587,8 @@ impl ClientIdentity {
         Self::der(certificates, private_key, None)
     }
 
-    /// Like [`Self::from_der`], with the key loaded and the chain ordered by `provider`
-    /// instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_der`], but `provider` loads the key and orders the chain instead of
+    /// the default provider. See the [module docs](self).
     ///
     /// # Errors
     /// See [`Identity::from_der_with_provider`].
@@ -602,8 +621,8 @@ impl ClientIdentity {
         Self::pem(certificates, private_key, None)
     }
 
-    /// Like [`Self::from_pem`], with the key loaded and the chain ordered by `provider`
-    /// instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_pem`], but `provider` loads the key and orders the chain instead of
+    /// the default provider. See the [module docs](self).
     ///
     /// # Errors
     /// See [`Identity::from_der_with_provider`].
@@ -625,7 +644,8 @@ impl ClientIdentity {
         Self::from_certificates(Certificate::from_pem_multi(certificates)?, &key, provider)
     }
 
-    /// `provider`, or the default provider resolved after the input is parsed.
+    /// Builds the identity with `provider`, or with the default provider, which is resolved
+    /// after the input is parsed.
     fn from_certificates(
         mut certs: Vec<Certificate>,
         private_key: &[u8],
@@ -648,15 +668,16 @@ impl ClientIdentity {
     /// Loads the client identity.
     ///
     /// # Errors
-    /// See [`IdentitySource::load`]; on Windows also [`Error::Backend`] if the chain cannot be
-    /// built and [`Error::Unsupported`] for key algorithms other than RSA and EC P-256/384/521.
-    /// On Unix, [`Error::InvalidIdentity`] if an issuer certificate or public key cannot be decoded.
+    /// See [`IdentitySource::load`]. On Windows, also returns [`Error::Backend`] if the chain
+    /// can't be built, and [`Error::Unsupported`] for key algorithms other than RSA and EC
+    /// P-256/384/521. On Unix, returns [`Error::InvalidIdentity`] if an issuer certificate or
+    /// public key can't be decoded.
     pub fn load(source: &IdentitySource) -> Result<Self, Error> {
         Self::load_with(source, None)
     }
 
-    /// Like [`Self::load`], with the key loaded and the chain ordered by `provider` instead of
-    /// the default provider, see the [module docs](self).
+    /// Like [`Self::load`], but `provider` loads the key and orders the chain instead of the
+    /// default provider. See the [module docs](self).
     ///
     /// # Errors
     /// See [`Self::load`] and [`Identity::from_der_with_provider`].
@@ -668,7 +689,7 @@ impl ClientIdentity {
         Self::load_with(source, Some(Provider::rustls(provider)))
     }
 
-    // CNG loads the key on Windows, the provider is unused there.
+    // CNG loads the key on Windows, so the provider is unused there.
     #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
     fn load_with(source: &IdentitySource, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(not(windows))]
@@ -709,19 +730,24 @@ impl ClientIdentity {
         }
     }
 
-    /// Parses a DER PKCS#12 archive; on Windows the key is imported into CNG without persisting.
+    /// Parses a DER PKCS#12 archive. On Windows, the key is imported into CNG without being
+    /// persisted.
     ///
     /// # Errors
-    /// [`Error::InvalidDer`] if the input is not a PKCS#12 archive,
-    /// [`Error::InvalidIdentity`] if `password` contains a NUL character, the archive cannot be
-    /// decrypted, has no key, or an issuer certificate or public key cannot be decoded (Unix),
-    /// [`Error::Unsupported`] for unsupported key algorithms or unavailable PKCS#12 loading.
+    /// Returns [`Error::InvalidDer`] if the input isn't a PKCS#12 archive.
+    ///
+    /// Returns [`Error::InvalidIdentity`] if `password` contains a NUL character, if the
+    /// archive can't be decrypted or has no key, or, on Unix, if an issuer certificate or
+    /// public key can't be decoded.
+    ///
+    /// Returns [`Error::Unsupported`] for unsupported key algorithms, or if PKCS#12 loading is
+    /// unavailable.
     pub fn from_pkcs12(der: &[u8], password: &str) -> Result<Self, Error> {
         Self::pkcs12(der, password, None)
     }
 
-    /// Like [`Self::from_pkcs12`], with the key loaded and the chain ordered by `provider`
-    /// instead of the default provider, see the [module docs](self).
+    /// Like [`Self::from_pkcs12`], but `provider` loads the key and orders the chain instead of
+    /// the default provider. See the [module docs](self).
     ///
     /// # Errors
     /// See [`Identity::from_pkcs12_with_provider`].
@@ -734,7 +760,7 @@ impl ClientIdentity {
         Self::pkcs12(der, password, Some(Provider::rustls(provider)))
     }
 
-    // CNG loads the key on Windows, the provider is unused there.
+    // CNG loads the key on Windows, so the provider is unused there.
     #[cfg_attr(windows, allow(clippy::needless_pass_by_value))]
     fn pkcs12(der: &[u8], password: &str, provider: Option<Provider>) -> Result<Self, Error> {
         #[cfg(not(windows))]
@@ -750,9 +776,10 @@ impl ClientIdentity {
         }
     }
 
-    /// Converts an identity into a leaf-first client chain without a self-signed root.
+    /// Converts an identity into a client identity, with the chain leaf first and without a
+    /// self-signed root.
     ///
-    /// The chain is ordered by the identity's provider.
+    /// The identity's provider orders the chain.
     ///
     /// # Errors
     /// See [`Identity::ordered_chain`].
@@ -762,32 +789,34 @@ impl ClientIdentity {
         Ok(ClientIdentity { chain, key: id.key })
     }
 
-    /// Leaf certificate.
+    /// Returns the leaf certificate.
     #[must_use]
     pub fn cert(&self) -> &Certificate {
         &self.chain[0]
     }
 
-    /// Leaf first, then intermediates in issuer order; the self-signed root is not included.
+    /// Returns the leaf, then the intermediates in issuer order. The self-signed root isn't
+    /// included.
     #[must_use]
     pub fn chain(&self) -> &[Certificate] {
         &self.chain
     }
 
-    /// Portable signing key; native keys need not be exportable.
+    /// Returns the portable signing key. Native keys don't have to be exportable.
     #[must_use]
     pub fn private_key(&self) -> &PrivateKey {
         &self.key
     }
 
-    /// PKCS#8 DER private key (non-Windows compatibility accessor). Never log it.
+    /// Returns the PKCS#8 DER private key, as a compatibility accessor outside Windows. Never
+    /// log it.
     #[cfg(not(windows))]
     #[must_use]
     pub fn private_key_pkcs8_der(&self) -> &[u8] {
         &self.key.der
     }
 
-    /// CNG private key (Windows only).
+    /// Returns the CNG private key (Windows only).
     #[cfg(windows)]
     #[must_use]
     pub fn key(&self) -> &CngKey {
@@ -804,7 +833,7 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
-/// Orders the archive certificates into the presented chain, see [`Identity::ordered_chain`].
+/// Orders the archive certificates into the chain to present. See [`Identity::ordered_chain`].
 fn order_chain(
     leaf: &Certificate,
     extras: Vec<Certificate>,
@@ -854,7 +883,7 @@ fn order_chain(
     Ok(chain)
 }
 
-/// Position of the first certificate in `candidates` that issued `cert`.
+/// Returns the position of the first certificate in `candidates` that issued `cert`.
 fn find_issuer(
     cert: &Certificate,
     candidates: &[Certificate],
@@ -926,7 +955,7 @@ pub(crate) fn pkcs8_pem(pem: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, Error
 #[cfg(any(windows, all(test, unix, feature = "openssl")))]
 pub(crate) fn ecdsa_p1363_to_der(raw: &[u8]) -> Vec<u8> {
     fn push_len(out: &mut Vec<u8>, len: usize) {
-        // P-521 signatures need the long form, lengths stay below 256
+        // P-521 signatures need the long form. Lengths stay below 256.
         if len >= 0x80 {
             out.push(0x81);
         }
@@ -968,9 +997,11 @@ mod tests {
     ///
     /// HOW:
     /// - Load the checked-in RSA identity through both constructors and the client facade.
-    /// - Sign a message, reject an EC scheme, and verify via the available TLS backend; on
-    ///   Windows without rustls, check the signature has the 2048-bit modulus length.
-    /// - Check exportable keys on non-Windows and non-exportable native keys on Windows.
+    /// - Sign a message, reject an EC scheme, and verify the signature with the available TLS
+    ///   backend. On Windows without rustls, check that the signature has the length of the
+    ///   2048-bit modulus.
+    /// - Check that keys are exportable outside Windows, and that native keys on Windows
+    ///   aren't.
     #[test]
     fn pem_der_identities() {
         crate::x509::test_provider();
@@ -1066,7 +1097,7 @@ mod tests {
     /// HOW:
     /// - Pair an EC certificate with the RSA fixture key and reject both facades.
     /// - Reject empty certificate lists, corrupt DER, missing keys and multiple PEM keys.
-    /// - Reject invalid UTF-8/base64, missing end markers and unsupported key labels.
+    /// - Reject invalid UTF-8 or base64, missing end markers and unsupported key labels.
     #[test]
     fn invalid_pem_der_identities() {
         crate::x509::test_provider();
@@ -1119,7 +1150,8 @@ mod tests {
     ///
     /// HOW:
     /// - Use an existing certificate file and a nonexistent child path as each input in turn.
-    /// - Check both loaders return `NotFound` with the failing path, without creating files.
+    /// - Check that both loaders return `NotFound` with the failing path, without creating
+    ///   files.
     #[test]
     fn pem_source_missing_files() {
         let certificate = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/cert.pem");
@@ -1222,7 +1254,7 @@ mod tests {
     ///
     /// HOW:
     /// - Call both PKCS#12 constructors without the OpenSSL feature.
-    /// - Check capability errors are returned before attempting archive decoding.
+    /// - Check that capability errors are returned before the archive is decoded.
     #[cfg(all(not(windows), not(feature = "openssl")))]
     #[test]
     fn pkcs12_requires_openssl() {
@@ -1293,9 +1325,9 @@ mod tests {
     ///
     /// HOW:
     /// - Generate and load a password-protected archive, comparing certificates and keys.
-    /// - Reject a wrong password, malformed archive, and nonexistent source file.
-    /// - On Windows the chain comes from the platform chain engine, which may not find the
-    ///   untrusted root, so only its contents are checked.
+    /// - Reject a wrong password, a malformed archive and a nonexistent source file.
+    /// - On Windows, the chain comes from the platform chain engine, which may not find the
+    ///   untrusted root. Only the chain's contents are checked there.
     #[cfg(any(windows, all(unix, feature = "openssl")))]
     #[test]
     fn pkcs12_roundtrip() {
@@ -1341,8 +1373,8 @@ mod tests {
     ///
     /// HOW:
     /// - Build an archive with the password `pw`.
-    /// - Load it with `pw\0x` through both identity facades and check both fail with
-    ///   `Error::InvalidIdentity` naming the NUL; the cut password `pw` would decrypt it.
+    /// - Load it with `pw\0x` through both identity facades, and check that both fail with
+    ///   `Error::InvalidIdentity` naming the NUL. The cut password `pw` would decrypt it.
     #[cfg(any(windows, all(unix, feature = "openssl")))]
     #[test]
     fn pkcs12_password_nul() {
@@ -1360,8 +1392,8 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Password-less PKCS#12 files load both facades with usable EC and RSA keys, the
-    /// client chain without its root.
+    /// STATEMENT: PKCS#12 files without a password load both facades with usable EC and RSA
+    /// keys, and the client chain leaves out the root.
     ///
     /// HOW:
     /// - Write root/intermediate/leaf archives with an empty password to a temporary file, for
@@ -1396,7 +1428,8 @@ mod tests {
         }
     }
 
-    /// Certificates imported into `Cert:\CurrentUser\My`, removed with their keys on drop.
+    /// Certificates imported into `Cert:\CurrentUser\My`. They are removed with their keys on
+    /// drop.
     #[cfg(windows)]
     struct UserCerts {
         thumbprints: Vec<(String, bool)>,
@@ -1405,12 +1438,12 @@ mod tests {
 
     #[cfg(windows)]
     impl UserCerts {
-        /// Imports identities with their keys and certificates without keys.
+        /// Imports identities with their keys, and certificates without keys.
         fn install(identities: &[(&Certificate, &testgen::Key)], certs: &[&Certificate]) -> Self {
             use std::fmt::Write;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            // tests run in parallel, each install gets its own directory
+            // tests run in parallel, so each install gets its own directory
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "ntex-tls-{}-store-{}",
@@ -1483,15 +1516,16 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
-    /// STATEMENT: Store sources select by thumbprint, or by subject the valid certificate with
-    /// a private key that expires last, for both identity facades.
+    /// STATEMENT: For both identity facades, store sources select by thumbprint or by subject.
+    /// By subject, they select the valid certificate with a private key that expires last.
     ///
     /// HOW:
-    /// - Import same-subject certificates into `Cert:\CurrentUser\My`: two valid ones with keys,
-    ///   and a not yet valid one and a keyless one that both expire later.
-    /// - Load both facades by subject and by thumbprint, checking the selected certificate, the
-    ///   Schannel certificate and that the native key signs.
-    /// - Check keyless, unknown and missing-store selections fail, then that the imports are gone.
+    /// - Import certificates with the same subject into `Cert:\CurrentUser\My`: two valid ones
+    ///   with keys, plus a not yet valid one and a keyless one that both expire later.
+    /// - Load both facades by subject and by thumbprint. Check the selected certificate, the
+    ///   Schannel certificate, and that the native key signs.
+    /// - Check that keyless, unknown and missing-store selections fail, then that the imports
+    ///   are gone.
     #[cfg(windows)]
     #[test]
     fn store_sources() {
@@ -1580,16 +1614,17 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Selection by subject prefers a certificate whose simple name equals the
-    /// subject to one that only contains it, even if that one expires later, and skips a better
-    /// match whose private key can't be opened, for both identity facades.
+    /// STATEMENT: For both identity facades, selection by subject prefers a certificate whose
+    /// simple name equals the subject over one that only contains it, even if that one expires
+    /// later. It skips a better match whose private key can't be opened.
     ///
     /// HOW:
-    /// - Import into `Cert:\CurrentUser\My` a certificate named after the subject, one whose name
-    ///   contains it and expires later, and one named after it that expires last, then delete
-    ///   the key of the last one, its key provider info stays.
-    /// - Load both facades by the subject in upper case and check the first certificate is
-    ///   selected; by a prefix of the subject, which no name equals, and check the second one is.
+    /// - Import three certificates into `Cert:\CurrentUser\My`: one named after the subject, one
+    ///   whose name contains it and expires later, and one named after it that expires last.
+    ///   Then delete the key of the last one. Its key provider info stays.
+    /// - Load both facades by the subject in upper case, and check that the first certificate
+    ///   is selected. Then load them by a prefix of the subject, which no name equals, and check
+    ///   that the second one is selected.
     #[cfg(windows)]
     #[test]
     fn store_source_subject_preference() {
@@ -1615,7 +1650,7 @@ mod tests {
             &[],
         );
         delete_user_key(&no_key);
-        // the key is gone, only the certificate is removed
+        // the key is already gone, so only the certificate is removed
         installed.thumbprints[2].1 = false;
 
         let prefix = &subject[..subject.len() - 1];
@@ -1635,7 +1670,7 @@ mod tests {
         }
     }
 
-    /// Deletes the private key of a certificate imported by [`UserCerts`], its key provider info
+    /// Deletes the private key of a certificate imported by [`UserCerts`]. The key provider info
     /// stays on the certificate.
     #[cfg(windows)]
     fn delete_user_key(cert: &Certificate) {
@@ -1660,7 +1695,7 @@ mod tests {
             )
         };
         assert!(ok != 0 && free != 0);
-        // SAFETY: the caller owns the key handle, deleting the key frees it.
+        // SAFETY: the caller owns the key handle, and deleting the key frees it.
         assert_eq!(unsafe { NCryptDeleteKey(key, 0) }, 0);
     }
 
@@ -1669,8 +1704,8 @@ mod tests {
     /// HOW:
     /// - Load the current user's `My\0x` store by thumbprint, and `My` by the subject `x\0y`,
     ///   through both identity facades.
-    /// - Check each fails with `Error::InvalidIdentity` naming the NUL, not `NotFound` from a
-    ///   lookup with the cut string.
+    /// - Check that each fails with `Error::InvalidIdentity` naming the NUL, not with `NotFound`
+    ///   from a lookup with the cut string.
     #[cfg(windows)]
     #[test]
     fn store_source_nul() {
@@ -1699,9 +1734,9 @@ mod tests {
     /// opened, instead of matching any certificate in it.
     ///
     /// HOW:
-    /// - Select the subject `""` in the current user's `My` store and in a store that does not
+    /// - Select the subject `""` in the current user's `My` store and in a store that doesn't
     ///   exist, through both identity facades.
-    /// - Check each fails with `Error::InvalidIdentity` naming the empty subject, not with
+    /// - Check that each fails with `Error::InvalidIdentity` naming the empty subject, not with
     ///   `NotFound` or a loaded identity.
     #[cfg(windows)]
     #[test]
@@ -1728,8 +1763,8 @@ mod tests {
     ///
     /// HOW:
     /// - Build a key-only and a certificate-only archive with OpenSSL.
-    /// - Check both fail with `Error::InvalidIdentity` naming the missing part, although OpenSSL
-    ///   returns a certificate without its private key as a CA certificate.
+    /// - Check that both fail with `Error::InvalidIdentity` naming the missing part, even though
+    ///   OpenSSL returns a certificate without its private key as a CA certificate.
     #[cfg(all(unix, feature = "openssl"))]
     #[test]
     fn pkcs12_missing_cert_or_key() {
@@ -1757,14 +1792,15 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Client identities present ordered intermediates without roots or unrelated certs;
-    /// `Identity::ordered_chain` appends the root only on request.
+    /// STATEMENT: Client identities present ordered intermediates without roots or unrelated
+    /// certificates. `Identity::ordered_chain` appends the root only on request.
     ///
     /// HOW:
     /// - Load unordered certificates and check the presented chain and private key.
     /// - Check `Identity::ordered_chain` with and without the root.
     /// - With OpenSSL, load the same chain from a PKCS#12 file and install it into a context.
-    /// - Check self-signed leaves and missing intermediates yield no additional certificates.
+    /// - Check that self-signed leaves and missing intermediates yield no additional
+    ///   certificates.
     #[test]
     fn client_identity_chain() {
         let san = San::default();
@@ -1776,7 +1812,7 @@ mod tests {
         let leaf = testgen::cert("leaf", false, Some((&inter, &ik)), &lk, &san, (-1, 10));
         let other = testgen::cert("other", true, None, &testgen::key(), &san, (-1, 10));
 
-        // input order is unrelated to chain order, unrelated certificates are dropped
+        // the input isn't in chain order, and unrelated certificates are dropped
         let id = testgen::client(&leaf, &lk, &[&root, &other, &inter]);
         assert_eq!(id.chain(), [leaf.clone(), inter.clone()]);
         assert_eq!(id.cert(), &leaf);
@@ -1846,10 +1882,10 @@ mod tests {
     /// chain with that provider, not with the default provider.
     ///
     /// HOW:
-    /// - Use a ring provider without signature verification algorithms, so it links no
-    ///   intermediate to the leaf; the default provider links it.
-    /// - The default constructors present `[leaf, intermediate]`; every `*_with_provider`
-    ///   constructor (DER, PEM, PEM files, PKCS#12 with OpenSSL) presents only the leaf, for
+    /// - Use a ring provider without signature verification algorithms. It links no
+    ///   intermediate to the leaf, while the default provider does.
+    /// - The default constructors present `[leaf, intermediate]`. Every `*_with_provider`
+    ///   constructor (DER, PEM, PEM files, PKCS#12 with OpenSSL) presents only the leaf, in both
     ///   `Identity::ordered_chain` and `ClientIdentity::chain`.
     /// - The key of each identity is bound to the explicit provider (`Arc::ptr_eq`).
     #[cfg(all(not(windows), feature = "rustls"))]
@@ -1940,11 +1976,11 @@ mod tests {
         }
     }
 
-    /// STATEMENT: OpenSSL issuer matching retains canonical distinguished-name comparison.
+    /// STATEMENT: OpenSSL issuer matching still compares distinguished names in canonical form.
     ///
     /// HOW:
-    /// - Create same-key roots whose names differ only by case and whitespace.
-    /// - Order a leaf signed with one root using the other as its issuer.
+    /// - Create two roots with the same key whose names differ only in case and whitespace.
+    /// - Order a leaf signed by one root, with the other root as its issuer.
     #[cfg(all(unix, feature = "openssl", not(feature = "rustls")))]
     #[test]
     fn openssl_canonical_issuer() {
@@ -1969,10 +2005,11 @@ mod tests {
     /// STATEMENT: Self-issued rollover certificates remain in the presented chain.
     ///
     /// HOW:
-    /// - Generate a CA with its parent's subject but a new EC key, using EC and RSA parent keys.
+    /// - Generate a CA with its parent's subject but a new EC key, once with an EC and once
+    ///   with an RSA parent key.
     /// - Generate a leaf signed by the rollover CA.
-    /// - Load identities with and without the old root and check the rollover CA is retained.
-    /// - Load the rollover CA as the identity leaf and check its issuer is still followed.
+    /// - Load identities with and without the old root, and check that the rollover CA is kept.
+    /// - Load the rollover CA as the identity leaf, and check that its issuer is still followed.
     #[test]
     fn client_identity_rollover() {
         let san = San::default();
@@ -1995,12 +2032,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Same-subject issuer candidates are selected by key, not archive order.
+    /// STATEMENT: Issuer candidates with the same subject are selected by key, not by archive
+    /// order.
     ///
     /// HOW:
-    /// - Generate same-subject intermediates with different EC/RSA keys and no AKI extension.
-    /// - Sign a leaf with one key and load both input orders.
-    /// - Check only the intermediate whose key verifies the leaf is presented.
+    /// - Generate intermediates with the same subject, different EC or RSA keys and no AKI
+    ///   extension.
+    /// - Sign a leaf with one key, and load the certificates in both input orders.
+    /// - Check that only the intermediate whose key verifies the leaf is presented.
     #[test]
     fn client_identity_same_subject_issuers() {
         let san = San::default();
@@ -2019,15 +2058,15 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A CA's cross-signed certificate is presented instead of its self-signed root
-    /// in any archive order; `include_root` appends the root that signed it.
+    /// STATEMENT: A CA's cross-signed certificate is presented instead of its self-signed root,
+    /// in any archive order. `include_root` appends the root that signed it.
     ///
     /// HOW:
-    /// - Generate a self-signed "root" and a "root" with the same key cross-signed by
-    ///   "old root", and an intermediate signed by that key.
+    /// - Generate a self-signed "root", a "root" with the same key cross-signed by "old root",
+    ///   and an intermediate signed by that key.
     /// - Order a leaf with every permutation of the intermediate and both "root" certificates.
-    /// - Check the intermediate and the cross-signed certificate are presented, and with
-    ///   "old root" provided and `include_root` set, "old root" follows them.
+    /// - Check that the intermediate and the cross-signed certificate are presented. When
+    ///   "old root" is provided and `include_root` is set, "old root" follows them.
     #[test]
     fn chain_cross_signed_root() {
         let san = San::default();
@@ -2073,8 +2112,8 @@ mod tests {
     ///   with the new key signed by the old key.
     /// - Order a leaf whose intermediate is signed by the new key, with the new root listed
     ///   before and after the link certificate.
-    /// - Check the intermediate and the link certificate are presented, and with the old root
-    ///   provided and `include_root` set, the old root follows them.
+    /// - Check that the intermediate and the link certificate are presented. When the old root
+    ///   is provided and `include_root` is set, the old root follows them.
     #[test]
     fn chain_rollover_link() {
         let san = San::default();
@@ -2108,11 +2147,11 @@ mod tests {
     /// is presented.
     ///
     /// HOW:
-    /// - Generate "ca" with one key cross-signed by "root a" and by "root b", and an
+    /// - Generate a "ca" with one key, cross-signed by "root a" and by "root b", and an
     ///   intermediate signed by that key.
     /// - Order a leaf with the intermediate, both "ca" certificates and an unrelated
     ///   certificate between them, in both "ca" orders.
-    /// - Check the "ca" certificate listed first is presented.
+    /// - Check that the "ca" certificate listed first is presented.
     #[test]
     fn chain_first_listed_issuer() {
         let san = San::default();
@@ -2176,7 +2215,7 @@ mod tests {
     /// STATEMENT: CNG raw ECDSA signatures are encoded as canonical DER integers.
     ///
     /// HOW:
-    /// - Compare 256/384/521-bit raw signatures with OpenSSL's DER encoder.
+    /// - Compare 256-, 384- and 521-bit raw signatures with the output of OpenSSL's DER encoder.
     /// - Include leading zeros and high-bit padding in both components.
     #[cfg(all(unix, feature = "openssl"))]
     #[test]

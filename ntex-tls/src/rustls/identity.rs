@@ -8,7 +8,7 @@ use crate::x509::{ClientIdentity, Error, Identity};
 /// Packages an identity for a rustls client/server certificate resolver.
 ///
 /// The chain is ordered and excludes the self-signed root. The key is the one the identity
-/// was loaded with, see [`certified_key_with`] to sign with another provider. Native keys
+/// was loaded with. To sign with another provider, use [`certified_key_with`]. Native keys
 /// sign in place.
 ///
 /// # Errors
@@ -35,8 +35,8 @@ pub fn certified_key_with(
 
 /// Packages an already ordered client identity for a rustls certificate resolver.
 ///
-/// The key is the one the identity was loaded with. On Windows the adapter retains the
-/// native key owner; no private key is exported.
+/// The key is the one the identity was loaded with. On Windows the adapter keeps the
+/// native key owner, and no private key is exported.
 #[must_use]
 pub fn client_certified_key(identity: &ClientIdentity) -> CertifiedKey {
     #[cfg(not(windows))]
@@ -48,13 +48,13 @@ pub fn client_certified_key(identity: &ClientIdentity) -> CertifiedKey {
 
 /// Like [`client_certified_key`], with the key loaded by `provider`.
 ///
-/// The identity's key is reused when the identity was loaded with this provider (the same
-/// `Arc`), otherwise `provider` loads the PKCS#8 key again. On Windows the native key signs
-/// and `provider` is ignored.
+/// If the identity was loaded with this provider (the same `Arc`), its key is reused.
+/// Otherwise `provider` loads the PKCS#8 key again. On Windows the native key signs and
+/// `provider` is ignored.
 ///
 /// # Errors
-/// [`Error::InvalidIdentity`] if `provider` cannot load the key or it does not match the
-/// certificate.
+/// Returns [`Error::InvalidIdentity`] if `provider` cannot load the key or the key does not
+/// match the certificate.
 pub fn client_certified_key_with(
     identity: &ClientIdentity,
     provider: &CryptoProvider,

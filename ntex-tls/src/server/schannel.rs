@@ -24,7 +24,7 @@ impl Backend for Schannel {
                 ));
             }
             Some(TlsVersion::Tls13) => TlsVersion::Tls13,
-            // like the other engines, never TLS 1.0 or 1.1, whatever Windows policy allows
+            // never TLS 1.0 or 1.1, like the other engines, whatever Windows policy allows
             _ => TlsVersion::Tls12,
         };
         if cfg.cipher_suites.is_some() {
@@ -63,7 +63,9 @@ impl Backend for Schannel {
     }
 }
 
-/// Trust anchors of client certificates; a root Windows refuses is invalid.
+/// Builds the trust anchors for client certificates.
+///
+/// A root that Windows refuses is invalid.
 fn ca_certs(roots: &[Certificate]) -> io::Result<CaCerts> {
     let roots = client_roots(roots, Engine::Schannel)?;
     let refused = RefCell::new(None);

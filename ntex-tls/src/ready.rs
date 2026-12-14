@@ -9,20 +9,24 @@ use crate::MAX_SSL_ACCEPT_COUNTER;
 /// Passes requests through unchanged while the per-thread TLS handshake limit
 /// has spare capacity.
 ///
-/// Readiness waits for spare capacity of the limit set by
-/// [`crate::max_concurrent_ssl_accept`], like the TLS acceptor services, and
-/// `call` returns the request. Place it in front of pipelines that run the
-/// direct server handshake functions (`openssl::accept()`, `rustls::accept()`,
-/// `schannel::accept()`), e.g. after reading the `ClientHello`, so a worker
-/// with no free handshake slot stops admitting connections. The acceptor
+/// Like the TLS acceptor services, readiness waits until the limit set by
+/// [`crate::max_concurrent_ssl_accept`] has spare capacity. `call` returns the
+/// request.
+///
+/// Place this service in front of pipelines that run the direct server
+/// handshake functions (`openssl::accept()`, `rustls::accept()`,
+/// `schannel::accept()`), for example after reading the `ClientHello`. A worker
+/// with no free handshake slot then stops admitting connections. The acceptor
 /// services already apply this backpressure.
 ///
-/// Readiness doesn't reserve a slot: the handshake takes it, and waits for one
-/// if other connections took the spare capacity in the meantime.
+/// Readiness doesn't reserve a slot. The handshake takes the slot, and waits
+/// for one if other connections took the spare capacity in the meantime.
 ///
-/// The error type `E` is never produced; it matches the error type of the
-/// service chained after this one. The counter is thread-local, so create the
-/// service, or the factory's services, on the thread that runs the handshakes.
+/// The error type `E` is never produced. It matches the error type of the
+/// service chained after this one.
+///
+/// The counter is thread-local, so create the service, or the factory's
+/// services, on the thread that runs the handshakes.
 ///
 /// # Example
 ///
@@ -119,13 +123,14 @@ mod tests {
 
     use super::*;
 
-    /// STATEMENT: Readiness follows the handshake limit: ready with spare capacity, pending
-    /// while the limit is reached, ready again once a slot is released.
+    /// STATEMENT: Readiness follows the handshake limit. The service is ready with spare
+    /// capacity, pending while the limit is reached, and ready again once a slot is released.
     ///
     /// HOW:
-    /// - Set capacity to one and check a bound pipeline is ready (readiness cached).
-    /// - Take the slot and check readiness is pending (cache invalidated by the counter).
-    /// - Release the slot and check the pending readiness completes and a call returns
+    /// - Set capacity to one and check that a bound pipeline is ready and caches its readiness.
+    /// - Take the slot and check that readiness is pending, since the counter invalidated
+    ///   the cache.
+    /// - Release the slot and check that the pending readiness completes and a call returns
     ///   the request unchanged.
     #[ntex::test]
     async fn ready_follows_handshake_limit() {
@@ -149,8 +154,8 @@ mod tests {
     /// STATEMENT: A service created by the factory follows the thread-local handshake limit.
     ///
     /// HOW:
-    /// - Set capacity to one, take the slot, create a service through the factory.
-    /// - Check its readiness is pending, release the slot, check it becomes ready.
+    /// - Set capacity to one, take the slot, and create a service through the factory.
+    /// - Check that its readiness is pending, release the slot, and check that it becomes ready.
     #[ntex::test]
     async fn factory_service_follows_handshake_limit() {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
@@ -173,9 +178,9 @@ mod tests {
     /// STATEMENT: A default service and its clone follow the thread-local handshake limit.
     ///
     /// HOW:
-    /// - Set capacity to one, take the slot, and check readiness of a default service and
-    ///   its clone is pending.
-    /// - Check the `Debug` output names the service.
+    /// - Set capacity to one, take the slot, and check that readiness is pending for both a
+    ///   default service and its clone.
+    /// - Check that the `Debug` output names the service.
     #[ntex::test]
     async fn default_and_clone_follow_handshake_limit() {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));

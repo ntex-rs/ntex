@@ -16,9 +16,11 @@
 //! sign in place (`NCryptSignHash`).
 //!
 //! Certificate parsing uses `x509-parser` on all targets. Rustls-only builds do not depend
-//! on OpenSSL. Install a rustls crypto provider before loading keys or verifying chains,
-//! or enable `rustls-ring` to use ring when no provider is installed. Thumbprint hashing
-//! does not require an installed provider.
+//! on OpenSSL.
+//!
+//! Install a rustls crypto provider before loading keys or verifying chains, or enable
+//! `rustls-ring` to use ring when no provider is installed. Thumbprint hashing does not
+//! require an installed provider.
 
 pub mod auth;
 pub mod cert;
@@ -64,7 +66,9 @@ static BASE64: std::sync::LazyLock<base64::engine::Simd> = std::sync::LazyLock::
 )))]
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-/// Installs a provider only in unit-test processes; production never installs one implicitly.
+/// Installs a rustls crypto provider in unit-test processes only.
+///
+/// Production code never installs a provider implicitly.
 #[cfg(test)]
 pub(crate) fn test_provider() {
     #[cfg(all(not(windows), feature = "rustls", not(feature = "rustls-ring")))]

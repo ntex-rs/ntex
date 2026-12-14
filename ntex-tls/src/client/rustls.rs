@@ -77,10 +77,11 @@ impl Backend for Rustls {
     }
 }
 
-/// Custom roots, or the operating system trust store, split into CA anchors and pins.
+/// Returns the custom roots, or the operating system trust store, split into CA anchors
+/// and pins.
 ///
-/// Custom CA roots are trusted only within their validity period. System roots not valid
-/// now are skipped.
+/// Custom CA roots are trusted only within their validity period. System roots that are
+/// not valid now are skipped.
 fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
     if let Some(roots) = &cfg.roots {
         let mut store = Roots::new();
@@ -122,7 +123,7 @@ fn roots(cfg: &TlsClientConfig) -> io::Result<Roots> {
     Ok(store)
 }
 
-/// Accepts any server certificate and name; handshake signatures are still checked.
+/// Accepts any server certificate and name. Handshake signatures are still checked.
 #[derive(Debug)]
 struct NoVerify(Arc<CryptoProvider>);
 

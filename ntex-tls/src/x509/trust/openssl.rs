@@ -32,8 +32,8 @@ impl BackendBuilder for Builder {
         builder
             .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
             .expect("set_flags is infallible");
-        // Client-auth key usage on the whole path, as libssl requires when a TLS server
-        // verifies a client; without a purpose OpenSSL checks no key usage.
+        // Check client-auth key usage on the whole path, as libssl requires when a TLS server
+        // verifies a client. Without a purpose, OpenSSL checks no key usage.
         builder
             .set_purpose(X509PurposeId::SSL_CLIENT)
             .expect("SSL_CLIENT is a built-in purpose");
@@ -71,9 +71,9 @@ impl BackendStore for Store {
             .init(&self.0, &leaf, &chain, |ctx| {
                 set_time(ctx, now);
                 let verified = ctx.verify_cert();
-                // A rejection, e.g. a bad signature, can leave errors on the thread's queue;
-                // OpenSSL 3.x and older report them as a failure of the next TLS operation
-                // on this thread, on any connection.
+                // A rejection, such as a bad signature, can leave errors on the thread's
+                // queue. OpenSSL 3.x and older report them as a failure of the next TLS
+                // operation on this thread, on any connection.
                 drop(ErrorStack::get());
                 verified.map(|ok| ok.then(|| min_not_after(ctx)))
             })
@@ -96,7 +96,7 @@ fn set_time(ctx: &mut X509StoreContextRef, now: SystemTime) {
         Ok(d) => libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX),
         Err(e) => libc::time_t::try_from(e.duration().as_secs()).map_or(libc::time_t::MIN, |s| -s),
     };
-    // SAFETY: ctx is an initialized X509_STORE_CTX, set_time only updates its verify params.
+    // SAFETY: ctx is an initialized X509_STORE_CTX, and set_time only updates its verify params.
     unsafe { X509_STORE_CTX_set_time(ctx.as_ptr(), 0, secs) };
 }
 

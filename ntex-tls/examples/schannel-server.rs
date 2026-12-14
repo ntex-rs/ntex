@@ -1,5 +1,5 @@
-//! Windows Schannel echo server, the `schannel-client` and `rustls-client`
-//! examples connect to it.
+//! Windows Schannel echo server. The `schannel-client` and `rustls-client` examples
+//! connect to it.
 //!
 //! Set `REQUEST_CLIENT_CERT=1` to request a certificate from clients.
 use std::io;
@@ -14,7 +14,7 @@ async fn main() -> io::Result<()> {
 
     println!("Started schannel echo server: 127.0.0.1:8443");
 
-    // certificate and key of `cert.pem` and `key.pem`
+    // `identity.pfx` holds the certificate and key of `cert.pem` and `key.pem`
     let cert = Certificate::from_pkcs12(
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -44,10 +44,11 @@ static GLOBAL: Recording = Recording;
 /// STATEMENT: OpenSSL can use the Rust global allocator throughout a TLS connection.
 ///
 /// HOW:
-/// - Install the allocator before OpenSSL use and check a 1000-byte allocation includes
-///   the shim's 16-byte header in the recorded allocation size.
-/// - Check a repeated `use_global_allocator` call reports the hooks as installed.
-/// - Complete a handshake, transfer 256 KiB in each direction, and check orderly shutdown.
+/// - Install the allocator before any OpenSSL use, then check that a 1000-byte allocation
+///   is recorded with the shim's 16-byte header included.
+/// - Check that a repeated `use_global_allocator` call reports the hooks as installed.
+/// - Complete a handshake, transfer 256 KiB in each direction, and check for an orderly
+///   shutdown.
 #[ntex::test]
 async fn openssl_uses_global_allocator() {
     // SAFETY: This sole test installs hooks before any OpenSSL allocations or concurrent use.

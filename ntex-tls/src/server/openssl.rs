@@ -24,13 +24,14 @@ impl Backend for Openssl {
     fn build(cfg: &TlsServerConfig) -> io::Result<SslContext> {
         let mut builder =
             SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(io::Error::other)?;
-        // A client can't renegotiate TLS 1.2, so it can't run handshakes outside the
-        // accept limits or replace its certificate; OpenSSL 3.0+ refuses by default.
+        // Refuse TLS 1.2 renegotiation, so a client can't run handshakes outside the
+        // accept limits or replace its certificate. OpenSSL 3.0+ refuses by default.
         #[cfg(ntex_openssl_no_reneg)]
         builder.set_options(tls_openssl::ssl::SslOptions::NO_RENEGOTIATION);
-        // Required to resume sessions with client certificates. Random, so sessions
-        // resume only on this acceptor, also when the hook shares ticket keys or a
-        // session cache: resumption checks only the client certificate's validity.
+        // Resuming sessions with client certificates requires a session ID context.
+        // Resumption checks only the client certificate's validity, so the context is
+        // random: sessions resume only on this acceptor, even when the hook shares
+        // ticket keys or a session cache.
         let mut sid_ctx = [0; 32];
         tls_openssl::rand::rand_bytes(&mut sid_ctx).map_err(io::Error::other)?;
         builder
@@ -86,19 +87,23 @@ impl Backend for Openssl {
     }
 }
 
-/// Index of the context data marking acceptors that verify client certificates,
-/// set to whether a certificate is required.
+/// Index of the context data that marks acceptors which verify client
+/// certificates.
+///
+/// The stored value tells whether a certificate is required.
 static VERIFIES_CLIENT: OnceLock<Index<SslContext, bool>> = OnceLock::new();
 
-/// Checks the validity period of the client certificate of a resumed session
-/// again, and that a session without one doesn't resume where it is
-/// `mandatory`.
+/// Checks again that the client certificate of a resumed session is within its
+/// validity period.
+///
+/// When `mandatory` is set, a resumed session without a client certificate is
+/// rejected.
 ///
 /// OpenSSL takes the certificate from the session without verifying it, and a
-/// resumed TLS 1.3 session issues new tickets with it, so a client could
-/// otherwise keep resuming with a certificate that has expired. Only the
-/// certificate itself is checked: a session from a ticket doesn't keep the
-/// chain.
+/// resumed TLS 1.3 session issues new tickets with it. Without this check, a
+/// client could keep resuming with a certificate that has expired. Only the
+/// certificate itself is checked, because a session from a ticket doesn't keep
+/// the chain.
 fn check_resumed(ssl: &SslRef, mandatory: bool) -> io::Result<()> {
     if !ssl.session_reused() {
         return Ok(());
@@ -164,8 +169,9 @@ fn cipher_suites(
         if native == "(NONE)" {
             continue;
         }
-        // IANA names of suites before TLS 1.3 name the key exchange: `.._WITH_..`
-        // OpenSSL rejects a list if one suite is disabled or not compiled in
+        // IANA names of suites before TLS 1.3 name the key exchange: `.._WITH_..`.
+        // Each suite is tried alone, because OpenSSL rejects a list if one suite is
+        // disabled or not compiled in.
         if name.contains("_WITH_") {
             if !tls12.contains(&native) && builder.set_cipher_list(native).is_ok() {
                 tls12.push(native);
@@ -278,7 +284,7 @@ fn client_auth(builder: &mut SslAcceptorBuilder, auth: &ClientAuth) -> io::Resul
             continue;
         }
         let cert = X509::from_der(root.der()).map_err(err)?;
-        // Only CA names are listed to clients, a pinned certificate's name is not disclosed.
+        // List only CA names to clients, so a pinned certificate's name isn't disclosed.
         if crate::x509::crypto::is_ca_der(root.der()) {
             builder.add_client_ca(&cert).map_err(err)?;
         }
@@ -290,7 +296,7 @@ fn client_auth(builder: &mut SslAcceptorBuilder, auth: &ClientAuth) -> io::Resul
         *index
     } else {
         let index = SslContext::new_ex_index().map_err(io::Error::other)?;
-        // a concurrent call may set another index first, this one stays unused
+        // if a concurrent call sets another index first, this one stays unused
         *VERIFIES_CLIENT.get_or_init(|| index)
     };
     builder.set_ex_data(index, matches!(auth, ClientAuth::Required(_)));
@@ -305,9 +311,9 @@ mod tests {
     /// protocol as a slice of the client's list.
     ///
     /// HOW:
-    /// - Offer `http/1.1` then `h2` against a server preferring `h2`; `h2` is
-    ///   selected.
-    /// - Check no match, an empty offer and a truncated offer return `None`.
+    /// - Offer `http/1.1` then `h2` to a server that prefers `h2`, and check that
+    ///   `h2` is selected.
+    /// - Check that no match, an empty offer and a truncated offer return `None`.
     #[test]
     fn alpn_selection() {
         let server = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -324,8 +330,9 @@ mod tests {
     /// STATEMENT: Only plain names reach OpenSSL list strings.
     ///
     /// HOW:
-    /// - Accept IANA cipher and group spellings.
-    /// - Reject empty names, separators, NUL bytes and OpenSSL list operators.
+    /// - Check that IANA cipher and group spellings are accepted.
+    /// - Check that empty names, separators, NUL bytes and OpenSSL list operators
+    ///   are rejected.
     #[test]
     fn plain_names() {
         for name in [
@@ -381,8 +388,8 @@ mod tests {
     /// - Build the server context with `ClientAuth::Optional([ca])` and complete a TLS 1.2
     ///   handshake with an OpenSSL client that sends no certificate.
     /// - Give the client a leaf issued by `ca` and renegotiate.
-    /// - Check the client's renegotiation fails with `no renegotiation` and the server
-    ///   still reports no peer certificate.
+    /// - Check that the client's renegotiation fails with `no renegotiation` and that
+    ///   the server still reports no peer certificate.
     #[cfg(all(ntex_openssl_no_reneg, not(windows)))]
     #[test]
     fn refuses_client_renegotiation() {
@@ -434,8 +441,8 @@ mod tests {
         assert!(server.ssl().peer_certificate().is_none());
 
         let ssl = client.ssl().as_ptr();
-        // SAFETY: `client` owns a live `SSL`, `SSL_use_*` take their own references to
-        // the live certificate and key.
+        // SAFETY: `client` owns a live `SSL`, and `SSL_use_*` take their own references
+        // to the live certificate and key.
         unsafe {
             assert_eq!(openssl_sys::SSL_use_certificate(ssl, cert.as_ptr()), 1);
             assert_eq!(openssl_sys::SSL_use_PrivateKey(ssl, key.as_ptr()), 1);

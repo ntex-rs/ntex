@@ -1,7 +1,8 @@
 //! Message digests used for certificate thumbprints.
 //!
-//! Windows uses the native CNG hash providers (`BCrypt`). Elsewhere rustls uses standalone `RustCrypto` hash implementations
-//! (independent of its TLS crypto provider); OpenSSL-only builds use OpenSSL.
+//! Windows uses the native CNG hash providers (`BCrypt`). Elsewhere, rustls builds use the
+//! standalone `RustCrypto` hash implementations, which are independent of the rustls TLS
+//! crypto provider. OpenSSL-only builds use OpenSSL.
 //!
 //! | Target  | Backend                 |
 //! |---------|-------------------------|
@@ -9,11 +10,12 @@
 //! | OpenSSL only, non-Windows | OpenSSL (`tls_openssl::sha`) |
 //! | windows | CNG (`BCryptHashData`) |
 //!
-//! SHA-1 is provided only because the public API accepts 40 hex character
-//! thumbprints (`allowedThumbprints`) which are SHA-1 digests of the DER
-//! certificate. The public [`sha1()`] function is meant for identification only.
-//! Supporting SHA-1 thumbprints does not enable SHA-1 certificate signatures; their
-//! acceptance follows the trust backend's policy (see [`crate::x509::trust`]).
+//! SHA-1 is provided only because the public API accepts 40 hex character thumbprints
+//! (`allowedThumbprints`), which are SHA-1 digests of the DER certificate. The public
+//! [`sha1()`] function is meant for identification only.
+//!
+//! Supporting SHA-1 thumbprints does not enable SHA-1 certificate signatures. Whether those
+//! signatures are accepted follows the trust backend's policy (see [`crate::x509::trust`]).
 
 /// Size of a SHA-1 digest in bytes.
 pub const SHA1_LEN: usize = 20;
@@ -22,7 +24,7 @@ pub const SHA256_LEN: usize = 32;
 
 /// Computes the SHA-1 digest of `data`.
 ///
-/// Identification only (40 hex character thumbprints), see the module docs.
+/// Use it for identification only (40 hex character thumbprints). See the module docs.
 #[must_use]
 pub fn sha1(data: &[u8]) -> [u8; SHA1_LEN] {
     #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
@@ -84,14 +86,14 @@ pub(crate) mod cng {
         assert!(status >= 0, "{op} failed: NTSTATUS {status:#010x}");
     }
 
-    /// Hashes `data` with a CNG algorithm pseudo-handle producing an `N`-byte digest.
+    /// Hashes `data` with a CNG algorithm pseudo-handle and returns the `N`-byte digest.
     ///
     /// # Panics
-    /// If CNG fails, which does not happen for the built-in SHA providers.
+    /// Panics if CNG fails. This does not happen with the built-in SHA providers.
     pub(crate) fn hash<const N: usize>(alg: BCRYPT_ALG_HANDLE, data: &[u8]) -> [u8; N] {
         let mut handle = ptr::null_mut();
-        // SAFETY: pseudo-handles are always valid; CNG allocates the hash object itself
-        // because no object buffer is supplied.
+        // SAFETY: pseudo-handles are always valid. No object buffer is supplied, so CNG
+        // allocates the hash object itself.
         check(
             unsafe {
                 BCryptCreateHash(alg, &raw mut handle, ptr::null_mut(), 0, ptr::null(), 0, 0)
@@ -128,17 +130,19 @@ pub(crate) mod cng {
 /// Digest algorithm used for certificate thumbprints.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Algorithm {
-    /// SHA-1, 20 bytes / 40 hex characters. Identification only.
+    /// SHA-1, with a 20-byte digest (40 hex characters).
+    ///
+    /// Use it for identification only.
     Sha1,
-    /// SHA-256, 32 bytes / 64 hex characters.
+    /// SHA-256, with a 32-byte digest (64 hex characters).
     Sha256,
 }
 
 impl Algorithm {
     /// Selects the algorithm for a hex encoded thumbprint.
     ///
-    /// A thumbprint of exactly 40 characters is SHA-1, anything else is SHA-256
-    /// (matches the behavior of the public `allowedThumbprints` API).
+    /// A thumbprint of exactly 40 characters selects SHA-1, and anything else selects
+    /// SHA-256. This matches the behavior of the public `allowedThumbprints` API.
     #[must_use]
     pub const fn for_hex_thumbprint(thumbprint: &str) -> Self {
         if thumbprint.len() == SHA1_LEN * 2 {

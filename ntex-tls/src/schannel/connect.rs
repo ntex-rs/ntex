@@ -1,4 +1,4 @@
-//! Client service that composes transport establishment with a Schannel handshake.
+//! Client service that opens a transport and then runs a Schannel handshake over it.
 use ntex_error::Error;
 use ntex_io::{Filter, Io, Layer};
 use ntex_net::connect::{Address, Connect, ConnectError, Connector};
@@ -12,13 +12,15 @@ use crate::TlsConfig;
 ///
 /// Accepts [`Connect`] requests with [`SharedCfg`] service state. Binding,
 /// readiness, and shutdown are forwarded to the underlying transport connector.
-/// The [`TlsConfig`] timeout covers negotiation after transport establishment,
-/// not DNS resolution or TCP connection setup.
 ///
-/// The request host is stripped of its port and IPv6 brackets for Schannel.
-/// Clones share cached credentials and TLS session-resumption state.
+/// The [`TlsConfig`] timeout covers only negotiation after the transport is
+/// established. It does not cover DNS resolution or TCP connection setup.
+///
+/// The port and IPv6 brackets are stripped from the request host before it is
+/// passed to Schannel. Clones share cached credentials and TLS session-resumption
+/// state.
 pub struct TlsConnector<Sf> {
-    /// Service responsible for producing the underlying I/O.
+    /// Service that produces the underlying I/O.
     svc: Sf,
     /// Client authentication, ALPN, and shared credential-cache policy.
     config: ClientConfig,
@@ -71,7 +73,8 @@ where
 
     ntex_service::forward!(SharedCfg, svc);
 
-    /// Establishes transport, then negotiates with the normalized host and configured timeout.
+    /// Opens the transport, then negotiates TLS with the normalized host and the
+    /// configured timeout.
     async fn call(
         &self,
         message: Connect<A>,
@@ -173,8 +176,10 @@ mod tests {
     /// STATEMENT: The Schannel connector preserves existing transport filters beneath TLS.
     ///
     /// HOW:
-    /// - Add a passthrough filter to the connector transport, check readiness, and complete the handshake.
-    /// - Check the resulting layered I/O type and verify request and reply bytes in both directions.
+    /// - Add a passthrough filter to the connector transport, check readiness, and
+    ///   complete the handshake.
+    /// - Check the resulting layered I/O type and verify request and reply bytes in
+    ///   both directions.
     #[ntex::test]
     async fn test_schannel_filtered_connector() {
         #[derive(Debug)]
@@ -229,7 +234,8 @@ mod tests {
     /// STATEMENT: The default connector rejects an untrusted server certificate.
     ///
     /// HOW:
-    /// - Connect with default client configuration to the in-memory server using the fixture certificate.
+    /// - Connect with the default client configuration to the in-memory server, which
+    ///   uses the fixture certificate.
     /// - Check the connector returns `ConnectError::Io` and the server handshake also fails.
     #[ntex::test]
     async fn test_schannel_connector_untrusted() {

@@ -12,14 +12,14 @@ async fn main() -> io::Result<()> {
 
     println!("Started openssl web server: 127.0.0.1:8443");
 
-    // load the certificate chain and key, offer h2 and http/1.1 over ALPN
+    // load the certificate chain and key, and offer h2 and http/1.1 over ALPN
     let identity = Identity::from_pem(
         &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/cert.pem"))?,
         &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/key.pem"))?,
     )
     .map_err(io::Error::other)?;
     let cfg = TlsServerConfig::new(identity).alpn(http::ALPN_PROTOS);
-    // `ntex_tls::Rustls` or `ntex_tls::Schannel` switch the TLS engine
+    // pass `ntex_tls::Rustls` or `ntex_tls::Schannel` instead to switch the TLS engine
     let acceptor = TlsServerAcceptor::new(&cfg, Openssl)?;
 
     // start server

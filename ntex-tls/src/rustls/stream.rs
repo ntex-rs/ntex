@@ -14,7 +14,7 @@ use crate::{PeerCertChainDer, PeerCertDer, TlsCipher, TlsVersion};
 /// The owning filter must release this adapter before sending notifications
 /// that can synchronously reenter the filter.
 pub(crate) struct Stream<'a, S> {
-    /// Session borrowed for the duration of one filter operation.
+    /// The session, borrowed for the duration of one filter operation.
     pub(crate) session: &'a mut S,
 }
 
@@ -30,7 +30,7 @@ where
     S: DerefMut + Deref<Target = ConnectionCommon<SD>>,
     SD: SideData,
 {
-    /// Produces owned metadata for both roles; server-only SNI is handled by the server filter.
+    /// Returns owned metadata shared by both roles. The server filter handles server-only SNI.
     pub(crate) fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<types::HttpProtocol>() {
             let alpn = self.session.alpn_protocol();
@@ -72,11 +72,12 @@ where
         }
     }
 
-    /// Processes available records and drains their plaintext without treating an empty buffer as EOF.
+    /// Processes available records and drains their plaintext.
     ///
-    /// Sets `peer_closed` instead of closing I/O while the session is borrowed.
-    /// Post-handshake output, including key-update responses, is queued even
-    /// when processing fails; the original processing error takes precedence.
+    /// An empty buffer is not treated as EOF. While the session is borrowed, this sets
+    /// `peer_closed` instead of closing I/O. Post-handshake output, including key-update
+    /// responses, is queued even when processing fails. In that case the original
+    /// processing error takes precedence.
     pub(crate) fn process_read_buf(
         &mut self,
         buf: &FilterBuf<'_>,
@@ -84,13 +85,13 @@ where
     ) -> io::Result<()> {
         let mut result = self.read_plaintext(buf, peer_closed);
 
-        // flush tls records generated while processing incoming data
-        // (e.g. KeyUpdate responses), original error takes priority;
-        // during handshake flushing is driven by the handshake helper
+        // Flush TLS records generated while processing incoming data, such as
+        // KeyUpdate responses. The original error takes priority. During the
+        // handshake, the handshake helper drives flushing.
         if !self.session.is_handshaking() {
-            // materialize tls records queued by the session, rustls keeps
-            // KeyUpdate responses outside of its sendable tls buffer until
-            // the next plaintext write; an empty write is a no-op otherwise
+            // rustls keeps KeyUpdate responses outside its sendable TLS buffer
+            // until the next plaintext write. An empty write turns the queued
+            // responses into TLS records and is otherwise a no-op.
             let _ = self.session.writer().write(&[]);
 
             if self.session.wants_write() {
@@ -164,7 +165,7 @@ where
 
     /// Drains pending TLS records into the lower filter's output buffer.
     ///
-    /// This queues ciphertext; it does not wait for transport delivery.
+    /// This queues ciphertext but does not wait for transport delivery.
     fn write_tls_records(&mut self, buf: &FilterBuf<'_>) -> io::Result<()> {
         buf.with_write_buffers(|_, w_dst| {
             while self.session.wants_write() {
@@ -185,15 +186,15 @@ where
         // queue close_notify alert (idempotent, may be called on every poll)
         self.session.send_close_notify();
 
-        // write pending tls records (incl. close_notify) to the output buffer
+        // write pending tls records, including close_notify, to the output buffer
         self.write_tls_records(buf)?;
 
         if self.session.wants_write() {
             return Ok(Poll::Pending);
         }
 
-        // wait for the peer's close_notify, unless the peer already closed
-        // the connection and it is never going to arrive
+        // wait for the peer's close_notify, unless the peer has already closed
+        // the connection and it will never arrive
         let state = self
             .session
             .process_new_packets()
@@ -209,16 +210,17 @@ where
 /// Encrypts plaintext pages and drains generated TLS records into the output buffer.
 ///
 /// Pending records are drained before each plaintext write because rustls counts
-/// them against its buffer limit. Zero progress leaves unaccepted input queued
-/// for a later call, including during handshakes or with a zero buffer limit.
+/// them against its buffer limit. If the session accepts nothing, for example
+/// during a handshake or with a zero buffer limit, the remaining input stays queued
+/// for a later call.
 pub(super) fn write_buf<SD: SideData>(
     session: &mut ConnectionCommon<SD>,
     w_src: &mut BytePages,
     w_dst: &mut BytePages,
 ) -> io::Result<()> {
     loop {
-        // the session's buffer limit includes pending tls records, they are
-        // moved to the output buffer first so a write can fill a record
+        // The session's buffer limit includes pending TLS records. Move them to
+        // the output buffer first so that a write can fill a record.
         while session.wants_write() {
             match session.write_tls(w_dst) {
                 Ok(0) => break,
@@ -239,10 +241,10 @@ pub(super) fn write_buf<SD: SideData>(
     }
 }
 
-/// Writes up to 32 queued pages together without a plaintext gathering copy.
+/// Writes up to 32 queued pages at once, without copying them into one plaintext buffer.
 ///
-/// Every write produces its own records, so a small page, e.g. response
-/// headers in front of a body, would otherwise cost a record.
+/// Each write produces its own records. Writing pages one at a time would cost a
+/// record for each small page, such as response headers in front of a body.
 ///
 /// Returns the number of consumed bytes and advances `src` by exactly that
 /// amount. A partial write leaves the remaining page data available for retry.

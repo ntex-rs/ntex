@@ -1,18 +1,19 @@
 //! Parsed X.509 certificate.
 //!
-//! Certificates are parsed with `x509-parser` (pure Rust DER parser, no crypto).
-//! The DER encoding is kept as [`Bytes`] (cheap clone, zero-copy from ntex-tls) and is
-//! the source for trust verification, thumbprints and PEM encoding.
+//! Certificates are parsed with `x509-parser`, a pure Rust DER parser without crypto. The DER
+//! encoding is kept as [`Bytes`], which is cheap to clone and taken from ntex-tls without
+//! copying. Trust verification, thumbprints and PEM encoding all use this encoding.
 //!
-//! Field rules (parity with the previous OpenSSL based implementation):
-//! - subject CN: first `commonName` attribute, decoded like OpenSSL `ASN1_STRING_to_UTF8`
-//!   (UTF8/Printable/IA5/Numeric/Visible strings as UTF-8, T61 as Latin-1, BMP as UCS-2,
-//!   Universal as UCS-4). Values that cannot be decoded are treated as missing.
-//! - SAN DNS / URI / email: values are kept as encoded; entries with invalid encoding
+//! The field rules match the previous OpenSSL based implementation:
+//! - Subject CN: the first `commonName` attribute, decoded like OpenSSL `ASN1_STRING_to_UTF8`.
+//!   UTF8, Printable, IA5, Numeric and Visible strings are read as UTF-8, T61 as Latin-1, BMP
+//!   as UCS-2 and Universal as UCS-4. Values that cannot be decoded are treated as missing.
+//! - SAN DNS, URI and email: values are kept as encoded, and entries with an invalid encoding
 //!   are skipped. A certificate with a malformed or duplicated SAN extension has no SANs.
-//! - SAN IP: raw octets are kept; [`SanIp::addr`] returns `None` unless 4 or 16 bytes.
-//! - case folding is done by callers (see [`crate::x509::auth`]), values are returned as encoded.
-//! - thumbprints are computed lazily over the DER encoding and rendered as lowercase hex.
+//! - SAN IP: the raw octets are kept. [`SanIp::addr`] returns `None` unless there are 4 or 16
+//!   bytes.
+//! - Callers do the case folding (see [`crate::x509::auth`]). Values are returned as encoded.
+//! - Thumbprints are computed lazily over the DER encoding and rendered as lowercase hex.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -31,7 +32,9 @@ const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_LABELS: [&str; 2] = ["CERTIFICATE", "X509 CERTIFICATE"];
 
-/// Parsed X.509 certificate. Cheap to clone (`Arc`), `Send + Sync`.
+/// Parsed X.509 certificate.
+///
+/// It is cheap to clone (`Arc`) and is `Send + Sync`.
 #[derive(Clone)]
 pub struct Certificate(Arc<Inner>);
 
@@ -84,7 +87,7 @@ pub enum KeyType {
 pub struct SanIp(pub Vec<u8>);
 
 impl SanIp {
-    /// Address for 4 (IPv4) or 16 (IPv6) octets, `None` for malformed entries.
+    /// Returns the address for 4 (IPv4) or 16 (IPv6) octets, or `None` for a malformed entry.
     #[must_use]
     pub fn addr(&self) -> Option<IpAddr> {
         if let Ok(b) = <[u8; 4]>::try_from(self.0.as_slice()) {
@@ -98,13 +101,13 @@ impl SanIp {
 }
 
 impl Certificate {
-    /// Parses a DER encoded certificate, taking ownership of the buffer (no copy).
+    /// Parses a DER encoded certificate, taking ownership of the buffer without copying it.
     ///
-    /// Trailing data after the certificate is ignored (and dropped from [`Self::der`]).
+    /// Trailing data after the certificate is ignored and dropped from [`Self::der`].
     ///
     /// # Errors
-    /// [`Error::InvalidDer`] if the data is not a valid X.509 certificate, its version is
-    /// unsupported, or its validity dates cannot be represented by [`SystemTime`].
+    /// Returns [`Error::InvalidDer`] if the data is not a valid X.509 certificate, its version
+    /// is unsupported, or its validity dates cannot be represented by [`SystemTime`].
     pub fn from_der(der: impl Into<Bytes>) -> Result<Self, Error> {
         let mut der = der.into();
         let (rest, cert) =
@@ -172,8 +175,8 @@ impl Certificate {
     /// Parses the first `CERTIFICATE` (or `X509 CERTIFICATE`) block of a PEM document.
     ///
     /// # Errors
-    /// [`Error::InvalidPem`] if no certificate block is found or base64 is invalid,
-    /// [`Error::InvalidDer`] if the decoded block is not a valid certificate.
+    /// Returns [`Error::InvalidPem`] if no certificate block is found or its base64 is
+    /// invalid, or [`Error::InvalidDer`] if the decoded block is not a valid certificate.
     pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
         let der = pem_blocks(pem)
             .next()
@@ -183,8 +186,10 @@ impl Certificate {
 
     /// Parses all `CERTIFICATE` blocks of a PEM document, in order.
     ///
+    /// An empty document returns an empty list.
+    ///
     /// # Errors
-    /// See [`Self::from_pem`]. An empty document returns an empty list.
+    /// See [`Self::from_pem`].
     pub fn from_pem_multi(pem: &[u8]) -> Result<Vec<Self>, Error> {
         pem_blocks(pem)
             .map(|der| der.and_then(Self::from_der))
@@ -239,14 +244,15 @@ impl Certificate {
         &self.0.der[self.0.issuer_raw.clone()]
     }
 
-    /// Whether subject and issuer names are equal (byte comparison of the DER names); the
-    /// signature is not checked.
+    /// Returns `true` if the subject and issuer names are equal.
+    ///
+    /// The DER names are compared byte by byte. The signature is not checked.
     #[must_use]
     pub fn is_self_issued(&self) -> bool {
         self.subject_der() == self.issuer_der()
     }
 
-    /// Public key type, `None` for unsupported key types or curves.
+    /// Public key type, or `None` for unsupported key types or curves.
     #[must_use]
     pub fn key_type(&self) -> Option<KeyType> {
         self.0.key_type
@@ -598,7 +604,8 @@ pub(crate) mod tests {
     /// - Round-trip a generated certificate, parse a bundle, and check malformed inputs fail.
     /// - Follow a valid certificate with a block missing its END line or with a truncated
     ///   BEGIN line, and check the bundle fails with the matching error.
-    /// - Append bytes to DER and check the parsed certificate retains only its encoding.
+    /// - Append bytes to the DER encoding and check that the parsed certificate keeps only its
+    ///   own encoding.
     #[test]
     fn pem_roundtrip_and_trailing_data() {
         let c = sample();

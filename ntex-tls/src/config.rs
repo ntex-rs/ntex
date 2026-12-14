@@ -4,16 +4,16 @@ use ntex_util::time::{Millis, Seconds};
 #[derive(Debug)]
 /// Handshake timeout shared by TLS acceptor and connector services.
 ///
-/// Acceptors obtain this value from the accepted connection's I/O configuration;
-/// connectors obtain it from their [`ntex_service::cfg::SharedCfg`] service state.
-/// The timeout covers TLS negotiation, not the underlying TCP connection attempt
-/// or the lifetime of an established connection.
+/// Acceptors get this value from the accepted connection's I/O configuration.
+/// Connectors get it from their [`ntex_service::cfg::SharedCfg`] service state.
+/// The timeout covers TLS negotiation only. It does not cover the underlying TCP
+/// connection attempt or the lifetime of an established connection.
 ///
 /// This does not configure certificates, verification, ALPN, or protocol versions.
 /// Use the selected backend's configuration for those settings, or the
 /// backend-neutral `client::TlsClientConfig` for client connections.
 pub struct TlsConfig {
-    /// Handshake deadline duration; zero disables the deadline.
+    /// Handshake deadline duration. Zero disables the deadline.
     pub(crate) handshake_timeout: Millis,
     /// Configuration registry context used for service identity and diagnostics.
     pub(crate) config: CfgContext,
@@ -48,7 +48,7 @@ impl TlsConfig {
     }
 
     #[inline]
-    /// Returns the handshake timeout; zero means no handshake deadline.
+    /// Returns the handshake timeout. Zero means there is no handshake deadline.
     pub fn handshake_timeout(&self) -> Millis {
         self.handshake_timeout
     }

@@ -1,9 +1,9 @@
 //! `WebPKI` path verification using the application's rustls crypto provider.
 //!
 //! A `WebPKI` anchor keeps only the subject, key and name constraints of its certificate, so
-//! any anchor can issue. Only CA certificates ([`crypto::is_ca`]) become anchors; every
-//! registered certificate also pins itself, checked for validity and client-auth extended
-//! key usage like a `WebPKI` leaf.
+//! any anchor can issue. For that reason, only CA certificates ([`crypto::is_ca`]) become
+//! anchors. Every registered certificate also pins itself and is checked for validity and
+//! client-auth extended key usage like a `WebPKI` leaf.
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,13 +45,14 @@ impl BackendBuilder for Builder {
 }
 
 pub(super) struct Store {
-    /// Every registered certificate, each trusted as an exact pin, and whether its extended
-    /// key usage allows client authentication.
+    /// Every registered certificate, each trusted as an exact pin, paired with whether its
+    /// extended key usage allows client authentication.
     certs: Vec<(Certificate, bool)>,
-    /// Registered CA certificates, the `WebPKI` anchors.
+    /// Registered CA certificates, which are the `WebPKI` anchors.
     cas: Vec<Certificate>,
-    /// Provider that verifies the chain signatures, else [`crypto::provider`] at each
-    /// verification.
+    /// Provider that verifies the chain signatures.
+    ///
+    /// If it is `None`, [`crypto::provider`] is used at each verification.
     pub(super) provider: Option<Arc<CryptoProvider>>,
 }
 

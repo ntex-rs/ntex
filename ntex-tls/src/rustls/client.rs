@@ -10,19 +10,21 @@ use crate::Engine;
 #[derive(Debug)]
 /// Encrypts and decrypts a client connection using rustls.
 ///
-/// Construct through [`Self::create`] or [`super::TlsConnector`]. The filter
-/// exposes the metadata described in the [`super`] module and exchanges
-/// `close_notify` during shutdown, accepting transport EOF if the peer has
+/// Construct it with [`Self::create`] or [`super::TlsConnector`]. The filter
+/// exposes the metadata described in the [`super`] module.
+///
+/// Shutdown exchanges `close_notify`, but accepts transport EOF if the peer has
 /// already disconnected.
 pub struct TlsClientFilter {
-    /// Single-threaded session; mutable access is scoped to `stream` calls.
+    /// The single-threaded session. Mutable access is limited to `stream` calls.
     session: RefCell<ClientConnection>,
 }
 
 impl FilterLayer for TlsClientFilter {
-    /// Returns `None` while the session is busy, for example when a
-    /// certificate verifier queries its own connection during the handshake;
-    /// [`Engine`] is always available.
+    /// Returns `None` while the session is busy. [`Engine`] is always available.
+    ///
+    /// The session is busy, for example, when a certificate verifier queries its
+    /// own connection during the handshake.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
         if id == any::TypeId::of::<Engine>() {
             return Some(Box::new(Engine::Rustls));
@@ -54,11 +56,11 @@ impl FilterLayer for TlsClientFilter {
 impl TlsClientFilter {
     /// Installs a client filter and drives its handshake to completion.
     ///
-    /// `domain` supplies the name used by rustls verification and, for DNS names,
-    /// SNI according to `cfg`. Existing filters are preserved. The session's
+    /// `domain` is the name that rustls verifies. For DNS names it is also used for
+    /// SNI, as configured by `cfg`. Existing filters are preserved. The session's
     /// buffering limit is initialized from the I/O write-page capacity.
     ///
-    /// No handshake timeout or concurrency limit is applied here. Use
+    /// This function applies no handshake timeout or concurrency limit. Use
     /// [`super::TlsConnector`] for the service-configured timeout.
     ///
     /// # Errors
@@ -81,15 +83,15 @@ impl TlsClientFilter {
         Ok(io)
     }
 
-    /// Observes handshake completion outside any mutable session borrow.
+    /// Checks whether the handshake is still running, outside any mutable session borrow.
     fn is_handshaking(&self) -> bool {
         self.session.borrow().is_handshaking()
     }
 
     /// Gives `f` exclusive access to the session through the shared stream adapter.
     ///
-    /// The callback must not reenter this filter or trigger a notification that
-    /// does so while the session is borrowed; reentrant I/O operations panic.
+    /// The session stays borrowed while `f` runs. The callback must not reenter this
+    /// filter or trigger a notification that does so. Reentrant I/O operations panic.
     pub(super) fn stream<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut Stream<'_, ClientConnection>) -> R,

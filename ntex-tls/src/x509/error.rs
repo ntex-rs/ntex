@@ -7,13 +7,13 @@ pub enum Error {
     InvalidDer(String),
     /// Input is not valid PEM.
     InvalidPem(String),
-    /// PKCS#12 / key material could not be loaded.
+    /// PKCS#12 or key material could not be loaded.
     InvalidIdentity(String),
-    /// Requested item (certificate in a store) was not found.
+    /// The requested item (a certificate in a store) was not found.
     NotFound(String),
-    /// Crypto backend failure.
+    /// The crypto backend failed.
     Backend(String),
-    /// Operation is not supported (by this platform or for this key type).
+    /// The operation is not supported on this platform or for this key type.
     Unsupported(String),
 }
 

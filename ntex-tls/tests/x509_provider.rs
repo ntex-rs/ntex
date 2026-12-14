@@ -7,21 +7,22 @@ use std::sync::Arc;
 use ntex_tls::x509::OpensslCaCerts;
 use ntex_tls::x509::{CaCerts, Certificate, Error, Identity, PeerCerts, TrustError};
 
-/// STATEMENT: Only the explicit ring feature permits fallback, an explicit provider needs no
-/// process default, installed providers take priority, `CaCerts` verifies with a provider set
-/// with `rustls_provider` instead of the process default, and `OpensslCaCerts` always uses
-/// OpenSSL independently of the rustls provider.
+/// STATEMENT: Only the explicit ring feature permits fallback. An explicit provider needs no
+/// process default, and an installed provider takes priority. `CaCerts` verifies with a
+/// provider set with `rustls_provider` instead of the process default. `OpensslCaCerts` always
+/// uses OpenSSL, independently of the rustls provider.
 ///
 /// HOW:
-/// - Hash without a provider; key loading and `CaCerts` trust require the explicit ring
+/// - Hash without a provider. Key loading and `CaCerts` trust require the explicit ring
 ///   fallback feature, while `OpensslCaCerts` (when `openssl` is enabled) verifies without one.
-/// - With an explicit ring provider and no process default, `Identity::from_pem_with_provider`,
-///   `ordered_chain`, `rustls::certified_key_with` and `CaCerts` with `rustls_provider`
-///   succeed in both feature modes.
+/// - Check that `Identity::from_pem_with_provider`, `ordered_chain`,
+///   `rustls::certified_key_with` and `CaCerts` with `rustls_provider` succeed with an
+///   explicit ring provider and no process default, in both feature modes.
 /// - Install a ring-based provider with no certificate-verification algorithms.
-/// - Load its matching key; `CaCerts` rejects the valid chain without falling back, while
-///   `CaCerts` with the explicit ring provider and `OpensslCaCerts` (when `openssl` is
-///   enabled) still trust it.
+/// - Load its matching key, and check that `CaCerts` rejects the valid chain without
+///   falling back.
+/// - Check that `CaCerts` with the explicit ring provider and `OpensslCaCerts` (when
+///   `openssl` is enabled) still trust the chain.
 #[test]
 fn configured_provider() {
     let root = Certificate::from_pem(include_bytes!("testdata/root.pem")).unwrap();

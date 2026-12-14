@@ -1,8 +1,8 @@
 //! Owned SSPI context, TLS record processing, and bounded handshake reassembly.
 //!
 //! The filter drives this context synchronously. SSPI output tokens and peer
-//! certificate contexts have distinct Windows owners and are released with their
-//! matching APIs; ciphertext and plaintext leave this module in ntex buffers.
+//! certificate contexts have different Windows owners, and each is released with
+//! its matching API. Ciphertext and plaintext leave this module in ntex buffers.
 use std::{borrow::Cow, sync::Arc, time::SystemTime};
 use std::{cmp, io, mem, ptr, slice};
 
@@ -44,32 +44,32 @@ use crate::{TlsCipher, TlsVersion};
 /// Outcome of decrypting a record, including transitions requiring handshake processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Decrypted {
-    /// Input was consumed or plaintext produced; another record may be available.
+    /// Input was consumed or plaintext was produced. Another record may be available.
     Progress,
-    /// Needs more input
+    /// More input is needed.
     Pending,
-    /// Peer sent `close_notify`
+    /// The peer sent `close_notify`.
     Closed,
-    /// Post-handshake message, the context must be driven by ISC or ASC
+    /// A post-handshake message arrived, and the context must be driven by ISC or ASC.
     Renegotiate,
 }
 
-/// One client or server connection's SSPI state and negotiated record parameters.
+/// SSPI state and negotiated record parameters of one client or server connection.
 ///
 /// The security context is released before its shared credentials are dropped.
 /// `have_ctxt` distinguishes an acquired handle from the initial zeroed storage.
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Context {
-    /// Keeps credentials and their certificate/private key alive for this connection.
+    /// Keeps the credentials and their certificate and private key alive for this connection.
     cred: Arc<Credentials>,
-    /// Validates the server certificate against custom roots, Schannel does not.
+    /// Validates the server certificate against custom roots, which Schannel does not do.
     verifier: Option<Arc<ServerVerifier>>,
-    /// Validates the client certificate, Schannel only requests it.
+    /// Validates the client certificate. Schannel only requests it.
     client_verifier: Option<Arc<ClientVerifier>>,
-    /// The server continues without ALPN when the client offers no
-    /// configured protocol, instead of rejecting it.
+    /// Whether the server continues without ALPN when the client offers no
+    /// configured protocol. Otherwise the server rejects the client.
     ignore_alpn_mismatch: bool,
-    /// Security-context handle, owned only once `have_ctxt` is set.
+    /// Security-context handle, which is owned only once `have_ctxt` is set.
     ctxt: SecHandle,
     /// Whether SSPI has initialized a handle that must be deleted.
     have_ctxt: bool,
@@ -79,30 +79,30 @@ pub(super) struct Context {
     alpn: Option<Arc<[u8]>>,
     /// Record layout cached after the first successful handshake.
     sizes: Option<SecPkgContext_StreamSizes>,
-    /// The server asked for a client certificate
+    /// Whether the server asked for a client certificate.
     cert_requested: bool,
-    /// Server name requested by the client
+    /// Server name requested by the client.
     pub(super) servername: Option<String>,
-    /// The client's handshake records are plaintext and are repacked before
-    /// they are passed to the server
+    /// Whether the client's handshake records are plaintext. Such records are
+    /// repacked before they are passed to the server.
     coalesce: bool,
-    /// Protocol negotiated by ALPN
+    /// Protocol negotiated by ALPN.
     negotiated_alpn: Option<Vec<u8>>,
-    /// TLS version negotiated by the initial handshake
+    /// TLS version negotiated by the initial handshake.
     version: Option<TlsVersion>,
-    /// The handshake waits for the peer's messages, Schannel must not be
-    /// called without input, e.g. `DecryptMessage` fails after that during
-    /// a TLS 1.2 renegotiation
+    /// Whether the handshake waits for the peer's messages. Schannel must not
+    /// be called without input in that state. For example, during a TLS 1.2
+    /// renegotiation `DecryptMessage` fails after such a call.
     awaiting_peer: bool,
-    /// Plaintext server handshake bytes buffered while a custom-roots client
-    /// verifier waits for a TLS 1.2 `Certificate` message.
+    /// Plaintext server handshake bytes, buffered while the client's
+    /// custom-roots verifier waits for a TLS 1.2 `Certificate` message.
     server_handshake: ServerHandshake,
-    /// The server certificate of a client's initial handshake, a TLS 1.2
-    /// renegotiation must not change it
+    /// Server certificate of a client's initial handshake. A TLS 1.2
+    /// renegotiation must not change it.
     server_cert: Option<Vec<u8>>,
 }
 
-/// Plaintext server handshake stream buffered until a custom-roots client
+/// Plaintext server handshake stream, buffered until the client's custom-roots
 /// verifier validates the TLS 1.2 `Certificate` message before Flight 3 leaves.
 #[derive(Default)]
 struct ServerHandshake {
@@ -143,7 +143,7 @@ impl ServerHandshake {
 enum Role {
     /// Client with a NUL-terminated UTF-16 target name.
     Client(Vec<u16>),
-    /// Server with `AcceptSecurityContext` flags
+    /// Server with `AcceptSecurityContext` flags.
     Server(u32),
 }
 
@@ -163,16 +163,17 @@ pub(super) enum HandshakeState {
     Done,
     /// More peer input is required before negotiation can advance.
     NeedRead,
-    /// More handshake input is already buffered, call again without reading.
+    /// More handshake input is already buffered. Call again without reading.
     Continue,
 }
 
 impl Context {
-    /// Acquires shared client credentials and retains the encoded target name.
+    /// Acquires shared client credentials and keeps the encoded target name.
     ///
     /// No handshake traffic is generated until `handshake_step` is called.
-    /// Rejects empty, overly long (>255 bytes), or control/whitespace-containing
-    /// server names with [`io::ErrorKind::InvalidInput`].
+    ///
+    /// Server names that are empty, longer than 255 bytes, or contain control or
+    /// whitespace characters are rejected with [`io::ErrorKind::InvalidInput`].
     pub(super) fn client(domain: &str, config: &ClientConfig) -> io::Result<Self> {
         if domain.is_empty()
             || domain.len() > 255
@@ -234,7 +235,8 @@ impl Context {
         }
     }
 
-    /// Selects server-side SSPI handling and input requirements.
+    /// Returns whether this is a server context, which selects server-side SSPI
+    /// handling and input requirements.
     fn is_server(&self) -> bool {
         matches!(self.role, Role::Server(_))
     }
@@ -242,22 +244,25 @@ impl Context {
     /// Advances negotiation using buffered ciphertext and appends generated tokens.
     ///
     /// Server-side plaintext messages are coalesced before SSPI receives them.
-    /// Consumed input is removed while trailing application data is retained.
-    /// Incomplete messages remain buffered. Fatal failures attempt to generate
-    /// an alert even when SSPI did not return one.
+    /// Consumed input is removed, and trailing application data is kept.
+    /// Incomplete messages stay buffered. On a fatal failure, the step tries to
+    /// generate an alert even when SSPI did not return one.
     ///
     /// Custom-roots server verification runs as soon as SSPI exposes the peer
-    /// certificate, holding the step's output token until verification passes
+    /// certificate. The step's output token is held until verification passes,
     /// so a client certificate or `Finished` is never sent to an untrusted
-    /// server. On first completion, caches the protocol version and ALPN,
-    /// then validates the client certificate with the server's client
-    /// verifier before the server's last flight is sent, see
-    /// [`verify_client`](Self::verify_client), and caches the record sizes.
-    /// Later post-handshake exchanges preserve the original ALPN result and
-    /// are not validated again; the server allows only TLS 1.3 ones, see
-    /// [`check_renegotiation`](Self::check_renegotiation), and a client fails
-    /// a TLS 1.2 renegotiation that changes the server certificate, see
-    /// [`check_server_cert`](Self::check_server_cert).
+    /// server.
+    ///
+    /// When the handshake first completes, the step caches the protocol version
+    /// and ALPN. It then validates the client certificate with the server's
+    /// client verifier before the server's last flight is sent (see
+    /// [`verify_client`](Self::verify_client)), and caches the record sizes.
+    ///
+    /// Later post-handshake exchanges keep the original ALPN result, and the
+    /// verifiers don't run again. The server allows only TLS 1.3 ones (see
+    /// [`check_renegotiation`](Self::check_renegotiation)). A client fails a
+    /// TLS 1.2 renegotiation that changes the server certificate (see
+    /// [`check_server_cert`](Self::check_server_cert)).
     pub(super) fn handshake_step(
         &mut self,
         mut input: Option<&mut BytesMut>,
@@ -293,9 +298,9 @@ impl Context {
             // SSPI may decrypt handshake records in place
             in_bufs[0] = sec_buffer(SECBUFFER_TOKEN, buffer_len(len)?, src.as_mut_ptr().cast());
         }
-        // ALPN is negotiated by the ClientHello, the client sends it with the
-        // first call, the server needs it until the ClientHello is processed,
-        // which may span several records
+        // ALPN is negotiated by the ClientHello. The client sends it with the
+        // first call. The server needs it until the ClientHello is processed,
+        // which may span several records.
         let pass_alpn = if self.is_server() {
             self.sizes.is_none()
         } else {
@@ -308,8 +313,8 @@ impl Context {
                 alpn.as_ptr().cast_mut().cast(),
             );
         }
-        // a client's TLS 1.2 renegotiation, its flight is held like a
-        // verifier's until the server certificate is checked
+        // in a client's TLS 1.2 renegotiation, the flight is held until the
+        // server certificate is checked, as with a verifier
         let renegotiating =
             !self.is_server() && self.sizes.is_some() && self.version != Some(TlsVersion::Tls13);
         // a server's flight is held until the client certificate is checked
@@ -327,8 +332,8 @@ impl Context {
             if let Some(mut buf) = held_out {
                 buf.move_to(output);
             }
-            // the server asks for a client certificate, the same input
-            // continues the handshake without one
+            // The server asks for a client certificate. The same input
+            // continues the handshake without one.
             return Ok(HandshakeState::Continue);
         }
         if status == SEC_E_INCOMPLETE_MESSAGE {
@@ -342,7 +347,8 @@ impl Context {
                 buf.move_to(output);
             }
             if !has_token {
-                // e.g. certificate validation fails without an alert, best effort
+                // Best effort. Some failures, e.g. of certificate validation,
+                // come without an alert.
                 let _ = self.fatal_alert(status, output);
             }
             return Err(sspi_error(self.step_name(), status));
@@ -360,7 +366,7 @@ impl Context {
                     output.put_slice(&plaintext_fatal_alert(SEC_E_UNTRUSTED_ROOT));
                     return Err(err);
                 }
-                // the following handshake records of TLS 1.2 are encrypted
+                // TLS 1.2 encrypts the handshake records after ChangeCipherSpec
                 self.coalesce &= !records(&src[..consumed])
                     .any(|(content_type, _)| content_type == CONTENT_CHANGE_CIPHER_SPEC);
                 src.advance_to(consumed);
@@ -384,11 +390,14 @@ impl Context {
         }
     }
 
-    /// Sends a flight held by `handshake_step` once the peer certificate is
-    /// checked. On a client by the custom-roots verifier, or in a TLS 1.2
-    /// `renegotiation` against the initial handshake's, a failure drops the
-    /// flight. On a server by the client verifier once the handshake is
-    /// `done`, see [`verify_client`](Self::verify_client).
+    /// Sends a flight held by `handshake_step` once the peer certificate is checked.
+    ///
+    /// On a client, a failed check drops the flight. The custom-roots verifier
+    /// checks the certificate, except in a TLS 1.2 `renegotiation`, where it is
+    /// compared with the initial handshake's certificate instead.
+    ///
+    /// On a server, the client verifier checks the certificate once the
+    /// handshake is `done`, see [`verify_client`](Self::verify_client).
     fn send_held(
         &mut self,
         mut flight: ntex_bytes::BytePages,
@@ -424,13 +433,15 @@ impl Context {
 
     /// Fails a client's TLS 1.2 renegotiation that changes the server certificate.
     ///
-    /// Runs after every step, before the step's `flight` is sent, and fails
-    /// once SSPI reports a certificate other than the initial handshake's; it
-    /// must report one once the renegotiation is `done`. Schannel reports the
-    /// new certificate only then, after the client's flight, including a
-    /// requested client certificate, was sent, and a fatal alert is appended
-    /// to `output`. A certificate reported earlier drops the flight, without
-    /// an alert: the flight switched SSPI to write keys the peer doesn't have.
+    /// Runs after every step, before the step's `flight` is sent. It fails once
+    /// SSPI reports a certificate other than the initial handshake's. SSPI must
+    /// report a certificate once the renegotiation is `done`.
+    ///
+    /// Schannel reports the new certificate only then, after the client's
+    /// flight was sent, including a requested client certificate. In that case
+    /// a fatal alert is appended to `output`. A certificate reported earlier
+    /// drops the flight without an alert, because the flight switched SSPI to
+    /// write keys the peer doesn't have.
     fn check_server_cert(
         &mut self,
         done: bool,
@@ -453,10 +464,13 @@ impl Context {
 
     /// Validates the server certificate with the custom-roots verifier, if any.
     ///
-    /// Returns `Ok(true)` once verified, or `Ok(false)` when SSPI has not
-    /// exposed a server certificate yet and `require_cert` is `false`. On
-    /// failure writes a plaintext fatal alert to `output` (the client's held
-    /// flight was not sent, so the peer has not switched client keys).
+    /// Returns `Ok(true)` once the certificate is verified. Returns `Ok(false)`
+    /// when SSPI has not exposed a server certificate yet and `require_cert` is
+    /// `false`.
+    ///
+    /// On failure, writes a plaintext fatal alert to `output`. The alert is
+    /// plaintext because the client's held flight was not sent, so the peer has
+    /// not switched client keys.
     fn verify_server(
         &mut self,
         require_cert: bool,
@@ -488,12 +502,16 @@ impl Context {
     /// Validates the client certificate with the server's client verifier, if any.
     ///
     /// Runs once the initial handshake is complete, before the server's last
-    /// `flight` is sent. On failure appends a fatal alert to `output`: in
-    /// TLS 1.2 a plaintext one, in place of the server's `ChangeCipherSpec`
-    /// and `Finished`, so the client never sees its handshake complete.
-    /// Otherwise, e.g. in TLS 1.3 where the server's `Finished` was sent
-    /// earlier, the alert follows the flight, best effort. A client verifier
-    /// comes from a `TlsServerConfig`, which never enables TLS 1.0 or 1.1.
+    /// `flight` is sent. On failure, appends a fatal alert to `output`.
+    ///
+    /// In TLS 1.2, the alert is plaintext and replaces the server's
+    /// `ChangeCipherSpec` and `Finished`, so the client never sees its
+    /// handshake complete. Otherwise, the alert follows the flight, best
+    /// effort. This is the case in TLS 1.3, for example, where the server's
+    /// `Finished` was sent earlier.
+    ///
+    /// A client verifier comes from a `TlsServerConfig`, which never enables
+    /// TLS 1.0 or 1.1.
     fn verify_client(
         &mut self,
         flight: &mut ntex_bytes::BytePages,
@@ -540,12 +558,13 @@ impl Context {
     /// Refuses a TLS 1.2 or earlier renegotiation on the server, or on any
     /// connection that has already sent `close_notify`.
     ///
-    /// On a server, Schannel would complete it without the client verifier,
-    /// and the client could replace or drop the verified certificate. After
-    /// `close_notify`, no further handshake messages may be sent. TLS 1.3
-    /// post-handshake messages, e.g. key updates, are allowed. On refusal
-    /// while streaming, appends a fatal alert to `output`, best effort, and
-    /// fails with `InvalidData`.
+    /// On a server, Schannel would complete the renegotiation without the
+    /// client verifier, and the client could replace or drop the verified
+    /// certificate. After `close_notify`, no further handshake messages may be
+    /// sent. TLS 1.3 post-handshake messages, such as key updates, are allowed.
+    ///
+    /// A refusal fails with `InvalidData`. While streaming, it first appends a
+    /// fatal alert to `output`, best effort.
     pub(super) fn check_renegotiation(
         &mut self,
         closed: bool,
@@ -558,7 +577,7 @@ impl Context {
             return Ok(());
         }
         if !closed {
-            // sent as `handshake_failure`, `no_renegotiation` is a warning only
+            // sent as `handshake_failure`, because `no_renegotiation` is only a warning
             let _ = self.fatal_alert(SEC_I_RENEGOTIATE, output);
         }
         Err(io::Error::new(
@@ -568,13 +587,15 @@ impl Context {
     }
 
     /// Reads the server name and ALPN protocols of the complete `ClientHello`
-    /// at the start of `src`, before Schannel creates the server context. Only
-    /// the `ClientHello` is read, not the handshake data after it; a
-    /// `ClientHello` that no record can hold has no server name.
+    /// at the start of `src`.
     ///
-    /// Without a common ALPN protocol, either disables ALPN for this
-    /// connection or appends a fatal `no_application_protocol` alert to
-    /// `output` and fails, Schannel fails without an alert.
+    /// This runs before Schannel creates the server context. Only the
+    /// `ClientHello` is read, not the handshake data after it. A `ClientHello`
+    /// that no record can hold has no server name.
+    ///
+    /// Without a common ALPN protocol, it either disables ALPN for this
+    /// connection, or appends a fatal `no_application_protocol` alert to
+    /// `output` and fails. Schannel alone would fail without an alert.
     fn client_hello(&mut self, src: &[u8], output: &mut ntex_bytes::BytePages) -> io::Result<()> {
         let Some(msg) = first_handshake_message(src) else {
             self.servername = None;
@@ -605,9 +626,11 @@ impl Context {
     /// Calls `InitializeSecurityContextW` or `AcceptSecurityContext` and
     /// appends the output token to `output`.
     ///
-    /// Returns the status and whether a token was produced.
-    /// `input` must be null or describe buffers valid for the duration of the
-    /// call. SSPI-allocated output is copied and freed before returning.
+    /// Returns the status and whether a token was produced. SSPI-allocated
+    /// output is copied and freed before returning.
+    ///
+    /// `input` must be null or describe buffers that are valid for the
+    /// duration of the call.
     fn step(
         &mut self,
         input: *const SecBufferDesc,
@@ -694,9 +717,9 @@ impl Context {
 
     /// Applies a control token and appends the resulting record to `output`.
     ///
-    /// `T` must be the Windows-defined token layout matching its discriminator.
-    /// Does nothing before SSPI has created a context, there is no session to
-    /// send the record on.
+    /// `T` must be the Windows-defined token layout that matches its discriminator.
+    /// Does nothing before SSPI has created a context, because there is no
+    /// session to send the record on yet.
     fn control_token<T>(
         &mut self,
         token: &mut T,
@@ -713,7 +736,7 @@ impl Context {
         );
         let in_desc = buffer_desc(slice::from_mut(&mut in_buf));
         // SAFETY: the context is live, the caller guarantees a `T` matching the
-        // token layout, `in_buf` borrows `token` for the duration of the call.
+        // token layout, and `in_buf` borrows `token` for the duration of the call.
         let status = unsafe { ApplyControlToken(&raw const self.ctxt, &raw const in_desc) };
         if status != SEC_E_OK {
             return Err(sspi_error(name, status));
@@ -735,7 +758,7 @@ impl Context {
 
         let mut sizes = SecPkgContext_StreamSizes::default();
         // SAFETY: `sizes` is the structure documented for `SECPKG_ATTR_STREAM_SIZES`,
-        // an invalid handle is reported as an error status.
+        // and an invalid handle is reported as an error status.
         let status = unsafe {
             QueryContextAttributesW(
                 &raw const self.ctxt,
@@ -763,18 +786,18 @@ impl Context {
         Ok(())
     }
 
-    /// Encrypts one TLS record from the leading pages of `src` into `dst`,
-    /// returns `false` if `src` is empty.
+    /// Encrypts one TLS record from the leading pages of `src` into `dst`.
     ///
-    /// The record is encrypted in place in the free space of the current
-    /// destination page, shrinking it to fit. When the page has almost no room
-    /// left, the record goes to a separate frame of at most one page.
+    /// Returns `false` if `src` is empty. The record is encrypted in place in
+    /// the free space of the current destination page and is shrunk to fit.
+    /// When the page has almost no room left, the record goes to a separate
+    /// frame of at most one page.
     fn encrypt(
         &mut self,
         src: &mut ntex_bytes::BytePages,
         dst: &mut ntex_bytes::BytePages,
     ) -> io::Result<bool> {
-        /// Smallest plaintext chunk worth using the remaining destination-page space for.
+        /// Smallest plaintext chunk worth encrypting into the rest of the destination page.
         const MIN_RECORD: usize = 1024;
 
         let sizes = self.query_stream_sizes()?;
@@ -808,13 +831,15 @@ impl Context {
         Ok(true)
     }
 
-    /// Encrypts the first `len` bytes of `src` into a record at `frame`,
+    /// Encrypts the first `len` bytes of `src` into a record at `frame` and
     /// returns the record length.
     ///
-    /// `frame` must be valid for writes of header, `len` and trailer bytes.
-    /// It must not overlap queued source pages, and `src` must contain at least
-    /// `len` bytes. Input is consumed before encryption; an SSPI failure is fatal
-    /// to the connection rather than retryable with the original plaintext.
+    /// `frame` must be valid for writes of the header, `len` bytes, and the
+    /// trailer. It must not overlap queued source pages, and `src` must contain
+    /// at least `len` bytes.
+    ///
+    /// Input is consumed before encryption, so an SSPI failure is fatal to the
+    /// connection and cannot be retried with the original plaintext.
     fn encrypt_into(
         &mut self,
         src: &mut ntex_bytes::BytePages,
@@ -823,8 +848,8 @@ impl Context {
         sizes: SecPkgContext_StreamSizes,
     ) -> io::Result<usize> {
         let header_len = sizes.cbHeader as usize;
-        // a record spans pages, a record per page would add a small one for
-        // each page that does not fill a record
+        // a record spans pages, because a record per page would add a small
+        // record for each page that does not fill one
         let mut copied = 0;
         while copied < len {
             let mut page = src.take().expect("src holds len bytes");
@@ -863,9 +888,10 @@ impl Context {
 
     /// Decrypts one complete record and appends plaintext to `dst`.
     ///
-    /// Incomplete input is retained unchanged. A post-handshake message returns
-    /// `Renegotiate` so the filter can resume SSPI negotiation; peer closure
-    /// discards trailing ciphertext and returns `Closed`.
+    /// Incomplete input is kept unchanged. A post-handshake message returns
+    /// `Renegotiate`, so the filter can resume SSPI negotiation. When the peer
+    /// closes the connection, trailing ciphertext is discarded and `Closed` is
+    /// returned.
     pub(super) fn decrypt(
         &mut self,
         src: &mut BytesMut,
@@ -875,8 +901,8 @@ impl Context {
             return Ok(Decrypted::Pending);
         }
 
-        // one record at a time, a TLS 1.2 `HelloRequest` followed by more
-        // records is not consumed and application data after it cannot be
+        // one record at a time: a TLS 1.2 `HelloRequest` followed by more
+        // records is not consumed, and application data after it cannot be
         // decrypted during the renegotiation
         let record_len = match src.get(..5) {
             Some(&[_, _, _, hi, lo]) => 5 + usize::from(u16::from_be_bytes([hi, lo])),
@@ -908,7 +934,7 @@ impl Context {
             SEC_I_RENEGOTIATE => self.awaiting_peer = false,
             SEC_E_INCOMPLETE_MESSAGE => return Ok(Decrypted::Pending),
             SEC_I_CONTEXT_EXPIRED => {
-                // peer sent close_notify, data after it is ignored
+                // the peer sent close_notify, and data after it is ignored
                 src.clear();
                 return Ok(Decrypted::Closed);
             }
@@ -925,8 +951,8 @@ impl Context {
             src.advance_to(consumed);
         }
         Ok(if status == SEC_I_RENEGOTIATE {
-            // a post-handshake message (TLS 1.3 session ticket, key update)
-            // or a TLS 1.2 renegotiation, the rest of the input goes to ISC or ASC
+            // a post-handshake message (TLS 1.3 session ticket, key update) or a
+            // TLS 1.2 renegotiation: the rest of the input goes to ISC or ASC
             Decrypted::Renegotiate
         } else if produced || consumed != 0 {
             Decrypted::Progress
@@ -935,7 +961,7 @@ impl Context {
         })
     }
 
-    /// Acquires an owned peer certificate context, or returns none if unavailable.
+    /// Acquires an owned peer certificate context, or returns `None` if unavailable.
     fn remote_cert(&self) -> Option<CertContext> {
         let mut cert: *mut CERT_CONTEXT = ptr::null_mut();
         // SAFETY: the context handle is live, `cert` receives an owned context reference.
@@ -959,11 +985,12 @@ impl Context {
         self.remote_cert().map(|cert| cert.der().to_vec())
     }
 
-    /// Copies the peer leaf and certificates from its associated store into DER.
+    /// Copies the peer's leaf certificate and the certificates in its associated
+    /// store as DER.
     ///
-    /// Issuers are ordered by encoded subject/issuer names, not by signature or
-    /// trust validation. Unrelated certificates are retained after the matched
-    /// issuer sequence.
+    /// Issuers are ordered by matching encoded subject and issuer names, not by
+    /// signature or trust validation. Unrelated certificates are kept after the
+    /// matched issuer sequence.
     pub(super) fn peer_cert_chain(&self) -> Option<Vec<Bytes>> {
         /// Owned certificate and names used to order the peer's store entries.
         struct Entry {
@@ -1012,7 +1039,7 @@ impl Context {
     pub(super) fn protocol_version(&self) -> Option<TlsVersion> {
         let mut info = SecPkgContext_ConnectionInfo::default();
         // SAFETY: `info` is the structure documented for `SECPKG_ATTR_CONNECTION_INFO`,
-        // an invalid handle is reported as an error status.
+        // and an invalid handle is reported as an error status.
         let status = unsafe {
             QueryContextAttributesW(
                 &raw const self.ctxt,
@@ -1034,7 +1061,7 @@ impl Context {
             ..Default::default()
         };
         // SAFETY: `info` is the structure documented for `SECPKG_ATTR_CIPHER_INFO`,
-        // an invalid handle is reported as an error status.
+        // and an invalid handle is reported as an error status.
         let status = unsafe {
             QueryContextAttributesW(
                 &raw const self.ctxt,
@@ -1052,7 +1079,8 @@ impl Context {
         })
     }
 
-    /// Returns the initial handshake's cached ALPN result, including after session tickets.
+    /// Returns the ALPN result cached from the initial handshake. The result
+    /// stays available after session tickets.
     pub(super) fn alpn_protocol(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
@@ -1061,7 +1089,8 @@ impl Context {
     fn query_alpn_protocol(&self) -> Option<Vec<u8>> {
         let mut proto = SecPkgContext_ApplicationProtocol::default();
         // SAFETY: `proto` is the structure documented for
-        // `SECPKG_ATTR_APPLICATION_PROTOCOL`, an invalid handle is reported as an error status.
+        // `SECPKG_ATTR_APPLICATION_PROTOCOL`, and an invalid handle is reported as
+        // an error status.
         let status = unsafe {
             QueryContextAttributesW(
                 &raw const self.ctxt,
@@ -1115,9 +1144,9 @@ const CONTENT_HANDSHAKE: u8 = 22;
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 /// TLS `Certificate` handshake message type.
 const HANDSHAKE_CERTIFICATE: u8 = 11;
-/// The largest plaintext record payload
+/// The largest plaintext record payload.
 const MAX_RECORD: usize = 16 * 1024;
-/// The largest handshake data held back until a message is complete
+/// The largest handshake data held back until a message is complete.
 const MAX_HELD_HANDSHAKE: usize = 64 * 1024;
 /// Maximum plaintext server handshake bytes buffered for TLS 1.2 custom-roots verification.
 const MAX_SERVER_HANDSHAKE: usize = 256 * 1024;
@@ -1135,7 +1164,7 @@ fn tls_version(protocol: u32) -> Option<TlsVersion> {
     }
 }
 
-/// IANA name of the cipher suites supported by Schannel.
+/// IANA name of a cipher suite supported by Schannel.
 fn cipher_name(id: u16) -> Option<&'static str> {
     Some(match id {
         0x0001 => "TLS_RSA_WITH_NULL_MD5",
@@ -1214,7 +1243,9 @@ fn plaintext_fatal_alert(status: windows_sys::core::HRESULT) -> [u8; 7] {
 }
 
 /// The complete handshake message at the start of the leading handshake
-/// records of `src`, borrowed when the first record holds it.
+/// records of `src`.
+///
+/// The message is borrowed when the first record holds it.
 fn first_handshake_message(src: &[u8]) -> Option<Cow<'_, [u8]>> {
     let complete = |msg: &[u8]| match *msg {
         [a, b, c, d, ..] => Some(message_size([a, b, c, d])).filter(|size| *size <= msg.len()),
@@ -1237,8 +1268,10 @@ fn first_handshake_message(src: &[u8]) -> Option<Cow<'_, [u8]>> {
     }
 }
 
-/// Server name indication of the `ClientHello` message `msg` read by
-/// [`first_handshake_message`] from `src`, `None` if no record can hold it.
+/// Server name indication of the `ClientHello` message `msg`, which
+/// [`first_handshake_message`] read from `src`.
+///
+/// Returns `None` if no record can hold the message.
 fn hello_servername(src: &[u8], msg: &[u8]) -> Option<String> {
     let len = u16::try_from(msg.len()).ok()?.to_be_bytes();
     // the first record is passed as is when it holds just `msg`
@@ -1266,20 +1299,23 @@ fn record_servername(record: &[u8]) -> Option<String> {
     if status != SEC_E_OK || name.is_null() || len == 0 {
         return None;
     }
-    // the name lies within `record`, it is located rather than read through
+    // the name lies within `record`, so it is located by address rather than
+    // read through the pointer
     let name = within(record, name, len as usize)?;
     std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
-/// Fatal `no_application_protocol` alert record, sent in plaintext before
-/// the server's first handshake message: content type alert, TLS 1.2 record
-/// version, length 2, level fatal, description 120.
+/// Fatal `no_application_protocol` alert record, sent in plaintext before the
+/// server's first handshake message.
+///
+/// The bytes are: content type alert, TLS 1.2 record version, length 2, level
+/// fatal, and description 120.
 const NO_APPLICATION_PROTOCOL_ALERT: [u8; 7] = [21, 3, 3, 0, 2, 2, 120];
 
 /// ALPN wire list offered by the `ClientHello` message at the start of `msg`.
 ///
-/// Returns `None` if the message offers no ALPN protocols or is malformed;
-/// Schannel then handles it.
+/// Returns `None` if the message offers no ALPN protocols or is malformed.
+/// Schannel then handles the message.
 fn client_hello_alpn(msg: &[u8]) -> Option<&[u8]> {
     /// `application_layer_protocol_negotiation` extension type.
     const EXT_ALPN: [u8; 2] = [0, 16];
@@ -1384,18 +1420,20 @@ pub(super) fn handshake_records_len(src: &[u8]) -> usize {
 }
 
 /// Repacks the complete handshake messages in the leading plaintext
-/// handshake records of `src` into as few records as possible, returns the
-/// length of these records, or `None` until a message is complete.
+/// handshake records of `src` into as few records as possible.
+///
+/// Returns the length of these records, or `None` until a message is complete.
 ///
 /// Windows Server 2025 (build 26100) fails with `SEC_E_UNSUPPORTED_FUNCTION`
 /// if a `ClientHello` spread over several records is passed in pieces.
 ///
-/// Reassembly bounds apply to the message being held, not the entire flight.
-/// Empty records and exceeded byte/record limits return `InvalidData`. Trailing
-/// incomplete messages and non-handshake records are retained for later steps.
+/// Reassembly limits apply to the message being held, not to the entire
+/// flight. Empty records, and messages that exceed the byte or record limit,
+/// return `InvalidData`. Trailing incomplete messages and non-handshake
+/// records are kept for later steps.
 fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
-    // The records are only scanned until a message is complete, the payload
-    // is copied once when they are repacked.
+    // The records are only scanned until a message is complete. The payload
+    // is copied once, when they are repacked.
     let mut rest = &src[..];
     let mut version = [3, 1];
     let mut count = 0;
@@ -1447,8 +1485,8 @@ fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
         if total < size {
             continue;
         }
-        // The first message ends in this record, add the complete messages
-        // that follow it there.
+        // The first message ends in this record. Add the complete messages
+        // that follow it in the same record.
         complete = size;
         while let Some(&[a, b, c, d]) = payload.get(complete - start..complete - start + 4) {
             let size = message_size([a, b, c, d]);
@@ -1465,7 +1503,7 @@ fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
         return Ok(Some(src.len()));
     }
     if complete == 0 {
-        // anything else than the rest of the message is reported by Schannel
+        // Schannel reports anything other than the rest of the message
         let waiting = rest.first().is_none_or(|&ty| ty == CONTENT_HANDSHAKE);
         return Ok(if waiting { None } else { Some(src.len()) });
     }
@@ -1479,8 +1517,11 @@ fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
 }
 
 /// Rewrites the leading `count` handshake records of `src`, which hold
-/// `total` payload bytes, as records of the first `complete` bytes followed
-/// by records of the rest, returns the length of the first ones.
+/// `total` payload bytes.
+///
+/// The first `complete` payload bytes go into new records, followed by records
+/// for the rest of the payload. Returns the length of the records that hold
+/// the first `complete` bytes.
 fn repack_handshake_records(
     src: &mut BytesMut,
     count: usize,
@@ -1551,12 +1592,12 @@ unsafe fn take_token(buf: &SecBuffer, output: &mut ntex_bytes::BytePages) {
     }
 }
 
-/// Locate the decrypted payload and the unprocessed input length by buffer type,
-/// `DecryptMessage` does not guarantee the position of output buffers.
+/// Locates the decrypted payload and the unprocessed input length by buffer type.
 ///
-/// Schannel decrypts `record` in place, so the payload is returned as a
-/// sub-slice of `record`. A payload outside `record`, or an unprocessed length
-/// exceeding it, is rejected rather than trusted.
+/// Buffer types are used because `DecryptMessage` does not guarantee the
+/// position of output buffers. Schannel decrypts `record` in place, so the
+/// payload is returned as a sub-slice of `record`. A payload outside `record`,
+/// or an unprocessed length exceeding it, is rejected rather than trusted.
 fn decrypted_parts<'a>(
     record: &'a [u8],
     bufs: &[SecBuffer],
@@ -1580,10 +1621,10 @@ fn decrypted_parts<'a>(
     Ok((data, extra))
 }
 
-/// The `len` bytes at `ptr` as a sub-slice of `outer`, `None` unless they lie
-/// entirely within it.
+/// The `len` bytes at `ptr` as a sub-slice of `outer`, or `None` unless they
+/// lie entirely within it.
 ///
-/// SSPI returns pointers into caller buffers, they are located by address
+/// SSPI returns pointers into caller buffers. They are located by address
 /// rather than dereferenced.
 fn within(outer: &[u8], ptr: *const u8, len: usize) -> Option<&[u8]> {
     let start = ptr.addr().checked_sub(outer.as_ptr().addr())?;
@@ -1593,8 +1634,8 @@ fn within(outer: &[u8], ptr: *const u8, len: usize) -> Option<&[u8]> {
 /// Record length written by `EncryptMessage` to the header, data and trailer
 /// buffers that were `sent` with those lengths.
 ///
-/// The header and data must keep their lengths, only then is the record
-/// contiguous and fully initialized, the trailer may shrink.
+/// The header and data must keep their lengths, because only then is the
+/// record contiguous and fully initialized. The trailer may shrink.
 fn encrypted_len(bufs: &[SecBuffer], sent: [u32; 3]) -> io::Result<usize> {
     match bufs {
         [header, data, trailer, ..]
@@ -1629,7 +1670,7 @@ const fn sec_buffer(ty: u32, len: u32, ptr: *mut std::ffi::c_void) -> SecBuffer 
     }
 }
 
-/// Describes `bufs`, the descriptor must not outlive them.
+/// Describes `bufs`. The descriptor must not outlive them.
 fn buffer_desc(bufs: &mut [SecBuffer]) -> SecBufferDesc {
     SecBufferDesc {
         ulVersion: SECBUFFER_VERSION,
@@ -1687,11 +1728,14 @@ mod tests {
 
     const CONTENT_APPLICATION_DATA: u8 = 23;
 
-    /// STATEMENT: Decrypted payload and extra-byte counts are selected by buffer type, not position.
+    /// STATEMENT: Decrypted payload and extra-byte counts are selected by buffer type, not by
+    /// position.
     ///
     /// HOW:
-    /// - Supply reordered security buffers whose data buffer points into the record and check the extracted `hello` payload and extra-byte count.
-    /// - Supply an empty data buffer without extras and check for no payload and zero extra bytes.
+    /// - Supply reordered security buffers whose data buffer points into the record, and check
+    ///   the extracted `hello` payload and the extra-byte count.
+    /// - Supply an empty data buffer without extras, and check there is no payload and no extra
+    ///   bytes.
     #[test]
     fn test_decrypted_parts_by_type() {
         let mut record = *b"hdr..hello..trailer";
@@ -1719,9 +1763,11 @@ mod tests {
     /// STATEMENT: `DecryptMessage` output that does not lie within the input record is rejected.
     ///
     /// HOW:
-    /// - Point the data buffer before the record, past its end, and across its end, and check each is an error.
-    /// - Report more extra bytes than the record holds and check it is an error.
-    /// - Check a data buffer ending at the record end, with extra bytes equal to the record length, is accepted.
+    /// - Point the data buffer before the record, past its end, and across its end, and check
+    ///   that each is an error.
+    /// - Report more extra bytes than the record holds, and check that it is an error.
+    /// - Check that a data buffer ending at the record end, with extra bytes equal to the record
+    ///   length, is accepted.
     #[test]
     fn test_decrypted_parts_rejects_out_of_record() {
         let mut input = [0u8; 16];
@@ -1746,11 +1792,13 @@ mod tests {
         );
     }
 
-    /// STATEMENT: `EncryptMessage` output lengths are accepted only for a contiguous record within the frame.
+    /// STATEMENT: `EncryptMessage` output lengths are accepted only for a contiguous record within
+    /// the frame.
     ///
     /// HOW:
     /// - Report the lengths passed in, and a shorter trailer, and check the record length.
-    /// - Report a longer trailer, and a changed header or data length, and check each is an error.
+    /// - Report a longer trailer, and a changed header or data length, and check that each is an
+    ///   error.
     #[test]
     fn test_encrypted_len_within_frame() {
         let len = |header, data, trailer| {
@@ -1774,7 +1822,8 @@ mod tests {
     ///
     /// HOW:
     /// - Request `close_notify` and a fatal alert from new client and server contexts.
-    /// - Check both succeed without output, rather than calling `ApplyControlToken` on an empty handle.
+    /// - Check that both succeed without output, rather than calling `ApplyControlToken` on an
+    ///   empty handle.
     #[test]
     fn test_control_token_without_context() {
         let config = ClientConfig::new().danger_accept_invalid_certs(true);
@@ -1907,7 +1956,7 @@ mod tests {
     /// STATEMENT: The offered ALPN list is read only from a well-formed `ClientHello`.
     ///
     /// HOW:
-    /// - Parse a `ClientHello` offering `h2` and `http/1.1`; check the returned
+    /// - Parse a `ClientHello` offering `h2` and `http/1.1`. Check the returned
     ///   wire list, its protocols, and that the server name is still parsed.
     /// - Check `None` for a message without the extension, an empty list, an
     ///   empty or truncated protocol, data after the list, a list longer than the
@@ -2006,18 +2055,19 @@ mod tests {
         }
     }
 
-    /// STATEMENT: The ALPN policy applies to a `ClientHello` that, alone or with the handshake data
-    /// after it, does not fit in one record, and the server name comes from the `ClientHello`
-    /// alone.
+    /// STATEMENT: The ALPN policy applies to a `ClientHello` that does not fit in one record,
+    /// alone or together with the handshake data after it. The server name comes from the
+    /// `ClientHello` alone.
     ///
     /// HOW:
-    /// - Offer `foo` to a server configured with `h2` in a 65,536-byte `ClientHello` in 16 KiB
-    ///   records, in a small one followed by a 65,004-byte handshake record, and in a 40,000-byte
-    ///   one whose last record also holds a 30,004-byte message.
-    /// - Check each step fails with `InvalidData` before Schannel runs and writes exactly the
-    ///   plaintext alert record.
-    /// - Check the server name is read for the latter two, absent for the 65,536-byte one, which
-    ///   no record can hold, and read from a 65,535-byte one, which fits.
+    /// - Offer `foo` to a server configured with `h2` in three ways: a 65,536-byte `ClientHello`
+    ///   in 16 KiB records, a small one followed by a 65,004-byte handshake record, and a
+    ///   40,000-byte one whose last record also holds a 30,004-byte message.
+    /// - Check that each step fails with `InvalidData` before Schannel runs, and writes exactly
+    ///   the plaintext alert record.
+    /// - Check that the server name is read in the last two cases and is absent for the
+    ///   65,536-byte one, which no record can hold. Check that it is read from a 65,535-byte one,
+    ///   which fits.
     #[test]
     fn test_client_hello_beyond_one_record() {
         let foo = client_hello_with("example.com", Some(&alpn_ext(&[b"foo"])));
@@ -2069,13 +2119,15 @@ mod tests {
         );
     }
 
-    /// STATEMENT: SNI parsing accepts a complete leading `ClientHello`, including fragmented records.
+    /// STATEMENT: SNI parsing accepts a complete leading `ClientHello`, including one in
+    /// fragmented records.
     ///
     /// HOW:
-    /// - Split a generated `ClientHello` at several boundaries and check both parsing and context SNI.
-    /// - Check incomplete, misplaced, wrong-type and oversized messages are rejected.
-    /// - Check trailing records, including another handshake message, do not hide an otherwise valid
-    ///   server name.
+    /// - Split a generated `ClientHello` at several boundaries, and check both the parsed name
+    ///   and the server name the context stores.
+    /// - Check that incomplete, misplaced, wrong-type and oversized messages are rejected.
+    /// - Check that trailing records, including another handshake message, do not hide an
+    ///   otherwise valid server name.
     #[test]
     fn test_client_hello_servername() {
         let msg = client_hello_message("example.com");
@@ -2122,13 +2174,16 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Single-record handshakes avoid copying and allocate only an extracted server name,
-    /// plus one record copy when the record holds more than the `ClientHello`.
+    /// STATEMENT: Coalescing a single-record handshake does not copy it. SNI parsing allocates
+    /// only the extracted server name, plus one record copy when the record holds more than the
+    /// `ClientHello`.
     ///
     /// HOW:
-    /// - Vary record versions, message counts, and trailing application data while counting allocations.
-    /// - Check coalescing leaves bytes unchanged with no allocations, and SNI parsing finds the name
-    ///   with one allocation, or two when another message follows in the record.
+    /// - Vary record versions, message counts, and trailing application data while counting
+    ///   allocations.
+    /// - Check that coalescing leaves the bytes unchanged with no allocations, and that SNI
+    ///   parsing finds the name with one allocation, or two when another message follows in the
+    ///   record.
     #[test]
     fn test_single_record_handshake_allocations() {
         let msg = client_hello_message("example.com");
@@ -2161,8 +2216,10 @@ mod tests {
     /// STATEMENT: Fragmented handshakes are copied only once the full message is available.
     ///
     /// HOW:
-    /// - Check each incomplete prefix stays unchanged, returns no completed length, and allocates nothing.
-    /// - Check the complete fragmented message is repacked into one record with exactly one allocation.
+    /// - Check that each incomplete prefix stays unchanged, returns no completed length, and
+    ///   allocates nothing.
+    /// - Check that the complete fragmented message is repacked into one record with exactly one
+    ///   allocation.
     #[test]
     fn test_fragmented_handshake_allocations() {
         let msg = message(HANDSHAKE_CLIENT_HELLO, 300);
@@ -2186,8 +2243,9 @@ mod tests {
     /// STATEMENT: Certificate validation statuses map to the appropriate TLS alerts.
     ///
     /// HOW:
-    /// - Compare alert mappings for untrusted, expired, revoked, wrong-principal, and unknown certificates.
-    /// - Check an internal error falls back to the handshake-failure alert.
+    /// - Compare the alerts for untrusted, expired, revoked, wrong-principal, and unknown
+    ///   certificates.
+    /// - Check that an internal error falls back to the handshake-failure alert.
     #[test]
     fn test_alert_number() {
         for (status, alert) in [
@@ -2208,8 +2266,10 @@ mod tests {
     /// STATEMENT: Cipher suite names follow the IANA registry.
     ///
     /// HOW:
-    /// - Compare every named identifier with the rustls `CipherSuite` variant, which uses the registry names.
-    /// - Check TLS 1.3 suites are named without the rustls `TLS13_` prefix and an unknown identifier has no name.
+    /// - Compare every named identifier with the rustls `CipherSuite` variant, which uses the
+    ///   registry names.
+    /// - Check that TLS 1.3 suites are named without the rustls `TLS13_` prefix, and that an
+    ///   unknown identifier has no name.
     #[test]
     fn test_cipher_name() {
         for id in 0..=u16::MAX {
@@ -2292,11 +2352,14 @@ mod tests {
         );
     }
 
-    /// STATEMENT: Handshake-prefix length stops before non-handshake records while retaining partial handshake input.
+    /// STATEMENT: The handshake prefix length stops before non-handshake records but includes
+    /// partial handshake input.
     ///
     /// HOW:
-    /// - Combine handshake, change-cipher-spec, alert, and application records and compare prefix lengths.
-    /// - Check incomplete handshake headers and payloads remain included in the reported prefix.
+    /// - Combine handshake, change-cipher-spec, alert, and application records, and compare the
+    ///   prefix lengths.
+    /// - Check that incomplete handshake headers and payloads stay included in the reported
+    ///   prefix.
     #[test]
     fn test_handshake_records_len() {
         let hs = record(CONTENT_HANDSHAKE, b"hello");
@@ -2318,7 +2381,7 @@ mod tests {
             hs.len()
         );
 
-        // trailing complete, incomplete records and headers
+        // trailing complete records, incomplete records, and headers
         assert_eq!(handshake_records_len(&hs), hs.len());
         assert_eq!(handshake_records_len(&hs[..7]), 7);
         assert_eq!(handshake_records_len(&hs[..3]), 3);
@@ -2326,18 +2389,21 @@ mod tests {
         assert_eq!(handshake_records_len(&src), src.len());
     }
 
-    /// STATEMENT: Coalescing waits for a complete fragmented message and preserves following records.
+    /// STATEMENT: Coalescing waits for a complete fragmented message and keeps the records that
+    /// follow it.
     ///
     /// HOW:
-    /// - Check every prefix, passing an incomplete first record through but holding incomplete messages.
-    /// - Check complete input becomes one record and trailing change-cipher-spec and partial-header bytes survive.
+    /// - Check every prefix. An incomplete first record is passed through, but incomplete
+    ///   messages are held.
+    /// - Check that complete input becomes one record, and that trailing change-cipher-spec and
+    ///   partial-header bytes survive.
     #[test]
     fn test_coalesce_waits_for_complete_message() {
         let hello = message(HANDSHAKE_CLIENT_HELLO, 300);
         let src = fragments(&hello, &[64, 128, 192]);
         let full = record(CONTENT_HANDSHAKE, &hello);
 
-        // an incomplete first record is passed as is, the rest is held back
+        // an incomplete first record is passed as is, and the rest is held back
         // until the message is complete
         for end in 1..src.len() {
             let (len, buf) = coalesce(&src[..end]);
@@ -2362,7 +2428,8 @@ mod tests {
     ///
     /// HOW:
     /// - Combine a complete message with the first 20 bytes of the next across several records.
-    /// - Check the completed length and preserved partial record, then repeat with a single input record.
+    /// - Check the completed length and the preserved partial record, then repeat with a single
+    ///   input record.
     #[test]
     fn test_coalesce_partial_next_message() {
         let mut data = message(HANDSHAKE_CLIENT_HELLO, 100);
@@ -2399,7 +2466,8 @@ mod tests {
     ///
     /// HOW:
     /// - Try an empty record alone and after a partial handshake message.
-    /// - Check incomplete headers stay unchanged and complete empty records yield the expected `InvalidData` error.
+    /// - Check that incomplete headers stay unchanged, and that complete empty records yield the
+    ///   expected `InvalidData` error.
     #[test]
     fn test_coalesce_empty_record() {
         for prefix in [Vec::new(), record(CONTENT_HANDSHAKE, &[1])] {
@@ -2416,11 +2484,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: The held handshake size limit is enforced from the header and accepts the exact boundary.
+    /// STATEMENT: The held handshake size limit is enforced from the message header, and a message
+    /// exactly at the limit is accepted.
     ///
     /// HOW:
-    /// - Supply oversized message headers in whole and fragmented form and check the error and unchanged input.
-    /// - Coalesce a message exactly at both size and record-count limits and compare the resulting records.
+    /// - Supply oversized message headers, whole and fragmented, and check the error and that the
+    ///   input is unchanged.
+    /// - Coalesce a message exactly at both the size and record-count limits, and compare the
+    ///   resulting records.
     #[test]
     fn test_coalesce_message_limit() {
         let msg = message(11, MAX_HELD_HANDSHAKE - 3);
@@ -2468,11 +2539,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Trailing messages and application data do not count toward the current message's size limit.
+    /// STATEMENT: Trailing messages and application data do not count toward the size limit of
+    /// the current message.
     ///
     /// HOW:
-    /// - Follow a limit-sized message with a partial next message, further handshake records, and application data.
-    /// - Check coalescing returns only the first message's length while preserving every trailing byte.
+    /// - Follow a limit-sized message with a partial next message, further handshake records,
+    ///   and application data.
+    /// - Check that coalescing returns only the first message's length and keeps every trailing
+    ///   byte.
     #[test]
     fn test_coalesce_limit_preserves_trailing_data() {
         let msg = message(11, MAX_HELD_HANDSHAKE - 4);
@@ -2484,7 +2558,7 @@ mod tests {
         let len = expected.len();
         expected.extend(record(CONTENT_HANDSHAKE, &next[..20]));
 
-        // The last record crosses the payload limit; subsequent records do not
+        // The last record crosses the payload limit. The records after it do not
         // belong to the message being reassembled either.
         let mut rest = record(CONTENT_HANDSHAKE, &next[20..]);
         rest.extend(fragments(
@@ -2546,11 +2620,14 @@ mod tests {
         (client, server)
     }
 
-    /// STATEMENT: Encryption gathers plaintext pages into records that tolerate fragmented delivery.
+    /// STATEMENT: Encryption gathers plaintext pages into records that tolerate fragmented
+    /// delivery.
     ///
     /// HOW:
-    /// - Encrypt 20,000 bytes held in four pages into a `Size16` buffer and check the source drains into two records.
-    /// - Feed ciphertext in 1000-byte chunks and verify all input is consumed and plaintext is unchanged.
+    /// - Encrypt 20,000 bytes held in four pages into a `Size16` buffer, and check that the
+    ///   source drains into two records.
+    /// - Feed the ciphertext in 1000-byte chunks, and verify that all input is consumed and the
+    ///   plaintext is unchanged.
     #[test]
     fn test_encrypt_records_span_pages() {
         let (mut client, mut server) = established();
@@ -2578,11 +2655,14 @@ mod tests {
         assert_eq!(plain, &data[..]);
     }
 
-    /// STATEMENT: Record iteration yields only complete records and does not reinterpret payload bytes as headers.
+    /// STATEMENT: Record iteration yields only complete records and does not read payload bytes
+    /// as headers.
     ///
     /// HOW:
-    /// - Parse concatenated records followed by a partial header and compare their types and payload lengths.
-    /// - Check a header-like payload byte remains data and an incomplete payload yields no record.
+    /// - Parse concatenated records followed by a partial header, and compare their types and
+    ///   payload lengths.
+    /// - Check that a header-like payload byte stays data, and that an incomplete payload yields
+    ///   no record.
     #[test]
     fn test_records() {
         let hello = record(CONTENT_HANDSHAKE, &message(HANDSHAKE_CLIENT_HELLO, 50));
@@ -2596,7 +2676,7 @@ mod tests {
             parse(&[&hello[..], &ccs, &[22, 3, 3, 0]].concat()),
             [(CONTENT_HANDSHAKE, 54), (CONTENT_CHANGE_CIPHER_SPEC, 1)]
         );
-        // a payload byte is not a record, an incomplete record is skipped
+        // a payload byte is not a record, and an incomplete record is skipped
         assert_eq!(parse(&[22, 3, 3, 0, 1, 20, 3, 3]), [(CONTENT_HANDSHAKE, 1)]);
         assert_eq!(parse(&[22, 3, 3, 0, 2, 20]), []);
     }

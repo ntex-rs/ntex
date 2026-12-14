@@ -42,7 +42,7 @@ impl Backend for Schannel {
             && let Some(roots) = &cfg.roots
         {
             config = config.set_roots(roots);
-            // reports invalid roots now, clones share the verifier
+            // reports invalid roots now, and clones share the verifier
             config.verifier()?;
         }
         Ok(config)
@@ -62,13 +62,13 @@ mod tests {
     use super::*;
 
     /// STATEMENT: The Schannel client backend defaults its minimum protocol version
-    /// to TLS 1.2 while allowing explicit TLS 1.0/1.1 opt-in and rejecting TLS 1.3.
+    /// to TLS 1.2. It allows an explicit TLS 1.0 or 1.1 minimum and rejects TLS 1.3.
     ///
     /// HOW:
     /// - Build a default `TlsClientConfig` and assert `min_version` is `TlsVersion::Tls12`.
     /// - Build configs with explicit `TlsVersion::Tls10` and `TlsVersion::Tls11` and
     ///   assert the requested minimum version is preserved.
-    /// - Build a config with `TlsVersion::Tls13` and assert `InvalidInput`.
+    /// - Build a config with `TlsVersion::Tls13` and assert it fails with `InvalidInput`.
     #[test]
     fn default_and_explicit_min_version() {
         let default = Schannel::build(&TlsClientConfig::new()).unwrap();

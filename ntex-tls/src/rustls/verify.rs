@@ -1,14 +1,14 @@
 //! Peer certificate verifiers that trust registered non-CA certificates only as exact pins.
 //!
 //! A `WebPKI` anchor keeps only the subject, key and name constraints of its certificate, so
-//! any anchor can issue. Only CA certificates ([`is_ca`]) become anchors here. Any other
-//! registered certificate is trusted only when the peer presents exactly it, after the
-//! validity and extended key usage checks `WebPKI` applies to a leaf, like OpenSSL with
-//! `X509_V_FLAG_PARTIAL_CHAIN`.
+//! any anchor can issue. For this reason only CA certificates ([`is_ca`]) become anchors
+//! here. Any other registered certificate is trusted only when the peer presents exactly
+//! that certificate. It must also pass the validity and extended key usage checks that
+//! `WebPKI` applies to a leaf. This behaves like OpenSSL with `X509_V_FLAG_PARTIAL_CHAIN`.
 //!
 //! A `WebPKI` anchor also omits the validity period of its certificate. Only the anchors
 //! valid at verification time take part in path building, as OpenSSL and the Windows
-//! chain checks require. System trust store roots are checked once, when loaded.
+//! chain checks require. System trust store roots are checked once, when they are loaded.
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tls_rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -31,7 +31,7 @@ pub(crate) struct Roots {
     pub(crate) anchors: RootCertStore,
     /// Validity period of each anchor, in seconds since the Unix epoch.
     validity: Vec<(i64, i64)>,
-    /// For system roots, the load time, in seconds since the Unix epoch; `None` if anchors
+    /// The load time of system roots, in seconds since the Unix epoch. `None` if anchors
     /// are trusted only within their validity period.
     loaded_at: Option<i64>,
     pub(crate) pins: Vec<Pin>,
@@ -48,8 +48,10 @@ impl Roots {
         }
     }
 
-    /// Roots of the system trust store, loaded at `now`. A certificate not valid at `now`
-    /// is rejected; the CA anchors are then trusted at any time, as by `WebPKI`.
+    /// Roots of the system trust store, loaded at `now`.
+    ///
+    /// A certificate that is not valid at `now` is rejected. The CA anchors that are added
+    /// are then trusted at any time, as in `WebPKI`.
     pub(crate) fn system(now: UnixTime) -> Self {
         Self {
             loaded_at: Some(secs(now)),
@@ -60,8 +62,8 @@ impl Roots {
     /// Adds a CA certificate as an anchor, and any other certificate as a pin.
     ///
     /// # Errors
-    /// The certificate can't be parsed, rustls rejects it as an anchor, or, for system
-    /// roots, it is not valid at the load time.
+    /// Fails if the certificate can't be parsed or rustls rejects it as an anchor. For
+    /// system roots, also fails if the certificate is not valid at the load time.
     pub(crate) fn add(&mut self, der: &[u8]) -> Result<(), Error> {
         let bad = || Error::InvalidCertificate(CertificateError::BadEncoding);
         let (_, cert) = X509Certificate::from_der(der).map_err(|_| bad())?;
@@ -110,17 +112,17 @@ pub(crate) struct Pin {
     client_auth: bool,
 }
 
-/// CA anchors and a value built from them, such as a verifier, for the anchors valid at
+/// CA anchors and a value, such as a verifier, built from the anchors valid at
 /// verification time.
 #[derive(Debug)]
 struct DatedAnchors<T> {
     anchors: Vec<TrustAnchor<'static>>,
     /// Validity period of each anchor, in seconds since the Unix epoch.
     validity: Vec<(i64, i64)>,
-    /// Built from every anchor.
+    /// The value built from every anchor.
     all: T,
-    /// Which anchors were valid at the last verification where some were not, and the
-    /// value built from them.
+    /// Cache for the last verification at which some anchors were not valid: which anchors
+    /// were valid, and the value built from them.
     some: Mutex<Option<(Vec<bool>, T)>>,
 }
 
@@ -135,8 +137,10 @@ impl<T: Clone> DatedAnchors<T> {
         }
     }
 
-    /// Returns the value for the anchors valid at `now`. While some anchors are not valid,
-    /// `build` makes it from the valid ones, once per change of that set.
+    /// Returns the value for the anchors valid at `now`.
+    ///
+    /// While some anchors are not valid, `build` makes the value from the valid ones. It
+    /// runs once each time that set changes.
     fn at(&self, now: UnixTime, build: impl FnOnce(RootCertStore) -> T) -> T {
         let now = secs(now);
         let valid = |&(from, until): &(i64, i64)| from <= now && now <= until;
@@ -174,10 +178,10 @@ enum Purpose {
     ClientAuth,
 }
 
-/// Checks the pin `end_entity` equals, if any, like `WebPKI` checks a leaf: validity at
-/// `now` and extended key usage.
+/// Checks the pin that equals `end_entity`, if any, the way `WebPKI` checks a leaf.
 ///
-/// Returns `None` if `end_entity` is not pinned.
+/// The check covers validity at `now` and extended key usage. Returns `None` if
+/// `end_entity` is not pinned.
 fn check_pin(
     pins: &[Pin],
     end_entity: &CertificateDer<'_>,
@@ -201,10 +205,11 @@ fn check_pin(
     })
 }
 
-/// Verifies server certificates: a pin by itself, anything else by `WebPKI` up to a CA anchor
-/// valid at verification time.
+/// Verifies server certificates against pins and CA anchors.
 ///
-/// Mirrors `WebPkiServerVerifier`, without revocation checks.
+/// A pinned certificate is verified by itself. Any other certificate is verified by
+/// `WebPKI` up to a CA anchor valid at verification time. The verifier mirrors
+/// `WebPkiServerVerifier`, without revocation checks.
 #[derive(Debug)]
 pub(crate) struct PinnedServer {
     pins: Vec<Pin>,
@@ -282,12 +287,14 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-/// Verifies client certificates: a pin by itself, anything else with `WebPkiClientVerifier`
-/// over the CA anchors valid at verification time.
+/// Verifies client certificates against pins and CA anchors.
+///
+/// A pinned certificate is verified by itself. Any other certificate is verified with
+/// `WebPkiClientVerifier` over the CA anchors valid at verification time.
 #[derive(Debug)]
 pub(crate) struct PinnedClient {
     pins: Vec<Pin>,
-    /// `None` without CA anchors.
+    /// `None` if there are no CA anchors.
     inner: DatedAnchors<Option<Arc<dyn ClientCertVerifier>>>,
     hints: Vec<DistinguishedName>,
     mandatory: bool,
@@ -314,7 +321,7 @@ impl PinnedClient {
     }
 }
 
-/// `WebPkiClientVerifier` over `anchors`, `None` without anchors.
+/// Builds a `WebPkiClientVerifier` over `anchors`, or returns `None` if there are none.
 fn webpki_client(
     anchors: RootCertStore,
     provider: &Arc<CryptoProvider>,
@@ -345,7 +352,7 @@ impl ClientCertVerifier for PinnedClient {
         if let Some(pinned) = check_pin(&self.pins, end_entity, now, Purpose::ClientAuth) {
             return pinned.map(|()| ClientCertVerified::assertion());
         }
-        // building fails only on CRLs, none are set
+        // building fails only on CRLs, and none are set
         let inner = self.inner.at(now, |anchors| {
             webpki_client(anchors, &self.provider).ok().flatten()
         });
@@ -399,15 +406,16 @@ mod tests {
     use super::*;
     use crate::x509::testgen::{self, San};
 
-    /// STATEMENT: A system trust root not valid at load time is rejected, CA or not, while
-    /// custom roots keep it and check its validity at verification time.
+    /// STATEMENT: A system trust root that is not valid at load time is rejected, CA or not.
+    /// Custom roots keep it and check its validity at verification time.
     ///
     /// HOW:
     /// - Make an expired, a future and a currently valid self-signed certificate, each as
     ///   a CA and as a non-CA.
-    /// - Add them to `Roots::system(now)`: the expired one fails with `Expired`, the future
-    ///   one with `NotValidYet`, and only the valid CA and non-CA are kept.
-    /// - Add the expired and future ones to `Roots::new()`: all are kept.
+    /// - Add them to `Roots::system(now)` and check that the expired one fails with
+    ///   `Expired`, the future one with `NotValidYet`, and only the valid CA and non-CA are
+    ///   kept.
+    /// - Add the expired and future ones to `Roots::new()` and check that all are kept.
     #[test]
     fn system_roots_valid_at_load() {
         let key = testgen::key();
@@ -435,8 +443,9 @@ mod tests {
     /// HOW:
     /// - Register anchors `a` and `b`, valid for seconds 0-100 and 50-200, and count `build`
     ///   calls, which return the subjects they receive.
-    /// - Check a time with every anchor valid returns `all` without building, a repeated set
-    ///   reuses the cached value, and a different set builds from only its valid anchors.
+    /// - Check that a time with every anchor valid returns `all` without building. Check that
+    ///   a repeated set reuses the cached value, and that a different set builds from only
+    ///   its valid anchors.
     #[test]
     fn dated_anchors_rebuild_on_change() {
         let anchor = |name: &'static [u8]| TrustAnchor {

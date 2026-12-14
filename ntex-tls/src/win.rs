@@ -1,7 +1,7 @@
 //! Owned Crypt32 and CNG handles shared by the Schannel and X.509 backends.
 //!
 //! Every handle is released on drop. Borrowed certificate contexts are exposed as `&Cert`,
-//! tied to the lifetime of their owner (an owned context, a chain or a store enumeration).
+//! whose lifetime is tied to their owner: an owned context, a chain or a store enumeration.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, io, mem, ptr, ptr::NonNull};
 
@@ -43,8 +43,8 @@ const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 
 /// Encodes a Windows string and appends its terminating UTF-16 NUL.
 ///
-/// Fails with `InvalidInput` if `s` contains a NUL, which would end the string early;
-/// `what` names the string in the error.
+/// Fails with `InvalidInput` if `s` contains a NUL, which would end the string early. `what`
+/// names the string in the error.
 pub(crate) fn wide(s: &str, what: &str) -> io::Result<Vec<u16>> {
     if s.contains('\0') {
         return Err(io::Error::new(
@@ -96,8 +96,8 @@ unsafe fn slice<'a, T>(data: *const T, len: u32) -> &'a [T] {
 #[repr(transparent)]
 pub(crate) struct Cert(CERT_CONTEXT);
 
-// SAFETY: a certificate context is immutable once created, Crypt32 synchronizes its property
-// list and reference count internally.
+// SAFETY: a certificate context is immutable once created, and Crypt32 synchronizes its
+// property list and reference count internally.
 unsafe impl Sync for Cert {}
 
 impl Cert {
@@ -143,7 +143,7 @@ impl Cert {
 
     /// Checks the validity period against the current time.
     pub(crate) fn is_time_valid(&self) -> bool {
-        // SAFETY: null time means the current time, the info is live.
+        // SAFETY: a null time means the current time, and the info is live.
         unsafe { CertVerifyTimeValidity(ptr::null(), self.info()) == 0 }
     }
 
@@ -153,8 +153,10 @@ impl Cert {
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
     }
 
-    /// Simple display name of the subject: its CN or, without one, another name attribute,
-    /// like .NET's `X509NameType.SimpleName`; empty if there is none.
+    /// Simple display name of the subject, like .NET's `X509NameType.SimpleName`.
+    ///
+    /// This is the CN, or another name attribute if there is no CN. The name is empty if the
+    /// subject has neither.
     pub(crate) fn simple_name(&self) -> String {
         let name = |buf: *mut u16, len: u32| {
             // SAFETY: the context is live; `buf` is null with `len` 0 to query the length, or
@@ -180,7 +182,7 @@ impl Cert {
 
     /// Checks the context for a key handle or provider association.
     ///
-    /// This examines properties only; it does not open the key or prove that the current
+    /// This examines properties only. It does not open the key or prove that the current
     /// process has permission to use it.
     pub(crate) fn has_private_key(&self) -> bool {
         [
@@ -253,7 +255,7 @@ unsafe impl Send for CertContext {}
 unsafe impl Sync for CertContext {}
 
 impl CertContext {
-    /// Takes ownership of a context reference, `None` if `cert` is null.
+    /// Takes ownership of a context reference, or returns `None` if `cert` is null.
     ///
     /// # Safety
     /// A non-null `cert` must be a valid context reference that the caller owns and does not
@@ -265,7 +267,8 @@ impl CertContext {
     /// Decodes a standalone certificate context.
     pub(crate) fn from_der(der: &[u8]) -> io::Result<Self> {
         let len = len32(der, "certificate")?;
-        // SAFETY: `der` is readable for `len` bytes, the API copies it into an owned context.
+        // SAFETY: `der` is readable for `len` bytes, and the API copies it into an owned
+        // context.
         let cert = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, der.as_ptr(), len) };
         // SAFETY: a non-null result is an owned reference.
         unsafe { Self::from_raw(cert) }.ok_or_else(io::Error::last_os_error)
@@ -301,8 +304,11 @@ enum Query<'a> {
     Subject(&'a [u16]),
 }
 
-/// Enumerates `store`, the first certificate `f` maps to `Some` is returned as an owned
-/// reference; every other context is released by the next enumeration call.
+/// Enumerates `store` and returns the first certificate that `f` maps to `Some`, with the
+/// mapped value.
+///
+/// The returned certificate is an owned reference. Every other context is released by the
+/// next enumeration call.
 ///
 /// # Safety
 /// `store` must be open for the call.
@@ -313,7 +319,7 @@ unsafe fn scan<T>(
 ) -> Option<(CertContext, T)> {
     let mut cert: *const CERT_CONTEXT = ptr::null();
     loop {
-        // SAFETY: the store is open, a subject is NUL terminated; the call releases the
+        // SAFETY: the store is open and a subject is NUL terminated. The call releases the
         // previous context and returns an owned reference or null.
         cert = unsafe {
             match query {
@@ -331,9 +337,9 @@ unsafe fn scan<T>(
         if cert.is_null() {
             return None;
         }
-        // SAFETY: `cert` is live until the next enumeration call, `f` cannot retain it.
+        // SAFETY: `cert` is live until the next enumeration call, and `f` cannot retain it.
         if let Some(value) = f(unsafe { Cert::from_ptr(cert) }) {
-            // SAFETY: enumeration stops, the reference is now owned here.
+            // SAFETY: enumeration stops, so the reference is now owned here.
             return unsafe { CertContext::from_raw(cert) }.map(|cert| (cert, value));
         }
     }
@@ -341,10 +347,11 @@ unsafe fn scan<T>(
 
 /// Owned certificate store, closed on drop.
 ///
-/// Open certificate contexts keep the store alive, it is closed without forcing.
+/// The store is closed without forcing, so open certificate contexts keep it alive.
 pub(crate) struct CertStore(NonNull<std::ffi::c_void>);
 
-// SAFETY: certificate stores are internally synchronized, the handle is only closed on drop.
+// SAFETY: certificate stores are internally synchronized, and the handle is only closed on
+// drop.
 unsafe impl Send for CertStore {}
 // SAFETY: see `Send`.
 unsafe impl Sync for CertStore {}
@@ -370,16 +377,16 @@ impl CertStore {
         })
     }
 
-    /// Opens an existing system store read-only, a missing store is not created.
+    /// Opens an existing system store read-only, without creating a missing store.
     ///
     /// `location` is a `CERT_SYSTEM_STORE_*` location flag.
     pub(crate) fn open_system(location: u32, name: &str) -> io::Result<Self> {
         Self::system(location | CERT_STORE_READONLY_FLAG, name)
     }
 
-    /// Opens an existing system store for writing, a missing store is not created.
+    /// Opens an existing system store for writing, without creating a missing store.
     ///
-    /// Fails if the caller has no write access, see [`Self::open_system`].
+    /// Fails if the caller has no write access. See [`Self::open_system`].
     pub(crate) fn open_system_writable(location: u32, name: &str) -> io::Result<Self> {
         Self::system(location, name)
     }
@@ -405,7 +412,7 @@ impl CertStore {
         let blob = pfx_blob(der)?;
         let password = password.map(|p| wide(p, "PKCS #12 password")).transpose()?;
         let password = password.as_ref().map_or(ptr::null(), Vec::as_ptr);
-        // SAFETY: `blob` points to `der`, the password is NUL terminated or null.
+        // SAFETY: `blob` points to `der`, and the password is NUL terminated or null.
         Self::from_handle(unsafe { PFXImportCertStore(&raw const blob, password, flags) })
     }
 
@@ -448,7 +455,7 @@ impl CertStore {
         self.add(der, CERT_STORE_ADD_ALWAYS, ptr::null_mut())
     }
 
-    /// Adds a DER certificate unless the store has it, returns whether it was added.
+    /// Adds a DER certificate unless the store has it, and returns whether it was added.
     pub(crate) fn add_encoded_new(&self, der: &[u8]) -> io::Result<bool> {
         match self.add(der, CERT_STORE_ADD_NEW, ptr::null_mut()) {
             Ok(()) => Ok(true),
@@ -463,8 +470,8 @@ impl CertStore {
             cbData: 20,
             pbData: thumbprint.as_ptr().cast_mut(),
         };
-        // SAFETY: the store is open, `hash` points to the thumbprint for the call; the result
-        // is an owned reference or null.
+        // SAFETY: the store is open and `hash` points to the thumbprint for the call. The
+        // result is an owned reference or null.
         unsafe {
             CertContext::from_raw(CertFindCertificateInStore(
                 self.as_raw(),
@@ -488,11 +495,13 @@ impl CertStore {
 
     /// Selects a currently valid certificate by subject, like Kestrel's `LoadFromStoreCert`.
     ///
-    /// Candidates contain `subject` in their subject attribute values joined by `", "`,
-    /// case-insensitively, see `CERT_FIND_SUBJECT_STR_W`. Those whose simple name equals
-    /// `subject` case-insensitively are tried first, each group from the one that expires last.
-    /// Returns the first candidate `key` maps to `Some`, with the mapped value. Candidates
-    /// skipped although they have a private key are logged.
+    /// Candidates contain `subject`, case-insensitively, in their subject attribute values
+    /// joined by `", "`, see `CERT_FIND_SUBJECT_STR_W`. Candidates whose simple name equals
+    /// `subject` case-insensitively are tried first. Within each group, the candidate that
+    /// expires last is tried first.
+    ///
+    /// Returns the first candidate that `key` maps to `Some`, with the mapped value.
+    /// Candidates that are skipped although they have a private key are logged.
     ///
     /// Fails with `InvalidInput` if `subject` contains a NUL.
     pub(crate) fn select_by_subject<T>(
@@ -513,7 +522,7 @@ impl CertStore {
                 None::<()>
             })
         };
-        // stable, equal candidates keep the store order
+        // the sort is stable, so equal candidates keep the store order
         found.sort_by_key(|&(exact, not_after, _)| std::cmp::Reverse((exact, not_after)));
         for (_, _, cert) in found {
             if let Some(value) = key(&cert) {
@@ -621,7 +630,7 @@ impl ChainContext {
     /// Runs the SSL server policy (`CERT_CHAIN_POLICY_SSL`, `AUTHTYPE_SERVER`), which also
     /// matches `server_name` against the leaf certificate.
     ///
-    /// Returns the policy error (`CERT_CHAIN_POLICY_STATUS::dwError`), 0 if the chain passes.
+    /// Returns the policy error (`CERT_CHAIN_POLICY_STATUS::dwError`), or 0 if the chain passes.
     ///
     /// `server_name` must be a NUL terminated wide string.
     pub(crate) fn verify_ssl_policy(&self, server_name: &[u16]) -> io::Result<u32> {
@@ -649,8 +658,8 @@ impl ChainContext {
             cbSize: u32::try_from(mem::size_of::<CERT_CHAIN_POLICY_STATUS>()).expect("fits u32"),
             ..Default::default()
         };
-        // SAFETY: the chain is owned, `para` and its extra data live for the call, `status`
-        // receives the result.
+        // SAFETY: the chain is owned, `para` and its extra data live for the call, and
+        // `status` receives the result.
         let ok = unsafe {
             CertVerifyCertificateChainPolicy(
                 CERT_CHAIN_POLICY_SSL,
@@ -683,7 +692,7 @@ impl NcryptHandle {
     /// Opens the Microsoft software key storage provider.
     ///
     /// # Errors
-    /// The failed `SECURITY_STATUS`.
+    /// Returns the failed `SECURITY_STATUS`.
     pub(crate) fn software_provider() -> Result<Self, HRESULT> {
         // SAFETY: the provider name is a static NUL terminated string.
         unsafe { Self::open_provider(MS_KEY_STORAGE_PROVIDER) }
@@ -692,13 +701,13 @@ impl NcryptHandle {
     /// Opens a key storage provider.
     ///
     /// # Errors
-    /// The failed `SECURITY_STATUS`.
+    /// Returns the failed `SECURITY_STATUS`.
     ///
     /// # Safety
     /// `name` must be a NUL terminated wide string, live for the call.
     pub(crate) unsafe fn open_provider(name: PCWSTR) -> Result<Self, HRESULT> {
         let mut handle = 0;
-        // SAFETY: guaranteed by the caller for `name`, the out pointer is valid.
+        // SAFETY: guaranteed by the caller for `name`, and the out pointer is valid.
         let status = unsafe { NCryptOpenStorageProvider(&raw mut handle, name, 0) };
         if status == 0 { Ok(Self(handle)) } else { Err(status) }
     }
@@ -763,7 +772,7 @@ const ERRORS: &[(u32, &str)] = &[
     (CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT, "NameExcluded"),
 ];
 
-/// Names of the set `CERT_TRUST_STATUS::dwErrorStatus` bits, for error messages.
+/// Formats the names of the bits set in `CERT_TRUST_STATUS::dwErrorStatus`, for error messages.
 pub(crate) fn error_names(status: u32) -> String {
     let mut names: Vec<&str> = ERRORS
         .iter()
@@ -797,23 +806,24 @@ pub(crate) fn memory_store() -> Result<CertStore, String> {
 
 /// Private chain engine that trusts only the certificates of its root store.
 ///
-/// - `hExclusiveRoot` holds only the configured certificates, the Windows root store is never
-///   consulted; with `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG` configured intermediate CAs and
-///   end-entity certificates are trust anchors too (partial chain);
+/// - `hExclusiveRoot` holds only the configured certificates, and the Windows root store is
+///   never consulted. With `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG`, configured intermediate CAs
+///   and end-entity certificates are trust anchors too (partial chain).
 /// - Windows rejects `hRestrictedOther`/`hRestrictedTrust` together with `hExclusiveRoot`
-///   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores; callers
-///   reject a built chain containing a certificate that is neither sent by the peer nor
-///   configured;
-/// - URL retrieval is cache-only, callers also pass `CERT_CHAIN_DISABLE_AIA`;
-/// - the engine does not check the validity period of the trust anchor.
+///   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores. Callers
+///   reject a built chain that contains a certificate that was neither sent by the peer nor
+///   configured.
+/// - URL retrieval is cache-only. Callers also pass `CERT_CHAIN_DISABLE_AIA`.
+/// - The engine does not check the validity period of the trust anchor.
 ///
-/// Owns the root store it was configured with; the handle is freed before the store closes.
+/// The engine owns the root store it was configured with. The handle is freed before the
+/// store closes.
 pub(crate) struct Engine {
     handle: HCERTCHAINENGINE,
     _roots: CertStore,
 }
 
-// SAFETY: chain engines are thread safe, the handle is only freed on drop.
+// SAFETY: chain engines are thread safe, and the handle is only freed on drop.
 unsafe impl Send for Engine {}
 // SAFETY: see `Send`.
 unsafe impl Sync for Engine {}
@@ -838,7 +848,7 @@ impl Engine {
             dwExclusiveFlags: CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG,
         };
         let mut h: HCERTCHAINENGINE = ptr::null_mut();
-        // SAFETY: config is fully initialized, the root store outlives the engine.
+        // SAFETY: config is fully initialized, and the root store outlives the engine.
         if unsafe { CertCreateCertificateChainEngine(&raw const config, &raw mut h) } == 0 {
             Err(format!(
                 "CertCreateCertificateChainEngine failed: {}",
@@ -865,14 +875,16 @@ impl Drop for Engine {
     }
 }
 
-/// Server certificate validation against custom trust roots (Schannel client).
+/// Server certificate validation against custom trust roots, for the Schannel client.
 ///
-/// Builds the chain with an exclusive-root [`Engine`] from the certificates sent by the server
-/// and the configured roots only (no AIA, no revocation), requires the server authentication
-/// usage, checks the validity of every certificate including the trust anchor, then runs the
-/// SSL server policy, which matches the server name. A root that is not a CA
-/// ([`crate::x509::crypto::is_ca`]) is trusted only as the leaf: the engine would let one
-/// without basic constraints issue.
+/// The verifier builds the chain with an exclusive-root [`Engine`] from only the certificates
+/// sent by the server and the configured roots (no AIA, no revocation). It requires the server
+/// authentication usage and checks the validity of every certificate, including the trust
+/// anchor. Then it runs the SSL server policy, which matches the server name.
+///
+/// A root that is not a CA ([`crate::x509::crypto::is_ca`]) is trusted only as the leaf,
+/// because the engine would let such a root issue certificates when it has no basic
+/// constraints.
 pub(crate) struct ServerVerifier {
     engine: Engine,
     roots: Vec<Certificate>,
@@ -908,8 +920,8 @@ impl ServerVerifier {
     /// Validates the server certificate `leaf` for `server_name` at `now`.
     ///
     /// `server_name` is NUL-terminated UTF-16. The store of `leaf` holds the certificates
-    /// sent by the server. On failure returns the SSPI status that selects the TLS alert,
-    /// and the error.
+    /// sent by the server. On failure, returns the error together with the SSPI status that
+    /// selects the TLS alert.
     pub(crate) fn verify(
         &self,
         leaf: &Cert,
@@ -983,7 +995,7 @@ impl ServerVerifier {
             },
         };
         let time = filetime(now);
-        // SAFETY: the engine is owned by `self`, `usage` outlives the call.
+        // SAFETY: the engine is owned by `self`, and `usage` outlives the call.
         let chain = unsafe {
             ChainContext::build(
                 self.engine.handle(),

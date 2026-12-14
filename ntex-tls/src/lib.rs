@@ -10,40 +10,43 @@
 //!
 //! - `openssl` exposes OpenSSL acceptors, connectors, and a bidirectional filter.
 //! - `rustls` exposes rustls acceptors, connectors, and client/server filters,
-//!   with TLS 1.2 and 1.3. Supply a crypto provider through rustls configuration;
-//!   `rustls-ring` enables its ring provider and also enables `rustls`.
-//! - `schannel` is kept for compatibility; Windows Schannel support is always
-//!   compiled on Windows (required by `x509`). Protocols, cipher suites, and
-//!   trust defaults depend on the operating system.
+//!   with TLS 1.2 and 1.3. Supply a crypto provider through the rustls
+//!   configuration. The `rustls-ring` feature enables the ring provider and also
+//!   enables `rustls`.
+//! - `schannel` is kept for compatibility. Windows Schannel support is always
+//!   compiled on Windows, because `x509` requires it. Protocols, cipher suites,
+//!   and trust defaults depend on the operating system.
 //!
 //! The `x509` module (certificate parsing, trust verification, identities) is
-//! enabled by either TLS feature and always available on Windows. Windows uses
-//! Crypt32/CNG; elsewhere rustls takes precedence over OpenSSL.
-//! Explicitly enabling `x509` without a backend is an error.
+//! enabled by either TLS feature and is always available on Windows. Windows
+//! uses Crypt32/CNG. On other platforms, rustls takes precedence over OpenSSL.
+//! Enabling `x509` explicitly without a backend is an error.
 //!
 //! Certificate verification, identities, and ALPN are configured through the
-//! selected backend. The `client` and `server` modules (any backend) provide
-//! backend-neutral settings with a connector and an acceptor generic over the
-//! backend marker (`Openssl`, `Rustls`, `Schannel`); switching engines
-//! changes only the marker. Server filters report their engine through
-//! [`Engine`].
-//! [`TlsConfig`] controls service handshake timeouts, while
-//! [`max_concurrent_ssl_accept`] limits concurrent server handshakes: acceptor
+//! selected backend. The `client` and `server` modules (available with any
+//! backend) provide backend-neutral settings, with a connector and an acceptor
+//! that are generic over the backend marker (`Openssl`, `Rustls`, `Schannel`).
+//! Switching engines changes only the marker. Server filters report their
+//! engine through [`Engine`].
+//!
+//! [`TlsConfig`] controls service handshake timeouts.
+//! [`max_concurrent_ssl_accept`] limits concurrent server handshakes. Acceptor
 //! services apply readiness backpressure, and every server handshake (acceptor
 //! call or direct `accept()`) waits for a free slot. [`TlsHandshakeReady`]
 //! applies the same readiness backpressure to pipelines that call `accept()`
 //! directly. Low-level filter constructors and handshake functions have their
-//! own timeout contracts; filter constructors and client handshakes don't take
+//! own timeout contracts. Filter constructors and client handshakes don't take
 //! slots.
 //!
 //! After negotiation, [`ntex_io::IoRef::query`] exposes connection metadata such
 //! as [`PeerCertDer`], [`Servername`], [`TlsVersion`], and [`TlsCipher`].
-//! Metadata availability depends on the backend and negotiated session.
+//! Which metadata is available depends on the backend and the negotiated
+//! session.
 //!
 //! # Handshake configuration
 //!
-//! Attach this configuration to accepted I/O connections, or use it as the
-//! shared state of a connector service:
+//! Attach [`TlsConfig`] to accepted I/O connections, or use it as the shared
+//! state of a connector service:
 //!
 //! ```
 //! use ntex_service::cfg::SharedCfg;
@@ -130,26 +133,29 @@ pub const ALPN_HTTP1: &str = "http/1.1";
 /// Sets the per-worker limit on concurrent server TLS handshakes.
 ///
 /// Every server handshake takes a slot before it starts and holds it until it
-/// completes, fails, times out, or is cancelled; while the limit is reached it
-/// waits for a free slot. TLS acceptors also apply readiness backpressure;
-/// readiness does not reserve a slot, so an acceptor call that finds the limit
-/// reached (e.g. another pipeline took the last slot) waits within its handshake
-/// timeout. The direct server handshake functions (`openssl::accept()`,
-/// `rustls::accept()`, `schannel::accept()`) wait the same way; the wait counts
-/// toward the caller's timeout; put [`TlsHandshakeReady`] in front of such
-/// pipelines to apply the readiness backpressure too. Filter constructors and
-/// client handshakes don't take slots. Lowering the limit doesn't affect
-/// handshakes already holding one.
+/// completes, fails, times out, or is cancelled. While the limit is reached, a
+/// new handshake waits for a free slot. Lowering the limit doesn't affect
+/// handshakes that already hold a slot. Filter constructors and client
+/// handshakes don't take slots.
+///
+/// TLS acceptors also apply readiness backpressure. Readiness does not reserve
+/// a slot, so an acceptor call can still find the limit reached, for example
+/// when another pipeline took the last slot. The call then waits within its
+/// handshake timeout.
+///
+/// The direct server handshake functions (`openssl::accept()`,
+/// `rustls::accept()`, `schannel::accept()`) wait the same way, and the wait
+/// counts toward the caller's timeout. Put [`TlsHandshakeReady`] in front of
+/// such pipelines to apply the readiness backpressure too.
 ///
 /// The counter is shared by all TLS acceptors and direct server handshakes on
-/// the same thread.
-/// This call updates the current thread's counter and the initial limit for
-/// threads whose counters have not yet been initialized. It does not update
-/// counters already initialized on other threads; configure the limit before
-/// starting workers, or update each existing worker separately.
+/// the same thread. This call updates the current thread's counter and the
+/// initial limit for threads whose counters have not been initialized yet. It
+/// does not update counters already initialized on other threads. Configure the
+/// limit before starting workers, or update each existing worker separately.
 ///
 /// The default is 256. A limit of zero keeps acceptor readiness pending and
-/// direct server handshakes waiting; it does not mean unlimited capacity.
+/// direct server handshakes waiting. It does not mean unlimited capacity.
 pub fn max_concurrent_ssl_accept(num: usize) {
     MAX_SSL_ACCEPT.store(num, Ordering::Relaxed);
     MAX_SSL_ACCEPT_COUNTER.with(|counts| counts.set_capacity(num));
@@ -184,7 +190,7 @@ mod tests {
     /// - Hold 255 counter guards, then the final guard, and check availability at each step.
     #[test]
     fn max_concurrent_accept() {
-        // the default value, other tests use the limit
+        // 256 is the default, so other tests that use the limit are unaffected
         max_concurrent_ssl_accept(256);
         assert_eq!(MAX_SSL_ACCEPT.load(Ordering::Relaxed), 256);
         MAX_SSL_ACCEPT_COUNTER.with(|c| {

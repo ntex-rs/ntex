@@ -3,33 +3,37 @@
 /// Routes OpenSSL memory allocations to the Rust global allocator.
 ///
 /// OpenSSL allocates with the C runtime `malloc` by default. After this call
-/// it allocates through [`std::alloc`], so an application that registers
-/// a `#[global_allocator]` (for example mimalloc) uses it for TLS buffers
+/// it allocates through [`std::alloc`]. An application that registers a
+/// `#[global_allocator]` (for example mimalloc) then uses it for TLS buffers
 /// and handshake state as well.
 ///
-/// The setting is process wide and OpenSSL accepts it only before its first
-/// allocation, call this at the start of `main` before any other OpenSSL use.
+/// The setting is process wide, and OpenSSL accepts it only before its first
+/// allocation. Call this at the start of `main`, before any other OpenSSL use.
+/// The setting affects all OpenSSL users in the process, not just connections
+/// created by this crate.
+///
+/// Returns `true` when the hooks were installed, or were already installed by
+/// an earlier call.
+///
 /// Returns `false` if OpenSSL has already allocated memory, another component
 /// has installed OpenSSL memory hooks, or the linked library does not support
 /// custom allocators (OpenSSL older than 1.1.0, `LibreSSL`, `BoringSSL`,
 /// `aws-lc`). A failed call leaves the existing allocator unchanged.
 ///
-/// Returns `true` when the hooks were installed, or were already installed by
-/// an earlier call. This affects all OpenSSL users in the process, not just
-/// connections created by this crate.
-///
 /// # Safety
 ///
 /// OpenSSL keeps its allocator hooks in unsynchronized globals. No other
 /// thread may use OpenSSL or replace its memory hooks while this function
-/// runs, and no other component may replace the hooks afterwards, otherwise
-/// a block may be released by an allocator that did not allocate it.
+/// runs. No other component may replace the hooks afterwards either. If either
+/// rule is broken, a block may be released by an allocator that did not
+/// allocate it.
 ///
-/// OpenSSL 3.5 and later on Unix allocate aligned blocks without closing the
+/// On Unix, OpenSSL 3.5 and later allocate aligned blocks without closing the
 /// window for replacing the hooks. Such a block must not be live unless
-/// OpenSSL has also made a regular allocation, otherwise it would be released
-/// through these hooks. Library initialization makes regular allocations,
-/// calling this before any other OpenSSL use excludes the case.
+/// OpenSSL has also made a regular allocation. Otherwise the block would be
+/// released through these hooks. Library initialization makes regular
+/// allocations, so calling this before any other OpenSSL use rules this case
+/// out.
 pub unsafe fn use_global_allocator() -> bool {
     #[cfg(ntex_openssl_mem)]
     {
@@ -49,9 +53,9 @@ mod shim {
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
 
-    // Every block starts with a header that keeps the requested size, `free`
-    // has no size argument but `dealloc` needs the layout. 16 bytes keep the
-    // returned pointer aligned like `malloc` does (`max_align_t`).
+    // Every block starts with a header that keeps the requested size, because
+    // `free` has no size argument but `dealloc` needs the layout. 16 bytes keep
+    // the returned pointer aligned like `malloc` does (`max_align_t`).
     /// Alignment of both the allocation base and the returned user pointer.
     const ALIGN: usize = 16;
     /// Prefix storing the requested size while preserving user-pointer alignment.
@@ -86,19 +90,19 @@ mod shim {
         fn CRYPTO_free(p: *mut c_void, file: *const c_char, line: c_int);
     }
 
-    /// Attempts to install this shim; failure leaves the existing hooks intact.
+    /// Attempts to install this shim, leaving the existing hooks intact on failure.
     ///
-    /// OpenSSL stops accepting hooks after its default allocator first runs,
-    /// but a foreign custom allocator never closes that window. Installing
-    /// over one would make this shim free blocks that lack its size header,
-    /// so only OpenSSL's default hooks are replaced.
+    /// Only OpenSSL's default hooks are replaced. OpenSSL stops accepting hooks
+    /// after its default allocator first runs, but a foreign custom allocator
+    /// never closes that window. Installing over a foreign allocator would make
+    /// this shim free blocks that lack its size header.
     ///
     /// # Safety
     ///
     /// See [`super::use_global_allocator`].
     pub(super) unsafe fn install() -> bool {
         let (mut m, mut r, mut f) = (None, None, None);
-        // SAFETY: the out pointers are locals, the caller excludes concurrent changes.
+        // SAFETY: the out pointers are locals, and the caller excludes concurrent changes.
         unsafe { CRYPTO_get_mem_functions(&raw mut m, &raw mut r, &raw mut f) };
         let current = (
             m.map(|m| m as usize),
@@ -113,9 +117,9 @@ mod shim {
         } else if current == hooks(CRYPTO_malloc, CRYPTO_realloc, CRYPTO_free)
             || current.0.and_then(dll_defaults) == Some(current)
         {
-            // SAFETY: OpenSSL's default hooks are installed, so no live block was
-            // allocated by a foreign allocator that these hooks would free, and
-            // the caller excludes live aligned blocks from OpenSSL's allocator.
+            // SAFETY: OpenSSL's default hooks are installed, so no live block comes
+            // from a foreign allocator that these hooks would then free. The caller
+            // excludes live aligned blocks from OpenSSL's allocator.
             unsafe { CRYPTO_set_mem_functions(malloc, realloc, free) == 1 }
         } else {
             false
@@ -124,8 +128,9 @@ mod shim {
 
     /// Default hooks exported by the DLL containing the `malloc` hook address.
     ///
-    /// With a DLL OpenSSL our `CRYPTO_*` items are import thunks, while OpenSSL
-    /// reports its own addresses. Returns `None` if the address is not in a module.
+    /// When OpenSSL is linked as a DLL, our `CRYPTO_*` items are import thunks,
+    /// while OpenSSL reports its own addresses. Returns `None` if the address is
+    /// not in a module.
     #[cfg(windows)]
     fn dll_defaults(malloc: usize) -> Option<(Option<usize>, Option<usize>, Option<usize>)> {
         use windows_sys::Win32::System::LibraryLoader::{
@@ -135,12 +140,12 @@ mod shim {
         let flags =
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
         let mut module = ptr::null_mut();
-        // SAFETY: with FROM_ADDRESS the name is an address, the reference count is unchanged.
+        // SAFETY: with FROM_ADDRESS the name is an address, and the reference count is unchanged.
         if unsafe { GetModuleHandleExW(flags, malloc as *const u16, &raw mut module) } == 0 {
             return None;
         }
         let export = |name: &std::ffi::CStr| {
-            // SAFETY: the module stays loaded, it provides the installed hooks.
+            // SAFETY: the module stays loaded because it provides the installed hooks.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize)
         };
         Some((
@@ -157,7 +162,9 @@ mod shim {
         None
     }
 
-    /// Includes the aligned header, rejecting arithmetic overflow and invalid layouts.
+    /// Builds the block layout for `size` bytes plus the aligned header.
+    ///
+    /// Returns `None` on arithmetic overflow or an invalid layout.
     fn layout(size: usize) -> Option<Layout> {
         Layout::from_size_align(size.checked_add(HEADER)?, ALIGN).ok()
     }
@@ -182,7 +189,7 @@ mod shim {
         }
     }
 
-    /// Stores the requested size and returns the user pointer, preserving null on failure.
+    /// Stores the requested size and returns the user pointer, or null for a null `base`.
     ///
     /// # Safety
     ///
@@ -212,7 +219,7 @@ mod shim {
             return ptr::null_mut();
         }
         match layout(size) {
-            // SAFETY: `layout` has a non-zero size, `finish` gets the block it describes.
+            // SAFETY: `layout` has a non-zero size, and `finish` gets the block it describes.
             Some(layout) => unsafe { finish(alloc::alloc(layout), size) },
             None => ptr::null_mut(),
         }
@@ -220,7 +227,7 @@ mod shim {
 
     /// Resizes a block with C semantics, preserving the original allocation on failure.
     ///
-    /// A null pointer acts as allocation; zero size frees a non-null pointer.
+    /// A null pointer acts as an allocation. A zero size frees a non-null pointer.
     ///
     /// # Safety
     ///
@@ -245,8 +252,8 @@ mod shim {
         let Some(new) = layout(size) else {
             return ptr::null_mut();
         };
-        // SAFETY: the caller passes an owned block from this shim, `new.size()` is
-        // non-zero and valid for `ALIGN`.
+        // SAFETY: the caller passes an owned block from this shim, and `new.size()`
+        // is non-zero and valid for `ALIGN`.
         unsafe {
             let (base, old) = block(p);
             // on failure the original block stays valid, as with C realloc
@@ -254,7 +261,7 @@ mod shim {
         }
     }
 
-    /// Releases an allocation; a null pointer is a no-op.
+    /// Releases an allocation, ignoring a null pointer.
     ///
     /// # Safety
     ///

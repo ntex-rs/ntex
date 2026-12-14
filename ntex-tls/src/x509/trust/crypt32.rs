@@ -1,25 +1,26 @@
 //! Crypt32 trust backend (Windows).
 //!
-//! Chain building, signature verification (CNG) and validity checks are done by
-//! a private chain engine (`CertCreateCertificateChainEngine`):
-//! - `hExclusiveRoot` holds only the registered certificates, the Windows root store is never
-//!   consulted; with `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG` registered intermediate CAs are trust
-//!   anchors too (partial chain);
+//! A private chain engine (`CertCreateCertificateChainEngine`) does chain building, signature
+//! verification (CNG) and validity checks:
+//! - `hExclusiveRoot` holds only the registered certificates, and the Windows root store is
+//!   never consulted. With `CERT_CHAIN_EXCLUSIVE_ENABLE_CA_FLAG`, registered intermediate CAs
+//!   are trust anchors too (partial chain).
 //! - Windows rejects `hRestrictedOther`/`hRestrictedTrust` together with `hExclusiveRoot`
-//!   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores; a built
-//!   chain containing a certificate that is neither sent by the peer nor registered is rejected;
-//! - no network access (`CERT_CHAIN_DISABLE_AIA`, cache-only URL retrieval) and no revocation
-//!   checks;
-//! - the engine does not check the validity period of the trust anchor, the validity of every
-//!   certificate on the built chain is checked against `now` after chain building;
-//! - the engine lets a registered certificate without basic constraints issue; a built chain
-//!   whose issuer is a registered certificate that is not a CA ([`crypto::is_ca`]) is rejected;
-//! - the client authentication usage is requested, a certificate with an extended key usage
-//!   that does not contain `clientAuth` invalidates the chain;
-//! - a pinned leaf (equal to a registered certificate) skips the chain engine; its validity
+//!   (`E_INVALIDARG`), so the engine may look up intermediates in the system stores. A built
+//!   chain that contains a certificate neither sent by the peer nor registered is rejected.
+//! - There is no network access (`CERT_CHAIN_DISABLE_AIA`, cache-only URL retrieval) and no
+//!   revocation checking.
+//! - The engine does not check the validity period of the trust anchor. After chain building,
+//!   the validity of every certificate on the built chain is checked against `now`.
+//! - The engine lets a registered certificate without basic constraints issue. A built chain
+//!   whose issuer is a registered certificate that is not a CA ([`crypto::is_ca`]) is
+//!   rejected.
+//! - The client authentication usage is requested, so a certificate with an extended key
+//!   usage that does not contain `clientAuth` invalidates the chain.
+//! - A pinned leaf (equal to a registered certificate) skips the chain engine. Its validity
 //!   and extended key usage ([`crypto::eku_allows`]) are checked directly.
 //!
-//! Weak signatures (e.g. SHA-1) follow the Windows weak crypto policy; by default SHA-1 is
+//! Weak signatures, such as SHA-1, follow the Windows weak crypto policy. By default, SHA-1 is
 //! accepted for chains that end in a non-Microsoft root.
 use std::{mem, time::SystemTime};
 
@@ -89,10 +90,10 @@ impl BackendBuilder for Builder {
 pub(super) struct Store {
     engine: Result<Engine, String>,
     anchors: Vec<Certificate>,
-    /// Registered certificates that are not CAs; they never issue.
+    /// Registered certificates that are not CAs. They never issue.
     pins: Vec<Certificate>,
     /// Registered certificates whose extended key usage does not allow client
-    /// authentication ([`crypto::eku_allows`]); they are not trusted as a pinned leaf.
+    /// authentication ([`crypto::eku_allows`]). They are not trusted as a pinned leaf.
     no_client_auth: Vec<Certificate>,
 }
 
@@ -108,8 +109,8 @@ impl BackendStore for Store {
     fn verify(&self, peer: &PeerCerts, now: SystemTime) -> Result<SystemTime, TrustError> {
         let leaf = peer.leaf();
 
-        // Pinned leaf: checked for validity and client-auth extended key usage, as in the
-        // WebPKI backend. The chain engine accepts it as an exclusive root too, but the
+        // A pinned leaf is checked for validity and client-auth extended key usage, as in the
+        // WebPKI backend. The chain engine also accepts it as an exclusive root, but the
         // issuer check below would reject a pin that is not a CA.
         if self.anchors.iter().any(|a| a.der() == leaf.der()) {
             if now < leaf.not_before() || now > leaf.not_after() {
@@ -140,7 +141,7 @@ impl BackendStore for Store {
             },
         };
         let time = filetime(now);
-        // SAFETY: the engine is owned by `self`, `usage` outlives the call.
+        // SAFETY: the engine is owned by `self`, and `usage` outlives the call.
         let chain = unsafe {
             ChainContext::build(
                 engine.handle(),
@@ -170,7 +171,7 @@ impl BackendStore for Store {
                 .chain(&self.anchors)
                 .find(|c| c.der().as_ref() == der)
                 .ok_or_else(|| rejected("chain uses a certificate not sent by the peer"))?;
-            // the chain engine does not check the validity of trust anchors
+            // The chain engine does not check the validity of trust anchors.
             if now < cert.not_before() || now > cert.not_after() {
                 return Err(rejected(error_names(CERT_TRUST_IS_NOT_TIME_VALID)));
             }
