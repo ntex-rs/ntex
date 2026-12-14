@@ -14,7 +14,7 @@
 /// Schannel backends resume sessions with servers they connected to before.
 ///
 /// Server-initiated TLS 1.2 renegotiation is refused with OpenSSL 1.1.0h+,
-/// BoringSSL and aws-lc. With LibreSSL and older OpenSSL the library's default
+/// `BoringSSL` and `aws-lc`. With `LibreSSL` and older OpenSSL the library's default
 /// applies: a server can renegotiate and switch to another certificate that
 /// passes the same verification, and peer certificate queries such as
 /// [`PeerCertDer`](crate::PeerCertDer) then return the new one. The rustls
