@@ -2345,11 +2345,20 @@ fn task_loom_reentrant_lifecycle() {
 /// STATEMENT: Panicking future destructors preserve cleanup and join failure under Loom instrumentation.
 ///
 /// HOW:
-/// - Run `panic_in_future_drop` inside `loom::model`.
+/// - Run `panic_in_future_drop` inside `loom::model`, on a Loom thread with a large stack.
 /// - Reuse its ready and cancelled paths, drop-count checks, and failed-join assertions.
 #[test]
 fn task_loom_panicking_future_drop() {
-    loom::model(panic_in_future_drop);
+    // Unwinding the drop panics needs about 32 KiB, Loom's default thread stack.
+    // Loom 0.7.3 counts the size in words, later versions in bytes; this fits both.
+    loom::model(|| {
+        loom::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(panic_in_future_drop)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
 }
 
 /// STATEMENT: Future-drop panics clean up other fields exactly once and leave handles failed and finished.
