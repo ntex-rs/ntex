@@ -1,9 +1,11 @@
 //! OpenSSL server backend.
-use std::{collections::HashSet, future::Future, io};
+use std::{cmp::Ordering, collections::HashSet, future::Future, io, sync::OnceLock};
 
 use ntex_io::{Filter, Io, Layer};
+use tls_openssl::asn1::Asn1Time;
+use tls_openssl::ex_data::Index;
 use tls_openssl::ssl::{
-    AlpnError, Ssl, SslAcceptor, SslAcceptorBuilder, SslContext, SslMethod, SslVerifyMode,
+    AlpnError, Ssl, SslAcceptor, SslAcceptorBuilder, SslContext, SslMethod, SslRef, SslVerifyMode,
     SslVersion,
 };
 use tls_openssl::x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags};
@@ -28,7 +30,7 @@ impl Backend for Openssl {
         builder.set_options(tls_openssl::ssl::SslOptions::NO_RENEGOTIATION);
         // Required to resume sessions with client certificates. Random, so sessions
         // resume only on this acceptor, also when the hook shares ticket keys or a
-        // session cache: resumption doesn't check the client certificate again.
+        // session cache: resumption checks only the client certificate's validity.
         let mut sid_ctx = [0; 32];
         tls_openssl::rand::rand_bytes(&mut sid_ctx).map_err(io::Error::other)?;
         builder
@@ -67,8 +69,61 @@ impl Backend for Openssl {
         io: Io<F>,
     ) -> impl Future<Output = io::Result<Io<Layer<SslFilter, F>>>> {
         let ssl = Ssl::new(cfg).map_err(io::Error::other);
-        async move { crate::openssl::accept(io, ssl?).await }
+        let mandatory = VERIFIES_CLIENT
+            .get()
+            .and_then(|index| cfg.ex_data(*index))
+            .copied();
+        async move {
+            let io = crate::openssl::accept(io, ssl?).await?;
+            if let Some(mandatory) = mandatory
+                && let Err(e) = io.filter().with_ssl(|ssl| check_resumed(ssl, mandatory))
+            {
+                log::debug!("{}: Resumed session rejected: {e}", io.tag());
+                return Err(e);
+            }
+            Ok(io)
+        }
     }
+}
+
+/// Index of the context data marking acceptors that verify client certificates,
+/// set to whether a certificate is required.
+static VERIFIES_CLIENT: OnceLock<Index<SslContext, bool>> = OnceLock::new();
+
+/// Checks the validity period of the client certificate of a resumed session
+/// again, and that a session without one doesn't resume where it is
+/// `mandatory`.
+///
+/// OpenSSL takes the certificate from the session without verifying it, and a
+/// resumed TLS 1.3 session issues new tickets with it, so a client could
+/// otherwise keep resuming with a certificate that has expired. Only the
+/// certificate itself is checked: a session from a ticket doesn't keep the
+/// chain.
+fn check_resumed(ssl: &SslRef, mandatory: bool) -> io::Result<()> {
+    if !ssl.session_reused() {
+        return Ok(());
+    }
+    let rejected = |msg: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("openssl: resumed session: {msg}"),
+        )
+    };
+    let Some(cert) = ssl.peer_certificate() else {
+        return if mandatory {
+            Err(rejected("no client certificate"))
+        } else {
+            Ok(())
+        };
+    };
+    let now = Asn1Time::days_from_now(0).map_err(io::Error::other)?;
+    if cert.not_before().compare(&now).map_err(io::Error::other)? == Ordering::Greater {
+        return Err(rejected("client certificate is not valid yet"));
+    }
+    if cert.not_after().compare(&now).map_err(io::Error::other)? == Ordering::Less {
+        return Err(rejected("client certificate has expired"));
+    }
+    Ok(())
 }
 
 fn min_version(builder: &mut SslAcceptorBuilder, version: Option<TlsVersion>) -> io::Result<()> {
@@ -231,6 +286,14 @@ fn client_auth(builder: &mut SslAcceptorBuilder, auth: &ClientAuth) -> io::Resul
     }
     builder.set_cert_store(store.build());
     builder.set_verify(mode);
+    let index = if let Some(index) = VERIFIES_CLIENT.get() {
+        *index
+    } else {
+        let index = SslContext::new_ex_index().map_err(io::Error::other)?;
+        // a concurrent call may set another index first, this one stays unused
+        *VERIFIES_CLIENT.get_or_init(|| index)
+    };
+    builder.set_ex_data(index, matches!(auth, ClientAuth::Required(_)));
     Ok(())
 }
 

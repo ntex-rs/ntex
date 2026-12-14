@@ -714,8 +714,11 @@ service; see [reading peer certificates](#reading-peer-certificates) and
 With `RequestUnverified`, your application must also verify the chain itself,
 for example with `CaCerts`.
 
-A resumed session skips the client certificate check. Share session caches
-and ticket keys only between configurations with the same client
+A resumed session's client certificate is checked again: rustls and Schannel
+verify it as in a full handshake, and OpenSSL checks only that it is within its
+validity period and, with `Required`, present. A failed check fails the accept
+with `InvalidData`, after the client has completed its handshake. Share session
+caches and ticket keys only between configurations with the same client
 authentication; see the hooks below.
 
 ### Engine-specific tuning
@@ -727,7 +730,7 @@ Three settings apply to one engine only, and the others ignore them:
   context, so its sessions resume only on that acceptor, even with ticket keys
   or a session cache shared through the hook. To resume across servers, set the
   same context in the hook, and only where the client authentication is the
-  same: a resumed session skips the client certificate check.
+  same: a resumed session doesn't verify the client certificate's chain again.
 - `rustls_provider` selects the rustls crypto provider: ring, aws-lc-rs,
   SymCrypt, or your own. Configure its cipher suites and groups on the provider
   itself; the portable lists then filter them further. Without it, the
@@ -736,8 +739,10 @@ Three settings apply to one engine only, and the others ignore them:
   unless you loaded it with the same `Arc`.
 - `rustls_hook` adjusts the rustls `ServerConfig` last, for example to add a
   session ticketer. rustls resumes any session from its `session_storage` or
-  `ticketer` without checking the client certificate again, so share them only
-  between configurations with the same client authentication.
+  `ticketer`. With `Optional` and `Required`, the client certificate of a
+  resumed session is verified again; other policies take it from the session
+  unchecked, so share them only between configurations with the same client
+  authentication.
 
 For example, to prefer the server's cipher order on both OpenSSL and rustls:
 

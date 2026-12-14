@@ -162,6 +162,11 @@ impl SslFilter {
         }
     }
 
+    /// Gives `f` shared access to the session, outside any filter operation.
+    pub(crate) fn with_ssl<R>(&self, f: impl FnOnce(&ssl::SslRef) -> R) -> R {
+        f(self.inner.borrow().ssl())
+    }
+
     /// Reads the negotiated IANA cipher identifier and optional standard name.
     #[cfg(ntex_openssl_cipher)]
     fn cipher(ssl: &ssl::SslRef) -> Option<TlsCipher> {

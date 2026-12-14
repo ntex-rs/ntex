@@ -9,9 +9,11 @@ use tls_rustls::crypto::{
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
 use tls_rustls::server::Acceptor;
 use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use tls_rustls::time_provider::TimeProvider;
 use tls_rustls::{
-    DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme, SupportedCipherSuite,
-    SupportedProtocolVersion, sign::SingleCertAndKey, version,
+    DigitallySignedStruct, DistinguishedName, HandshakeKind, ServerConfig, ServerConnection,
+    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion, sign::SingleCertAndKey,
+    version,
 };
 
 use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
@@ -26,6 +28,8 @@ use crate::{Engine, Rustls, TlsVersion};
 pub struct RustlsConfig {
     config: Arc<ServerConfig>,
     no_alpn: Option<Arc<ServerConfig>>,
+    /// Verifies the client certificate of resumed sessions again.
+    client_verifier: Option<Arc<PinnedClient>>,
 }
 
 impl RustlsConfig {
@@ -68,6 +72,7 @@ impl Backend for Rustls {
         let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
             .map_err(|e| err(&e))?;
+        let mut client_verifier = None;
         let builder = match &cfg.client_auth {
             ClientAuth::None => builder.with_no_client_auth(),
             ClientAuth::RequestUnverified => {
@@ -79,9 +84,11 @@ impl Backend for Rustls {
                     store.add(root.der()).map_err(|e| err(&e))?;
                 }
                 let mandatory = matches!(cfg.client_auth, ClientAuth::Required(_));
-                builder.with_client_cert_verifier(Arc::new(
+                let verifier = Arc::new(
                     PinnedClient::new(store, mandatory, provider.clone()).map_err(|e| err(&e))?,
-                ))
+                );
+                client_verifier = Some(verifier.clone());
+                builder.with_client_cert_verifier(verifier)
             }
         };
         // the app's `Arc`, so an identity loaded with it keeps its key
@@ -102,6 +109,7 @@ impl Backend for Rustls {
         Ok(RustlsConfig {
             config: Arc::new(config),
             no_alpn,
+            client_verifier,
         })
     }
 
@@ -116,7 +124,44 @@ impl Backend for Rustls {
             }
             _ => cfg.config.clone(),
         };
-        TlsServerFilter::handshake(io, config).await
+        let io = TlsServerFilter::handshake(io, config).await?;
+        if let Some(verifier) = &cfg.client_verifier
+            && let Err(e) = io
+                .filter()
+                .with_session(|s| check_resumed(s, verifier, &*cfg.config.time_provider))
+        {
+            log::debug!("{}: Resumed session rejected: {e}", io.tag());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        Ok(io)
+    }
+}
+
+/// Verifies the client certificate of a resumed session again, as a full
+/// handshake does.
+///
+/// rustls takes the certificate from the session without verifying it, and
+/// a resumed session issues new tickets with it, so a client could otherwise
+/// keep resuming with a certificate that has expired.
+fn check_resumed(
+    session: &ServerConnection,
+    verifier: &PinnedClient,
+    time: &dyn TimeProvider,
+) -> Result<(), tls_rustls::Error> {
+    if session.handshake_kind() != Some(HandshakeKind::Resumed) {
+        return Ok(());
+    }
+    match session.peer_certificates() {
+        Some([leaf, intermediates @ ..]) => {
+            let now = time
+                .current_time()
+                .ok_or(tls_rustls::Error::FailedToGetCurrentTime)?;
+            verifier
+                .verify_client_cert(leaf, intermediates, now)
+                .map(drop)
+        }
+        _ if verifier.client_auth_mandatory() => Err(tls_rustls::Error::NoCertificatesPresented),
+        _ => Ok(()),
     }
 }
 

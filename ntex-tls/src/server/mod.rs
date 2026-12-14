@@ -57,6 +57,12 @@
 //! TLS 1.2 renegotiation the same way, so a client can't replace its
 //! certificate after the check.
 //!
+//! A resumed session's client certificate is checked again once the handshake
+//! completes: rustls and Schannel verify it as in a full handshake, OpenSSL
+//! checks only that it is within its validity period and, with
+//! [`ClientAuth::Required`], present. The client has completed its handshake by
+//! then, and a failed check fails the accept with [`io::ErrorKind::InvalidData`].
+//!
 //! # Selecting an acceptor per connection
 //!
 //! [`TlsServerAcceptor`] applies the per-thread handshake limit
@@ -375,11 +381,12 @@ impl TlsServerConfig {
     ///
     /// Each acceptor sets a random session ID context, so its sessions resume
     /// only on the same acceptor, even when the hook shares session ticket keys
-    /// or a session cache with others. A resumed session skips the client
-    /// certificate check. To resume across acceptors, for example on servers
-    /// that share ticket keys, set the same context with
-    /// `set_session_id_context`, and only where the client authentication is
-    /// the same.
+    /// or a session cache with others. A resumed session checks only that the
+    /// client certificate is within its validity period and, with
+    /// [`ClientAuth::Required`], present; its chain isn't verified again. To
+    /// resume across acceptors, for example on servers that share ticket keys,
+    /// set the same context with `set_session_id_context`, and only where the
+    /// client authentication is the same.
     #[cfg(feature = "openssl")]
     #[must_use]
     pub fn openssl_hook<H>(mut self, hook: H) -> Self
@@ -431,9 +438,10 @@ impl TlsServerConfig {
     /// the adjusted one without ALPN.
     ///
     /// rustls resumes any session found in the configuration's `session_storage`
-    /// or decrypted by its `ticketer`, and a resumed session skips the client
-    /// certificate check. Share them only between configurations with the
-    /// same client authentication.
+    /// or decrypted by its `ticketer`. With [`ClientAuth::Optional`] and
+    /// [`ClientAuth::Required`], the client certificate of a resumed session is
+    /// verified again; other policies take it from the session unchecked. Share
+    /// them only between configurations with the same client authentication.
     #[cfg(feature = "rustls")]
     #[must_use]
     pub fn rustls_hook<H>(mut self, hook: H) -> Self

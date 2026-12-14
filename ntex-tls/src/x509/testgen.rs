@@ -36,6 +36,7 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::x509::{Certificate, ClientIdentity};
 
@@ -117,7 +118,27 @@ pub fn cert_with_eku(
         eku,
         permitted_dns: &[],
     };
-    generate(cn, ca, issuer, key, san, days, &ext)
+    generate(cn, ca, issuer, key, san, from_now(days), &ext)
+}
+
+/// Like [`cert_with_eku`], valid from `validity.0` to `validity.1`, truncated to whole
+/// seconds.
+#[must_use]
+pub fn cert_with_validity(
+    cn: &str,
+    ca: bool,
+    issuer: Option<(&Certificate, &Key)>,
+    key: &Key,
+    san: &San<'_>,
+    validity: (SystemTime, SystemTime),
+    eku: &[ExtKeyUsage],
+) -> Certificate {
+    let ext = Ext {
+        eku,
+        permitted_dns: &[],
+    };
+    let validity = (unix(validity.0), unix(validity.1));
+    generate(cn, ca, issuer, key, san, validity, &ext)
 }
 
 /// Generates a CA certificate with a critical name constraints extension that permits only
@@ -137,7 +158,7 @@ pub fn constrained_ca(
         eku: &[],
         permitted_dns,
     };
-    generate(cn, true, issuer, key, &San::default(), days, &ext)
+    generate(cn, true, issuer, key, &San::default(), from_now(days), &ext)
 }
 
 /// Extensions besides basic constraints and SANs.
@@ -154,18 +175,24 @@ fn generate(
     issuer: Option<(&Certificate, &Key)>,
     key: &Key,
     san: &San<'_>,
-    days: (i64, i64),
+    validity: (i64, i64),
     ext: &Ext<'_>,
 ) -> Certificate {
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap();
-    let validity = (now + days.0 * 86400, now + days.1 * 86400);
     Certificate::from_der(imp::cert(cn, ca, issuer, key, san, validity, ext)).unwrap()
+}
+
+/// Unix times `days` from now.
+fn from_now(days: (i64, i64)) -> (i64, i64) {
+    let now = unix(SystemTime::now());
+    (now + days.0 * 86400, now + days.1 * 86400)
+}
+
+/// Whole seconds since the Unix epoch, negative before it.
+fn unix(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_secs()).unwrap(),
+        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap(),
+    }
 }
 
 /// DER `NameConstraints` (RFC 5280 4.2.1.10) with only `dns` as permitted `dNSName` subtrees.
