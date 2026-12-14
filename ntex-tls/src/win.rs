@@ -586,6 +586,22 @@ impl ChainContext {
         self.context().TrustStatus.dwErrorStatus
     }
 
+    /// `CERT_TRUST_STATUS::dwErrorStatus` of each certificate of the first simple chain, leaf
+    /// first.
+    pub(crate) fn element_errors(&self) -> Vec<u32> {
+        let ctx = self.context();
+        // SAFETY: `rgpChain` has `cChain` valid entries, each with `cElement` valid elements.
+        unsafe {
+            let Some(&simple) = slice(ctx.rgpChain.cast_const(), ctx.cChain).first() else {
+                return Vec::new();
+            };
+            slice((*simple).rgpElement.cast_const(), (*simple).cElement)
+                .iter()
+                .map(|&el| (*el).TrustStatus.dwErrorStatus)
+                .collect()
+        }
+    }
+
     /// Certificates of the first simple chain, leaf first.
     pub(crate) fn certificates(&self) -> Vec<&Cert> {
         let ctx = self.context();

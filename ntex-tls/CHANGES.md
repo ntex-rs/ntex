@@ -19,6 +19,12 @@
 
 * x509: new `testgen::cert_with_validity` sets the exact validity period
 
+* schannel: an imported identity adds its chain to an intermediate CA store
+  only if the chain built with the archive's certificates verifies, apart
+  from a missing or untrusted root; before, its certificates were added even
+  with a bad signature or an expired issuer. The `ChainPublishing` docs
+  recommend `UserOnly` or `Off` for archives from untrusted sources
+
 ## [4.12.1] - 2026-12-13
 
 * x509: expose `OpensslCaCerts` (under the `openssl` feature) to use OpenSSL

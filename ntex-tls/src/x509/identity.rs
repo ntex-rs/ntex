@@ -33,9 +33,11 @@
 //! Schannel sends the chain it builds from the system stores. When they can't complete it,
 //! the certificates of an [`Identity`] import that are on its chain are added to an
 //! intermediate CA store, as .NET does, when the identity is first used by a Schannel client
-//! or server configuration; the local machine's store is used, or the current user's when
+//! or server configuration, unless that chain fails to verify for a reason other than a
+//! missing or untrusted root; the local machine's store is used, or the current user's when
 //! access to it is denied. They stay there. On Windows, `schannel::set_chain_publishing`
-//! selects the store or turns this off.
+//! selects the store or turns this off; for archives from untrusted sources, select the
+//! current user's store under a dedicated account, or turn it off.
 //!
 //! Key material is never logged, `Debug` redacts the key.
 //!
