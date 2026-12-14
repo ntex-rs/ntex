@@ -1559,6 +1559,19 @@ dropped, then normally deletes it. An abnormal process exit can leave the key
 behind. `ClientIdentity` imports use ephemeral native keys instead, which is
 useful when only a client needs the identity.
 
+On Windows, Schannel sends the certificate chain it builds from the system
+stores, not the chain in the archive. When those stores can't complete the
+chain of an imported `Identity`, ntex adds the archive's certificates on that
+chain to an intermediate CA store the first time a Schannel configuration uses
+the identity, as .NET does. It uses the local machine's store, or the current
+user's store if the process isn't elevated, and doesn't remove them later.
+Nothing is added if the chain fails to verify for a reason other than a missing
+or untrusted root. If you import archives from untrusted sources, such as
+customer uploads, call
+`ntex::tls::schannel::set_chain_publishing(ChainPublishing::UserOnly)` and run
+the service under its own account, or select `ChainPublishing::Off`. With
+`Off`, Schannel may send the leaf alone, so install the intermediates yourself.
+
 ### Using an identity with each backend
 
 Once you have loaded an identity, adapt it to your TLS backend. The adapter

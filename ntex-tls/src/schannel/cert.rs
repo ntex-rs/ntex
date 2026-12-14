@@ -12,14 +12,15 @@ use windows_sys::Win32::Security::Cryptography::{
     CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC,
     CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_NCRYPT_KEY_SPEC, CERT_SYSTEM_STORE_CURRENT_USER,
     CERT_SYSTEM_STORE_LOCAL_MACHINE, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
-    CERT_TRUST_IS_PARTIAL_CHAIN, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG,
-    CRYPT_EXPORTABLE, CRYPT_KEY_PROV_INFO, CertGetCertificateContextProperty,
-    CertSetCertificateContextProperty, CryptAcquireCertificatePrivateKey, CryptReleaseContext,
-    MS_KEY_STORAGE_PROVIDER, NCRYPT_ALLOW_EXPORT_FLAG, NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG,
-    NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG,
-    NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NCRYPT_SILENT_FLAG, NCRYPTBUFFER_PKCS_KEY_NAME,
-    NCRYPTBUFFER_VERSION, NCryptDeleteKey, NCryptExportKey, NCryptFreeObject, NCryptImportKey,
-    NCryptOpenKey, NCryptSetProperty, PKCS12_ALWAYS_CNG_KSP, PKCS12_NO_PERSIST_KEY,
+    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_PARTIAL_CHAIN, CERT_TRUST_IS_UNTRUSTED_ROOT,
+    CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG, CRYPT_EXPORTABLE,
+    CRYPT_KEY_PROV_INFO, CertGetCertificateContextProperty, CertSetCertificateContextProperty,
+    CryptAcquireCertificatePrivateKey, CryptReleaseContext, MS_KEY_STORAGE_PROVIDER,
+    NCRYPT_ALLOW_EXPORT_FLAG, NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, NCRYPT_EXPORT_POLICY_PROPERTY,
+    NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NCRYPT_SILENT_FLAG,
+    NCRYPTBUFFER_PKCS_KEY_NAME, NCRYPTBUFFER_VERSION, NCryptDeleteKey, NCryptExportKey,
+    NCryptFreeObject, NCryptImportKey, NCryptOpenKey, NCryptSetProperty, PKCS12_ALWAYS_CNG_KSP,
+    PKCS12_NO_PERSIST_KEY,
 };
 use zeroize::Zeroizing;
 
@@ -58,6 +59,12 @@ pub enum CertStoreLocation {
 ///
 /// Selected for the whole process with [`set_chain_publishing`], see
 /// [`Certificate::from_pkcs12`].
+///
+/// The default changes the local machine's store, shared by every service on
+/// the machine, when the process is elevated. Only a chain that verifies is
+/// added, but it may end in an untrusted root of the archive's own. For
+/// archives from untrusted sources, such as tenant uploads, select
+/// [`Self::UserOnly`] and run under a dedicated account, or [`Self::Off`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChainPublishing {
@@ -113,7 +120,10 @@ impl Certificate {
     /// Schannel sends the chain it builds from the system stores; if they
     /// can't complete it, the archive certificates on the chain built with
     /// them are added to an intermediate CA store, as .NET does; the others
-    /// are left out. This happens once per certificate, in
+    /// are left out. Nothing is added if that chain does not verify for a
+    /// reason other than a missing or untrusted root or the leaf's validity
+    /// period, such as a bad signature or an expired issuer. This happens
+    /// once per certificate, in
     /// [`ClientConfig::set_client_cert`](super::ClientConfig::set_client_cert)
     /// or [`ServerConfig::new`](super::ServerConfig::new). By default the local
     /// machine's store is used, or the current user's when access to it is
@@ -121,6 +131,7 @@ impl Certificate {
     /// selects the current user's store only, or no store. A self-signed root
     /// is added only if the chain is still partial, that does not make it
     /// trusted. Added certificates stay in the store, failures are logged.
+    /// For archives from untrusted sources, see [`ChainPublishing`].
     ///
     /// # Errors
     ///
@@ -646,8 +657,10 @@ fn open_store(location: CertStoreLocation, name: &str) -> io::Result<CertStore> 
 ///
 /// Schannel builds the chain it sends from the system stores, not from the store of the
 /// context, and would send the leaf alone. The chain is built with the imported certificates
-/// as an additional store, the others are left out and logged. Certificates are added to the
-/// first store of `mode`, see [`ca_stores`]; once access to it is denied, to the next one.
+/// as an additional store, the others are left out and logged. Nothing is added unless that
+/// chain verifies, apart from a missing or untrusted root and the leaf's validity period, see
+/// [`imported_chain`]. Certificates are added to the first store of `mode`, see
+/// [`ca_stores`]; once access to it is denied, to the next one.
 /// A self-signed root is added only if the chain is still partial, the intermediate CA store
 /// does not make it trusted. Added certificates stay in the store. Failures are logged, a
 /// failed chain build adds nothing more.
@@ -677,7 +690,15 @@ fn publish_chain_with(
         }
     }
     let path = match imported_chain(leaf, certs) {
-        Ok(path) => path,
+        Ok((path, 0)) => path,
+        Ok((_, errors)) => {
+            log::warn!(
+                "The chain of {} built with the imported certificates does not verify, none is added to an intermediate CA store: {}",
+                describe(leaf),
+                win::error_names(errors)
+            );
+            return;
+        }
         Err(e) => {
             log::warn!(
                 "Cannot build the chain of {} with the imported certificates, none is added to an intermediate CA store: {e}",
@@ -800,20 +821,38 @@ fn system_builds_chain(leaf: &Cert) -> io::Result<bool> {
 }
 
 /// The certificates of `certs` on the chain of `leaf` built with them, in chain order without
-/// the leaf.
-fn imported_chain<'a>(leaf: &Cert, certs: &'a [win::CertContext]) -> io::Result<Vec<&'a Cert>> {
+/// the leaf, and the errors of that chain that forbid adding them to a store.
+///
+/// A root that is missing or not trusted is allowed, as for a private PKI or an archive
+/// without its root. So is a leaf outside its validity period: its chain is added only once,
+/// and the leaf may become valid later. Any other error, such as a bad signature or an
+/// expired issuer, is returned.
+fn imported_chain<'a>(
+    leaf: &Cert,
+    certs: &'a [win::CertContext],
+) -> io::Result<(Vec<&'a Cert>, u32)> {
     let store = CertStore::memory()?;
     for cert in certs {
         store.add_encoded_only(cert.der())?;
     }
     let chain = build_chain(leaf, Some(&store))?;
+    let mut errors =
+        chain.error_status() & !(CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT);
+    let issuer_errors = chain
+        .element_errors()
+        .iter()
+        .skip(1)
+        .fold(0, |acc, e| acc | e);
+    if issuer_errors & CERT_TRUST_IS_NOT_TIME_VALID == 0 {
+        errors &= !CERT_TRUST_IS_NOT_TIME_VALID;
+    }
     let path = chain
         .certificates()
         .iter()
         .skip(1)
         .filter_map(|el| certs.iter().find(|c| c.der() == el.der()).map(|c| &**c))
         .collect();
-    Ok(path)
+    Ok((path, errors))
 }
 
 /// Builds the chain of a standalone copy of `leaf` with the system stores and `extra`, without
@@ -1345,6 +1384,84 @@ mod tests {
         assert_eq!(builds, 2);
         assert!(published(&inter_sha1));
         assert!(!published(&root_sha1));
+    }
+
+    /// STATEMENT: Publishing adds nothing when the chain built with the imported certificates does not verify: an issuer with a bad signature or an expired issuer.
+    ///
+    /// HOW:
+    /// - Import a leaf with its intermediate, whose signature is corrupted, and its self-signed root.
+    /// - Import a leaf of an expired intermediate with that intermediate and the root.
+    /// - Check the system stores can't complete either chain and the imported chains report a bad signature and an expired certificate; publish both.
+    /// - Check none of the imported issuers is published.
+    #[test]
+    fn test_publish_chain_rejects_unverified() {
+        use crate::x509::{digest::sha1, testgen};
+
+        let root = issue("unverified root", true, None);
+        let inter = issue("unverified inter", true, Some(&root));
+        let leaf = issue("unverified leaf", false, Some(&inter));
+        let mut der = inter.0.der().to_vec();
+        // the last byte of the ECDSA signature value
+        *der.last_mut().unwrap() ^= 1;
+        let forged = crate::x509::Certificate::from_der(der).unwrap();
+        let key = testgen::key();
+        let san = testgen::San::default();
+        let issuer = Some((&root.0, &root.1));
+        let expired = (
+            testgen::cert("unverified expired", true, issuer, &key, &san, (-30, -1)),
+            key,
+        );
+        let expired_leaf = issue("unverified expired leaf", false, Some(&expired));
+        let thumbprints = [&root.0, &inter.0, &forged, &expired.0].map(|c| sha1(c.der()));
+        let _unpublish = Unpublish(thumbprints.to_vec());
+
+        for (cert, error) in [
+            (
+                import(&leaf, &[&forged, &root.0]),
+                CERT_TRUST_IS_NOT_SIGNATURE_VALID,
+            ),
+            (
+                import(&expired_leaf, &[&expired.0, &root.0]),
+                CERT_TRUST_IS_NOT_TIME_VALID,
+            ),
+        ] {
+            assert!(!system_builds_chain(cert.context()).unwrap());
+            let (_, errors) = imported_chain(cert.context(), imported(&cert)).unwrap();
+            assert_ne!(errors & error, 0, "{}", win::error_names(errors));
+            cert.publish_chain();
+        }
+        for thumbprint in &thumbprints {
+            assert!(!published(thumbprint));
+        }
+    }
+
+    /// STATEMENT: A leaf outside its validity period still publishes its chain, which is added only once while the leaf may become valid later.
+    ///
+    /// HOW:
+    /// - Import a leaf valid only from tomorrow with its intermediate, leaving out the root so the chain stays partial.
+    /// - Check the system chain reports the leaf as not time valid, then publish it.
+    /// - Check the intermediate is published.
+    #[test]
+    fn test_publish_chain_future_leaf() {
+        use crate::x509::{digest::sha1, testgen};
+
+        let root = issue("future leaf root", true, None);
+        let inter = issue("future leaf inter", true, Some(&root));
+        let key = testgen::key();
+        let san = testgen::San::default();
+        let issuer = Some((&inter.0, &inter.1));
+        let leaf = (
+            testgen::cert("future leaf", false, issuer, &key, &san, (1, 10)),
+            key,
+        );
+        let inter_sha1 = sha1(inter.0.der());
+        let _unpublish = Unpublish(vec![inter_sha1]);
+
+        let cert = import(&leaf, &[&inter.0]);
+        let status = build_chain(cert.context(), None).unwrap().error_status();
+        assert_ne!(status & CERT_TRUST_IS_NOT_TIME_VALID, 0);
+        cert.publish_chain();
+        assert!(published(&inter_sha1));
     }
 
     /// STATEMENT: Setting an imported client certificate publishes its chain before any connection.
