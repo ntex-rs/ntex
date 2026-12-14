@@ -1818,6 +1818,12 @@ checks. They also handle directly trusted leaf certificates differently.
 
 `CaCerts` does not check revocation.
 
+With rustls outside Windows, `CaCerts` verifies signatures with the process
+default crypto provider, or ring with the `rustls-ring` feature. If your
+acceptor uses another provider through `rustls_provider`, for example a FIPS
+provider, pass it to `CaCerts::rustls_provider` too, so the handshake and your
+trust check accept the same signature algorithms.
+
 Every backend requires the client authentication Extended Key Usage (EKU) on a
 leaf and on the intermediates the client sends, if they have an EKU extension.
 That includes a pinned leaf. Windows and WebPKI check only the validity and EKU

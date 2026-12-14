@@ -419,6 +419,10 @@ impl TlsServerConfig {
     /// again with it, unless the identity was loaded with the same `Arc`, see
     /// [`Identity::from_der_with_provider`]. A key the provider can't load
     /// fails [`TlsServerAcceptor::new`] with `InvalidInput`.
+    ///
+    /// [`CaCerts`](crate::x509::CaCerts) doesn't use it: pass the same provider to
+    /// [`CaCerts::rustls_provider`](crate::x509::CaCerts::rustls_provider) so the
+    /// application's trust check accepts the same signature algorithms.
     #[cfg(feature = "rustls")]
     #[must_use]
     pub fn rustls_provider(

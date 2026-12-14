@@ -25,6 +25,13 @@
   with a bad signature or an expired issuer. The `ChainPublishing` docs
   recommend `UserOnly` or `Off` for archives from untrusted sources
 
+* x509: new `CaCerts::rustls_provider` sets the rustls crypto provider that
+  verifies chain signatures outside Windows, for example the acceptor's
+  `TlsServerConfig::rustls_provider`; before, `CaCerts` always used the
+  process default provider (or ring with `rustls-ring`), so an acceptor with a
+  FIPS provider that isn't the process default checked client chains under a
+  different algorithm policy than its handshake
+
 * schannel: corrected the client docs on custom roots: the server certificate
   is checked before the client sends a requested client certificate, so a
   rejected server never receives it; they said it was checked once the
