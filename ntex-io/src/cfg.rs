@@ -141,7 +141,7 @@ impl IoConfig {
 
             write_timeout: Seconds(0),
             write_size: BytePageSize::Size16,
-            write_backpressure: BytePageSize::Size64.capacity(),
+            write_backpressure: BytePageSize::Size256.capacity(),
             write_buf_threshold: BytePageSize::Size16.half_capacity(),
             metrics: false,
         }
