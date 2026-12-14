@@ -1285,6 +1285,11 @@ mod tests {
     use crate::util::{Bytes, BytesMut, lazy, stream_recv};
     use crate::{client::ClientCodec, codec::Decoder};
 
+    // A single 64 KiB chunk must trigger backpressure while peer reads are blocked.
+    fn backpressure_config() -> nio::IoConfig {
+        nio::IoConfig::new().set_write_backpressure(64 * 1024)
+    }
+
     /// Polls `f` until it returns `true` or `max` elapses.
     async fn wait_until(max: Millis, f: impl Fn() -> bool) {
         let mut left = max.0;
@@ -1553,7 +1558,9 @@ mod tests {
             0,
             nio::Io::new(
                 server,
-                SharedCfg::new("SVC").add(HttpServiceConfig::new().set_write_timeout(Seconds(1))),
+                SharedCfg::new("SVC")
+                    .add(backpressure_config())
+                    .add(HttpServiceConfig::new().set_write_timeout(Seconds(1))),
             ),
             Pipeline::new((), service.clone()),
             None,
@@ -1588,7 +1595,9 @@ mod tests {
             0,
             nio::Io::new(
                 server,
-                SharedCfg::new("SVC").add(HttpServiceConfig::new().set_write_timeout(Seconds(1))),
+                SharedCfg::new("SVC")
+                    .add(backpressure_config())
+                    .add(HttpServiceConfig::new().set_write_timeout(Seconds(1))),
             ),
             Pipeline::new(
                 (),
@@ -2518,6 +2527,7 @@ mod tests {
         B: MessageBody,
     {
         let cfg: SharedCfg = SharedCfg::new("DBG")
+            .add(backpressure_config())
             .add(
                 HttpServiceConfig::new()
                     .set_keepalive(Seconds(5))
@@ -3426,7 +3436,10 @@ mod tests {
         cfg: HttpServiceConfig,
         payload: Rc<RefCell<Option<http::Payload>>>,
     ) -> Dispatcher<Base, body::Body, io::Error> {
-        let config: SharedCfg = SharedCfg::new("SVC").add(cfg).into();
+        let config: SharedCfg = SharedCfg::new("SVC")
+            .add(backpressure_config())
+            .add(cfg)
+            .into();
         Dispatcher::new(
             0,
             nio::Io::new(server, config),
@@ -3614,30 +3627,14 @@ mod tests {
     #[crate::rt_test]
     async fn test_payload_timer_pauses_for_write_backpressure() {
         let payload = Rc::new(RefCell::new(None));
-        let payload2 = payload.clone();
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(0);
-
-        let config: SharedCfg = SharedCfg::new("SVC")
-            .add(
-                HttpServiceConfig::new()
-                    .set_write_timeout(Seconds::ZERO)
-                    .set_payload_read_rate(Seconds(10), Seconds(20), 1),
-            )
-            .into();
-
-        let mut h1 = Dispatcher::new(
-            0,
-            nio::Io::new(server, config),
-            Pipeline::new(
-                (),
-                fn_service(move |mut req: Request| {
-                    payload2.borrow_mut().replace(req.take_payload());
-                    async { Ok::<_, io::Error>(Response::Ok().body("x".repeat(128 * 1024))) }
-                }),
-            ),
-            None,
-            DispatcherConfig::default(),
+        let mut h1 = write_timeout_h1(
+            server,
+            HttpServiceConfig::new()
+                .set_write_timeout(Seconds::ZERO)
+                .set_payload_read_rate(Seconds(10), Seconds(20), 1),
+            payload.clone(),
         );
 
         client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb");
@@ -3680,7 +3677,7 @@ mod tests {
 
         let mut h1 = Dispatcher::new(
             0,
-            nio::Io::new(server, SharedCfg::new("SVC")),
+            nio::Io::new(server, SharedCfg::new("SVC").add(backpressure_config())),
             Pipeline::new(
                 (),
                 fn_service(move |mut req: Request| {
@@ -4872,7 +4869,7 @@ mod tests {
         assert!(buf.ends_with(b"\r\n\r\n4\r\ndata\r\n0\r\n\r\n"), "{buf:?}");
     }
 
-    /// STATEMENT: A closing sized response flushes its last body bytes before transport shutdown timing begins.
+    /// STATEMENT: Write backpressure on the last chunk of a sized response delays transport shutdown.
     ///
     /// HOW:
     /// - Block output longer than the configured shutdown timeout and verify the transport remains alive.
@@ -4882,7 +4879,7 @@ mod tests {
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(0);
         let config: SharedCfg = SharedCfg::new("SVC")
-            .add(nio::IoConfig::new().set_shutdown_timeout(Seconds(1)))
+            .add(backpressure_config().set_shutdown_timeout(Seconds(1)))
             .into();
         crate::rt::spawn(Dispatcher::new(
             0,
@@ -5559,7 +5556,10 @@ mod tests {
     fn gated_h1(server: IoTest, cfg: HttpServiceConfig, size: usize) -> (GateCtl, GatedH1) {
         let gate = GateCtl::default();
         let g = gate.clone();
-        let config: SharedCfg = SharedCfg::new("SVC").add(cfg).into();
+        let config: SharedCfg = SharedCfg::new("SVC")
+            .add(backpressure_config())
+            .add(cfg)
+            .into();
         let io = nio::Io::new(server, config)
             .add_filter(GateLayer(gate.clone()))
             .map_filter(move |f| GateFilter(f, g));

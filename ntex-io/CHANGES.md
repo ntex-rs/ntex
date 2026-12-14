@@ -1,5 +1,9 @@
 # Changes
 
+## [4.10.3] - 2026-12-14
+
+* Raise the default write backpressure watermark from about 64 KiB to 256 KiB
+
 ## [4.10.2] - 2026-12-08
 
 * Plain connections no longer allocate a separate base filter. Sealing a filter
