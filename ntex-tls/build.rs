@@ -6,6 +6,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(ntex_openssl_cipher)");
     println!("cargo::rustc-check-cfg=cfg(ntex_openssl_tls13)");
     println!("cargo::rustc-check-cfg=cfg(ntex_openssl_no_reneg)");
+    println!("cargo::rustc-check-cfg=cfg(ntex_openssl_chain_cert)");
 
     // openssl-sys describes the linked library through DEP_OPENSSL_* variables.
     // CRYPTO_set_mem_functions with file/line callbacks exists in OpenSSL 1.1.0+,
@@ -37,5 +38,10 @@ fn main() {
         .any(|var| env::var_os(var).is_some());
     if boring || (openssl && version.is_some_and(|v| v >= 0x1010_0080)) {
         println!("cargo::rustc-cfg=ntex_openssl_no_reneg");
+    }
+    // a certificate and chain for each key type (SSL_CTX_add1_chain_cert) exist in
+    // OpenSSL 1.0.2+; the forks aren't supported
+    if openssl && version.is_some_and(|v| v >= 0x1000_2000) {
+        println!("cargo::rustc-cfg=ntex_openssl_chain_cert");
     }
 }

@@ -49,6 +49,7 @@
 //! | [`ClientAuth::Optional`]/[`Required`](ClientAuth::Required) | verified during the handshake | verified during the handshake | verified once Schannel completes the handshake, before the server's TLS 1.2 `Finished` is sent |
 //! | client's TLS 1.2 renegotiation | refused with a `no_renegotiation` warning alert (OpenSSL 1.1.0h+, `BoringSSL`, `aws-lc`; `LibreSSL` and older OpenSSL keep the library's default) | refused with a `no_renegotiation` warning alert; a second request fails the connection | refused with a fatal alert; the connection fails with [`io::ErrorKind::InvalidData`] |
 //! | identity | key must be exportable, so not on Windows (keys stay in CNG) | key loaded with the provider (CNG key on Windows) | persisted key |
+//! | [`add_identity`](TlsServerConfig::add_identity): certificate sent to a client that supports RSA and ECDSA | the client's preference: signature algorithm order in TLS 1.3, cipher suite order in TLS 1.2 | the first identity the client supports, in the order configured | TLS 1.3: the first identity; TLS 1.2: Windows cipher suite order, ECDSA first by default |
 //!
 //! With Schannel, the client certificate is checked once Schannel completes the
 //! handshake. A rejected certificate fails the handshake with
@@ -96,7 +97,7 @@ use std::{fmt, future::Future, io};
 
 use ntex_io::{Filter, FilterLayer, Io, Layer};
 
-use crate::x509::{Certificate, Identity};
+use crate::x509::{Certificate, Identity, KeyType};
 use crate::{Engine, TlsVersion};
 
 mod acceptor;
@@ -264,6 +265,7 @@ pub enum AlpnMismatch {
 #[derive(Clone)]
 pub struct TlsServerConfig {
     pub(crate) identity: Identity,
+    pub(crate) extra_identities: Vec<Identity>,
     pub(crate) alpn: Vec<Vec<u8>>,
     pub(crate) alpn_mismatch: AlpnMismatch,
     pub(crate) min_version: Option<TlsVersion>,
@@ -286,6 +288,7 @@ impl TlsServerConfig {
     pub fn new(identity: Identity) -> Self {
         TlsServerConfig {
             identity,
+            extra_identities: Vec::new(),
             alpn: Vec::new(),
             alpn_mismatch: AlpnMismatch::default(),
             min_version: None,
@@ -299,6 +302,26 @@ impl TlsServerConfig {
             #[cfg(feature = "rustls")]
             rustls_hook: None,
         }
+    }
+
+    /// Adds a server identity with a key of another type.
+    ///
+    /// A server can have one RSA and one ECDSA identity, counting the one
+    /// passed to [`new`](Self::new). The handshake sends the certificate whose
+    /// key the client can use, with that identity's chain. For example, a client
+    /// that supports only RSA signatures gets the RSA certificate. Which
+    /// certificate a client that supports both gets depends on the engine, see
+    /// the [module documentation](self#engine-differences).
+    ///
+    /// [`TlsServerAcceptor::new`] fails with [`io::ErrorKind::InvalidInput`] if
+    /// two identities have the same key type or a key is neither RSA nor ECDSA.
+    /// ECDSA keys on the P-256, P-384 and P-521 curves count as one type. With
+    /// OpenSSL, it also fails with OpenSSL older than 1.0.2 and with `LibreSSL`,
+    /// `BoringSSL` and `aws-lc`.
+    #[must_use]
+    pub fn add_identity(mut self, identity: Identity) -> Self {
+        self.extra_identities.push(identity);
+        self
     }
 
     /// Sets the ALPN protocols accepted from clients, in server preference order.
@@ -388,7 +411,8 @@ impl TlsServerConfig {
     ///
     /// The hook runs last, after every other setting is applied, so it can
     /// override them. For example, it can replace the cipher list, TLS 1.3
-    /// suites or groups, or add another certificate. Other engines ignore it.
+    /// suites or groups. [`add_identity`](Self::add_identity) adds a
+    /// certificate with any engine. Other engines ignore the hook.
     ///
     /// Each acceptor sets a random session ID context, so its sessions resume
     /// only on the same acceptor. This holds even when the hook shares session
@@ -450,8 +474,10 @@ impl TlsServerConfig {
     /// Sets a hook that adjusts the rustls server configuration.
     ///
     /// The hook runs last, after every other setting is applied, so it can
-    /// override them. For example, it can install a certificate resolver or a
-    /// session ticketer. Other engines ignore it.
+    /// override them. For example, it can install a session ticketer, or a
+    /// certificate resolver that replaces the configured identities.
+    /// [`add_identity`](Self::add_identity) adds a certificate with any engine.
+    /// Other engines ignore the hook.
     ///
     /// With [`AlpnMismatch::Ignore`], clients without a matching protocol are
     /// served with a copy of the adjusted configuration that has no ALPN.
@@ -482,6 +508,7 @@ impl fmt::Debug for TlsServerConfig {
             .collect();
         let mut d = f.debug_struct("TlsServerConfig");
         d.field("identity", &self.identity)
+            .field("extra_identities", &self.extra_identities)
             .field("alpn", &alpn)
             .field("alpn_mismatch", &self.alpn_mismatch)
             .field("min_version", &self.min_version)
@@ -500,6 +527,36 @@ impl fmt::Debug for TlsServerConfig {
 /// Creates an `InvalidInput` error for an invalid or unsupported setting.
 pub(crate) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Returns the identities of `cfg`, the one passed to `new` first.
+///
+/// When there are several, each must have an RSA or ECDSA key, and no two the
+/// same type.
+pub(crate) fn identities(cfg: &TlsServerConfig, engine: Engine) -> io::Result<Vec<&Identity>> {
+    let all: Vec<_> = std::iter::once(&cfg.identity)
+        .chain(&cfg.extra_identities)
+        .collect();
+    if all.len() > 1 {
+        let (mut rsa, mut ecdsa) = (false, false);
+        for identity in &all {
+            let seen = match identity.cert().key_type() {
+                Some(KeyType::Rsa) => &mut rsa,
+                Some(KeyType::EcP256 | KeyType::EcP384 | KeyType::EcP521) => &mut ecdsa,
+                None => {
+                    return Err(invalid(format!(
+                        "{engine}: with several identities, each needs an RSA or ECDSA key"
+                    )));
+                }
+            };
+            if std::mem::replace(seen, true) {
+                return Err(invalid(format!(
+                    "{engine}: identities need different key types, one RSA and one ECDSA at most"
+                )));
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// Returns the roots of [`ClientAuth::Optional`] and [`ClientAuth::Required`].

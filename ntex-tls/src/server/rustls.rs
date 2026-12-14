@@ -7,16 +7,18 @@ use tls_rustls::crypto::{
     CryptoProvider, SupportedKxGroup, verify_tls12_signature, verify_tls13_signature,
 };
 use tls_rustls::pki_types::{CertificateDer, UnixTime};
-use tls_rustls::server::Acceptor;
 use tls_rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use tls_rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
+use tls_rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tls_rustls::time_provider::TimeProvider;
 use tls_rustls::{
     DigitallySignedStruct, DistinguishedName, HandshakeKind, ServerConfig, ServerConnection,
-    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion, sign::SingleCertAndKey,
-    version,
+    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion, version,
 };
 
-use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
+use super::{
+    AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, identities, invalid, private,
+};
 use crate::rustls::{PinnedClient, Roots, TlsServerFilter};
 use crate::{Engine, Rustls, TlsVersion};
 
@@ -93,8 +95,17 @@ impl Backend for Rustls {
             }
         };
         // use the app's `Arc`, so an identity loaded with it keeps its key
-        let key = crate::rustls::certified_key_with(&cfg.identity, &app).map_err(|e| err(&e))?;
-        let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
+        let mut keys = identities(cfg, Engine::Rustls)?
+            .into_iter()
+            .map(|identity| crate::rustls::certified_key_with(identity, &app).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| err(&e))?;
+        let resolver: Arc<dyn ResolvesServerCert> = if keys.len() == 1 {
+            Arc::new(SingleCertAndKey::from(keys.remove(0)))
+        } else {
+            Arc::new(ByKeyType(keys))
+        };
+        let mut config = builder.with_cert_resolver(resolver);
         config.alpn_protocols.clone_from(&cfg.alpn);
         if let Some(hook) = &cfg.rustls_hook {
             hook(&mut config)?;
@@ -252,6 +263,27 @@ async fn offers_alpn<F: Filter>(io: &Io<F>, protocols: &[Vec<u8>]) -> io::Result
             }
             Err(()) => return Ok(true),
         }
+    }
+}
+
+/// Resolves the first identity whose key can sign with a scheme the client
+/// offers.
+///
+/// rustls narrows the offered schemes to the cipher suites both sides support,
+/// and then picks a suite for the key's algorithm. If no key fits, the first
+/// one is returned, so that rustls fails the handshake as with a single
+/// identity.
+#[derive(Debug)]
+struct ByKeyType(Vec<Arc<CertifiedKey>>);
+
+impl ResolvesServerCert for ByKeyType {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let offered = hello.signature_schemes();
+        self.0
+            .iter()
+            .find(|key| key.key.choose_scheme(offered).is_some())
+            .or_else(|| self.0.first())
+            .cloned()
     }
 }
 
