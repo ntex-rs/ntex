@@ -632,7 +632,7 @@ impl IoConfig {
     /// Output is held in [`BytePages`](ntex_bytes::BytePages), which are sized
     /// by [`set_write_size`](Self::set_write_size).
     ///
-    /// The default high watermark is 64 KiB.
+    /// The default high watermark is the capacity of a 256 KiB page.
     ///
     /// # Panics
     ///
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(cfg.read_size_max(), BytePageSize::Size64);
         assert_eq!(cfg.read_backpressure(), default);
         assert_eq!(cfg.read_half(), default / 2);
-        assert_eq!(cfg.write_backpressure(), BytePageSize::Size64.capacity());
+        assert_eq!(cfg.write_backpressure(), BytePageSize::Size256.capacity());
 
         // the read size does not change the backpressure watermark
         let cfg = cfg

@@ -308,7 +308,7 @@ write timeouts and frame read-rate limits are all disabled by default.
 Buffering has two separate controls: page sizes govern allocation, while
 high-water marks tell producers or transports when to pause. A watermark is
 not a hard memory limit, because one socket read or encoded item can cross
-it. The default read and write high-water marks are about 32 KiB and 16 KiB,
+it. The default read and write high-water marks are about 32 KiB and 256 KiB,
 respectively.
 
 Write backpressure ends when outstanding output falls to half its high-water
