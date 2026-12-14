@@ -1254,6 +1254,106 @@ async fn resumption<B: Backend>() {
     }
 }
 
+/// STATEMENT: A resumed session verifies the client certificate again, so a session
+/// stops resuming once its certificate has expired.
+///
+/// HOW:
+/// - `ClientAuth::Required` with a root whose client leaf expires 5 seconds after
+///   it is generated.
+/// - For TLS 1.3 and TLS 1.2, each with its own connector: a first handshake
+///   succeeds, and so does a second one, which sends at least the server
+///   certificate's size less, so it resumed.
+/// - Once the leaf has expired, a third handshake fails on the server, also sending
+///   at least the server certificate's size less than the first, so the server
+///   rejected a resumed session.
+#[cfg(feature = "rustls")]
+async fn client_auth_resumed_expiry<B: Backend>() {
+    use std::time::{Duration, SystemTime};
+
+    let (identity, server_cert) = identity_cert();
+    let root_key = testgen::key();
+    let root = testgen::cert(
+        "expiry root",
+        true,
+        None,
+        &root_key,
+        &San::default(),
+        (-1, 1),
+    );
+    let leaf_key = testgen::key();
+    let now = SystemTime::now();
+    let leaf = testgen::cert_with_validity(
+        "expiring client",
+        false,
+        Some((&root, &root_key)),
+        &leaf_key,
+        &San::default(),
+        (now - Duration::from_secs(60), now + Duration::from_secs(5)),
+        &[testgen::ExtKeyUsage::ClientAuth],
+    );
+    let cfg = TlsServerConfig::new(identity).client_auth(ClientAuth::Required(vec![root]));
+    let acceptor = acceptor::<B>(&cfg);
+    let chain = testgen::client(&leaf, &leaf_key, &[]);
+    let connectors = [client_cfg(), tls12_client()].map(|c| connector(&c.identity(chain.clone())));
+
+    let mut full = Vec::new();
+    for connector in &connectors {
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let (client, server, bytes) = relay_handshake(&acceptor, connector, false).await;
+            round_trip(&client.unwrap(), &server.unwrap()).await;
+            sent.push(bytes.get());
+        }
+        assert!(
+            sent[1] + server_cert.der().len() <= sent[0],
+            "not resumed: {sent:?}"
+        );
+        full.push(sent[0]);
+    }
+
+    let expired = leaf.not_after() + Duration::from_millis(1100);
+    if let Ok(wait) = expired.duration_since(SystemTime::now()) {
+        sleep(Millis(u32::try_from(wait.as_millis()).unwrap())).await;
+    }
+    for (connector, full) in connectors.iter().zip(full) {
+        let (_client, server, bytes) = relay_handshake(&acceptor, connector, false).await;
+        assert!(
+            server.is_err(),
+            "resumed with an expired client certificate"
+        );
+        assert!(
+            bytes.get() + server_cert.der().len() <= full,
+            "not resumed: {} of {full}",
+            bytes.get()
+        );
+    }
+}
+
+/// Connects a client without a certificate to `open`, then to `required`, which
+/// share sessions, with TLS 1.3 and TLS 1.2: the second server fails after sending
+/// at least the server certificate's size less than the first, so it rejected a
+/// resumed session.
+#[cfg(feature = "rustls")]
+async fn resumed_without_cert<B: Backend>(
+    open: &TlsServerConfig,
+    required: &TlsServerConfig,
+    server_cert: &Certificate,
+) {
+    for client in [client_cfg(), tls12_client()] {
+        let conn = connector(&client);
+        let (c, s, full) = relay_handshake(&acceptor::<B>(open), &conn, false).await;
+        round_trip(&c.unwrap(), &s.unwrap()).await;
+        let (_c, s, resumed) = relay_handshake(&acceptor::<B>(required), &conn, false).await;
+        assert!(s.is_err(), "resumed without a client certificate");
+        assert!(
+            resumed.get() + server_cert.der().len() <= full.get(),
+            "not resumed: {} of {}",
+            resumed.get(),
+            full.get()
+        );
+    }
+}
+
 /// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients.
 ///
 /// HOW:
@@ -1554,6 +1654,12 @@ macro_rules! common_tests {
         async fn resumption() {
             super::resumption::<B>().await;
         }
+
+        #[cfg(feature = "rustls")]
+        #[ntex::test]
+        async fn client_auth_resumed_expiry() {
+            super::client_auth_resumed_expiry::<B>().await;
+        }
     };
 }
 
@@ -1750,6 +1856,27 @@ mod openssl {
             }
         }
     }
+
+    /// STATEMENT: A session without a client certificate doesn't resume on a
+    /// `ClientAuth::Required` acceptor that shares the session ID context and ticket
+    /// keys of a `ClientAuth::None` acceptor through `openssl_hook`.
+    ///
+    /// HOW:
+    /// - Both acceptors are built with a hook that installs the same ticket keys and
+    ///   session ID context.
+    /// - Run `resumed_without_cert`: with TLS 1.3 and TLS 1.2, a client without a
+    ///   certificate connects to the open acceptor, then to the required one, which
+    ///   resumes the session and fails.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn resumed_without_cert() {
+        let (identity, server_cert) = identity_cert();
+        let open = TlsServerConfig::new(identity).openssl_hook(shared_tickets(Some(b"shared")));
+        let required = open
+            .clone()
+            .client_auth(ClientAuth::Required(vec![client_pki().root]));
+        super::resumed_without_cert::<B>(&open, &required, &server_cert).await;
+    }
 }
 
 #[cfg(feature = "rustls")]
@@ -1759,6 +1886,7 @@ mod rustls {
     use ntex_io::types::HttpProtocol;
     use ntex_tls::{TlsCipher, server::TlsServerConfig};
     use tls_rustls::crypto::{CipherSuiteCommon, CryptoProvider, ring};
+    use tls_rustls::server::ServerSessionMemoryCache;
     use tls_rustls::{CipherSuite, SupportedCipherSuite, Tls13CipherSuite};
     #[cfg(not(windows))]
     use {
@@ -1772,12 +1900,12 @@ mod rustls {
         tls_rustls::{SignatureAlgorithm, SignatureScheme},
     };
 
+    use super::{
+        ClientAuth, acceptor, build_error, cipher, cipher_name, client_cfg, client_pki, connector,
+        handshake, identity, identity_cert, protocol, ring, round_trip, x25519_client,
+    };
     #[cfg(not(windows))]
     use super::{TwoCerts, init, localhost};
-    use super::{
-        acceptor, build_error, cipher, cipher_name, client_cfg, connector, handshake, identity,
-        protocol, ring, round_trip, x25519_client,
-    };
 
     common_tests!(ntex_tls::server::Rustls);
     engine_tests!();
@@ -1881,6 +2009,29 @@ mod rustls {
             let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(&client_cfg())).await;
             round_trip(&client.unwrap(), &server.unwrap()).await;
         }
+    }
+
+    /// STATEMENT: A session without a client certificate doesn't resume on a
+    /// `ClientAuth::Required` acceptor that shares the session cache of a
+    /// `ClientAuth::None` acceptor through `rustls_hook`.
+    ///
+    /// HOW:
+    /// - Both acceptors are built with a hook that installs the same session cache.
+    /// - Run `resumed_without_cert`: with TLS 1.3 and TLS 1.2, a client without a
+    ///   certificate connects to the open acceptor, then to the required one, which
+    ///   resumes the session and fails.
+    #[ntex::test]
+    async fn resumed_without_cert() {
+        let (identity, server_cert) = identity_cert();
+        let cache = ServerSessionMemoryCache::new(16);
+        let open = TlsServerConfig::new(identity).rustls_hook(move |config| {
+            config.session_storage = cache.clone();
+            Ok(())
+        });
+        let required = open
+            .clone()
+            .client_auth(ClientAuth::Required(vec![client_pki().root]));
+        super::resumed_without_cert::<B>(&open, &required, &server_cert).await;
     }
 
     /// Ring provider with only `TLS13_AES_256_GCM_SHA384` and `secp384r1`.

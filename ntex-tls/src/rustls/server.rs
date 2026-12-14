@@ -126,6 +126,11 @@ impl TlsServerFilter {
         self.session.borrow().is_handshaking()
     }
 
+    /// Gives `f` shared access to the session, outside any filter operation.
+    pub(crate) fn with_session<R>(&self, f: impl FnOnce(&ServerConnection) -> R) -> R {
+        f(&self.session.borrow())
+    }
+
     /// Gives `f` exclusive access to the session through the shared stream adapter.
     ///
     /// The callback must not reenter this filter or trigger a notification that

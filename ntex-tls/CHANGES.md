@@ -8,6 +8,17 @@
   the subject CN `\u{212A}evin` (KELVIN SIGN) matched `kevin` and was
   extracted as `kevin`
 
+* server: the rustls and OpenSSL backends check the client certificate of a
+  resumed session with `ClientAuth::Optional` or `Required` again, failing
+  the accept with `InvalidData`: rustls verifies it as in a full handshake,
+  OpenSSL checks its validity period and, with `Required`, its presence;
+  before, a resumed session skipped the check, so a client kept
+  authenticating after its certificate expired, indefinitely as resumption
+  issues new tickets, and a session without a certificate resumed on a
+  `Required` acceptor sharing a session cache or ticket keys through a hook
+
+* x509: new `testgen::cert_with_validity` sets the exact validity period
+
 ## [4.12.1] - 2026-12-13
 
 * x509: expose `OpensslCaCerts` (under the `openssl` feature) to use OpenSSL
