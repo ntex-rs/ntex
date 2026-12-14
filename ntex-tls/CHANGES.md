@@ -1,5 +1,14 @@
 # Changes
 
+## [4.12.3] - 2026-12-14
+
+* server: new `TlsServerConfig::add_identity` adds a second identity, so a
+  server can have one RSA and one ECDSA certificate, each with its own
+  chain; the handshake sends the certificate whose key the client can use,
+  on every engine. Before, the portable settings took one identity, and a
+  second certificate needed an engine hook (OpenSSL, rustls) or wasn't
+  possible (Schannel)
+
 ## [4.12.2] - 2026-12-14
 
 * x509: `auth::name_matches` and `auth::field` fold case for ASCII letters

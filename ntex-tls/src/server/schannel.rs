@@ -3,7 +3,9 @@ use std::{cell::RefCell, future::Future, io};
 
 use ntex_io::{Filter, Io, Layer};
 
-use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
+use super::{
+    AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, identities, invalid, private,
+};
 use crate::schannel::{SchannelFilter, ServerConfig};
 use crate::x509::{CaCerts, Certificate};
 use crate::{Engine, Schannel, TlsVersion};
@@ -41,9 +43,12 @@ impl Backend for Schannel {
         if !cfg.alpn.is_empty() {
             crate::utils::alpn_wire(&cfg.alpn)?;
         }
+        let certs = identities(cfg, Engine::Schannel)?
+            .into_iter()
+            .map(|identity| identity.schannel().clone())
+            .collect();
         let mut config =
-            ServerConfig::with_min_version(cfg.identity.schannel().clone(), Some(min_version))?
-                .set_alpn_protocols(&cfg.alpn);
+            ServerConfig::with_min_version(certs, Some(min_version))?.set_alpn_protocols(&cfg.alpn);
         if cfg.alpn_mismatch == AlpnMismatch::Ignore && !cfg.alpn.is_empty() {
             config = config.ignore_alpn_mismatch();
         }

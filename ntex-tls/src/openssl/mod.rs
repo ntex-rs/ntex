@@ -18,6 +18,7 @@ use foreign_types_shared::ForeignType;
 use ntex_bytes::{BufMut, BytePages, Bytes, BytesMut};
 use ntex_io::{Filter, FilterBuf, FilterLayer, Io, Layer, types};
 use openssl_sys as ffi;
+use tls_openssl::pkey::{PKey, Private};
 use tls_openssl::ssl::{self, NameType, SslStream};
 use tls_openssl::x509::X509;
 
@@ -60,21 +61,74 @@ pub(crate) fn install_identity(
     key: &crate::x509::PrivateKey,
     extras: &[crate::x509::Certificate],
 ) -> Result<(), crate::x509::Error> {
-    use crate::x509::Error;
-    let invalid = |e: tls_openssl::error::ErrorStack| Error::InvalidIdentity(e.to_string());
-    let key = tls_openssl::pkey::PKey::private_key_from_pkcs8(key.export_pkcs8_der()?)
-        .map_err(invalid)?;
-    let cert = X509::from_der(cert.der()).map_err(invalid)?;
+    let (cert, key, chain) = decode_identity(cert, key, extras)?;
+    context.set_certificate(&cert).map_err(invalid_identity)?;
+    context.set_private_key(&key).map_err(invalid_identity)?;
+    for cert in chain {
+        context
+            .add_extra_chain_cert(cert)
+            .map_err(invalid_identity)?;
+    }
+    context.check_private_key().map_err(invalid_identity)
+}
+
+/// Installs an identity next to identities with keys of other types.
+///
+/// OpenSSL keeps a certificate, key and chain for each key type, and sends
+/// the ones that fit the client. Unlike [`install_identity`], the chain is
+/// added for this certificate only, not for the whole context.
+#[cfg(ntex_openssl_chain_cert)]
+pub(crate) fn add_identity(
+    context: &mut ssl::SslContextBuilder,
+    identity: &crate::x509::Identity,
+) -> Result<(), crate::x509::Error> {
+    // `SSL_CTX_add1_chain_cert`, a macro in OpenSSL 1.0.2 and newer
+    const SSL_CTRL_CHAIN_CERT: std::ffi::c_int = 89;
+
+    let (cert, key, chain) = decode_identity(
+        identity.cert(),
+        identity.private_key(),
+        &identity.ordered_chain(false)?,
+    )?;
+    // selects the slot of the certificate's key type for the calls below
+    context.set_certificate(&cert).map_err(invalid_identity)?;
+    for cert in &chain {
+        // SAFETY: the context and certificate are valid, and OpenSSL takes its
+        // own reference to the certificate.
+        let added = unsafe {
+            ffi::SSL_CTX_ctrl(
+                context.as_ptr(),
+                SSL_CTRL_CHAIN_CERT,
+                1,
+                cert.as_ptr().cast(),
+            )
+        };
+        if added <= 0 {
+            return Err(invalid_identity(tls_openssl::error::ErrorStack::get()));
+        }
+    }
+    context.set_private_key(&key).map_err(invalid_identity)?;
+    context.check_private_key().map_err(invalid_identity)
+}
+
+/// Decodes a leaf certificate, its portable key and chain certificates.
+fn decode_identity(
+    cert: &crate::x509::Certificate,
+    key: &crate::x509::PrivateKey,
+    extras: &[crate::x509::Certificate],
+) -> Result<(X509, PKey<Private>, Vec<X509>), crate::x509::Error> {
+    let key = PKey::private_key_from_pkcs8(key.export_pkcs8_der()?).map_err(invalid_identity)?;
+    let cert = X509::from_der(cert.der()).map_err(invalid_identity)?;
     let chain = extras
         .iter()
-        .map(|cert| X509::from_der(cert.der()).map_err(invalid))
+        .map(|cert| X509::from_der(cert.der()).map_err(invalid_identity))
         .collect::<Result<Vec<_>, _>>()?;
-    context.set_certificate(&cert).map_err(invalid)?;
-    context.set_private_key(&key).map_err(invalid)?;
-    for cert in chain {
-        context.add_extra_chain_cert(cert).map_err(invalid)?;
-    }
-    context.check_private_key().map_err(invalid)
+    Ok((cert, key, chain))
+}
+
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn invalid_identity(e: tls_openssl::error::ErrorStack) -> crate::x509::Error {
+    crate::x509::Error::InvalidIdentity(e.to_string())
 }
 
 /// The peer's end-entity certificate as an owned OpenSSL reference.

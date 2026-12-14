@@ -10,8 +10,10 @@ use tls_openssl::ssl::{
 };
 use tls_openssl::x509::{X509, store::X509StoreBuilder, verify::X509VerifyFlags};
 
-use super::{AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, invalid, private};
-use crate::{Engine, Openssl, TlsVersion, openssl::SslFilter};
+use super::{
+    AlpnMismatch, Backend, ClientAuth, TlsServerConfig, client_roots, identities, invalid, private,
+};
+use crate::{Engine, Openssl, TlsVersion, openssl::SslFilter, x509::Identity};
 
 impl private::Sealed for Openssl {}
 
@@ -37,8 +39,11 @@ impl Backend for Openssl {
         builder
             .set_session_id_context(&sid_ctx)
             .map_err(io::Error::other)?;
-        crate::openssl::set_identity(&mut builder, &cfg.identity)
-            .map_err(|e| invalid(format!("openssl: {e}")))?;
+        match identities(cfg, Engine::Openssl)?[..] {
+            [identity] => crate::openssl::set_identity(&mut builder, identity)
+                .map_err(|e| invalid(format!("openssl: {e}")))?,
+            ref all => add_identities(&mut builder, all)?,
+        }
 
         min_version(&mut builder, cfg.min_version)?;
         if let Some(names) = &cfg.cipher_suites {
@@ -92,6 +97,23 @@ impl Backend for Openssl {
 ///
 /// The stored value tells whether a certificate is required.
 static VERIFIES_CLIENT: OnceLock<Index<SslContext, bool>> = OnceLock::new();
+
+/// Installs several identities, each with its own chain.
+#[cfg(ntex_openssl_chain_cert)]
+fn add_identities(builder: &mut SslAcceptorBuilder, all: &[&Identity]) -> io::Result<()> {
+    for identity in all {
+        crate::openssl::add_identity(builder, identity)
+            .map_err(|e| invalid(format!("openssl: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(ntex_openssl_chain_cert))]
+fn add_identities(_: &mut SslAcceptorBuilder, _: &[&Identity]) -> io::Result<()> {
+    Err(invalid(
+        "openssl: several identities need OpenSSL 1.0.2 or newer, not LibreSSL, BoringSSL or aws-lc",
+    ))
+}
 
 /// Checks again that the client certificate of a resumed session is within its
 /// validity period.

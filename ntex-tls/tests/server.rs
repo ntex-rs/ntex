@@ -53,8 +53,17 @@ fn localhost() -> San<'static> {
 /// so the suite serves leaf-only identities there.
 fn identity_cert() -> (Identity, Certificate) {
     init();
-    let key = testgen::key();
-    let cert = testgen::cert("localhost", false, None, &key, &localhost(), (-1, 1));
+    self_signed(&testgen::key())
+}
+
+/// Self-signed `localhost` RSA server certificate and an identity without a chain.
+fn rsa_identity_cert() -> (Identity, Certificate) {
+    init();
+    self_signed(&testgen::rsa_key())
+}
+
+fn self_signed(key: &testgen::Key) -> (Identity, Certificate) {
+    let cert = testgen::cert("localhost", false, None, key, &localhost(), (-1, 1));
     let identity = Identity::from_der(&[&cert.der()[..]], &key.pkcs8_der()).unwrap();
     (identity, cert)
 }
@@ -216,37 +225,72 @@ fn x25519_client() -> TlsClientConfig {
     client_cfg().openssl_hook(|b| b.set_groups_list("X25519"))
 }
 
-/// Client accepting only RSA handshake signatures.
-#[cfg(all(feature = "rustls", not(windows)))]
-fn rsa_only_client() -> TlsClientConfig {
-    use tls_rustls::SignatureScheme as S;
+/// Client accepting only ECDSA handshake signatures with `ecdsa`, or only RSA ones.
+/// It offers only the TLS 1.2 suites for that key type, and with `tls12` no TLS 1.3.
+#[cfg(feature = "rustls")]
+fn sig_client(ecdsa: bool, tls12: bool) -> TlsClientConfig {
+    use tls_rustls::{SignatureAlgorithm, SignatureScheme as S};
+    let alg = if ecdsa {
+        SignatureAlgorithm::ECDSA
+    } else {
+        SignatureAlgorithm::RSA
+    };
     ring_client(|p| {
         let algs = &mut p.signature_verification_algorithms;
         let mapping: Vec<_> = algs
             .mapping
             .iter()
             .filter(|(scheme, _)| {
-                matches!(
-                    scheme,
-                    S::RSA_PSS_SHA256
-                        | S::RSA_PSS_SHA384
-                        | S::RSA_PSS_SHA512
-                        | S::RSA_PKCS1_SHA256
-                        | S::RSA_PKCS1_SHA384
-                        | S::RSA_PKCS1_SHA512
-                )
+                if ecdsa {
+                    matches!(
+                        scheme,
+                        S::ECDSA_NISTP256_SHA256
+                            | S::ECDSA_NISTP384_SHA384
+                            | S::ECDSA_NISTP521_SHA512
+                    )
+                } else {
+                    matches!(
+                        scheme,
+                        S::RSA_PSS_SHA256
+                            | S::RSA_PSS_SHA384
+                            | S::RSA_PSS_SHA512
+                            | S::RSA_PKCS1_SHA256
+                            | S::RSA_PKCS1_SHA384
+                            | S::RSA_PKCS1_SHA512
+                    )
+                }
             })
             .copied()
             .collect();
         algs.mapping = Vec::leak(mapping);
+        p.cipher_suites.retain(|suite| {
+            suite.usable_for_signature_algorithm(alg) && !(tls12 && suite.tls13().is_some())
+        });
     })
 }
 
-/// Client accepting only RSA handshake signatures.
+/// Client accepting only ECDSA handshake signatures with `ecdsa`, or only RSA ones.
+/// It offers only the TLS 1.2 suites for that key type, and with `tls12` no TLS 1.3.
 #[cfg(all(not(feature = "rustls"), not(windows)))]
-fn rsa_only_client() -> TlsClientConfig {
-    client_cfg().openssl_hook(|b| {
-        b.set_sigalgs_list("rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pkcs1_sha256")
+fn sig_client(ecdsa: bool, tls12: bool) -> TlsClientConfig {
+    let (sigalgs, ciphers) = if ecdsa {
+        (
+            "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384",
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384",
+        )
+    } else {
+        (
+            "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pkcs1_sha256",
+            "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384",
+        )
+    };
+    client_cfg().openssl_hook(move |b| {
+        b.set_sigalgs_list(sigalgs)?;
+        b.set_cipher_list(ciphers)?;
+        if tls12 {
+            b.set_max_proto_version(Some(tls_openssl::ssl::SslVersion::TLS1_2))?;
+        }
+        Ok(())
     })
 }
 
@@ -1521,13 +1565,22 @@ impl TwoCerts {
         )
         .unwrap()
     }
+
+    /// Identity of the RSA leaf and its intermediate.
+    fn rsa_identity(&self) -> Identity {
+        Identity::from_der(
+            &[&self.leaf2.der()[..], &self.inter2.der()[..]],
+            &self.key2.pkcs8_der(),
+        )
+        .unwrap()
+    }
 }
 
-/// STATEMENT: A certificate added by an engine hook is served with its own chain to
-/// clients that can only use it. This also holds when an ALPN mismatch is ignored.
+/// STATEMENT: A second certificate is served with its own chain to clients that can
+/// only use it. This also holds when an ALPN mismatch is ignored.
 ///
 /// HOW:
-/// - `cfg` has the EC identity and a hook adding the RSA leaf with its intermediate.
+/// - `cfg` has the EC identity, and adds the RSA leaf with its intermediate.
 /// - A client accepting only RSA signatures receives `[RSA leaf, its intermediate]`, and
 ///   a default client receives `[EC leaf, its intermediate]`.
 /// - Repeat with ALPN `[h2]`, `AlpnMismatch::Ignore` and clients offering `[mqtt]`.
@@ -1538,13 +1591,100 @@ async fn second_cert<B: Backend>(certs: &TwoCerts, cfg: TlsServerConfig) {
     let ignoring = cfg.clone().alpn(["h2"]).alpn_mismatch(AlpnMismatch::Ignore);
     for (cfg, offer) in [(cfg, &[][..]), (ignoring, &["mqtt"][..])] {
         let acceptor = acceptor::<B>(&cfg);
-        for (client, expected) in [(rsa_only_client(), &rsa), (client_cfg(), &ec)] {
+        for (client, expected) in [(sig_client(false, false), &rsa), (client_cfg(), &ec)] {
             let (client, server) = handshake(&acceptor, &connector(&client.alpn(offer))).await;
             let (client, server) = (client.unwrap(), server.unwrap());
             assert_eq!(peer_chain(&client).as_ref(), Some(expected), "{offer:?}");
             assert_eq!(protocol(&server), Some(HttpProtocol::Http1));
             round_trip(&client, &server).await;
         }
+    }
+}
+
+/// STATEMENT: With `add_identity`, each identity is served with its own chain, also
+/// when an ALPN mismatch is ignored.
+///
+/// HOW:
+/// - Run `second_cert` with the EC identity passed to `new` and the RSA identity added
+///   with `add_identity`.
+#[cfg(not(windows))]
+async fn add_identity_chain<B: Backend>() {
+    let certs = TwoCerts::new();
+    let cfg = TlsServerConfig::new(certs.identity()).add_identity(certs.rsa_identity());
+    second_cert::<B>(&certs, cfg).await;
+}
+
+/// STATEMENT: With an RSA and an ECDSA identity, a client that supports one key type
+/// gets the certificate with that key, on TLS 1.3 and TLS 1.2, whichever identity is
+/// passed to `new`.
+///
+/// HOW:
+/// - Build acceptors from self-signed RSA and EC identities, in both orders.
+/// - Clients accepting only RSA signatures get the RSA certificate, and clients
+///   accepting only ECDSA signatures get the EC certificate, by default and limited to
+///   TLS 1.2.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn add_identity<B: Backend>() {
+    let (ec, ec_cert) = identity_cert();
+    let (rsa, rsa_cert) = rsa_identity_cert();
+    let configs = [
+        TlsServerConfig::new(rsa.clone()).add_identity(ec.clone()),
+        TlsServerConfig::new(ec).add_identity(rsa),
+    ];
+    for cfg in &configs {
+        let acceptor = acceptor::<B>(cfg);
+        for tls12 in [false, true] {
+            for (ecdsa, expected) in [(false, &rsa_cert), (true, &ec_cert)] {
+                let connector = connector(&sig_client(ecdsa, tls12));
+                let (client, server) = handshake(&acceptor, &connector).await;
+                let (client, server) = (client.unwrap(), server.unwrap());
+                let case = format!("ecdsa: {ecdsa}, tls12: {tls12}");
+                assert_eq!(peer_cert(&client).as_ref(), Some(expected.der()), "{case}");
+                if tls12 {
+                    assert_eq!(version(&server), Some(TlsVersion::Tls12), "{case}");
+                }
+                round_trip(&client, &server).await;
+            }
+        }
+    }
+}
+
+/// Key type of the certificate that `client` gets from an acceptor with an RSA and an
+/// EC identity, and the negotiated version. With `rsa_first`, the RSA identity is the
+/// one passed to `new`.
+#[cfg(any(feature = "rustls", not(windows)))]
+async fn served_key<B: Backend>(
+    rsa_first: bool,
+    client: &TlsClientConfig,
+) -> (Option<ntex_tls::x509::KeyType>, Option<TlsVersion>) {
+    let (ec, rsa) = (identity(), rsa_identity_cert().0);
+    let cfg = if rsa_first {
+        TlsServerConfig::new(rsa).add_identity(ec)
+    } else {
+        TlsServerConfig::new(ec).add_identity(rsa)
+    };
+    let (client, server) = handshake(&acceptor::<B>(&cfg), &connector(client)).await;
+    let (client, server) = (client.unwrap(), server.unwrap());
+    round_trip(&client, &server).await;
+    let cert = Certificate::from_der(peer_cert(&client).unwrap()).unwrap();
+    (cert.key_type(), version(&server))
+}
+
+/// STATEMENT: Two identities with the same key type fail `new` with `InvalidInput`
+/// naming the engine, for RSA and for ECDSA keys.
+///
+/// HOW:
+/// - Build acceptors with two RSA identities and with two EC identities.
+fn add_identity_same_type<B: Backend>() {
+    let cases = [
+        TlsServerConfig::new(rsa_identity_cert().0).add_identity(rsa_identity_cert().0),
+        TlsServerConfig::new(identity()).add_identity(identity()),
+    ];
+    for cfg in &cases {
+        let err = build_error::<B>(cfg);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        let prefix = format!("{}: ", B::ENGINE);
+        assert!(err.to_string().starts_with(&prefix), "{err}");
     }
 }
 
@@ -1666,6 +1806,23 @@ macro_rules! common_tests {
         async fn client_auth_resumed_expiry() {
             super::client_auth_resumed_expiry::<B>().await;
         }
+
+        #[cfg(any(feature = "rustls", not(windows)))]
+        #[ntex::test]
+        async fn add_identity() {
+            super::add_identity::<B>().await;
+        }
+
+        #[cfg(not(windows))]
+        #[ntex::test]
+        async fn add_identity_chain() {
+            super::add_identity_chain::<B>().await;
+        }
+
+        #[test]
+        fn add_identity_same_type() {
+            super::add_identity_same_type::<B>();
+        }
     };
 }
 
@@ -1699,7 +1856,7 @@ mod openssl {
     use ntex_io::Io;
     use ntex_service::cfg::SharedCfg;
     use ntex_tls::server::{TlsServerAcceptor, TlsServerConfig};
-    use ntex_tls::x509::Certificate;
+    use ntex_tls::x509::{Certificate, KeyType};
     use ntex_util::future::join;
     use ntex_util::time::{Millis, sleep, timeout};
     use tls_openssl::error::ErrorStack;
@@ -1712,10 +1869,11 @@ mod openssl {
 
     use super::{
         ClientAuth, San, ServerIo, TwoCerts, acceptor, build_error, cipher_name, client_cfg,
-        client_pki, connector, handshake, identity, pair, round_trip, testgen, x25519_client,
+        client_pki, connector, handshake, identity, pair, round_trip, testgen, tls12_client,
+        x25519_client,
     };
     #[cfg(feature = "rustls")]
-    use super::{identity_cert, relay_handshake, tls12_client};
+    use super::{identity_cert, relay_handshake};
 
     common_tests!(ntex_tls::server::Openssl);
     engine_tests!();
@@ -1756,6 +1914,23 @@ mod openssl {
         let certs = TwoCerts::new();
         let cfg = TlsServerConfig::new(certs.identity()).openssl_hook(add_rsa_cert(&certs));
         super::second_cert::<B>(&certs, cfg).await;
+    }
+
+    /// STATEMENT: With an RSA and an ECDSA identity, OpenSSL serves the one the client
+    /// prefers, whichever is passed to `new`.
+    ///
+    /// HOW:
+    /// - The test clients prefer ECDSA signatures and suites. Default and TLS 1.2 clients
+    ///   get the EC certificate with either identity passed to `new`.
+    #[ntex::test]
+    async fn add_identity_client_preference() {
+        for rsa_first in [true, false] {
+            for client in [client_cfg(), tls12_client()] {
+                let (key, version) = super::served_key::<B>(rsa_first, &client).await;
+                let case = format!("rsa_first: {rsa_first}, {version:?}");
+                assert_eq!(key, Some(KeyType::EcP256), "{case}");
+            }
+        }
     }
 
     /// STATEMENT: The OpenSSL hook runs after the portable settings and may replace them.
@@ -2040,6 +2215,7 @@ mod rustls {
     use std::{io, sync::Arc, sync::Mutex};
 
     use ntex_io::types::HttpProtocol;
+    use ntex_tls::x509::KeyType;
     use ntex_tls::{TlsCipher, server::TlsServerConfig};
     use tls_rustls::crypto::{CipherSuiteCommon, CryptoProvider, ring};
     use tls_rustls::server::ServerSessionMemoryCache;
@@ -2059,13 +2235,29 @@ mod rustls {
     use super::{
         AlpnMismatch, ClientAuth, acceptor, build_error, cipher, cipher_name, client_cfg,
         client_pki, connector, handshake, identity, identity_cert, protocol, ring, round_trip,
-        x25519_client,
+        tls12_client, x25519_client,
     };
     #[cfg(not(windows))]
     use super::{TwoCerts, init, localhost};
 
     common_tests!(ntex_tls::server::Rustls);
     engine_tests!();
+
+    /// STATEMENT: With an RSA and an ECDSA identity, rustls serves the first configured
+    /// identity that the client supports.
+    ///
+    /// HOW:
+    /// - Default and TLS 1.2 clients, which support both, get the RSA certificate when
+    ///   the RSA identity is passed to `new`, and the EC certificate when the EC one is.
+    #[ntex::test]
+    async fn add_identity_order() {
+        for (rsa_first, first) in [(true, KeyType::Rsa), (false, KeyType::EcP256)] {
+            for client in [client_cfg(), tls12_client()] {
+                let (key, version) = super::served_key::<B>(rsa_first, &client).await;
+                assert_eq!(key, Some(first), "{version:?}");
+            }
+        }
+    }
 
     /// Picks the RSA certificate for clients that offer no ECDSA signature scheme.
     #[cfg(not(windows))]
@@ -2456,6 +2648,30 @@ mod schannel {
 
     common_tests!(ntex_tls::server::Schannel);
 
+    /// STATEMENT: With an RSA and an ECDSA identity, Schannel serves the first one on
+    /// TLS 1.3. On TLS 1.2 it follows the Windows cipher suite order, which puts ECDSA
+    /// first by default.
+    ///
+    /// HOW:
+    /// - A default client, which supports both, gets the certificate passed to `new`
+    ///   when it negotiates TLS 1.3.
+    /// - A TLS 1.2 client gets the EC certificate with either identity passed to `new`.
+    #[cfg(feature = "rustls")]
+    #[ntex::test]
+    async fn add_identity_order() {
+        use ntex_tls::{TlsVersion, x509::KeyType};
+
+        for (rsa_first, first) in [(true, KeyType::Rsa), (false, KeyType::EcP256)] {
+            let (key, version) = super::served_key::<B>(rsa_first, &super::client_cfg()).await;
+            // Windows before Server 2022 has no TLS 1.3 server
+            if version == Some(TlsVersion::Tls13) {
+                assert_eq!(key, Some(first));
+            }
+            let (key, _) = super::served_key::<B>(rsa_first, &super::tls12_client()).await;
+            assert_eq!(key, Some(KeyType::EcP256), "rsa_first: {rsa_first}");
+        }
+    }
+
     /// STATEMENT: A TLS 1.3 minimum rejects TLS 1.2 clients on Windows versions with a
     /// TLS 1.3 server. On older Windows, it fails `new` with `InvalidInput` naming the
     /// engine.
@@ -2515,14 +2731,15 @@ async fn with_default_acceptor() {
 }
 
 /// STATEMENT: The settings' `Debug` output lists every setting, shows ALPN protocols as
-/// text, and redacts the private key.
+/// text, and redacts the private keys.
 ///
 /// HOW:
-/// - Format settings with ALPN, client auth and a cipher suite list, and compare the
-///   fields with the configured values.
+/// - Format settings with an added identity, ALPN, client auth and a cipher suite list,
+///   and compare the fields with the configured values.
 #[test]
 fn config_debug() {
     let cfg = TlsServerConfig::new(identity())
+        .add_identity(rsa_identity_cert().0)
         .alpn(["h2"])
         .client_auth(ClientAuth::RequestUnverified)
         .cipher_suites(["TLS_AES_256_GCM_SHA384"]);
@@ -2531,7 +2748,8 @@ fn config_debug() {
         out.starts_with("TlsServerConfig { identity: Identity {"),
         "{out}"
     );
-    assert!(out.contains(r#"key: "<redacted>""#), "{out}");
+    assert!(out.contains(", extra_identities: [Identity {"), "{out}");
+    assert_eq!(out.matches(r#"key: "<redacted>""#).count(), 2, "{out}");
     assert!(
         out.contains(
             r#"alpn: ["h2"], alpn_mismatch: Reject, min_version: None, client_auth: RequestUnverified, cipher_suites: Some(["TLS_AES_256_GCM_SHA384"]), groups: None"#

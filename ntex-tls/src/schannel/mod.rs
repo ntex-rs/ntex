@@ -270,17 +270,19 @@ impl ServerConfig {
     /// Fails if Schannel rejects the certificate, for example if its private
     /// key is not accessible.
     pub fn new(cert: Certificate) -> io::Result<Self> {
-        Self::with_min_version(cert, None)
+        Self::with_min_version(vec![cert], None)
     }
 
-    /// Like [`new`](Self::new), with an optional minimum protocol version.
+    /// Like [`new`](Self::new), with several certificates and an optional
+    /// minimum protocol version.
     ///
-    /// A `min_version` disables older protocols on the credentials, and Windows
+    /// Schannel sends a certificate whose key type the client supports. A
+    /// `min_version` disables older protocols on the credentials, and Windows
     /// policy can't enable them again. A TLS 1.3 minimum needs `SCH_CREDENTIALS`
     /// (Windows 10 1809 and later) and a Windows version with a TLS 1.3 server.
     /// See [`supports_tls13_server`].
     pub(crate) fn with_min_version(
-        cert: Certificate,
+        certs: Vec<Certificate>,
         min_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -288,7 +290,7 @@ impl ServerConfig {
             request_client_cert: false,
             client_verifier: None,
             ignore_alpn_mismatch: false,
-            cred: Arc::new(Credentials::inbound(cert, min_version)?),
+            cred: Arc::new(Credentials::inbound(certs, min_version)?),
         })
     }
 
@@ -347,8 +349,8 @@ impl ServerConfig {
 struct Credentials {
     /// Initialized handle owned by this value and freed by `FreeCredentialsHandle`.
     handle: SecHandle,
-    /// Keeps the certificate alive.
-    _cert: Option<Certificate>,
+    /// Keeps the certificates alive.
+    _certs: Vec<Certificate>,
 }
 
 // SAFETY: Schannel credentials handles can be used from multiple threads,
@@ -373,36 +375,48 @@ impl Credentials {
         } else {
             flags |= SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_SERVERNAME_CHECK;
         }
-        Self::acquire(SECPKG_CRED_OUTBOUND, flags, cert, Some(min_version))
+        Self::acquire(
+            SECPKG_CRED_OUTBOUND,
+            flags,
+            cert.into_iter().collect(),
+            Some(min_version),
+        )
     }
 
     /// Acquires server credentials.
-    fn inbound(cert: Certificate, min_version: Option<TlsVersion>) -> io::Result<Self> {
+    fn inbound(certs: Vec<Certificate>, min_version: Option<TlsVersion>) -> io::Result<Self> {
         // do not map client certificates to Windows accounts
         let flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
-        Self::acquire(SECPKG_CRED_INBOUND, flags, Some(cert), min_version)
+        Self::acquire(SECPKG_CRED_INBOUND, flags, certs, min_version)
     }
 
     /// Acquires inbound or outbound credentials with the configuration structure
     /// the OS supports.
     ///
-    /// The certificate is retained alongside the handle. Failures are reported
+    /// The certificates are retained alongside the handle. Failures are reported
     /// directly: an error with `SCH_CREDENTIALS` does not trigger a retry with
     /// the legacy `SCHANNEL_CRED`.
     fn acquire(
         direction: u32,
         flags: u32,
-        cert: Option<Certificate>,
+        certs: Vec<Certificate>,
         min_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
-        if let Some(cert) = &cert {
+        for cert in &certs {
             cert.publish_chain();
         }
-        // Schannel keeps its own reference to the certificate
-        let mut certs = cert.as_ref().map(|cert| cert.as_ptr().cast_mut());
-        let (num_certs, certs_ptr) = match &mut certs {
-            Some(cert) => (1, ptr::from_mut(cert)),
-            None => (0, ptr::null_mut()),
+        // Schannel keeps its own references to the certificates
+        let mut contexts: Vec<_> = certs.iter().map(|c| c.as_ptr().cast_mut()).collect();
+        let num_certs = u32::try_from(contexts.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "schannel: too many certificates",
+            )
+        })?;
+        let certs_ptr = if contexts.is_empty() {
+            ptr::null_mut()
+        } else {
+            contexts.as_mut_ptr()
         };
 
         let mut tls_params;
@@ -471,7 +485,7 @@ impl Credentials {
         }
         Ok(Self {
             handle,
-            _cert: cert,
+            _certs: certs,
         })
     }
 }
