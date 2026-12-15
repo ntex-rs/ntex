@@ -25,6 +25,13 @@
   active, and output the filter queued before failing, such as a TLS alert,
   was not scheduled for writing.
 
+* `Io::add_filter` now releases read backpressure when the new filter shrinks
+  already buffered input to the low watermark or below, for example a
+  WebSocket transport over many small frames sent right after the upgrade.
+  Previously reads stayed paused until the next decode, and a shutdown before
+  it failed with "filter shutdown blocked by unread buffered data" instead of
+  waiting for the peer. The buffered-input metric is updated too.
+
 ## [4.10.3] - 2026-12-14
 
 * Raise the default write backpressure watermark from about 64 KiB to 256 KiB
