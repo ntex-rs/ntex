@@ -410,6 +410,15 @@ impl<F: Filter> Io<F> {
                 } else {
                     st.report_read_input(size);
                 }
+                // Backpressure enabled for the raw input is decided by the
+                // filter's output now, which may be much smaller
+                if st.flags.is_rd_backpressure() && st.should_disable_rd_backpressure(size) {
+                    st.unset_read_backpressure();
+                    if st.flags.is_read_paused() {
+                        st.resume_read_task();
+                    }
+                }
+                st.sync_read_buffered();
                 updates.wants_write
             }
             Err(e) => {

@@ -5663,6 +5663,84 @@ async fn added_filter_output_for_buffered_input_is_written() {
     assert_eq!(client.read_any(), b"ping".as_ref());
 }
 
+/// STATEMENT: Read backpressure enabled for buffered input is released when an added filter
+/// shrinks that input below the low watermark, so reads resume and a graceful shutdown is not
+/// blocked by unread input.
+///
+/// HOW:
+/// - Over `AckShutdown`, buffer 40 KiB of peer input until read backpressure pauses reads.
+/// - Add a filter that passes one byte in eight, check backpressure and the read pause are
+///   released and the buffered-bytes metric reports the filter's output.
+/// - Check the rest of the peer input is read without decoding.
+/// - Shut down without reading, check the peer receives `bye` and shutdown waits for its `ack`.
+#[ntex::test]
+async fn added_filter_releases_read_backpressure() {
+    #[derive(Debug, Default)]
+    struct Shrink(Cell<usize>);
+
+    impl FilterLayer for Shrink {
+        fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_read_buffers(|src, dst| {
+                if let Some(src) = src {
+                    let seen = self.0.get();
+                    let total = seen + src.len();
+                    self.0.set(total);
+                    dst.extend_from_slice(&src[..total / 8 - seen / 8]);
+                    src.clear();
+                }
+            });
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_write_buffers(BytePages::move_to);
+            Ok(())
+        }
+    }
+
+    let cfg = SharedCfg::new("SRV")
+        .add(IoConfig::default().set_metrics(true))
+        .build();
+    let metrics = cfg.get::<IoConfig>().metrics();
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = Io::new(server, cfg).add_filter(AckShutdown::default());
+    assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
+
+    client.write(vec![b'x'; 40 * 1024]);
+    sleep(Millis(50)).await;
+    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_paused());
+    let size = io.read_dst_size();
+    assert!(size < 40 * 1024);
+
+    let io = io.add_filter(Shrink::default());
+    assert_eq!(io.read_dst_size(), size / 8);
+    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_paused());
+    let m = metrics.snapshot();
+    assert_eq!(m.read_backpressure_active, 0);
+    assert_eq!(m.read_buffered, size / 8);
+
+    // the rest of the input is read without decoding
+    sleep(Millis(50)).await;
+    assert_eq!(io.read_dst_size(), 40 * 1024 / 8);
+
+    let done = Rc::new(Cell::new(false));
+    let done2 = done.clone();
+    ntex::rt::spawn(async move {
+        io.shutdown().await.unwrap();
+        done2.set(true);
+    });
+    sleep(Millis(50)).await;
+    assert_eq!(client.read_any(), Bytes::from_static(b"bye"));
+    assert!(!done.get());
+
+    client.write("ack");
+    sleep(Millis(50)).await;
+    assert!(done.get());
+}
+
 /// STATEMENT: Read-source and filter-buffer access that consumes nothing keeps an installed read pause.
 ///
 /// HOW:
