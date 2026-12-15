@@ -7,6 +7,11 @@
   connection. The input was lost on Linux, for example from a Unix domain
   socket whose peer wrote and closed
 
+* io-uring: Do not register the socket of a closed stream in the file table
+  when a receive completes after the close. A socket with a linger timeout was
+  not closed until the runtime stopped, and a socket whose descriptor was
+  closed already disabled the file table for every stream of the reactor
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They

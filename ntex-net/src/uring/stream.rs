@@ -583,7 +583,13 @@ impl FixedFiles {
     }
 
     /// Counts a receive of `item`, the `FIXED_FILES_AFTER`th registers its socket.
+    ///
+    /// A closing stream is not counted: its `Close` was submitted already, a slot
+    /// assigned by a late ring completion would never be closed.
     fn count_recv(&mut self, api: &ReactorApi, item: &mut StreamItem) {
+        if item.flags.contains(Flags::CLOSING) {
+            return;
+        }
         if item.recvs < FIXED_FILES_AFTER {
             item.recvs += 1;
             if item.recvs == FIXED_FILES_AFTER {
@@ -2315,6 +2321,70 @@ mod tests {
         handler.cleanup();
 
         assert_eq!(read_to_eof(&mut peer), sent);
+    }
+
+    /// STATEMENT: A receive counted after its stream was dropped, as a late ring
+    /// completion counts it, does not register the socket in the file table: a
+    /// lingering stream is still closed in the blocking pool, and a plain stream whose
+    /// descriptor was closed already does not disable the table.
+    ///
+    /// HOW:
+    /// - Register a TCP stream with a linger timeout and a full send buffer, resume
+    ///   reading and set its receive count one below the threshold.
+    /// - Drop its control, check it waits in the lingering list, count one more
+    ///   receive and check it has no slot.
+    /// - Dispatch until nothing is in flight and the list is empty, drop the `Io`,
+    ///   check the stream is removed and the peer reads every byte that was sent.
+    /// - Register a stream over a socket pair, set its receive count the same way and
+    ///   drop its control while its `Io` is alive.
+    /// - Submit and dispatch its detached `Close`, check the peer reads eof, then
+    ///   count one more receive and check it has no slot and the table size is
+    ///   unchanged.
+    #[ntex::test]
+    async fn closing_stream_gets_no_slot() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let cap = ops.0.with(|st| st.files.cap);
+        if cap == 0 {
+            // kernel without sparse file tables
+            return;
+        }
+        let almost_fixed = |id: StreamId| {
+            ops.0
+                .with(|st| st.streams[id].recvs = FIXED_FILES_AFTER - 1);
+        };
+        let late_recv = |id: StreamId| {
+            ops.0.with(|st| {
+                st.files.count_recv(&ops.0.api, &mut st.streams[id]);
+                st.streams[id].slot
+            })
+        };
+
+        let (io, ctl, mut peer, sent) = register_lingering(&ops);
+        let id = ctl.id;
+        ctl.resume_read();
+        almost_fixed(id);
+        drop(ctl);
+        assert!(ops.0.with(|st| st.lingering == [id]));
+        assert_eq!(late_recv(id), None);
+        dispatch_until(&reactor, || {
+            ops.0
+                .with(|st| st.ops.len() == 1 && st.lingering.is_empty())
+        });
+        drop(io);
+        assert!(ops.0.with(|st| st.streams.get(id).is_none()));
+        assert_eq!(read_to_eof(&mut peer), sent);
+
+        let (_io, ctl, mut peer) = register(&ops);
+        let id = ctl.id;
+        almost_fixed(id);
+        drop(ctl);
+        reactor.submit_and_dispatch();
+        assert!(peer_closed(&mut peer));
+        assert_eq!(late_recv(id), None);
+        assert_eq!(ops.0.with(|st| st.files.cap), cap);
     }
 
     /// STATEMENT: A stream reads through its descriptor until its `FIXED_FILES_AFTER`th
