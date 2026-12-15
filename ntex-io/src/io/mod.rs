@@ -399,10 +399,37 @@ impl<F: Filter> Io<F> {
         let io = Io(UnsafeCell::new(state), marker::PhantomData);
 
         // push read data into new filter
-        if let Err(e) = io.st().buffer.process_read_buf_no_cb(&io) {
+        let wants_write = match io.st().buffer.process_read_buf_no_cb(&io) {
+            Ok(updates) => {
+                // The buffered input moved under the new filter, the
+                // read state now describes the filter's output
+                let st = io.st();
+                let size = st.buffer.read_dst_size();
+                if size == 0 {
+                    st.flags.unset_read_unconsumed();
+                } else {
+                    st.report_read_input(size);
+                }
+                updates.wants_write
+            }
+            Err(e) => {
+                io.fail_filters(e);
+                false
+            }
+        };
+        io.with_callbacks(|cb| cb.after_processing(&io));
+
+        // The new filter may answer the buffered input, its output is
+        // delivered like output produced by a transport read
+        if wants_write
+            && let Err(e) = io
+                .st()
+                .buffer
+                .process_write_buf_force(&io)
+                .and_then(|()| io.consolidate_write_state(false))
+        {
             io.fail_filters(e);
         }
-        io.with_callbacks(|cb| cb.after_processing(&io));
 
         io
     }

@@ -476,7 +476,10 @@ Choose the highest-level read API that fits your protocol:
   [`Io::read_more`] only when you have decided that you need more bytes.
   It actively resumes transport reads and releases read backpressure, even
   if the buffer is still large. Use [`IoRef::read_dst_size`] for a passive
-  size check.
+  size check. Input that [`IoRef::with_read_dst`] leaves in the buffer counts
+  as seen: a transport read may take the buffer over until more input
+  arrives. To look at input that you decode later, for example after an
+  `.await`, use [`IoRef::with_buf`], which keeps it reported.
 
 Read backpressure depends on the size of the application-facing buffer.
 When it reaches the configured high-water mark, ntex pauses the transport

@@ -328,7 +328,9 @@ impl IoRef {
         }
         let res = self.0.buffer.with_read_dst(self, |buf| {
             let res = self.decode_buf(codec, buf);
-            self.0.flags.unset_read_ready();
+            self.0
+                .flags
+                .set_read_decoded(matches!(res, Ok(Some(_))) && !buf.is_empty());
             self.update_read_destination(buf.len());
             res
         });
@@ -368,7 +370,9 @@ impl IoRef {
                 remains: buf.len(),
                 consumed: len - buf.len(),
             });
-            self.0.flags.unset_read_ready();
+            self.0.flags.set_read_decoded(
+                matches!(res, Ok(Decoded { item: Some(_), .. })) && !buf.is_empty(),
+            );
             self.update_read_destination(buf.len());
             res
         });
@@ -406,6 +410,7 @@ impl IoRef {
         let res = self.0.buffer.with_read_dst(self, |buf| {
             let eof = self.0.flags.is_read_eof();
             let mut items = 0;
+            let mut undecoded = false;
             let res = loop {
                 let len = buf.len();
                 let item = if eof {
@@ -420,6 +425,7 @@ impl IoRef {
                         // the codec is not called with an empty buffer, at
                         // eof the next call decodes it
                         if items >= max || buf.is_empty() {
+                            undecoded = !buf.is_empty();
                             break Ok(DecodedItems {
                                 items,
                                 remains: buf.len(),
@@ -437,7 +443,7 @@ impl IoRef {
                     Err(err) => break Err(err),
                 }
             };
-            self.0.flags.unset_read_ready();
+            self.0.flags.set_read_decoded(undecoded);
             self.update_read_destination(buf.len());
             res
         });
@@ -455,7 +461,7 @@ impl IoRef {
         if self.0.flags.is_read_eof() || self.0.buffer.read_dst_size() != 0 {
             false
         } else {
-            self.0.flags.unset_read_ready();
+            self.0.flags.set_read_decoded(false);
             self.update_read_destination(0);
             true
         }
@@ -491,9 +497,7 @@ impl IoRef {
             st.flags
         );
 
-        if st.flags.is_wr_send_scheduled() {
-            st.flags.unset_wr_send_scheduled();
-
+        if st.flags.take_wr_send_scheduled() {
             if st.flags.is_write_paused() {
                 // call `Handle::write()`.
                 // if write task is not paused, io write is pending
@@ -521,6 +525,11 @@ impl IoRef {
     /// the destination is smaller after the access. Access that leaves it at
     /// least as large as before, for example a filter callback that only reads
     /// buffer sizes, keeps the pause.
+    ///
+    /// Unlike [`with_read_dst`](Self::with_read_dst) it never clears read
+    /// readiness. Input left in the application-facing destination stays
+    /// reported until it is decoded, so a transport read does not take it
+    /// over.
     ///
     /// Buffer access is not reentrant. The closure must not use this
     /// connection to access an overlapping read or write buffer, or change the
@@ -556,6 +565,12 @@ impl IoRef {
     /// Use [`crate::Io::poll_read_more`] rather than this method to check
     /// whether data is available.
     ///
+    /// Input `f` leaves in the buffer counts as seen, like a partial frame
+    /// after a decode attempt: a transport read may take the buffer over and
+    /// extend it in place, so the input is not available until that read
+    /// completes. To inspect input that is decoded later, for example after an
+    /// `.await`, use [`with_buf`](Self::with_buf), which keeps read readiness.
+    ///
     /// The closure must not access this connection's application-facing read
     /// destination again. Nested access is unsupported and may terminate the
     /// connection or lose nested buffer changes.
@@ -565,6 +580,7 @@ impl IoRef {
     {
         let res = self.0.buffer.with_read_dst(self, |buf| {
             let res = f(buf);
+            self.0.flags.unset_read_undecoded();
             self.update_read_destination(buf.len());
             res
         });
@@ -884,7 +900,9 @@ impl IoRef {
     /// size before the access, from
     /// [`paused_read_dst_size`](Self::paused_read_dst_size). Unlike
     /// `update_read_destination()` this never clears read readiness, because
-    /// the caller may have touched a different buffer of the chain.
+    /// the caller may have touched a different buffer of the chain. Input left
+    /// in the destination stays reported, so a transport read does not take
+    /// it over before the dispatcher decodes it.
     ///
     /// A pause installed by [`Io::poll_read_pause`](crate::Io::poll_read_pause)
     /// is cancelled only if read backpressure was released or the destination
@@ -918,7 +936,7 @@ impl IoRef {
             if !st.should_disable_rd_backpressure(size) {
                 return;
             }
-            st.unset_read_ready_and_backpressure();
+            st.unset_read_backpressure();
         } else if size >= dst_size {
             return;
         }
@@ -996,8 +1014,7 @@ impl IoRef {
 
     /// Stops the timer and clears any pending timeout notification.
     pub fn stop_timer(&self) {
-        self.0.flags.check_dispatcher_timeout();
-        self.0.flags.clear_timer_expired();
+        self.0.flags.clear_timer_expired_and_timeout();
 
         let hnd = self.0.timeout.get();
         if hnd.is_set() {

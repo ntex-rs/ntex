@@ -426,6 +426,30 @@ impl IoState {
         }
     }
 
+    /// Releases read backpressure, read readiness is left in place.
+    pub(crate) fn unset_read_backpressure(&self) {
+        if self.flags.unset_read_backpressure() {
+            self.metrics().rd_backpressure_off();
+        }
+    }
+
+    /// Reports new application-facing input to the dispatcher and wakes it.
+    ///
+    /// `size` is the size of the application-facing read buffer. Read
+    /// backpressure is enabled once it reaches the high watermark.
+    #[inline]
+    pub(crate) fn report_read_input(&self, size: usize) {
+        if self.is_rd_backpressure_needed(size) {
+            log::trace!("{}: Read buf({size}), enable back-pressure", self.tag());
+            self.set_read_ready_and_backpressure();
+        } else {
+            self.flags.set_read_ready();
+        }
+        #[cfg(feature = "trace")]
+        log::trace!("{}: New {size} bytes available", self.tag());
+        self.wake_dispatch_task();
+    }
+
     /// Reports the current read buffer size and capacity to the metrics.
     ///
     /// Must not be called while a read buffer is borrowed, its size would be
@@ -464,6 +488,17 @@ impl IoState {
     /// would otherwise see the stale pause and park without another wakeup.
     pub(crate) fn resume_read_task(&self) {
         self.flags.unset_read_paused();
+        self.wake_read_task();
+    }
+
+    /// Clears read readiness without decoding, releases read backpressure
+    /// and every read pause, and wakes the read task.
+    ///
+    /// The flags are cleared first, see `resume_read_task()`.
+    pub(crate) fn restart_read_task(&self) {
+        if self.flags.restart_read() {
+            self.metrics().rd_backpressure_off();
+        }
         self.wake_read_task();
     }
 
