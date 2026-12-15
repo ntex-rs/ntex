@@ -45,9 +45,14 @@ bitflags::bitflags! {
         const RD_EOF      = 0b1000_0000;
         /// The connection was reset or timed out, the socket is closed
         const RD_RESET    = 0b1_0000_0000;
-        /// Deleted from the poller after its input ended, while no interest
-        /// was armed. The next interest adds it again, unlike `DETACHED`.
+        /// Deleted from the poller after its input ended or the peer hung up,
+        /// while no interest was armed. The next interest adds it again,
+        /// unlike `DETACHED`.
         const UNREGISTERED = 0b10_0000_0000;
+        /// The poller reported `HUP` without an error: the peer is gone, but
+        /// input it sent may still be queued. Reads return that input and then
+        /// eof without blocking, writes fail at once.
+        const HUP          = 0b100_0000_0000;
     }
 }
 
@@ -223,7 +228,8 @@ impl Handler for StreamOpsHandler {
     /// A peer half-close is reported as readable, and the read that follows
     /// returns eof once buffered input is drained. `EPOLLRDHUP` would only
     /// announce it early, ahead of that input, which is of no use while read
-    /// back-pressure holds the input back.
+    /// back-pressure holds the input back. A peer that closed its socket
+    /// is reported as `HUP` by epoll, its input is read the same way.
     fn event(&mut self, id: usize, ev: Event) {
         let key = Key::from_id(id);
         let id = key.idx;
@@ -245,7 +251,18 @@ impl Handler for StreamOpsHandler {
             #[cfg(feature = "trace")]
             log::trace!("{}: {:?}-Evt {ev:?} {:?}", io.tag(), io.fd(), io.flags);
 
-            if ev.readable {
+            // epoll reports `HUP` and `ERR` whatever the interest, as readable
+            // and writable. Only armed interest reads or writes then, a read
+            // pause would be bypassed otherwise.
+            let terminal = ev.is_interrupt() || ev.is_err() == Some(true);
+            let hup = ev.is_interrupt() && !io.flags.contains(Flags::HUP);
+            if hup {
+                io.flags.insert(Flags::HUP);
+            }
+            let readable = ev.readable && (!terminal || io.flags.contains(Flags::RD));
+            let writable = ev.writable && (!terminal || io.flags.contains(Flags::WR));
+
+            if readable {
                 if io.flags.contains(Flags::RD_PAUSED) {
                     // Data arrived while reads are paused
                     io.flags.remove(Flags::RD | Flags::RD_PAUSED);
@@ -259,10 +276,12 @@ impl Handler for StreamOpsHandler {
                         // before the reads resume. Leftover data would report
                         // one right away, so interest is disarmed eagerly then.
                         // Ended input never resumes but stays readable, so its
-                        // interest ends here when that deletes the stream.
+                        // interest ends here when that deletes the stream. A
+                        // hung-up socket stays readable too, and is deleted.
                         (IoTaskStatus::Pause, true)
-                            if !(io.flags.contains(Flags::RD_EOF)
-                                && self.inner.delete_on_eof.get()) =>
+                            if !(io.flags.contains(Flags::HUP)
+                                || (io.flags.contains(Flags::RD_EOF)
+                                    && self.inner.delete_on_eof.get())) =>
                         {
                             renew_rd = true;
                             io.flags.insert(Flags::RD | Flags::RD_PAUSED);
@@ -274,7 +293,7 @@ impl Handler for StreamOpsHandler {
                 renew_rd = true;
             }
 
-            if ev.writable {
+            if writable {
                 if io.write() == IoTaskStatus::Io {
                     renew_wr = true;
                     io.flags.insert(Flags::WR);
@@ -285,11 +304,13 @@ impl Handler for StreamOpsHandler {
                 renew_wr = true;
             }
 
-            // `EPOLLERR` and `EPOLLHUP` are terminal and are reported whether
-            // or not they were requested. Re-arming on them makes no progress,
-            // and level-triggered interest would keep reporting them, so the
-            // stream is detached. kqueue reports neither, failures surface
-            // through reads and writes instead.
+            // `EPOLLERR` is terminal. Re-arming on it makes no progress, and
+            // level-triggered interest would keep reporting it, so the stream
+            // is detached. `EPOLLHUP` without an error is not, input may still
+            // be queued: reads go on while they are armed, and the stream is
+            // deleted from the poller once no interest is left, see `modify`.
+            // kqueue reports neither, failures surface through reads and
+            // writes instead.
             if ev.is_err() == Some(true) {
                 // The error is not surfaced by a read or write when their
                 // interest is not armed, so it is taken from the socket. It
@@ -309,11 +330,9 @@ impl Handler for StreamOpsHandler {
                 }
                 io.ctx.stop(Some(err));
                 self.inner.detach(id, io);
-            } else if ev.is_interrupt() {
-                io.ctx.stop(None);
-                self.inner.detach(id, io);
             } else if self.inner.mode != PollMode::Level
                 || prev != io.flags & (Flags::RD | Flags::WR)
+                || (hup && !(renew_rd || renew_wr))
             {
                 #[cfg(feature = "trace")]
                 log::trace!(
@@ -412,6 +431,10 @@ impl StreamOpsInner {
     /// With `delete_on_eof`, a stream whose input ended is deleted from the
     /// poller instead of having all interest disarmed, and added again by the
     /// next interest. The input cannot resume, so interest usually ends there.
+    ///
+    /// A hung-up stream is deleted the same way on every poller, as epoll
+    /// keeps reporting its `HUP` without interest, in level mode on every
+    /// wait.
     fn modify(&self, id: u32, item: &mut StreamItem, rd: bool, wr: bool) {
         if item.flags.contains(Flags::DETACHED) {
             return;
@@ -423,7 +446,10 @@ impl StreamOpsInner {
                 self.api
                     .attach_with_mode(item.fd(), key, Event::new(0, rd, wr), self.mode);
             }
-        } else if !(rd || wr) && item.flags.contains(Flags::RD_EOF) && self.delete_on_eof.get() {
+        } else if !(rd || wr)
+            && (item.flags.contains(Flags::HUP)
+                || (item.flags.contains(Flags::RD_EOF) && self.delete_on_eof.get()))
+        {
             item.flags.insert(Flags::UNREGISTERED);
             self.api.detach(item.fd(), key);
         } else {
@@ -1156,6 +1182,15 @@ mod tests {
         assert!(!pending, "deferred socket cleanup was not drained");
     }
 
+    /// Bytes waiting in the receive queue of `fd`.
+    fn queued(fd: os::fd::RawFd) -> libc::c_int {
+        let mut queued: libc::c_int = 0;
+        // SAFETY: `FIONREAD` stores a `c_int` through the pointer.
+        let res = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut queued) };
+        assert_eq!(res, 0, "FIONREAD failed: {}", io::Error::last_os_error());
+        queued
+    }
+
     struct Fixture<P = UnixStream> {
         io: Io,
         ops: StreamOps,
@@ -1281,6 +1316,11 @@ mod tests {
     /// Only epoll reports `HUP` and `ERR`, so those tests run on Linux.
     mod hup {
         use std::net::Shutdown;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
 
         use super::*;
 
@@ -1305,53 +1345,167 @@ mod tests {
             assert!(!closed, "half-close terminated the connection");
         }
 
-        /// STATEMENT: A plain `EPOLLHUP` stops the stream as a clean close.
-        ///
-        /// HOW:
-        /// - Fire a hang-up event.
-        /// - Expect the `Io` stopped and peer-gone status without an error.
+        /// Replaces the peer with an unconnected socket, which closes it.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        #[ntex::test]
-        async fn hup_stops_the_stream_cleanly() {
-            let mut fixture = Fixture::new();
-
-            fixture.fire(Event::none(0).with_interrupt());
-
-            let closed = !fixture.io.is_active();
-            let err = peer_gone_error(&fixture.io).await;
-            fixture.teardown();
-
-            assert!(closed, "EPOLLHUP did not stop the stream");
-            assert!(err.is_none(), "EPOLLHUP reported an error: {err:?}");
+        fn close_peer(fixture: &mut Fixture) {
+            drop(mem::replace(
+                &mut fixture.peer,
+                UnixStream::pair().unwrap().0,
+            ));
         }
 
-        /// STATEMENT: A terminal event detaches the stream, so later events and interest
-        /// changes are ignored.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn poll_events(fixture: &Fixture, timeout: Duration) -> Vec<Event> {
+            let mut events = ntex_polling::Events::new();
+            fixture
+                .reactor
+                .poller()
+                .wait(&mut events, Some(timeout))
+                .unwrap();
+            events.iter().collect()
+        }
+
+        /// Handles the poller's events until `done` holds or five seconds passed.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn handle_events(fixture: &mut Fixture, done: impl Fn(&Fixture) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(fixture) && Instant::now() < deadline {
+                for ev in poll_events(fixture, Duration::from_millis(10)) {
+                    fixture.fire(ev);
+                }
+            }
+        }
+
+        /// Takes the read buffer and returns its length.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn take_input(fixture: &Fixture) -> usize {
+            fixture.io.with_read_dst(|b| b.take().len())
+        }
+
+        /// STATEMENT: A peer that closes with input still queued is reported by epoll as
+        /// `HUP`, and the stream reads that input and then eof instead of stopping.
         ///
         /// HOW:
-        /// - Fire a hang-up event; expect the stream detached.
-        /// - Clear read interest and fire a readable event; expect read interest not re-armed.
-        /// - Request interest again; expect no error or panic.
+        /// - Write 8 KiB from the peer and close it.
+        /// - Handle the poller's events until read eof.
+        /// - Expect all 8 KiB read, read eof with the `Io` still active, `HUP` and
+        ///   `UNREGISTERED` without `RD` or `DETACHED`, and no further poller event.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
-        async fn hup_detaches_the_stream() {
+        async fn hup_reads_queued_input() {
             let mut fixture = Fixture::new();
+            fixture.peer.write_all(&[b'x'; 8192]).unwrap();
+            close_peer(&mut fixture);
 
-            fixture.fire(Event::none(0).with_interrupt());
-            let detached = fixture.flags().contains(Flags::DETACHED);
-            // read interest is armed at registration, clear it so a handled
-            // readable event would show up
+            handle_events(&mut fixture, |f| f.flags().contains(Flags::RD_EOF));
+            let flags = fixture.flags();
+            let read = take_input(&fixture);
+            let eof = fixture.io.is_read_eof();
+            let active = fixture.io.is_active();
+            let later = poll_events(&fixture, Duration::from_millis(50)).len();
+            fixture.teardown();
+
+            assert_eq!(read, 8192, "queued input was lost");
+            assert!(eof, "eof did not reach the io layer");
+            assert!(active, "hang-up stopped the stream");
+            assert!(
+                flags.contains(Flags::HUP | Flags::RD_EOF | Flags::UNREGISTERED)
+                    && !flags.intersects(Flags::RD | Flags::DETACHED),
+                "hung-up stream was not deleted after eof: {flags:?}"
+            );
+            assert_eq!(later, 0, "poller kept reporting the stream");
+        }
+
+        /// STATEMENT: A hang-up while read backpressure holds input back deletes the stream
+        /// from the poller, and resumed reads deliver the input it kept through eof.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure and 4 KiB pages, write 16 KiB from the peer and
+        ///   close it.
+        /// - Handle the poller's events until the stream is deleted.
+        /// - Expect `HUP` without `RD`, `RD_EOF` or `DETACHED`, input queued in the socket,
+        ///   and no further poller event.
+        /// - Take the read buffer and resume read interest, handling the poller's events,
+        ///   until read eof; expect all 16 KiB received.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[ntex::test]
+        async fn hup_while_paused_deletes_and_resumes() {
+            use ntex_bytes::BytePageSize;
+            use ntex_io::IoConfig;
+
+            const SIZE: usize = 16 * 1024;
+
+            let mut fixture = Fixture::with_cfg(
+                SharedCfg::new("HUP").add(
+                    IoConfig::default()
+                        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+                        .set_read_backpressure(1024),
+                ),
+            );
+            fixture.peer.write_all(&[b'x'; SIZE]).unwrap();
+            close_peer(&mut fixture);
+
+            handle_events(&mut fixture, |f| f.flags().contains(Flags::UNREGISTERED));
+            let paused = fixture.flags();
+            let kept = queued(fixture.fd());
+            let later = poll_events(&fixture, Duration::from_millis(50)).len();
+
+            let mut received = 0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !fixture.flags().contains(Flags::RD_EOF) && Instant::now() < deadline {
+                received += take_input(&fixture);
+                fixture.ops.0.interest(fixture.id as u32, true, false);
+                for ev in poll_events(&fixture, Duration::from_millis(1)) {
+                    fixture.fire(ev);
+                }
+            }
+            received += take_input(&fixture);
+            let eof = fixture.io.is_read_eof();
+            fixture.teardown();
+
+            assert!(
+                paused.contains(Flags::HUP | Flags::UNREGISTERED)
+                    && !paused.intersects(Flags::RD | Flags::RD_EOF | Flags::DETACHED),
+                "paused stream was not deleted: {paused:?}"
+            );
+            assert!(kept > 0, "input was not held back");
+            assert_eq!(later, 0, "poller kept reporting the paused stream");
+            assert_eq!(received, SIZE, "queued input was lost");
+            assert!(eof, "eof did not reach the io layer");
+        }
+
+        /// STATEMENT: A hang-up reported while no interest is armed neither reads nor stops
+        /// the stream, and deletes it from the poller.
+        ///
+        /// HOW:
+        /// - Write 1 KiB from the peer and disarm read interest.
+        /// - Fire a readable and writable hang-up event, as epoll reports one.
+        /// - Expect nothing read, the `Io` still active, and `HUP` and `UNREGISTERED`
+        ///   without `RD`, `RD_EOF` or `DETACHED`.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[ntex::test]
+        async fn hup_without_interest_does_not_read() {
+            let mut fixture = Fixture::new();
+            fixture.peer.write_all(&[b'x'; 1024]).unwrap();
+            // read interest is armed at registration
             fixture
                 .ops
                 .0
                 .with(|streams| streams[fixture.id].flags.remove(Flags::RD));
-            fixture.fire(Event::readable(0));
+
+            fixture.fire(Event::all(0).with_interrupt());
             let flags = fixture.flags();
-            fixture.ops.0.interest(fixture.id as u32, true, true);
+            let read = take_input(&fixture);
+            let active = fixture.io.is_active();
             fixture.teardown();
 
-            assert!(detached, "EPOLLHUP did not detach the stream");
-            assert!(!flags.contains(Flags::RD), "event after detach was handled");
+            assert_eq!(read, 0, "read while not armed");
+            assert!(active, "hang-up stopped the stream");
+            assert!(
+                flags.contains(Flags::HUP | Flags::UNREGISTERED)
+                    && !flags.intersects(Flags::RD | Flags::RD_EOF | Flags::DETACHED),
+                "hung-up stream was not deleted: {flags:?}"
+            );
         }
 
         /// STATEMENT: An `EPOLLERR` reset stops the stream with the socket error, even while
@@ -1528,15 +1682,6 @@ mod tests {
         use std::{io::Write, net::Shutdown, time::Duration};
 
         use super::*;
-
-        /// Bytes waiting in the receive queue of `fd`.
-        fn queued(fd: os::fd::RawFd) -> libc::c_int {
-            let mut queued: libc::c_int = 0;
-            // SAFETY: `FIONREAD` stores a `c_int` through the pointer.
-            let res = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut queued) };
-            assert_eq!(res, 0, "FIONREAD failed: {}", io::Error::last_os_error());
-            queued
-        }
 
         fn wait_readable(fd: os::fd::RawFd) {
             let mut pfd = libc::pollfd {
@@ -1941,7 +2086,7 @@ mod tests {
     /// - Register a second stream and confirm it reuses the slot with another
     ///   generation.
     /// - Deliver a reactor error, and on epoll a `HUP` event, with the old id
-    ///   and confirm the new stream stays active and attached.
+    ///   and confirm the new stream stays active, attached and not hung up.
     /// - Deliver a reactor error with the new id and confirm it stops the
     ///   stream, so the old id was ignored only because of its generation.
     #[ntex::test]
@@ -1965,7 +2110,7 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fixture.handler.event(key, Event::none(0).with_interrupt());
         let active = fixture.io.is_active();
-        let detached = fixture.flags().contains(Flags::DETACHED);
+        let flags = fixture.flags();
 
         let new_key = fixture.key;
         fixture.handler.error(new_key, io::Error::other("current"));
@@ -1973,7 +2118,10 @@ mod tests {
         fixture.teardown();
 
         assert!(active, "stale event stopped the new stream");
-        assert!(!detached, "stale event detached the new stream");
+        assert!(
+            !flags.intersects(Flags::DETACHED | Flags::HUP | Flags::UNREGISTERED),
+            "stale event reached the new stream: {flags:?}"
+        );
         assert!(stopped, "event for the new stream was ignored");
     }
 

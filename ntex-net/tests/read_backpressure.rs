@@ -314,3 +314,63 @@ mod flood {
         );
     }
 }
+
+/// A peer that closes its socket is reported as a hang-up by epoll, which must
+/// not cut off input that is still queued behind read backpressure.
+#[cfg(unix)]
+mod uds {
+    use std::{io, io::Write, os::unix::net::UnixStream, thread};
+
+    use super::{PAGE, cfg, drain_and_verify, pattern};
+
+    /// STATEMENT: Input that a peer queued and closed before the reactor polled the stream
+    /// is all delivered through read backpressure, ending in eof.
+    ///
+    /// HOW:
+    /// - Convert one end of a Unix socket pair with an 8 KiB read watermark.
+    /// - Write up to 256 KiB from the peer, as much as the socket queues without blocking,
+    ///   then close it.
+    /// - Consume in 1 KiB pieces; expect all queued data in order, and eof rather than an
+    ///   error.
+    #[ntex::test]
+    async fn queued_input_survives_peer_close() {
+        let (sock, mut peer) = UnixStream::pair().unwrap();
+        // macOS rejects socket options once the peer closed, so convert first
+        let io = ntex_net::from_unix_stream(sock, cfg(PAGE)).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let data = pattern(256 * 1024);
+        let mut sent = 0;
+        while sent < data.len() {
+            match peer.write(&data[sent..]) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("peer write failed: {e}"),
+            }
+        }
+        drop(peer);
+        assert!(sent > 0, "socket queued nothing");
+
+        drain_and_verify(&io, sent, 1024).await;
+        assert!(io.read_more().await.unwrap().is_none(), "no eof");
+    }
+
+    /// STATEMENT: Input streamed by a peer that closes once it is written is all delivered
+    /// through read backpressure, ending in eof.
+    ///
+    /// HOW:
+    /// - Write 1 MiB from a blocking Unix socket peer thread, then close it.
+    /// - Read with an 8 KiB read watermark and consume in 1 KiB pieces.
+    /// - Expect all data in order, and eof rather than an error.
+    #[ntex::test]
+    async fn streamed_input_survives_peer_close() {
+        const TOTAL: usize = 1024 * 1024;
+
+        let (sock, mut peer) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || peer.write_all(&pattern(TOTAL)));
+
+        let io = ntex_net::from_unix_stream(sock, cfg(PAGE)).unwrap();
+        drain_and_verify(&io, TOTAL, 1024).await;
+        assert!(io.read_more().await.unwrap().is_none(), "no eof");
+        writer.join().unwrap().unwrap();
+    }
+}
