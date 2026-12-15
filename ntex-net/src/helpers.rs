@@ -118,7 +118,14 @@ pub(crate) fn prep_socket(sock: Socket) -> std::io::Result<Socket> {
         target_os = "tvos",
         target_os = "watchos",
     ))]
-    sock.set_nosigpipe(true)?;
+    if let Err(err) = sock.set_nosigpipe(true) {
+        // A socket that can neither send nor receive, after its peer closed
+        // or reset it, rejects every option with `EINVAL`. Its queued input is
+        // still readable; a write fails with `EPIPE`.
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+    }
     sock.set_nonblocking(true)?;
 
     Ok(sock)

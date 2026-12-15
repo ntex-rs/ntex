@@ -234,6 +234,26 @@ async fn from_unix_stream() {
     echo(&io).await;
 }
 
+/// STATEMENT: `from_unix_stream` registers a stream whose peer already wrote and closed,
+/// and the input queued before the close is read.
+///
+/// HOW:
+/// - Write to one end of a `UnixStream` pair and close it.
+/// - Register the other end with `from_unix_stream`.
+/// - Expect the written bytes, then the end of input.
+#[cfg(unix)]
+#[ntex::test]
+async fn from_unix_stream_closed_peer() {
+    let (sock, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.write_all(b"hello").unwrap();
+    drop(peer);
+
+    // Apple rejects `SO_NOSIGPIPE` on a socket that can neither send nor receive
+    let io = ntex_net::from_unix_stream(sock, SharedCfg::default()).unwrap();
+    assert_eq!(io.recv(&BytesCodec).await.unwrap().unwrap(), "hello");
+    assert!(io.recv(&BytesCodec).await.unwrap().is_none());
+}
+
 /// STATEMENT: `from_unix_socket` registers an accepted Unix domain socket with the IOCP
 /// reactor, and the Tokio and Compio reactors reject it.
 ///

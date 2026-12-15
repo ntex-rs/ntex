@@ -27,6 +27,10 @@
   which must be open and owned by the caller, and an attached one must stay
   open until it is detached
 
+* polling: `from_unix_stream()` and `from_tcp_stream()` accept a socket whose
+  peer already closed or reset it on Apple platforms. Setting `SO_NOSIGPIPE`
+  failed with `EINVAL`, and the input still queued in the socket was lost
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
