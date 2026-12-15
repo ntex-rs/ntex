@@ -148,8 +148,14 @@ impl Parser {
             return Ok(None);
         };
 
+        // the frame end can overflow on 32-bit targets with a frame size
+        // limit close to `usize::MAX`
+        let Some(end) = idx.checked_add(length) else {
+            return Err(ProtocolError::Overflow);
+        };
+
         // not enough data
-        if src.len() < idx + length {
+        if src.len() < end {
             return Ok(None);
         }
 
@@ -160,7 +166,6 @@ impl Parser {
         }
 
         // unmask
-        let end = idx + length;
         if let Some(mask) = mask {
             apply_mask(&mut src[idx..end], mask);
         }
@@ -580,6 +585,39 @@ mod tests {
         if let Err(ProtocolError::Overflow) = Parser::parse(&mut buf, false, 0) {
         } else {
             unreachable!("error");
+        }
+    }
+
+    /// STATEMENT: On 32-bit targets, a frame whose header and payload do not fit in `usize` fails
+    /// with `Overflow` instead of panicking, also without a frame size limit.
+    ///
+    /// HOW:
+    /// - For client and server parsing, announce the largest payload whose frame end fits in
+    ///   `usize` and expect the parser to wait for data, then one byte more and expect `Overflow`.
+    /// - Runs only on 32-bit targets, e.g. `i686-pc-windows-msvc`.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn test_parse_frame_end_overflow() {
+        for server in [false, true] {
+            // 2-byte header, 8-byte length and the 4-byte mask of client frames
+            let idx = if server { 14 } else { 10 };
+            for (length, overflow) in [(usize::MAX - idx, false), (usize::MAX - idx + 1, true)] {
+                let mut buf = BytesMut::from(&[0b1000_0010, if server { 0xFF } else { 0x7F }][..]);
+                buf.extend((length as u64).to_be_bytes());
+                if server {
+                    buf.extend([0u8; 4]);
+                }
+
+                let res = Parser::parse(&mut buf, server, usize::MAX);
+                if overflow {
+                    assert!(
+                        matches!(res, Err(ProtocolError::Overflow)),
+                        "server: {server}"
+                    );
+                } else {
+                    assert!(matches!(res, Ok(None)), "server: {server}");
+                }
+            }
         }
     }
 
