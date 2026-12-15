@@ -39,8 +39,8 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SCHANNEL_CRED, SCHANNEL_CRED_VERSION, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND,
     SP_PROT_SSL2_CLIENT, SP_PROT_SSL2_SERVER, SP_PROT_SSL3_CLIENT, SP_PROT_SSL3_SERVER,
     SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_0_SERVER, SP_PROT_TLS1_1_CLIENT, SP_PROT_TLS1_1_SERVER,
-    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER, SecApplicationProtocolNegotiationExt_ALPN,
-    TLS_PARAMETERS, UNISP_NAME_W,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER, SP_PROT_TLS1_3_CLIENT, SP_PROT_TLS1_3_SERVER,
+    SecApplicationProtocolNegotiationExt_ALPN, TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -79,6 +79,8 @@ pub struct ClientConfig {
     roots: Option<Arc<[crate::x509::Certificate]>>,
     /// Minimum TLS protocol version. Defaults to TLS 1.2.
     min_version: TlsVersion,
+    /// Maximum TLS protocol version. `None` leaves newer versions to system policy.
+    max_version: Option<TlsVersion>,
     /// Prebuilt `SECBUFFER_APPLICATION_PROTOCOLS` buffer. `None` disables ALPN.
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
@@ -107,6 +109,7 @@ impl ClientConfig {
             verify: true,
             roots: None,
             min_version: TlsVersion::Tls12,
+            max_version: None,
             alpn: alpn_buffer(DEFAULT_ALPN),
             cert: None,
             cred: Arc::default(),
@@ -153,6 +156,21 @@ impl ClientConfig {
     #[cfg(test)]
     pub(crate) fn min_version(&self) -> TlsVersion {
         self.min_version
+    }
+
+    /// Sets the maximum TLS protocol version enforced on the Schannel credentials.
+    ///
+    /// `None` removes the maximum.
+    pub(crate) fn set_max_version(mut self, version: Option<TlsVersion>) -> Self {
+        self.max_version = version;
+        // credentials carry the protocol restrictions
+        self.cred = Arc::default();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_version(&self) -> Option<TlsVersion> {
+        self.max_version
     }
 
     /// Set ALPN protocols offered to the server, in preference order.
@@ -203,6 +221,7 @@ impl ClientConfig {
             self.verify && self.roots.is_none(),
             self.cert.clone(),
             self.min_version,
+            self.max_version,
         )?);
         *cred = Some(new.clone());
         Ok(new)
@@ -279,8 +298,8 @@ impl ServerConfig {
     /// Schannel sends a certificate whose key type the client supports. A
     /// `min_version` disables older protocols on the credentials, and Windows
     /// policy can't enable them again. A TLS 1.3 minimum needs `SCH_CREDENTIALS`
-    /// (Windows 10 1809 and later) and a Windows version with a TLS 1.3 server.
-    /// See [`supports_tls13_server`].
+    /// (Windows 10 1809 and later) and a Windows version with TLS 1.3.
+    /// See [`supports_tls13`].
     pub(crate) fn with_min_version(
         certs: Vec<Certificate>,
         min_version: Option<TlsVersion>,
@@ -367,6 +386,7 @@ impl Credentials {
         auto_validation: bool,
         cert: Option<Certificate>,
         min_version: TlsVersion,
+        max_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
         // never pick a client certificate from the user's store on its own
         let mut flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_DEFAULT_CREDS;
@@ -380,6 +400,7 @@ impl Credentials {
             flags,
             cert.into_iter().collect(),
             Some(min_version),
+            max_version,
         )
     }
 
@@ -387,7 +408,7 @@ impl Credentials {
     fn inbound(certs: Vec<Certificate>, min_version: Option<TlsVersion>) -> io::Result<Self> {
         // do not map client certificates to Windows accounts
         let flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
-        Self::acquire(SECPKG_CRED_INBOUND, flags, certs, min_version)
+        Self::acquire(SECPKG_CRED_INBOUND, flags, certs, min_version, None)
     }
 
     /// Acquires inbound or outbound credentials with the configuration structure
@@ -395,12 +416,14 @@ impl Credentials {
     ///
     /// The certificates are retained alongside the handle. Failures are reported
     /// directly: an error with `SCH_CREDENTIALS` does not trigger a retry with
-    /// the legacy `SCHANNEL_CRED`.
+    /// the legacy `SCHANNEL_CRED`. Without either version bound, the system
+    /// default protocols apply.
     fn acquire(
         direction: u32,
         flags: u32,
         certs: Vec<Certificate>,
         min_version: Option<TlsVersion>,
+        max_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
         for cert in &certs {
             cert.publish_chain();
@@ -422,6 +445,8 @@ impl Credentials {
         let mut tls_params;
         let mut sch_cred;
         let mut schannel_cred;
+        let bounded = min_version.is_some() || max_version.is_some();
+        let min_version = min_version.unwrap_or(TlsVersion::Tls10);
         let auth_data = if supports_sch_credentials() {
             // SCH_CREDENTIALS enables the system default protocols, including TLS 1.3
             sch_cred = SCH_CREDENTIALS {
@@ -431,9 +456,9 @@ impl Credentials {
                 paCred: certs_ptr,
                 ..Default::default()
             };
-            if let Some(version) = min_version {
+            if bounded {
                 tls_params = TLS_PARAMETERS {
-                    grbitDisabledProtocols: disabled_protocols(direction, version),
+                    grbitDisabledProtocols: disabled_protocols(direction, min_version, max_version),
                     ..Default::default()
                 };
                 sch_cred.cTlsParameters = 1;
@@ -442,14 +467,15 @@ impl Credentials {
             (&raw mut sch_cred).cast()
         } else {
             // zero enables the system default protocols
-            let enabled = match min_version {
-                None => 0,
-                Some(version) => enabled_protocols(direction, version).ok_or_else(|| {
+            let enabled = if bounded {
+                enabled_protocols(direction, min_version, max_version).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "schannel: a TLS 1.3 minimum needs Windows 10 1809 or newer",
                     )
-                })?,
+                })?
+            } else {
+                0
             };
             schannel_cred = SCHANNEL_CRED {
                 dwVersion: SCHANNEL_CRED_VERSION,
@@ -490,8 +516,9 @@ impl Credentials {
     }
 }
 
-/// SSL 2.0, SSL 3.0, TLS 1.0, TLS 1.1 and TLS 1.2 flags for credentials of `direction`.
-fn protocol_flags(direction: u32) -> [u32; 5] {
+/// SSL 2.0, SSL 3.0, TLS 1.0, TLS 1.1, TLS 1.2 and TLS 1.3 flags for credentials of
+/// `direction`.
+fn protocol_flags(direction: u32) -> [u32; 6] {
     if direction == SECPKG_CRED_INBOUND {
         [
             SP_PROT_SSL2_SERVER,
@@ -499,6 +526,7 @@ fn protocol_flags(direction: u32) -> [u32; 5] {
             SP_PROT_TLS1_0_SERVER,
             SP_PROT_TLS1_1_SERVER,
             SP_PROT_TLS1_2_SERVER,
+            SP_PROT_TLS1_3_SERVER,
         ]
     } else {
         [
@@ -507,41 +535,66 @@ fn protocol_flags(direction: u32) -> [u32; 5] {
             SP_PROT_TLS1_0_CLIENT,
             SP_PROT_TLS1_1_CLIENT,
             SP_PROT_TLS1_2_CLIENT,
+            SP_PROT_TLS1_3_CLIENT,
         ]
     }
 }
 
-/// Protocols to disable in `TLS_PARAMETERS::grbitDisabledProtocols` for `min_version`.
-fn disabled_protocols(direction: u32, min_version: TlsVersion) -> u32 {
-    let [ssl2, ssl3, tls10, tls11, tls12] = protocol_flags(direction);
-    let mut disabled = ssl2 | ssl3;
-    if matches!(
-        min_version,
-        TlsVersion::Tls11 | TlsVersion::Tls12 | TlsVersion::Tls13
-    ) {
-        disabled |= tls10;
-    }
-    if matches!(min_version, TlsVersion::Tls12 | TlsVersion::Tls13) {
-        disabled |= tls11;
-    }
-    if matches!(min_version, TlsVersion::Tls13) {
-        disabled |= tls12;
-    }
-    disabled
+/// TLS 1.0 to 1.3 flags for credentials of `direction`, oldest first, each with
+/// whether it is within `min_version..=max_version`.
+fn tls_flags(
+    direction: u32,
+    min_version: TlsVersion,
+    max_version: Option<TlsVersion>,
+) -> [(u32, bool); 4] {
+    use crate::client::version_rank as rank;
+
+    let [_, _, tls10, tls11, tls12, tls13] = protocol_flags(direction);
+    [
+        (tls10, TlsVersion::Tls10),
+        (tls11, TlsVersion::Tls11),
+        (tls12, TlsVersion::Tls12),
+        (tls13, TlsVersion::Tls13),
+    ]
+    .map(|(flag, v)| {
+        let in_range =
+            rank(v) >= rank(min_version) && max_version.is_none_or(|max| rank(v) <= rank(max));
+        (flag, in_range)
+    })
 }
 
-/// Protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for `min_version`.
+/// Protocols to disable in `TLS_PARAMETERS::grbitDisabledProtocols` for
+/// `min_version..=max_version`. SSL is always disabled.
+fn disabled_protocols(
+    direction: u32,
+    min_version: TlsVersion,
+    max_version: Option<TlsVersion>,
+) -> u32 {
+    let [ssl2, ssl3, ..] = protocol_flags(direction);
+    tls_flags(direction, min_version, max_version)
+        .into_iter()
+        .filter(|(_, enabled)| !enabled)
+        .fold(ssl2 | ssl3, |disabled, (flag, _)| disabled | flag)
+}
+
+/// Protocols to enable in legacy `SCHANNEL_CRED::grbitEnabledProtocols` for
+/// `min_version..=max_version`.
 ///
-/// Returns `None` for TLS 1.3, which `SCHANNEL_CRED` can't enable. Returning
-/// zero instead would enable the system default protocols.
-fn enabled_protocols(direction: u32, min_version: TlsVersion) -> Option<u32> {
-    let [_, _, tls10, tls11, tls12] = protocol_flags(direction);
-    match min_version {
-        TlsVersion::Tls10 => Some(tls10 | tls11 | tls12),
-        TlsVersion::Tls11 => Some(tls11 | tls12),
-        TlsVersion::Tls12 => Some(tls12),
-        TlsVersion::Tls13 => None,
-    }
+/// Returns `None` if no protocol remains, as for a TLS 1.3 minimum, since
+/// `SCHANNEL_CRED` can't enable TLS 1.3. Returning zero instead would enable the
+/// system default protocols.
+fn enabled_protocols(
+    direction: u32,
+    min_version: TlsVersion,
+    max_version: Option<TlsVersion>,
+) -> Option<u32> {
+    let enabled = tls_flags(direction, min_version, max_version)
+        .into_iter()
+        // SCHANNEL_CRED can't enable TLS 1.3, the last entry
+        .take(3)
+        .filter(|(_, enabled)| *enabled)
+        .fold(0, |enabled, (flag, _)| enabled | flag);
+    (enabled != 0).then_some(enabled)
 }
 
 /// Major version and build number of the running Windows.
@@ -566,9 +619,9 @@ fn supports_sch_credentials() -> bool {
     os_version() >= (10, 17763)
 }
 
-/// Schannel has had a TLS 1.3 server since Windows Server 2022 (build 20348).
-/// Windows 11 includes it as well.
-pub(crate) fn supports_tls13_server() -> bool {
+/// Schannel has had TLS 1.3, client and server, since Windows Server 2022
+/// (build 20348). Windows 11 includes it as well.
+pub(crate) fn supports_tls13() -> bool {
     os_version() >= (10, 20348)
 }
 
@@ -1126,7 +1179,7 @@ mod tests {
         drop(store);
         let cert = Certificate::from_context(cert);
 
-        let err = Credentials::outbound(false, Some(cert), TlsVersion::Tls12).unwrap_err();
+        let err = Credentials::outbound(false, Some(cert), TlsVersion::Tls12, None).unwrap_err();
         let err = err.get_ref().unwrap().downcast_ref::<SspiError>().unwrap();
         assert_eq!(
             err.status,
@@ -1231,17 +1284,80 @@ mod tests {
     fn test_client_default_min_version_tls12() {
         let cfg = ClientConfig::new();
         assert_eq!(cfg.min_version(), TlsVersion::Tls12);
+        assert_eq!(cfg.max_version(), None);
 
-        let disabled = disabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version());
+        let disabled = disabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version(), None);
         assert_ne!(disabled & SP_PROT_SSL2_CLIENT, 0);
         assert_ne!(disabled & SP_PROT_SSL3_CLIENT, 0);
         assert_ne!(disabled & SP_PROT_TLS1_0_CLIENT, 0);
         assert_ne!(disabled & SP_PROT_TLS1_1_CLIENT, 0);
         assert_eq!(disabled & SP_PROT_TLS1_2_CLIENT, 0);
+        assert_eq!(disabled & SP_PROT_TLS1_3_CLIENT, 0);
         assert_eq!(
-            enabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version()),
+            enabled_protocols(SECPKG_CRED_OUTBOUND, cfg.min_version(), None),
             Some(SP_PROT_TLS1_2_CLIENT)
         );
+        assert!(cfg.credentials().is_ok());
+    }
+
+    /// STATEMENT: A maximum protocol version disables newer protocols on the credentials,
+    /// with both credential structures.
+    ///
+    /// HOW:
+    /// - Check the `SCH_CREDENTIALS` disabled mask for minimum 1.0 / maximum 1.1 and for
+    ///   minimum 1.2 / maximum 1.2, in both directions.
+    /// - Check the legacy `SCHANNEL_CRED` enabled mask for the same ranges, and that it
+    ///   has no protocol for a TLS 1.3 minimum.
+    /// - Check credentials can be acquired with a TLS 1.2 maximum.
+    #[test]
+    fn test_max_version_masks() {
+        for (direction, flags) in [
+            (
+                SECPKG_CRED_OUTBOUND,
+                [
+                    SP_PROT_TLS1_0_CLIENT,
+                    SP_PROT_TLS1_1_CLIENT,
+                    SP_PROT_TLS1_2_CLIENT,
+                    SP_PROT_TLS1_3_CLIENT,
+                ],
+            ),
+            (
+                SECPKG_CRED_INBOUND,
+                [
+                    SP_PROT_TLS1_0_SERVER,
+                    SP_PROT_TLS1_1_SERVER,
+                    SP_PROT_TLS1_2_SERVER,
+                    SP_PROT_TLS1_3_SERVER,
+                ],
+            ),
+        ] {
+            let [tls10, tls11, tls12, tls13] = flags;
+            let [ssl2, ssl3, ..] = protocol_flags(direction);
+            let ssl = ssl2 | ssl3;
+            let old = (TlsVersion::Tls10, Some(TlsVersion::Tls11));
+            let only12 = (TlsVersion::Tls12, Some(TlsVersion::Tls12));
+
+            assert_eq!(
+                disabled_protocols(direction, old.0, old.1),
+                ssl | tls12 | tls13
+            );
+            assert_eq!(
+                disabled_protocols(direction, only12.0, only12.1),
+                ssl | tls10 | tls11 | tls13
+            );
+            assert_eq!(
+                enabled_protocols(direction, old.0, old.1),
+                Some(tls10 | tls11)
+            );
+            assert_eq!(
+                enabled_protocols(direction, only12.0, only12.1),
+                Some(tls12)
+            );
+            assert_eq!(enabled_protocols(direction, TlsVersion::Tls13, None), None);
+        }
+
+        let cfg = ClientConfig::new().set_max_version(Some(TlsVersion::Tls12));
+        assert_eq!(cfg.max_version(), Some(TlsVersion::Tls12));
         assert!(cfg.credentials().is_ok());
     }
 }

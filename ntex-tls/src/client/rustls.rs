@@ -30,10 +30,18 @@ impl Backend for Rustls {
             Some(provider) => provider.clone(),
             None => crate::x509::crypto::provider().map_err(io::Error::other)?,
         };
-        let versions: &[&'static SupportedProtocolVersion] = match cfg.min_version {
-            Some(TlsVersion::Tls13) => &[&version::TLS13],
-            _ => &[&version::TLS12, &version::TLS13],
-        };
+        cfg.check_version_range()?;
+        let versions: &[&'static SupportedProtocolVersion] =
+            match (cfg.min_version, cfg.max_version) {
+                (_, Some(TlsVersion::Tls10 | TlsVersion::Tls11)) => {
+                    return Err(invalid(
+                        "rustls supports only TLS 1.2 and 1.3, maximum is lower".into(),
+                    ));
+                }
+                (Some(TlsVersion::Tls13), _) => &[&version::TLS13],
+                (_, Some(TlsVersion::Tls12)) => &[&version::TLS12],
+                _ => &[&version::TLS12, &version::TLS13],
+            };
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
             .map_err(|e| invalid(e.to_string()))?;

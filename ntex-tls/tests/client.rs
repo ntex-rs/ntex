@@ -567,7 +567,7 @@ fn config_debug() {
     let cfg = format!("{:?}", TlsClientConfig::default());
     assert!(
         cfg.starts_with(
-            "TlsClientConfig { verify: true, roots: None, alpn: [], min_version: None, identity: None"
+            "TlsClientConfig { verify: true, roots: None, alpn: [], min_version: None, max_version: None, identity: None"
         ),
         "{cfg}"
     );
@@ -1014,6 +1014,45 @@ async fn min_version<B: Backend>() {
     );
 }
 
+/// STATEMENT: The maximum protocol version is enforced, and a maximum below the
+/// minimum is rejected.
+///
+/// HOW:
+/// - Use a server that supports TLS 1.2 and 1.3.
+/// - Check that a maximum of TLS 1.2 negotiates TLS 1.2, and that a maximum of
+///   TLS 1.3 connects.
+/// - Check that a maximum of TLS 1.2 with a minimum of TLS 1.3, and a maximum of
+///   TLS 1.1 with the default minimum, fail `new` with `InvalidInput`.
+async fn max_version<B: Backend>() {
+    let pki = pki();
+    let server = Server::plain(&pki);
+    let cfg = TlsClientConfig::new().roots([pki.ca.clone()]);
+
+    let tls12 = connector::<B>(&cfg.clone().max_version(TlsVersion::Tls12));
+    let (client, srv) = handshake(&tls12, "localhost", &server).await;
+    let (client, srv) = (client.unwrap(), srv.unwrap());
+    assert_eq!(
+        client.query::<TlsVersion>().as_ref(),
+        Some(&TlsVersion::Tls12)
+    );
+    round_trip(&client, &srv).await;
+
+    let tls13 = connector::<B>(&cfg.clone().max_version(TlsVersion::Tls13));
+    let (client, srv) = handshake(&tls13, "localhost", &server).await;
+    round_trip(&client.unwrap(), &srv.unwrap()).await;
+
+    for cfg in [
+        cfg.clone()
+            .min_version(TlsVersion::Tls13)
+            .max_version(TlsVersion::Tls12),
+        cfg.max_version(TlsVersion::Tls11),
+    ] {
+        let err = build_error::<B>(&cfg);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{cfg:?}");
+        assert!(err.to_string().contains("below the minimum"), "{err}");
+    }
+}
+
 /// Server that requires a client certificate issued by `client.root`.
 fn client_auth_server(pki: &Pki, client: &ClientPki) -> Server {
     let opts = ServerOpts {
@@ -1125,6 +1164,11 @@ macro_rules! common_tests {
         #[ntex::test]
         async fn alpn() {
             super::alpn::<B>().await;
+        }
+
+        #[ntex::test]
+        async fn max_version() {
+            super::max_version::<B>().await;
         }
 
         #[test]
@@ -1262,6 +1306,21 @@ mod rustls {
     #[ntex::test]
     async fn min_version() {
         super::min_version::<B>().await;
+    }
+
+    /// STATEMENT: rustls rejects a maximum protocol version below TLS 1.2 with
+    /// `InvalidInput`, since it has no TLS 1.0 or 1.1.
+    ///
+    /// HOW:
+    /// - Build a connector with minimum TLS 1.0 and maximum TLS 1.1.
+    #[test]
+    fn max_version_below_tls12() {
+        let cfg = TlsClientConfig::new()
+            .min_version(TlsVersion::Tls10)
+            .max_version(TlsVersion::Tls11);
+        let err = build_error::<B>(&cfg);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("TLS 1.2 and 1.3"), "{err}");
     }
 
     /// STATEMENT: rustls rejects a host it can't use as a server name with `InvalidInput`.
@@ -1542,6 +1601,28 @@ mod schannel {
         super::invalid_host::<B>(&["a b"]).await;
     }
 
+    /// STATEMENT: A TLS 1.3 minimum fails against a TLS 1.2-only server on Windows
+    /// versions with TLS 1.3. On older Windows, it fails `new` with `InvalidInput`
+    /// naming the backend.
+    ///
+    /// HOW:
+    /// - Build a connector with minimum TLS 1.3.
+    /// - If that succeeds, run `min_version`: TLS 1.3 fails against a TLS 1.2-only
+    ///   server and TLS 1.2 connects.
+    /// - Otherwise the error is `InvalidInput` and starts with `schannel:`.
+    #[ntex::test]
+    async fn min_version() {
+        let cfg = TlsClientConfig::new().min_version(TlsVersion::Tls13);
+        match super::build::<B>(&cfg) {
+            Ok(_) => super::min_version::<B>().await,
+            // Windows before Server 2022 has no TLS 1.3
+            Err(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert!(err.to_string().starts_with("schannel:"), "{err}");
+            }
+        }
+    }
+
     /// STATEMENT: A minimum of TLS 1.2 connects to both TLS 1.2-only and default servers.
     ///
     /// HOW:
@@ -1771,26 +1852,21 @@ mod schannel {
     /// STATEMENT: Settings that Schannel can't honor fail `new` with `InvalidInput`.
     ///
     /// HOW:
-    /// - Build one connector with a minimum of TLS 1.3 and one with a client identity that
-    ///   has an ephemeral key (`testgen::client` loads it through the DER path).
+    /// - Build a connector with a client identity that has an ephemeral key
+    ///   (`testgen::client` loads it through the DER path).
     #[test]
     fn unsupported_settings() {
         let client = client_pki();
-        let cases = [
-            TlsClientConfig::new().min_version(TlsVersion::Tls13),
-            TlsClientConfig::new().identity(ntex_tls::x509::testgen::client(
-                &client.leaf,
-                &client.leaf_key,
-                &[&client.inter],
-            )),
-        ];
-        for cfg in &cases {
-            assert_eq!(
-                build_error::<B>(cfg).kind(),
-                io::ErrorKind::InvalidInput,
-                "{cfg:?}"
-            );
-        }
+        let cfg = TlsClientConfig::new().identity(ntex_tls::x509::testgen::client(
+            &client.leaf,
+            &client.leaf_key,
+            &[&client.inter],
+        ));
+        assert_eq!(
+            build_error::<B>(&cfg).kind(),
+            io::ErrorKind::InvalidInput,
+            "{cfg:?}"
+        );
     }
 
     /// STATEMENT: A client identity with a persisted key is sent to a server that

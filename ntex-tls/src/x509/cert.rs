@@ -562,6 +562,34 @@ pub(crate) mod tests {
         assert!(dbg.contains("127.0.0.1"), "{dbg}");
     }
 
+    /// STATEMENT: An empty CN gives an empty subject and a critical SAN extension on every
+    /// backend.
+    ///
+    /// HOW:
+    /// - Generate a self-signed and a CA-issued certificate with an empty CN and one DNS SAN.
+    /// - Check the subject is an empty DER name with no CN, the SAN is parsed, and the DER
+    ///   contains the SAN OID followed by a critical flag, unlike a certificate with a CN.
+    #[test]
+    fn empty_subject() {
+        const CRITICAL_SAN: [u8; 8] = [0x06, 0x03, 0x55, 0x1d, 0x11, 0x01, 0x01, 0xff];
+        let san = San {
+            dns: &["only.example"],
+            ..San::default()
+        };
+        let ca_key = testgen::key();
+        let ca = testgen::cert("ca", true, None, &ca_key, &San::default(), (-1, 1));
+        for issuer in [None, Some((&ca, &ca_key))] {
+            let c = testgen::cert("", false, issuer, &testgen::key(), &san, (-1, 1));
+            assert_eq!(c.subject_der(), [0x30, 0x00]);
+            assert_eq!(c.subject(), "");
+            assert_eq!(c.subject_cn(), None);
+            assert_eq!(c.is_self_issued(), issuer.is_none());
+            assert_eq!(c.san().dns, vec!["only.example"]);
+            assert!(c.der().windows(8).any(|w| w == CRITICAL_SAN));
+        }
+        assert!(!sample().der().windows(8).any(|w| w == CRITICAL_SAN));
+    }
+
     /// STATEMENT: Parsed certificate digests and encodings agree with OpenSSL.
     ///
     /// HOW:
