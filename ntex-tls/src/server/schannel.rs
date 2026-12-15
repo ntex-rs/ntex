@@ -20,7 +20,7 @@ impl Backend for Schannel {
 
     fn build(cfg: &TlsServerConfig) -> io::Result<ServerConfig> {
         let min_version = match cfg.min_version {
-            Some(TlsVersion::Tls13) if !crate::schannel::supports_tls13_server() => {
+            Some(TlsVersion::Tls13) if !crate::schannel::supports_tls13() => {
                 return Err(invalid(
                     "schannel: a TLS 1.3 minimum needs Windows Server 2022, Windows 11 or newer",
                 ));

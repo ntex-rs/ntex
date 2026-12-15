@@ -49,6 +49,7 @@ impl Backend for Openssl {
             }
             builder.set_cert_store(store.build());
         }
+        cfg.check_version_range()?;
         let min_version = match cfg.min_version {
             None | Some(TlsVersion::Tls12) => SslVersion::TLS1_2,
             Some(TlsVersion::Tls10) => SslVersion::TLS1,
@@ -60,8 +61,22 @@ impl Backend for Openssl {
                 return Err(invalid("openssl library doesn't support TLS 1.3".into()));
             }
         };
+        // without TLS 1.3 support, a TLS 1.3 maximum is the library's own
+        let max_version = match cfg.max_version {
+            None => None,
+            Some(TlsVersion::Tls10) => Some(SslVersion::TLS1),
+            Some(TlsVersion::Tls11) => Some(SslVersion::TLS1_1),
+            Some(TlsVersion::Tls12) => Some(SslVersion::TLS1_2),
+            #[cfg(ntex_openssl_tls13)]
+            Some(TlsVersion::Tls13) => Some(SslVersion::TLS1_3),
+            #[cfg(not(ntex_openssl_tls13))]
+            Some(TlsVersion::Tls13) => None,
+        };
         builder
             .set_min_proto_version(Some(min_version))
+            .map_err(|e| invalid(e.to_string()))?;
+        builder
+            .set_max_proto_version(max_version)
             .map_err(|e| invalid(e.to_string()))?;
         if !matches!(cfg.min_version, Some(TlsVersion::Tls10 | TlsVersion::Tls11)) {
             builder

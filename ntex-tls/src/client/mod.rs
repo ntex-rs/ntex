@@ -1,7 +1,7 @@
 //! Backend-neutral client TLS configuration and connector.
 //!
 //! [`TlsClientConfig`] describes client TLS settings (verification, trust roots,
-//! ALPN, minimum protocol version, client identity) without naming a backend.
+//! ALPN, protocol version range, client identity) without naming a backend.
 //! Backend-specific hooks (OpenSSL builder hook, rustls crypto provider) are
 //! ignored by the other backends. A [`Backend`] maps the settings to its native
 //! configuration, and [`TlsClientConnector`] opens a transport and runs the
@@ -107,6 +107,16 @@ pub type DefaultBackend = Rustls;
 #[cfg(all(not(windows), not(feature = "rustls"), feature = "openssl"))]
 pub type DefaultBackend = Openssl;
 
+/// Orders protocol versions, oldest first.
+pub(crate) fn version_rank(version: TlsVersion) -> u8 {
+    match version {
+        TlsVersion::Tls10 => 0,
+        TlsVersion::Tls11 => 1,
+        TlsVersion::Tls12 => 2,
+        TlsVersion::Tls13 => 3,
+    }
+}
+
 #[cfg(feature = "openssl")]
 type OpensslHook = std::sync::Arc<
     dyn Fn(&mut tls_openssl::ssl::SslConnectorBuilder) -> Result<(), tls_openssl::error::ErrorStack>
@@ -117,7 +127,8 @@ type OpensslHook = std::sync::Arc<
 /// Backend-neutral client TLS settings.
 ///
 /// Defaults: peer verification on, system trust roots, no ALPN, backend default
-/// minimum protocol version, no client identity, no backend hooks.
+/// minimum protocol version, no maximum protocol version, no client identity, no
+/// backend hooks.
 ///
 /// With rustls, a system trust root that is not valid when
 /// [`TlsClientConnector::new`] runs is ignored. A root that expires later stays
@@ -132,6 +143,7 @@ pub struct TlsClientConfig {
     pub(crate) roots: Option<Vec<Certificate>>,
     pub(crate) alpn: Vec<Vec<u8>>,
     pub(crate) min_version: Option<TlsVersion>,
+    pub(crate) max_version: Option<TlsVersion>,
     pub(crate) identity: Option<ClientIdentity>,
     #[cfg(feature = "openssl")]
     pub(crate) openssl_hook: Option<OpensslHook>,
@@ -153,6 +165,7 @@ impl TlsClientConfig {
             roots: None,
             alpn: Vec::new(),
             min_version: None,
+            max_version: None,
             identity: None,
             #[cfg(feature = "openssl")]
             openssl_hook: None,
@@ -209,10 +222,39 @@ impl TlsClientConfig {
     }
 
     /// Sets the minimum protocol version.
+    ///
+    /// The default is TLS 1.2. With Schannel, a TLS 1.3 minimum needs Windows
+    /// Server 2022, Windows 11 or newer. Otherwise [`TlsClientConnector::new`]
+    /// fails with `InvalidInput`.
     #[must_use]
     pub fn min_version(mut self, version: TlsVersion) -> Self {
         self.min_version = Some(version);
         self
+    }
+
+    /// Sets the maximum protocol version.
+    ///
+    /// The minimum defaults to TLS 1.2, so a maximum below TLS 1.2 needs a lower
+    /// [`min_version`](Self::min_version) too. A maximum below the minimum, or one
+    /// the backend can't offer (rustls has no TLS 1.0 or 1.1), fails
+    /// [`TlsClientConnector::new`] with `InvalidInput`.
+    #[must_use]
+    pub fn max_version(mut self, version: TlsVersion) -> Self {
+        self.max_version = Some(version);
+        self
+    }
+
+    /// Fails with `InvalidInput` if the maximum protocol version is below the
+    /// minimum, which defaults to TLS 1.2.
+    pub(crate) fn check_version_range(&self) -> io::Result<()> {
+        let min = self.min_version.unwrap_or(TlsVersion::Tls12);
+        match self.max_version {
+            Some(max) if version_rank(max) < version_rank(min) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("maximum protocol version {max:?} is below the minimum {min:?}"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Sets the client certificate chain and private key.
@@ -276,6 +318,7 @@ impl fmt::Debug for TlsClientConfig {
             .field("roots", &self.roots.as_ref().map(Vec::len))
             .field("alpn", &alpn)
             .field("min_version", &self.min_version)
+            .field("max_version", &self.max_version)
             .field("identity", &self.identity);
         #[cfg(feature = "openssl")]
         d.field("openssl_hook", &self.openssl_hook.is_some());

@@ -277,6 +277,15 @@ impl Certificate {
         &self.0.cert
     }
 
+    /// DER encodings of the other certificates imported with this one, in import order.
+    /// Empty for certificates loaded from a system store.
+    pub(crate) fn imported_chain(&self) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .chain
+            .iter()
+            .flat_map(|chain| chain.certs.iter().map(|c| c.der()))
+    }
+
     /// Takes ownership of a certificate context.
     #[cfg(all(test, feature = "openssl"))]
     pub(super) fn from_context(cert: win::CertContext) -> Self {

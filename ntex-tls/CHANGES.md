@@ -1,5 +1,24 @@
 # Changes
 
+## [4.12.4] - 2026-12-15
+
+* client: new `TlsClientConfig::max_version` sets the maximum protocol
+  version on every backend; a maximum below the minimum (TLS 1.2 by
+  default), or below TLS 1.2 with rustls, fails `TlsClientConnector::new`
+  with `InvalidInput`
+
+* client: the Schannel backend accepts a TLS 1.3 minimum on Windows Server
+  2022, Windows 11 and newer; before, it always failed with `InvalidInput`
+
+* x509: the `testgen` certificate generators accept an empty CN, which gives
+  an empty subject; the certificate then needs a SAN, which is marked
+  critical as RFC 5280 requires
+
+* x509: on Windows, `Identity::from_pkcs12` keeps the other archive
+  certificates in `chain()` and `ordered_chain()`, as on Unix; before, they
+  came from the system stores, so intermediates and roots that weren't
+  installed were lost
+
 ## [4.12.3] - 2026-12-14
 
 * server: new `TlsServerConfig::add_identity` adds a second identity, so a

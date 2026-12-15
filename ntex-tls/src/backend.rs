@@ -64,13 +64,15 @@ pub struct Rustls;
 ///
 /// # Client
 ///
-/// The client follows the system protocol policy. It verifies the server with
-/// the Windows trust store, or only with the configured
+/// The client follows the system protocol policy within the configured
+/// [`min_version`](crate::client::TlsClientConfig::min_version) and
+/// [`max_version`](crate::client::TlsClientConfig::max_version). It verifies the
+/// server with the Windows trust store, or only with the configured
 /// [`roots`](crate::client::TlsClientConfig::roots) when they are set.
 ///
 /// The following settings are not supported, and building the configuration
 /// fails with [`std::io::ErrorKind::InvalidInput`]:
-/// - A minimum version of TLS 1.3. Lower minimums follow the system policy.
+/// - A minimum version of TLS 1.3 before Windows Server 2022 and Windows 11.
 /// - Client identities with an ephemeral key, from the PEM, DER or PKCS#12
 ///   [`ClientIdentity`](crate::x509::ClientIdentity) loaders. Load the
 ///   identity from a certificate store or with the

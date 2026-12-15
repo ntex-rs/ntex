@@ -25,6 +25,10 @@
 //! mistake a self-issued certificate for another certificate with the same issuer name and
 //! serial number.
 //!
+//! The subject is the single CN given to the generator. An empty CN gives an empty subject,
+//! for certificates identified only by their SANs; the SAN extension is then critical, as
+//! RFC 5280 4.2.1.6 requires.
+//!
 //! CAs get a critical CA basic constraint, and CAs from [`constrained_ca`] also get a
 //! critical name constraints extension. SANs are written in `dns`, `uri`, `email`, `ip`
 //! order, and the extended key usage extension is optional and non-critical.
@@ -94,7 +98,8 @@ pub enum ExtKeyUsage {
 
 /// Generates a certificate for `key`, valid from `days.0` to `days.1` days relative to now.
 ///
-/// If `issuer` is `None`, the certificate is self-signed.
+/// If `issuer` is `None`, the certificate is self-signed. An empty `cn` gives an empty
+/// subject and needs at least one SAN.
 #[must_use]
 pub fn cert(
     cn: &str,
@@ -185,7 +190,17 @@ fn generate(
     validity: (i64, i64),
     ext: &Ext<'_>,
 ) -> Certificate {
+    assert!(
+        !cn.is_empty() || !san.is_empty(),
+        "an empty subject needs a SAN"
+    );
     Certificate::from_der(imp::cert(cn, ca, issuer, key, san, validity, ext)).unwrap()
+}
+
+impl San<'_> {
+    fn is_empty(&self) -> bool {
+        self.dns.is_empty() && self.uri.is_empty() && self.email.is_empty() && self.ip.is_empty()
+    }
 }
 
 /// Unix times `days` from now.
@@ -306,7 +321,9 @@ mod imp {
     ) -> Vec<u8> {
         let issuer = issuer.map(|(c, k)| (x509(c), k));
         let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+        if !cn.is_empty() {
+            name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+        }
         let name = name.build();
         let mut b = X509::builder().unwrap();
         b.set_version(2).unwrap();
@@ -325,9 +342,11 @@ mod imp {
             b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
                 .unwrap();
         }
-        let empty = [san.dns, san.uri, san.email].iter().all(|v| v.is_empty());
-        if !empty || !san.ip.is_empty() {
+        if !san.is_empty() {
             let mut alt = SubjectAlternativeName::new();
+            if cn.is_empty() {
+                alt.critical();
+            }
             san.dns.iter().for_each(|v| _ = alt.dns(v));
             san.uri.iter().for_each(|v| _ = alt.uri(v));
             san.email.iter().for_each(|v| _ = alt.email(v));
@@ -415,10 +434,13 @@ mod imp {
         }
     }
 
+    // rcgen makes the SAN extension critical when the name is empty
     fn params(cn: &str) -> CertificateParams {
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, cn);
+        if !cn.is_empty() {
+            params.distinguished_name.push(DnType::CommonName, cn);
+        }
         params
     }
 
@@ -468,7 +490,7 @@ mod imp {
         let cert = match issuer {
             None => p.self_signed(&key.0),
             Some((c, k)) => {
-                let issuer = Issuer::new(params(c.subject_cn().unwrap()), &k.0);
+                let issuer = Issuer::new(params(c.subject_cn().unwrap_or_default()), &k.0);
                 p.signed_by(&key.0, &issuer)
             }
         };
@@ -644,6 +666,10 @@ mod imp {
     }
 
     fn name(cn: &str) -> Vec<u8> {
+        if cn.is_empty() {
+            // an empty Name: SEQUENCE {}
+            return vec![0x30, 0x00];
+        }
         // quoted, so surrounding and repeated whitespace is preserved
         let x500 = wide(&format!("CN=\"{}\"", cn.replace('"', "\"\"")), "name").unwrap();
         let flags = CERT_X500_NAME_STR | CERT_NAME_STR_FORCE_UTF8_DIR_STR_FLAG;
@@ -765,7 +791,7 @@ mod imp {
                 rgAltEntry: entries.as_mut_ptr(),
             };
             let value = encode(X509_ALTERNATE_NAME, (&raw const info).cast());
-            ext_values.push((szOID_SUBJECT_ALT_NAME2, false, value));
+            ext_values.push((szOID_SUBJECT_ALT_NAME2, cn.is_empty(), value));
         }
         if !ext.eku.is_empty() {
             let mut oids: Vec<_> = ext

@@ -425,7 +425,15 @@ impl Identity {
             crate::x509::cng::check_pfx(der)?;
             let schannel = crate::schannel::Certificate::from_pkcs12(der, password)
                 .map_err(|e| Error::InvalidIdentity(e.to_string()))?;
-            Self::from_schannel(schannel)
+            // The other archive certificates, as on Unix. The chain engine only finds them if
+            // they are already in a system store.
+            let chain = schannel
+                .imported_chain()
+                .map(|der| Certificate::from_der(ntex_bytes::Bytes::copy_from_slice(der)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut identity = Self::from_schannel(schannel)?;
+            identity.chain = chain;
+            Ok(identity)
         }
         #[cfg(not(any(windows, all(unix, feature = "openssl"))))]
         {
@@ -497,8 +505,8 @@ impl Identity {
         &self.cert
     }
 
-    /// Returns the additional certificates, in input order or as selected by the native chain
-    /// engine.
+    /// Returns the additional certificates: in input order for DER, PEM and PKCS#12 input, or
+    /// as selected by the native chain engine for a system store certificate.
     ///
     /// See [`Identity::ordered_chain`] for the chain to present.
     #[must_use]
@@ -1324,10 +1332,9 @@ mod tests {
     /// STATEMENT: PKCS#12 imports preserve the matching key and extra certificates.
     ///
     /// HOW:
-    /// - Generate and load a password-protected archive, comparing certificates and keys.
+    /// - Generate and load a password-protected archive, comparing certificates and keys. The
+    ///   untrusted root isn't in any system store, so on Windows it must come from the archive.
     /// - Reject a wrong password, a malformed archive and a nonexistent source file.
-    /// - On Windows, the chain comes from the platform chain engine, which may not find the
-    ///   untrusted root. Only the chain's contents are checked there.
     #[cfg(any(windows, all(unix, feature = "openssl")))]
     #[test]
     fn pkcs12_roundtrip() {
@@ -1340,12 +1347,8 @@ mod tests {
 
         let id = Identity::from_pkcs12(&pfx, "pw").unwrap();
         assert_eq!(id.cert(), &leaf);
-        if cfg!(windows) {
-            assert!(id.chain().len() <= 1);
-            assert!(id.chain().iter().all(|c| c == &root));
-        } else {
-            assert_eq!(id.chain(), [root]);
-        }
+        assert_eq!(id.chain(), std::slice::from_ref(&root));
+        assert_eq!(id.ordered_chain(true).unwrap(), [root]);
         assert_eq!(id.private_key().public_key_der(), leaf.public_key_der());
         #[cfg(not(windows))]
         assert!(!format!("{id:?}").contains(&hex::encode(id.private_key_pkcs8_der())));
