@@ -445,16 +445,23 @@ where
                 )))
                 .await
             {
-                let svc = Rc::new(service);
-                if let Some(id) = id {
+                let service = Rc::new(service);
+                let svc = if let Some(id) = id {
                     let idx = id.get() as usize;
                     let mut cache = self.cache.borrow_mut();
                     if cache.len() <= idx {
                         cache.resize(idx + 1, None);
                     }
-                    cache[idx] = Some(svc.clone());
+                    cache[idx].get_or_insert_with(|| service.clone()).clone()
                 } else {
-                    *self.cache_default.borrow_mut() = Some(svc.clone());
+                    self.cache_default
+                        .borrow_mut()
+                        .get_or_insert_with(|| service.clone())
+                        .clone()
+                };
+                if !Rc::ptr_eq(&svc, &service) {
+                    // A concurrent request cached its service first; this one was never called.
+                    ctx.shutdown(&service).await;
                 }
                 svc
             } else {
@@ -593,6 +600,8 @@ mod tests {
         failed: Cell<bool>,
         notify_on_check: Cell<bool>,
         checks: Cell<usize>,
+        calls: Cell<usize>,
+        shutdowns: Cell<usize>,
         changed: ReadyNotifier,
         waker: RefCell<Option<Waker>>,
     }
@@ -630,7 +639,12 @@ mod tests {
             req: WebRequest<()>,
             _: Ctx<'_, Self>,
         ) -> Result<Self::Res, Self::Error> {
+            self.0.calls.set(self.0.calls.get() + 1);
             Ok(req)
+        }
+
+        async fn shutdown(&self, _: Ctx<'_, Self>) {
+            self.0.shutdowns.set(self.0.shutdowns.get() + 1);
         }
     }
 
@@ -1036,16 +1050,18 @@ mod tests {
         assert_eq!(filter.checks.get(), 1);
     }
 
-    /// STATEMENT: Concurrent cache replacement uses the new service despite a retained old service.
+    /// STATEMENT: Concurrent lazy creation keeps the first cached service and shuts down later duplicates.
     ///
     /// HOW:
-    /// - In a router with the identity filter, start three lazy creations for a route or default
-    ///   and cancel one before publication.
-    /// - Publish the first service, block it, and start aggregate readiness.
-    /// - Publish the second service and verify readiness recovers despite the retained old service.
-    /// - Notify the old service again and verify readiness succeeds without rechecking either service.
+    /// - With the identity filter, start three lazy creations for a route or default and cancel
+    ///   one before publication.
+    /// - Publish the first service, then block it and start aggregate readiness.
+    /// - Publish the second creation and verify its request waits for the cached first service
+    ///   while the duplicate is shut down without a readiness check or call.
+    /// - Release the first service and verify both futures complete and router shutdown reaches
+    ///   each service once.
     #[crate::rt_test]
-    async fn concurrent_creation_retires_old_entry() {
+    async fn concurrent_creation_keeps_first_entry() {
         for is_default in [false, true] {
             let gates = [Rc::new(Gate::default()), Rc::new(Gate::default())];
             let releases = Rc::new(RefCell::new(Vec::new()));
@@ -1077,6 +1093,20 @@ mod tests {
                 Rc::new(routes.build()),
                 default,
             ));
+            let cached = || {
+                if is_default {
+                    router.cache_default.borrow().clone().unwrap()
+                } else {
+                    router
+                        .cache
+                        .borrow()
+                        .iter()
+                        .flatten()
+                        .next()
+                        .unwrap()
+                        .clone()
+                }
+            };
             let srv = Pipeline::new((), router.clone());
             let path = if is_default { "/missing" } else { "/route" };
             let mut first = Box::pin(srv.call(TestRequest::with_uri(path).to_srv_request()));
@@ -1092,47 +1122,29 @@ mod tests {
             releases.next().unwrap().send(()).unwrap();
             first.await.unwrap();
             srv.ready().await.unwrap();
-            let previous = if is_default {
-                router.cache_default.borrow().as_ref().unwrap().clone()
-            } else {
-                router
-                    .cache
-                    .borrow()
-                    .iter()
-                    .flatten()
-                    .next()
-                    .unwrap()
-                    .clone()
-            };
+            let previous = cached();
+
             gates[0].blocked.set(true);
             gates[0].changed.notify();
             let mut ready = Box::pin(srv.ready());
             assert!(ready.as_mut().poll(&mut cx).is_pending());
             releases.next().unwrap().send(()).unwrap();
-            second.await.unwrap();
-            ready.await.unwrap();
-            assert!(releases.next().unwrap().send(()).is_err());
-            let current = if is_default {
-                router.cache_default.borrow().as_ref().unwrap().clone()
-            } else {
-                router
-                    .cache
-                    .borrow()
-                    .iter()
-                    .flatten()
-                    .next()
-                    .unwrap()
-                    .clone()
-            };
-            assert!(!Rc::ptr_eq(&previous, &current));
-            assert!(router.readiness.unknown.borrow().is_empty());
-            let old_checks = gates[0].checks.get();
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert!(Rc::ptr_eq(&previous, &cached()));
+            assert_eq!(gates[1].shutdowns.get(), 1);
+            assert_eq!((gates[1].checks.get(), gates[1].calls.get()), (0, 0));
+
+            gates[0].blocked.set(false);
             gates[0].changed.notify();
-            srv.ready().await.unwrap();
+            let (res, ready) = join(second, ready).await;
+            res.unwrap();
+            ready.unwrap();
+            assert!(releases.next().unwrap().send(()).is_err());
+            assert_eq!((gates[0].calls.get(), gates[1].calls.get()), (2, 0));
+            assert_eq!(gates[1].checks.get(), 0);
             assert!(router.readiness.unknown.borrow().is_empty());
-            assert_eq!(gates[0].checks.get(), old_checks);
-            assert_eq!(gates[1].checks.get(), 1);
             srv.shutdown().await;
+            assert_eq!((gates[0].shutdowns.get(), gates[1].shutdowns.get()), (1, 1));
             assert!(router.readiness.unknown.borrow().is_empty());
         }
     }

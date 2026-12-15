@@ -19,6 +19,11 @@
   notification added another entry, so the queue grew while the worker served
   no requests
 
+* web: When concurrent requests create the same route or default handler, the
+  app router keeps the first created service and shuts down the others;
+  before, each creation replaced the cached service and replaced services were
+  dropped without `shutdown`
+
 * client: The connection pool removes a host's entry once it has no idle
   http/1 connections left; before, an empty entry stayed for every host whose
   idle connections were all used up or closed
