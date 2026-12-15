@@ -768,7 +768,10 @@ impl<'a> From<&'a ResponseHead> for ResponseBuilder {
 
 impl fmt::Debug for ResponseBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let head = self.head.as_ref().unwrap();
+        // a builder that produced or transferred its response has no head
+        let Some(head) = self.head.as_ref() else {
+            return writeln!(f, "\nResponseBuilder (consumed)");
+        };
 
         let res = writeln!(
             f,
@@ -916,6 +919,25 @@ mod tests {
         resp.header(COOKIE, HeaderValue::from_static("cookie2=value2; "));
         let dbg = format!("{resp:?}");
         assert!(dbg.contains("ResponseBuilder"));
+    }
+
+    /// STATEMENT: Builder debug output does not panic after the builder produced or
+    /// transferred its response.
+    ///
+    /// HOW:
+    /// - Format a builder after `build()` and after `take()`, and check both are reported as
+    ///   consumed.
+    /// - Format the builder returned by `take()` and check it still shows its status.
+    #[test]
+    fn test_debug_consumed_builder() {
+        let mut builder = Response::Ok();
+        let _ = builder.build();
+        assert!(format!("{builder:?}").contains("ResponseBuilder (consumed)"));
+
+        let mut builder = Response::NotFound();
+        let taken = builder.take();
+        assert!(format!("{builder:?}").contains("ResponseBuilder (consumed)"));
+        assert!(format!("{taken:?}").contains("404 Not Found"));
     }
 
     /// STATEMENT: Response cookie builders preserve attributes and encode deletion as an expired empty cookie.
