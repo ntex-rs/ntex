@@ -74,6 +74,14 @@ impl Stream for TcpStream {
     }
 
     fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        // tokio writes several buffers with `writev`, which raises `SIGPIPE` on
+        // a closed connection; it writes one with `MSG_NOSIGNAL` already
+        #[cfg(unix)]
+        if let Some(flags) = crate::helpers::MSG_NOSIGNAL {
+            return self.try_io(tok_io::io::Interest::WRITABLE, || {
+                socket2::SockRef::from(self).send_vectored_with_flags(buf, flags)
+            });
+        }
         TcpStream::try_write_vectored(self, buf)
     }
 }
@@ -115,7 +123,7 @@ impl Stream for TcpSock {
     }
 
     fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.io.try_write_vectored(buf)
+        Stream::try_write_vectored(&*self.io, buf)
     }
 }
 
@@ -162,6 +170,12 @@ impl Stream for tok_io::net::UnixStream {
     }
 
     fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        // see `Stream::try_write_vectored()` for `TcpStream`
+        if let Some(flags) = crate::helpers::MSG_NOSIGNAL {
+            return self.try_io(tok_io::io::Interest::WRITABLE, || {
+                socket2::SockRef::from(self).send_vectored_with_flags(buf, flags)
+            });
+        }
         tok_io::net::UnixStream::try_write_vectored(self, buf)
     }
 }

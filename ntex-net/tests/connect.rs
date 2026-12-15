@@ -254,6 +254,70 @@ async fn from_unix_stream_closed_peer() {
     assert!(io.recv(&BytesCodec).await.unwrap().is_none());
 }
 
+/// STATEMENT: A write to a closed connection fails with `BrokenPipe` and does not raise
+/// `SIGPIPE`, whether it writes one buffer or several.
+///
+/// HOW:
+/// - Block `SIGPIPE` on the test thread, which runs the runtime and its writes. Linux
+///   keeps a blocked signal pending, although the test harness ignores `SIGPIPE`.
+/// - Register one end of a `UnixStream` pair whose peer shut down reading, so that
+///   writes fail with `EPIPE`.
+/// - Send one frame. On a second stream, encode three frames and send a fourth; each
+///   frame is a page of its own, so the write covers several buffers.
+/// - Expect each send to fail with `BrokenPipe`, and no `SIGPIPE` to be pending.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn closed_connection_write_does_not_raise_sigpipe() {
+    use std::{io, mem, net::Shutdown, os::unix::net::UnixStream, ptr};
+
+    use ntex::util::Either;
+
+    // SAFETY: `sigemptyset` initializes the set
+    let set = unsafe {
+        let mut set = mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGPIPE);
+        set
+    };
+    // SAFETY: an all-zero `sigset_t` is valid, `pthread_sigmask` overwrites it
+    let mut old = unsafe { mem::zeroed() };
+    // SAFETY: both sets are valid
+    let res = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old) };
+    assert_eq!(res, 0);
+
+    for frames in [1, 4] {
+        let (sock, peer) = UnixStream::pair().unwrap();
+        peer.shutdown(Shutdown::Read).unwrap();
+        let io = ntex_net::from_unix_stream(sock, SharedCfg::default()).unwrap();
+        for _ in 1..frames {
+            io.encode(Bytes::from_static(b"hello"), &BytesCodec)
+                .unwrap();
+        }
+        let res = io.send(Bytes::from_static(b"hello"), &BytesCodec).await;
+        assert!(
+            matches!(res, Err(Either::Right(ref e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "{res:?}"
+        );
+
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the set and the timeout are valid, the signal info is not requested
+        let sig =
+            unsafe { libc::sigtimedwait(&raw const set, ptr::null_mut(), &raw const timeout) };
+        assert_ne!(
+            sig,
+            libc::SIGPIPE,
+            "a write of {frames} frames raised SIGPIPE"
+        );
+    }
+
+    // SAFETY: the old set is valid
+    let res = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut()) };
+    assert_eq!(res, 0);
+}
+
 /// STATEMENT: `from_unix_socket` registers an accepted Unix domain socket with the IOCP
 /// reactor, and the Tokio and Compio reactors reject it.
 ///
