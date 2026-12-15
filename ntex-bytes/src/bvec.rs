@@ -840,7 +840,12 @@ impl BufMut for BytesMut {
 
     #[inline]
     unsafe fn advance_mut(&mut self, cnt: usize) {
-        // This call will panic if `cnt` is too big
+        // checked before the addition, which could otherwise wrap around
+        let remaining = self.storage.remaining();
+        assert!(
+            cnt <= remaining,
+            "cannot advance past `remaining_mut`: {cnt:?} <= {remaining:?}"
+        );
         self.storage.set_len(self.len() + cnt);
     }
 
@@ -894,11 +899,7 @@ unsafe impl bytes::buf::BufMut for BytesMut {
 
     #[inline]
     unsafe fn advance_mut(&mut self, cnt: usize) {
-        let remaining = BufMut::remaining_mut(self);
-        assert!(
-            cnt <= remaining,
-            "cannot advance past `remaining_mut`: {cnt:?} <= {remaining:?}"
-        );
+        // the native impl panics if `cnt` exceeds the allocated spare capacity
         BufMut::advance_mut(self, cnt);
     }
 

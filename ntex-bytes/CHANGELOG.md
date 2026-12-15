@@ -1,6 +1,10 @@
 # Changes
 
-## [1.16.5] - unreleased
+## [1.17.0] - 2026-12-15
+
+* `BufMut::advance_mut` on `BytesMut` panics when the count exceeds the spare
+  capacity, a count large enough to overflow the length no longer wraps it
+  around in release builds and shrinks the buffer
 
 * Allocating a buffer and `BytesMut::resize` write the new bytes through a
   raw pointer instead of creating a `&mut [u8]` that covers uninitialized
