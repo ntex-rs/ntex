@@ -51,6 +51,13 @@ const METADATA_SIZE_U32: u32 = METADATA_SIZE as u32;
 /// Maximum buffer capacity, offsets and sizes are stored as `u32`.
 pub(crate) const MAX_CAPACITY: usize = u32::MAX as usize - METADATA_SIZE;
 
+/// Largest reference count, [`Header::add_ref`] aborts above it.
+///
+/// Like `Arc`, the limit is half the counter range: the check fails long
+/// before the count wraps around to zero, also when other threads keep
+/// adding references before the first failing one aborts.
+const MAX_REFCOUNT: u32 = i32::MAX as u32;
+
 /// Smallest capacity `reserve` grows a buffer to, the same as `Vec<u8>`.
 const MIN_GROW_CAPACITY: usize = 8;
 
@@ -333,13 +340,9 @@ impl StorageVec {
             if self.len() <= INLINE_CAP {
                 Storage::from_ptr_inline(self.as_ptr(), self.len())
             } else {
-                let inner = self.0.as_ref();
-                let ref_cnt = inner.ref_count.fetch_add(1, Relaxed);
-                if ref_cnt == u32::MAX {
-                    abort();
-                }
-
-                Storage::from_shared_vec(self.0, inner.offset as usize, self.len())
+                Header::add_ref(self.0.as_ptr());
+                let offset = self.0.as_ref().offset as usize;
+                Storage::from_shared_vec(self.0, offset, self.len())
             }
         }
     }
@@ -369,11 +372,7 @@ impl StorageVec {
                 Storage::from_ptr_inline_prefix(ptr, self.len(), at)
             } else {
                 let inner = self.as_inner();
-                let ref_cnt = (*inner).ref_count.fetch_add(1, Relaxed);
-                if ref_cnt == u32::MAX {
-                    abort();
-                }
-
+                Header::add_ref(inner);
                 Storage::from_shared_vec(self.0, (*inner).offset as usize, at)
             };
             self.set_start(at);
@@ -740,6 +739,27 @@ impl Header {
         unsafe { (*ptr).ref_count.load(Acquire) == 1 }
     }
 
+    /// Adds a reference to the allocation.
+    ///
+    /// Aborts the process if the count exceeds [`MAX_REFCOUNT`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a live `Header` referenced by the caller. Only
+    /// `ref_count` is borrowed, the `BytesMut` handle may write other
+    /// fields concurrently.
+    #[inline]
+    pub(crate) unsafe fn add_ref(ptr: *const Header) {
+        // Relaxed is enough, the new reference is made from an existing one
+        // that keeps the allocation alive, see `Arc::clone`.
+        // SAFETY: The caller holds a reference to the live header; only its atomic refcount is
+        // accessed.
+        let old = unsafe { (*ptr).ref_count.fetch_add(1, Relaxed) };
+        if old > MAX_REFCOUNT {
+            abort();
+        }
+    }
+
     /// Returns the tracker charged with the allocation, null if none.
     ///
     /// # Safety
@@ -974,6 +994,39 @@ mod tests {
         }
         st.as_mut()[0] = 2;
         assert_eq!(handle.join().unwrap(), 1);
+    }
+
+    /// STATEMENT: Adding a reference to storage whose count is past `MAX_REFCOUNT` aborts the
+    /// process, the count is never allowed to wrap around to zero.
+    ///
+    /// HOW:
+    /// - In a child process, set the reference count of non-inline storage to
+    ///   `MAX_REFCOUNT + 1` and shallow-freeze it.
+    /// - Check that the child is terminated by `SIGABRT` instead of exiting.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "spawns a child process")]
+    fn add_ref_aborts_past_max_refcount() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        if std::env::var_os("NTEX_BYTES_REFCOUNT_CHILD").is_some() {
+            let st = StorageVec::from_slice(64, &[1; INLINE_CAP + 1]);
+            // SAFETY: The handle keeps the header alive; only its atomic refcount is accessed.
+            unsafe { (*st.0.as_ptr()).ref_count.store(MAX_REFCOUNT + 1, Relaxed) };
+            let _ = st.shallow_freeze();
+            return;
+        }
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stvec::tests::add_ref_aborts_past_max_refcount"])
+            .env("NTEX_BYTES_REFCOUNT_CHILD", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        // SIGABRT
+        assert_eq!(status.signal(), Some(6), "{status:?}");
     }
 
     fn pattern(len: usize) -> Vec<u8> {

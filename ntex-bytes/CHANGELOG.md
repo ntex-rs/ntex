@@ -1,5 +1,12 @@
 # Changes
 
+## [1.16.5] - unreleased
+
+* Sharing a buffer aborts once its reference count exceeds `i32::MAX`, like
+  `Arc`, instead of when the count wraps around past `u32::MAX`; a concurrent
+  clone could reuse the wrapped count before the abort and free a buffer that
+  is still referenced
+
 ## [1.16.4] - 2026-12-07
 
 * `BytePages::try_get_current_from` reclaims the consumed prefix of an empty,
