@@ -920,6 +920,32 @@ async fn client_read_until_eof_http11() {
     assert_eq!(bytes, Bytes::from_static(b"welcome!"));
 }
 
+/// STATEMENT: A body delimited by connection closure frees its connection slot once read to the end.
+///
+/// HOW:
+/// - Use `raw_server` to send `connection: close` without a content length to a client limited to
+///   one http/1 connection.
+/// - Read the taken payload until it ends and keep it alive.
+/// - Assert a second request completes within one second.
+#[ntex::test]
+async fn client_eof_delimited_payload_releases_connection() {
+    let addr = raw_server(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nwelcome!");
+    let client = Client::builder().build(ClientConfig::new().set_h1_connection_limit(1));
+    let url = format!("http://{addr}/");
+
+    let response = client.get(url.as_str()).send().await.unwrap();
+    let mut payload = response.take_payload();
+    let mut body = Vec::new();
+    while let Some(chunk) = ntex::util::stream_recv(&mut payload).await {
+        body.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(body, b"welcome!");
+
+    let response = ntex::time::timeout(Millis(1000), client.get(url.as_str()).send()).await;
+    assert!(response.is_ok_and(|res| res.is_ok()));
+    drop(payload);
+}
+
 /// STATEMENT: A response body cut off by peer EOF inside a chunk header fails with `UnexpectedEof`.
 ///
 /// HOW:
