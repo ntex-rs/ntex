@@ -367,7 +367,7 @@ impl Storage {
             KIND_INLINE => unsafe {
                 slice::from_raw_parts(self.inline_ptr_ro(), self.inline_len())
             },
-            // SAFETY: `StorageExt` guarantees the vtable pointer and length
+            // SAFETY: `StorageExt` guarantees a non-null pointer to `len` initialized bytes
             KIND_STEXT => unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) },
             // SAFETY: vec and static storage point to `len` initialized bytes
             _ => unsafe { slice::from_raw_parts(self.ptr, self.len) },

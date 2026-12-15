@@ -2,6 +2,15 @@
 
 ## [1.17.0] - 2026-12-15
 
+* The buffer capacity on 32-bit targets is limited to `isize::MAX` minus the
+  header size, so growing a large buffer no longer picks a capacity that
+  cannot be allocated, and a larger request panics with the capacity limit
+  message instead of a `LayoutError`
+
+* `BytePages` panics when its total length overflows `usize`, which shared
+  pages can reach on 32-bit targets, instead of wrapping the length around in
+  release builds
+
 * `BufMut::advance_mut` on `BytesMut` panics when the count exceeds the spare
   capacity, a count large enough to overflow the length no longer wraps it
   around in release builds and shrinks the buffer

@@ -48,8 +48,19 @@ const _: () = assert!(METADATA_SIZE == 32 && mem::align_of::<Header>() == 8);
 const _: () = assert!(METADATA_SIZE == 20 && mem::align_of::<Header>() == 4);
 const METADATA_SIZE_U32: u32 = METADATA_SIZE as u32;
 
-/// Maximum buffer capacity, offsets and sizes are stored as `u32`.
-pub(crate) const MAX_CAPACITY: usize = u32::MAX as usize - METADATA_SIZE;
+/// Maximum buffer capacity, offsets and sizes are stored as `u32`. On
+/// 32-bit targets the allocation, header included, is limited to
+/// `isize::MAX` bytes instead.
+pub(crate) const MAX_CAPACITY: usize = {
+    // the largest size `Layout` accepts for the header alignment
+    let max_alloc = isize::MAX as usize + 1 - mem::align_of::<Header>();
+    if max_alloc < u32::MAX as usize {
+        max_alloc - METADATA_SIZE
+    } else {
+        u32::MAX as usize - METADATA_SIZE
+    }
+};
+const _: () = assert!(shared_vec_layout(MAX_CAPACITY).is_ok());
 
 /// Largest reference count, [`Header::add_ref`] aborts above it.
 ///
@@ -203,15 +214,16 @@ impl StorageVec {
     }
 
     /// Insert a byte into the next slot and advance the len by 1.
-    pub(crate) fn put_u8(&mut self, n: u8) {
+    ///
+    /// # Safety
+    ///
+    /// The view must have at least one spare byte.
+    pub(crate) unsafe fn put_u8(&mut self, n: u8) {
+        debug_assert!(!self.is_full(), "put_u8 on a full buffer");
         let len = self.len();
-        // SAFETY: Callers reserve at least one spare byte, and this handle exclusively owns that
-        // slot.
-        unsafe {
-            let inner = self.as_inner();
-            (*inner).len += 1;
-            *self.as_ptr().add(len) = n;
-        }
+        let inner = self.as_inner();
+        (*inner).len += 1;
+        *self.as_ptr().add(len) = n;
     }
 
     /// Returns the spare capacity after the data.
@@ -970,7 +982,8 @@ mod tests {
     fn is_unique_synchronizes_with_release() {
         let mut st = StorageVec::with_capacity(64);
         for _ in 0..=INLINE_CAP {
-            st.put_u8(1);
+            // SAFETY: The 64-byte buffer has room for `INLINE_CAP + 1` bytes.
+            unsafe { st.put_u8(1) };
         }
         let other = st.shallow_freeze();
         assert!(!other.is_inline());
@@ -1047,7 +1060,8 @@ mod tests {
         assert!(st.capacity() >= 1070);
         assert_eq!(st.remaining(), st.capacity() - st.len());
         for i in 0..1000 {
-            st.put_u8(i as u8);
+            // SAFETY: The reservation above leaves room for these 1000 bytes.
+            unsafe { st.put_u8(i as u8) };
         }
         assert_eq!(&st.as_ref()[..70], &data[30..]);
         assert_eq!(st.len(), 1070);
@@ -1091,7 +1105,8 @@ mod tests {
         let page = st.0;
         let data = pattern(st.capacity());
         for b in &data {
-            st.put_u8(*b);
+            // SAFETY: `data` is as long as the capacity of the empty page.
+            unsafe { st.put_u8(*b) };
         }
         st.reserve(1);
         assert_eq!(st.page_size(), BytePageSize::Size16);
@@ -1315,7 +1330,8 @@ mod tests {
 
         for n in 0..=src.len() {
             let mut st = StorageVec::with_capacity(100);
-            st.put_u8(1);
+            // SAFETY: The new buffer is empty.
+            unsafe { st.put_u8(1) };
             assert_eq!(st.put_slice_partial(&src[..n]), n);
             assert_eq!(st.as_ref()[0], 1);
             assert_eq!(&st.as_ref()[1..], &src[..n]);
@@ -1333,7 +1349,8 @@ mod tests {
     #[test]
     fn put_slices_fits_spare_capacity() {
         let mut st = StorageVec::with_capacity(100);
-        st.put_u8(1);
+        // SAFETY: The new buffer is empty.
+        unsafe { st.put_u8(1) };
         let data = pattern(st.remaining());
         let (a, b) = data.split_at(data.len() / 2);
         st.put_slices(&[a, b]);
@@ -1342,7 +1359,8 @@ mod tests {
         assert_eq!(&st.as_ref()[1..], &data[..]);
 
         let mut st = StorageVec::with_capacity(100);
-        st.put_u8(1);
+        // SAFETY: The new buffer is empty.
+        unsafe { st.put_u8(1) };
         let data = pattern(st.remaining() + 1);
         let (a, b) = data.split_at(data.len() / 2);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.put_slices(&[a, b])));
@@ -1362,7 +1380,8 @@ mod tests {
         assert_eq!(st.remaining(), cap);
         assert!(!st.is_full());
 
-        st.put_u8(1);
+        // SAFETY: The new buffer is empty.
+        unsafe { st.put_u8(1) };
         assert_eq!(st.put_slice_partial(&pattern(50)), 50);
         assert_eq!(st.remaining(), cap - 51);
 

@@ -25,16 +25,22 @@ impl UninitSlice {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `ptr` references a valid memory region owned
-    /// by the caller representing a byte slice for the duration of `'a`.
+    /// For the lifetime `'a`:
+    ///
+    /// - `ptr` must be non-null, even when `len` is 0, and valid for reads and
+    ///   writes of `len` bytes within a single allocation.
+    /// - The memory must not be accessed through any pointer that is not
+    ///   derived from the returned slice.
+    ///
+    /// The bytes do not need to be initialized.
     ///
     /// # Examples
     ///
     /// ```
     /// use ntex_bytes::buf::UninitSlice;
     ///
-    /// let bytes = b"hello world".to_vec();
-    /// let ptr = bytes.as_ptr() as *mut _;
+    /// let mut bytes = b"hello world".to_vec();
+    /// let ptr = bytes.as_mut_ptr();
     /// let len = bytes.len();
     ///
     /// let slice = unsafe { UninitSlice::from_raw_parts_mut(ptr, len) };

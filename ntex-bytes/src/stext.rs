@@ -46,9 +46,11 @@ impl StorageVTable {
 /// `Bytes` trusts the values returned by `create` without checking them:
 ///
 /// - For the returned `(addr, len)` pair, and for every pair returned by the
-///   vtable's `clone`, `as_ptr` and `len` must describe memory that is
-///   readable for `len` bytes and stays valid and unchanged until `drop` is
-///   called for that pair.
+///   vtable's `clone`, `as_ptr` and `len` must describe initialized memory
+///   that is readable for `len` bytes within a single allocation and stays
+///   valid and unchanged until `drop` is called for that pair.
+/// - `as_ptr` must return a non-null pointer, also when `len` returns 0,
+///   empty data can use [`NonNull::dangling`](std::ptr::NonNull::dangling).
 /// - The vtable functions can be called from any thread.
 ///
 /// `Bytes` calls `drop` exactly once for each pair and does not use the pair
