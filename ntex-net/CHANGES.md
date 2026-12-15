@@ -12,6 +12,11 @@
   not closed until the runtime stopped, and a socket whose descriptor was
   closed already disabled the file table for every stream of the reactor
 
+* io-uring: Do not issue another receive when a receive ends without input
+  (`ENOBUFS`, `EINVAL` or `EAGAIN`) after reading was paused. It read one more
+  buffer past the read backpressure, and an idle paused connection held a
+  read buffer
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
