@@ -189,12 +189,6 @@ impl StorageVec {
         unsafe { slice::from_raw_parts_mut(self.as_ptr(), self.len()) }
     }
 
-    /// Return a mutable slice for the handle's view into the shared buffer
-    /// including potentially uninitialized bytes.
-    pub(crate) unsafe fn as_raw(&mut self) -> &mut [u8] {
-        slice::from_raw_parts_mut(self.as_ptr(), self.capacity())
-    }
-
     /// Return a raw pointer to data
     pub(crate) unsafe fn as_ptr(&self) -> *mut u8 {
         (self.0.as_ptr().cast::<u8>()).add((*self.0.as_ptr()).offset as usize)
@@ -410,8 +404,7 @@ impl StorageVec {
             // SAFETY: The reservation provides `additional` writable bytes, all filled before
             // increasing the length.
             unsafe {
-                let dst = self.as_raw()[len..].as_mut_ptr();
-                ptr::write_bytes(dst, value, additional);
+                ptr::write_bytes(self.spare_mut().as_mut_ptr(), value, additional);
                 self.set_len(new_len);
             }
         } else {
@@ -680,11 +673,9 @@ impl Header {
 
         // copy slice
         // SAFETY: The fresh, non-null allocation is aligned for `Header` and has room for
-        // `src.len()` data bytes.
+        // `src.len()` data bytes, which cannot overlap `src`.
         unsafe {
-            let dst = ptr.add(METADATA_SIZE);
-            let sl = slice::from_raw_parts_mut(dst, src.len());
-            sl.copy_from_slice(src);
+            ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(METADATA_SIZE), src.len());
             #[allow(clippy::cast_ptr_alignment)]
             NonNull::new_unchecked(ptr.cast::<Header>())
         }
