@@ -561,11 +561,18 @@ impl<F> Io<F> {
     /// than that is in flight at once, a full flush may complete before all
     /// of it reaches the peer. Respecting write backpressure keeps the
     /// outstanding size far below this limit.
+    ///
+    /// A filter error while processing queued output fails the filter chain
+    /// and stops the connection, as on any other filter failure; the error is
+    /// returned.
     pub fn poll_flush(&self, cx: &mut Context<'_>, full: bool) -> Poll<io::Result<()>> {
         let st = self.st();
 
-        // flush filter state
-        st.buffer.process_write_buf_force(self)?;
+        // flush filter state; a failed chain stops the connection, so the
+        // error is returned by `consolidate_write_state`
+        if let Err(e) = st.buffer.process_write_buf_force(self) {
+            self.fail_filters(e);
+        }
         self.consolidate_write_state(false)?;
 
         let len = st.write_outstanding();

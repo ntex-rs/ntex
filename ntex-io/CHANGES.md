@@ -19,6 +19,12 @@
   from already buffered input to the dispatcher, and sends output the filter
   writes for that input without waiting for the next application write.
 
+* A filter error during `Io::poll_flush`, `Io::flush` or `Io::send` now fails
+  the filter chain and stops the connection, as it does when the write task
+  sees the error. Previously the error was returned but the connection stayed
+  active, and output the filter queued before failing, such as a TLS alert,
+  was not scheduled for writing.
+
 ## [4.10.3] - 2026-12-14
 
 * Raise the default write backpressure watermark from about 64 KiB to 256 KiB
