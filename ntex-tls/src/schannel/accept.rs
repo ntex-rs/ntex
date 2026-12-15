@@ -482,17 +482,27 @@ mod tests {
     /// produce errors.
     ///
     /// HOW:
-    /// - Check an untrusted fixture certificate fails both client and server handshakes.
-    /// - Send HTTP plaintext and check the accept error is not EOF. Then close a peer and check
-    ///   `UnexpectedEof`.
+    /// - Check an untrusted fixture certificate fails both client and server handshakes, and the
+    ///   server error carries the failed `AcceptSecurityContext` call as `SspiError`.
+    /// - Send HTTP plaintext and check the accept error is not EOF and carries the same
+    ///   `SspiError`. Then close a peer and check `UnexpectedEof`.
     #[ntex::test]
     async fn test_accept_handshake_failure() {
+        fn sspi_operation(err: &io::Error) -> Option<&'static str> {
+            let err = err
+                .get_ref()?
+                .downcast_ref::<crate::schannel::SspiError>()?;
+            Some(err.operation())
+        }
+
         let config = ServerConfig::new(identity()).unwrap();
 
         // the client does not trust the self-signed certificate
         let (client, server) = handshake_pair(&config, ClientConfig::new(), "localhost").await;
         assert!(client.is_err());
-        assert!(server.is_err());
+        let err = server.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+        assert_eq!(sspi_operation(&err), Some("AcceptSecurityContext"), "{err}");
 
         // not a TLS client
         let (cli, srv) = IoTest::create();
@@ -500,7 +510,8 @@ mod tests {
         let err = accept_io(Io::new(srv, SharedCfg::new("SRV")), &config)
             .await
             .unwrap_err();
-        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+        assert_eq!(sspi_operation(&err), Some("AcceptSecurityContext"), "{err}");
 
         // the client disconnects during the handshake
         let (cli, srv) = IoTest::create();

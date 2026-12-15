@@ -24,6 +24,10 @@
 //! types, received SNI, TLS version, cipher, and
 //! [`ntex_io::types::HttpProtocol`]. Only a negotiated `h2` reports HTTP/2.
 //! Absent or other ALPN values report HTTP/1.
+//!
+//! Failed SSPI calls, e.g. a handshake the peer breaks off or a record that
+//! fails to decrypt, return [`io::ErrorKind::Other`] errors that carry an
+//! [`SspiError`] with the operation and its status.
 #![cfg(windows)]
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{any, cell::UnsafeCell, io, mem, ptr, task::Poll};
@@ -1105,13 +1109,43 @@ fn sspi_error(context: &'static str, status: windows_sys::core::HRESULT) -> io::
     io::Error::other(SspiError { context, status })
 }
 
-/// Diagnostic payload for an `io::ErrorKind::Other` SSPI failure.
-#[derive(Debug)]
-struct SspiError {
+/// A failed SSPI call, carried by an [`io::ErrorKind::Other`] error.
+///
+/// Schannel handshakes, record encryption and decryption, and credential setup
+/// report SSPI failures this way, e.g. a malformed or rejected handshake from
+/// the peer, a received fatal alert, or a record that fails to decrypt.
+/// Get it from the I/O error with [`io::Error::get_ref`] and `downcast_ref`:
+///
+/// ```
+/// use ntex_tls::schannel::SspiError;
+///
+/// fn sspi_status(err: &std::io::Error) -> Option<i32> {
+///     let err = err.get_ref()?.downcast_ref::<SspiError>()?;
+///     Some(err.status())
+/// }
+///
+/// assert_eq!(sspi_status(&std::io::Error::other("other failure")), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SspiError {
     /// Operation or queried attribute that failed.
     context: &'static str,
     /// Original signed HRESULT, formatted as an unsigned hexadecimal value.
     status: windows_sys::core::HRESULT,
+}
+
+impl SspiError {
+    /// SSPI function that failed, e.g. `AcceptSecurityContext` or
+    /// `DecryptMessage`, with the queried attribute for attribute queries.
+    pub fn operation(&self) -> &'static str {
+        self.context
+    }
+
+    /// `SECURITY_STATUS` returned by the call, a signed `HRESULT` such as
+    /// `SEC_E_ILLEGAL_MESSAGE`.
+    pub fn status(&self) -> i32 {
+        self.status
+    }
 }
 
 impl std::fmt::Display for SspiError {
@@ -1182,9 +1216,10 @@ mod tests {
         let err = Credentials::outbound(false, Some(cert), TlsVersion::Tls12, None).unwrap_err();
         let err = err.get_ref().unwrap().downcast_ref::<SspiError>().unwrap();
         assert_eq!(
-            err.status,
+            err.status(),
             windows_sys::Win32::Foundation::SEC_E_UNKNOWN_CREDENTIALS
         );
+        assert_eq!(err.operation(), "AcquireCredentialsHandleW");
     }
 
     /// STATEMENT: Client configurations share cached credentials until
