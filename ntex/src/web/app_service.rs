@@ -362,9 +362,7 @@ where
                     if let Some(id) = id {
                         let hnd = self.cache.borrow().get(id).cloned().flatten();
                         if let Some(hnd) = hnd {
-                            let pending = OnDropFn::new(|| {
-                                self.readiness.unknown.borrow_mut().push(id);
-                            });
+                            let pending = OnDropFn::new(|| self.readiness.queue(id));
                             ctx.ready(&hnd).await?;
                             pending.cancel();
                         }
@@ -507,7 +505,15 @@ impl RouterReadiness {
                 .expect("router readiness revision exhausted"),
         );
         if id != usize::MAX {
-            self.unknown.borrow_mut().push(id);
+            self.queue(id);
+        }
+    }
+
+    /// Queues a cached handler for a readiness recheck unless it is already queued.
+    fn queue(&self, id: usize) {
+        let mut unknown = self.unknown.borrow_mut();
+        if !unknown.contains(&id) {
+            unknown.push(id);
         }
     }
 }
@@ -789,7 +795,8 @@ mod tests {
     /// HOW:
     /// - Cache many routes and a default, leaving one unavailable route uncreated.
     /// - Probe raw readiness through the same pipeline with both caches mutably borrowed.
-    /// - Notify resource zero and another route repeatedly, checking their tags and targeted rechecks.
+    /// - Notify resource zero and another route repeatedly, checking each is queued once and
+    ///   rechecked once.
     /// - Invalidate the default and filter independently and verify unaffected entries stay cached.
     #[crate::rt_test]
     async fn cached_readiness_targets_changed_entries() {
@@ -826,11 +833,7 @@ mod tests {
             for _ in 0..3 {
                 gates[id].changed.notify();
             }
-            {
-                let unknown = router.readiness.unknown.borrow();
-                assert!(!unknown.is_empty());
-                assert!(unknown.iter().all(|tag| *tag == id));
-            }
+            assert_eq!(*router.readiness.unknown.borrow(), [id]);
             probe.call(None).await.unwrap();
             assert!(router.readiness.unknown.borrow().is_empty());
         }
@@ -898,6 +901,46 @@ mod tests {
         assert!(router.readiness.unknown.borrow().is_empty());
         assert_eq!(gates[0].checks.get(), checks);
         assert_eq!(filter.checks.get(), 1);
+    }
+
+    /// STATEMENT: A cancelled aggregate check does not queue its handler a second time.
+    ///
+    /// HOW:
+    /// - Block a cached handler and start a raw check that waits for it.
+    /// - Notify the handler again, so it is queued while the check is pending, then cancel the check.
+    /// - Verify the handler is queued once and readiness recovers once it is released.
+    #[crate::rt_test]
+    async fn cancelled_check_does_not_requeue_queued_handler() {
+        let gate = Rc::new(Gate::default());
+        let router = router(
+            Rc::new(Gate::default()),
+            std::slice::from_ref(&gate),
+            Rc::new(Gate::default()),
+        );
+        let srv = Pipeline::new((), CheckRouter(router.clone()));
+        srv.call(Some(TestRequest::with_uri("/0").to_srv_request()))
+            .await
+            .unwrap();
+        srv.call(None).await.unwrap();
+
+        gate.blocked.set(true);
+        gate.changed.notify();
+        let mut check = Box::pin(srv.call(None));
+        assert!(
+            check
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(router.readiness.unknown.borrow().is_empty());
+        gate.changed.notify();
+        drop(check);
+        assert_eq!(*router.readiness.unknown.borrow(), [0]);
+
+        gate.blocked.set(false);
+        gate.changed.notify();
+        srv.call(None).await.unwrap();
+        assert!(router.readiness.unknown.borrow().is_empty());
     }
 
     /// STATEMENT: Failed cached handlers are retried until their readiness recovers.
