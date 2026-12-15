@@ -1,5 +1,12 @@
 # Changes
 
+## [4.15.1] - unreleased
+
+* polling: Read input still queued when epoll reports a peer hang-up
+  (`EPOLLHUP`), also while reads are paused, instead of stopping the
+  connection. The input was lost on Linux, for example from a Unix domain
+  socket whose peer wrote and closed
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
