@@ -1032,9 +1032,9 @@ impl Clone for BytesMut {
 impl FromIterator<u8> for BytesMut {
     fn from_iter<T: IntoIterator<Item = u8>>(into_iter: T) -> Self {
         let iter = into_iter.into_iter();
-        let (min, maybe_max) = iter.size_hint();
-
-        let mut out = BytesMut::with_capacity(maybe_max.unwrap_or(min));
+        // the upper bound can be far above the number of items, e.g. for
+        // `filter`, the buffer grows past the lower bound as needed
+        let mut out = BytesMut::with_capacity(iter.size_hint().0);
         out.extend(iter);
         out
     }
