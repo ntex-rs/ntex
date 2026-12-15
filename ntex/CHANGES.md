@@ -14,6 +14,10 @@
   backward while a request is served; the request duration is measured on a
   monotonic clock from `time::now()`
 
+* client: The connection pool removes a host's entry once it has no idle
+  http/1 connections left; before, an empty entry stayed for every host whose
+  idle connections were all used up or closed
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a
