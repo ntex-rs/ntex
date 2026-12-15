@@ -46,6 +46,11 @@
   produced a response or was transferred with `take()`; it is now shown as
   consumed
 
+* web: Fix a memory leak of the resource map of every `App` with a scope, and a
+  stack overflow when `HttpRequest::resource_map()` of such an app is formatted
+  with `Debug`; before, a scope's resource map and its parent referred to each
+  other with strong references
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, rc::Weak};
 
 use urly::{Url, quoting::Component, quoting::quote};
 
@@ -15,7 +15,8 @@ use crate::web::{error::UrlGenerationError, httprequest::HttpRequest};
 pub struct ResourceMap {
     #[allow(dead_code)]
     root: ResourceDef,
-    parent: RefCell<Option<Rc<ResourceMap>>>,
+    // weak, the parent owns this map through its patterns
+    parent: RefCell<Weak<ResourceMap>>,
     named: HashMap<String, ResourceDef>,
     patterns: Vec<(ResourceDef, Option<Rc<ResourceMap>>)>,
 }
@@ -25,7 +26,7 @@ impl ResourceMap {
     pub fn new(root: ResourceDef) -> Self {
         ResourceMap {
             root,
-            parent: RefCell::new(None),
+            parent: RefCell::new(Weak::new()),
             named: HashMap::default(),
             patterns: Vec::new(),
         }
@@ -58,7 +59,7 @@ impl ResourceMap {
     pub(crate) fn build(&self, current: &Rc<ResourceMap>) {
         for (_, nested) in &self.patterns {
             if let Some(nested) = nested {
-                *nested.parent.borrow_mut() = Some(current.clone());
+                *nested.parent.borrow_mut() = Rc::downgrade(current);
                 nested.build(nested);
             }
         }
@@ -167,7 +168,8 @@ impl ResourceMap {
         U: Iterator<Item = I>,
         I: AsRef<str>,
     {
-        if let Some(ref parent) = *self.parent.borrow() {
+        let parent = self.parent.borrow().upgrade();
+        if let Some(parent) = parent {
             parent.fill_root(path, elements)?;
         }
         build_path(&self.root, path, elements)
@@ -183,7 +185,8 @@ impl ResourceMap {
         U: Iterator<Item = I>,
         I: AsRef<str>,
     {
-        if let Some(ref parent) = *self.parent.borrow() {
+        let parent = self.parent.borrow().upgrade();
+        if let Some(parent) = parent {
             parent.patterns_for(name, path, elements)
         } else {
             Ok(None)
@@ -351,5 +354,67 @@ mod tests {
         let mut b = ResourceDef::new("/b");
         b.set_name("index");
         rmap.add(&mut b, None);
+    }
+
+    /// STATEMENT: A linked resource map tree is freed once the last reference to its root
+    /// is dropped.
+    ///
+    /// HOW:
+    /// - Link a root with a nested map that has a nested map of its own, as the app does.
+    /// - Drop every `Rc` and assert no map of the tree can be upgraded.
+    #[test]
+    fn nested_maps_are_freed() {
+        let mut inner = ResourceMap::new(ResourceDef::root_prefix("/b"));
+        let mut res = ResourceDef::new("/{id}");
+        res.set_name("inner");
+        inner.add(&mut res, None);
+        let inner = Rc::new(inner);
+        let mut nested = ResourceMap::new(ResourceDef::root_prefix("/a"));
+        nested.add(&mut ResourceDef::root_prefix("/b"), Some(inner.clone()));
+        let nested = Rc::new(nested);
+        let mut root = ResourceMap::new(ResourceDef::new(""));
+        root.add(&mut ResourceDef::root_prefix("/a"), Some(nested.clone()));
+        let root = Rc::new(root);
+        root.build(&root);
+
+        let req = TestRequest::default().to_http_request();
+        assert_eq!(
+            inner.url_for(&req, "inner", ["1"]).unwrap().as_str(),
+            "http://localhost:8080/a/b/1"
+        );
+
+        let maps = [
+            Rc::downgrade(&root),
+            Rc::downgrade(&nested),
+            Rc::downgrade(&inner),
+        ];
+        drop((root, nested, inner));
+        assert!(maps.iter().all(|map| map.upgrade().is_none()));
+    }
+
+    /// STATEMENT: The resource map of an app with a scope can be formatted with `Debug`.
+    ///
+    /// HOW:
+    /// - Serve an app with a scope and a handler that returns `req.resource_map()` formatted
+    ///   with `Debug`.
+    /// - Call the handler and assert the response lists the root and the scope's map.
+    #[crate::rt_test]
+    async fn debug_with_scope() {
+        use crate::web::{self, App, HttpRequest, test};
+
+        let srv = test::init_service(
+            App::new()
+                .service(web::scope("/a").route("/b", web::get().to(async || "b")))
+                .route(
+                    "/",
+                    web::get().to(async |req: HttpRequest| format!("{:?}", req.resource_map())),
+                ),
+        )
+        .await;
+        let resp = test::call_service(&srv, test::TestRequest::with_uri("/").to_request()).await;
+        assert!(resp.status().is_success());
+        let body = test::read_body(resp).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(body.matches("ResourceMap").count(), 2, "{body}");
     }
 }
