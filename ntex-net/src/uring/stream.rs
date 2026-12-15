@@ -1112,6 +1112,9 @@ impl StreamOpsStorage {
                 cqueue::sock_nonempty(flags)
             );
 
+            // a cancel that does not reissue the receive paused reading
+            let paused =
+                item.flags.contains(Flags::RD_CANCELING) && !item.flags.contains(Flags::RD_REISSUE);
             // reset op reference, a pending cancel lost the race
             // with this completion and has nothing to cancel anymore
             let _ = item.rd_op.take();
@@ -1124,7 +1127,13 @@ impl StreamOpsStorage {
                     res,
                     item.ctx.id()
                 );
-                self.recv_more(id, buf, true, api);
+                if paused {
+                    // returned as the cancel would have returned it, the next
+                    // resume submits the receive
+                    let _ = item.ctx.release_read_buf(buf, Poll::Pending);
+                } else {
+                    self.recv_more(id, buf, true, api);
+                }
             } else {
                 if let Ok(size) = res
                     && size > 0
@@ -1174,6 +1183,10 @@ impl StreamOpsStorage {
             cqueue::sock_nonempty(flags)
         );
 
+        // a cancel that does not reissue the receive paused reading, a receive
+        // ended without input is submitted by the next resume then
+        let paused =
+            item.flags.contains(Flags::RD_CANCELING) && !item.flags.contains(Flags::RD_REISSUE);
         let _ = item.rd_op.take();
         item.flags.remove(Flags::RD_CANCELING | Flags::RD_REISSUE);
 
@@ -1200,16 +1213,24 @@ impl StreamOpsStorage {
             Err(ref e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                 // all ring buffers are in use, receive into a buffer of its own
                 item.flags.insert(Flags::RD_DIRECT);
-                self.recv(id, false, api);
+                if !paused {
+                    self.recv(id, false, api);
+                }
             }
             Err(ref e) if multi && e.raw_os_error() == Some(libc::EINVAL) => {
                 // the kernel cannot limit a multishot receive (Linux 6.17),
                 // an unlimited one would grow the read buffer past the read
                 // backpressure. Ring receives take one input each from now on
                 self.recv_multi = false;
-                self.recv(id, true, api);
+                if !paused {
+                    self.recv(id, true, api);
+                }
             }
-            ref res if is_would_block(res) => self.recv(id, true, api),
+            ref res if is_would_block(res) => {
+                if !paused {
+                    self.recv(id, true, api);
+                }
+            }
             res => {
                 item.flags.insert(eof_flags(&res));
                 let res = match res {
@@ -2620,6 +2641,77 @@ mod tests {
             dispatch_until(&reactor, || io.read_dst_size() == len);
         }
         assert!(io.with_read_dst(|buf| buf[..] == b"ab"[..]));
+    }
+
+    /// STATEMENT: A receive that ends without input after reading was paused issues no
+    /// other receive, whether the buffer ring was empty, the kernel could not limit the
+    /// multishot receive or it would block. The next resume issues it.
+    ///
+    /// HOW:
+    /// - For a ring receive with `ENOBUFS`, `EINVAL` and `EAGAIN`, and a direct receive
+    ///   with `EAGAIN`: enable multishot receives, register a stream, make it read into
+    ///   buffers of its own for the direct receive, resume reading and check a
+    ///   multishot `RecvRing` or a direct `Recv` is armed.
+    /// - Pause reading, then complete the receive with that error and no buffer, as
+    ///   its final completion arriving before the cancel ran.
+    /// - Check the stream has no receive and the receive's operation was released
+    ///   without another one being stored.
+    /// - Resume reading and check the receive the error asks for is armed: a direct
+    ///   `Recv` after `ENOBUFS` or a direct `EAGAIN`, a single-input `RecvRing` after
+    ///   `EINVAL`, a multishot `RecvRing` after a ring `EAGAIN`.
+    #[ntex::test]
+    async fn receive_ended_while_paused_is_not_reissued() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        if ops.0.with(|st| st.bufs.is_none()) {
+            // kernel without provided buffer rings
+            return;
+        }
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+        let is_direct = |op: &Operation| matches!(op, Operation::Recv { .. });
+        let is_single = |op: &Operation| matches!(op, Operation::RecvRing { multi: false, .. });
+        let is_multi = |op: &Operation| matches!(op, Operation::RecvRing { multi: true, .. });
+
+        for (direct, err, next) in [
+            (
+                false,
+                libc::ENOBUFS,
+                &is_direct as &dyn Fn(&Operation) -> bool,
+            ),
+            (false, libc::EINVAL, &is_single),
+            (false, libc::EAGAIN, &is_multi),
+            (true, libc::EAGAIN, &is_direct),
+        ] {
+            // the faked completions below leave the kernel untouched, nothing is
+            // dispatched
+            ops.0.with(|st| st.recv_multi = true);
+            let (_io, ctl, _peer) = register(&ops);
+            if direct {
+                ops.0
+                    .with(|st| st.streams[ctl.id].flags.insert(Flags::RD_DIRECT));
+            }
+            ctl.resume_read();
+            let armed: &dyn Fn(&Operation) -> bool = if direct { &is_direct } else { &is_multi };
+            assert!(rd_op_is(&ops, ctl.id, armed));
+            let rd_op = ops.0.with(|st| st.streams[ctl.id].rd_op.unwrap());
+
+            ctl.pause_read();
+            let stored = ops.0.with(|st| st.ops.len());
+            let res = Err(io::Error::from_raw_os_error(err));
+            handler.completed(rd_op.get() as usize, 0, res);
+            assert!(
+                ops.0.with(|st| st.streams[ctl.id].rd_op.is_none()),
+                "{err} direct:{direct}"
+            );
+            assert_eq!(ops.0.with(|st| st.ops.len()), stored - 1);
+
+            ctl.resume_read();
+            assert!(rd_op_is(&ops, ctl.id, next), "{err} direct:{direct}");
+        }
     }
 
     /// STATEMENT: A completion that arrives after its stream was removed does not reach
