@@ -42,6 +42,10 @@
   message with `Codec::max_size(usize::MAX)`; before, a message whose decoded
   payload outgrew the initial output buffer panicked in debug builds
 
+* http: Fix a panic when formatting a `ResponseBuilder` with `Debug` after it
+  produced a response or was transferred with `take()`; it is now shown as
+  consumed
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a
