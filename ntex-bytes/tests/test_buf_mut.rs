@@ -85,6 +85,20 @@ fn test_vec_advance_mut_past_capacity() {
     unsafe { buf.advance_mut(buf.capacity() + 1) };
 }
 
+/// STATEMENT: `BytesMut` rejects an advance whose sum with the length overflows `usize`.
+///
+/// HOW:
+/// - Write five bytes, call `advance_mut(usize::MAX - 1)`, and expect the bounds panic instead of a
+///   length that wrapped around to three.
+#[test]
+#[should_panic(expected = "cannot advance past `remaining_mut`")]
+fn test_bytes_mut_advance_mut_overflow() {
+    let mut buf = BytesMut::with_capacity(8);
+    buf.put_slice(b"hello");
+    // SAFETY: The implementation checks the spare capacity and panics before changing the length.
+    unsafe { buf.advance_mut(usize::MAX - 1) };
+}
+
 /// STATEMENT: A cloned `BytesMut` is independent of later writes to its source.
 ///
 /// HOW:
