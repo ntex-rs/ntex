@@ -689,12 +689,7 @@ impl Storage {
             Storage { ..*self }
         } else if kind == KIND_VEC {
             // ptr points to Header
-            let shared = self.shared_vec();
-            let ref_cnt = (*shared).ref_count.fetch_add(1, Relaxed);
-            if ref_cnt == u32::MAX {
-                stvec::abort();
-            }
-
+            stvec::Header::add_ref(self.shared_vec());
             Storage { ..*self }
         } else {
             // ext storage
