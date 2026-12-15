@@ -288,6 +288,8 @@ pub struct Reactor {
     hid: Cell<u64>,
     #[allow(clippy::box_collection)]
     handlers: Cell<Option<Box<Vec<HandlerItem>>>>,
+    /// The reactor has stopped, see [`Reactor::check_running()`]
+    stopped: Cell<bool>,
 }
 
 impl Reactor {
@@ -328,6 +330,7 @@ impl Reactor {
             capacity: io_queue_capacity as usize,
             changes: Rc::new(UnsafeCell::new(VecDeque::with_capacity(32))),
             handlers: Cell::new(Some(Box::new(Vec::default()))),
+            stopped: Cell::new(false),
         })
     }
 
@@ -347,8 +350,13 @@ impl Reactor {
         F: FnOnce(ReactorApi) -> Box<dyn Handler>,
     {
         let id = self.hid.get();
-        let mut handlers = TakenHandlers::new(&self.handlers)
-            .expect("Cannot register handler during event handling");
+        let Some(mut handlers) = TakenHandlers::new(&self.handlers) else {
+            assert!(
+                !self.stopped.get(),
+                "Cannot register a polling handler after the reactor stopped"
+            );
+            panic!("Cannot register handler during event handling");
+        };
 
         let api = ReactorApi {
             id: id as usize,
@@ -358,6 +366,18 @@ impl Reactor {
         };
         handlers.push(f(api));
         self.hid.set(id + 1);
+    }
+
+    /// Fails once the reactor has stopped.
+    ///
+    /// Its handlers have been cleaned up, nothing would handle the events of a
+    /// new stream, connect or listener.
+    fn check_running(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            Err(io::Error::other("reactor is stopped"))
+        } else {
+            Ok(())
+        }
     }
 
     /// Takes the handlers for event handling.
@@ -407,6 +427,7 @@ impl fmt::Debug for Reactor {
             .field("poll", &self.poll)
             .field("capacity", &self.capacity)
             .field("hid", &self.hid)
+            .field("stopped", &self.stopped)
             .finish()
     }
 }
@@ -414,7 +435,9 @@ impl fmt::Debug for Reactor {
 impl crate::Reactor for Reactor {
     fn tcp_connect(&self, addr: net::SocketAddr, cfg: SharedCfg) -> Receiver<Io> {
         let addr = SockAddr::from(addr);
-        let result = Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP))
+        let result = self
+            .check_running()
+            .and_then(|()| Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP)))
             .and_then(crate::helpers::prep_tcp_socket)
             .and_then(crate::helpers::prep_socket)
             .map(move |sock| (addr, sock));
@@ -428,11 +451,14 @@ impl crate::Reactor for Reactor {
     }
 
     fn unix_connect(&self, addr: std::path::PathBuf, cfg: SharedCfg) -> Receiver<Io> {
-        let result = SockAddr::unix(addr).and_then(|addr| {
-            Socket::new(addr.domain(), Type::STREAM, None)
-                .and_then(crate::helpers::prep_socket)
-                .map(move |sock| (addr, sock))
-        });
+        let result = self
+            .check_running()
+            .and_then(|()| SockAddr::unix(addr))
+            .and_then(|addr| {
+                Socket::new(addr.domain(), Type::STREAM, None)
+                    .and_then(crate::helpers::prep_socket)
+                    .map(move |sock| (addr, sock))
+            });
 
         match result {
             Err(err) => Receiver::new(Err(err)),
@@ -443,6 +469,7 @@ impl crate::Reactor for Reactor {
     }
 
     fn from_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         let sock = crate::helpers::prep_socket(Socket::from(stream))?;
         Ok(Io::new(
             TcpStream(sock, StreamOps::get(self), Origin::Converted),
@@ -452,6 +479,7 @@ impl crate::Reactor for Reactor {
 
     #[cfg(unix)]
     fn from_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         let sock = crate::helpers::prep_socket(Socket::from(stream))?;
         Ok(Io::new(
             UnixStream(sock, StreamOps::get(self), Origin::Converted),
@@ -465,6 +493,7 @@ impl crate::Reactor for Reactor {
         _: Option<net::SocketAddr>,
         cfg: SharedCfg,
     ) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             TcpStream(Socket::from(stream), StreamOps::get(self), Origin::Prepared),
             cfg,
@@ -473,6 +502,7 @@ impl crate::Reactor for Reactor {
 
     #[cfg(unix)]
     fn from_prepared_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             UnixStream(Socket::from(stream), StreamOps::get(self), Origin::Prepared),
             cfg,
@@ -480,6 +510,7 @@ impl crate::Reactor for Reactor {
     }
 
     fn tcp_listener(&self, sock: net::TcpListener) -> io::Result<crate::Listener> {
+        self.check_running()?;
         Ok(super::accept::AcceptOps::get(self).listener(sock))
     }
 
@@ -558,6 +589,7 @@ impl ntex_rt::Driver for Reactor {
             }
         }));
 
+        self.stopped.set(true);
         if let Some(handlers) = self.handlers.take() {
             for mut h in handlers.into_iter() {
                 h.cleanup();
@@ -807,6 +839,77 @@ mod tests {
         rt.block_on(async {}, &reactor);
         assert!(released(&first));
         assert!(released(&second));
+    }
+
+    /// STATEMENT: Once the reactor has stopped, new streams, connects and listeners
+    /// fail instead of panicking or never completing, and a handler registration
+    /// panics with a message for a stopped reactor.
+    ///
+    /// HOW:
+    /// - Create the stream, connect and accept handlers, then run the reactor
+    ///   until a future completes, which stops it.
+    /// - Convert TCP and Unix streams with `from_*` and `from_prepared_*`, and a TCP
+    ///   listener with `tcp_listener`; expect each to fail with "reactor is stopped".
+    /// - Connect over TCP to a live listener and over a Unix socket; expect both
+    ///   receivers to be ready with the error, and the listener to see no connection.
+    /// - Register a handler and expect the panic for a stopped reactor.
+    #[test]
+    fn stopped_reactor_rejects_new_streams_and_connects() {
+        let assert_stopped = |err: Option<io::Error>| {
+            let err = err.expect("succeeded after the reactor stopped");
+            assert_eq!(err.to_string(), "reactor is stopped");
+        };
+        let assert_connect_stopped = |rx: Receiver<Io>| {
+            let mut rx = std::pin::pin!(rx);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match Future::poll(rx.as_mut(), &mut cx) {
+                std::task::Poll::Ready(res) => assert_stopped(res.err()),
+                std::task::Poll::Pending => panic!("connect did not fail at once"),
+            }
+        };
+
+        let reactor = Reactor::new().unwrap();
+        StreamOps::get(&reactor);
+        super::super::connect::ConnectOps::get(&reactor);
+        super::super::accept::AcceptOps::get(&reactor);
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(async {}, &reactor);
+
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client1 = net::TcpStream::connect(addr).unwrap();
+        let _client2 = net::TcpStream::connect(addr).unwrap();
+        let (stream1, _) = listener.accept().unwrap();
+        let (stream2, _) = listener.accept().unwrap();
+        let cfg = SharedCfg::default;
+        assert_stopped(crate::Reactor::from_tcp_stream(&reactor, stream1, cfg()).err());
+        assert_stopped(
+            crate::Reactor::from_prepared_tcp_stream(&reactor, stream2, None, cfg()).err(),
+        );
+        let (uds1, _peer1) = OsUnixStream::pair().unwrap();
+        let (uds2, _peer2) = OsUnixStream::pair().unwrap();
+        assert_stopped(crate::Reactor::from_unix_stream(&reactor, uds1, cfg()).err());
+        assert_stopped(crate::Reactor::from_prepared_unix_stream(&reactor, uds2, cfg()).err());
+        let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_stopped(crate::Reactor::tcp_listener(&reactor, lst).err());
+
+        assert_connect_stopped(crate::Reactor::tcp_connect(&reactor, addr, cfg()));
+        let path = std::env::temp_dir().join("ntex-polling-stopped-reactor.sock");
+        assert_connect_stopped(crate::Reactor::unix_connect(&reactor, path, cfg()));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            reactor.register(|_| Box::new(Recorder(Rc::default())));
+        }))
+        .unwrap_err();
+        assert_eq!(
+            *payload.downcast::<&'static str>().unwrap(),
+            "Cannot register a polling handler after the reactor stopped"
+        );
     }
 
     /// STATEMENT: Failed poller operations are reported to the handler that submitted them,

@@ -391,10 +391,20 @@ impl StreamOpsInner {
     where
         F: FnOnce(&mut Slab<StreamItem>) -> R,
     {
-        let mut streams = self.streams.take().unwrap();
+        self.try_with(f)
+            .expect("polling stream slab is in use, re-entrant call or after cleanup")
+    }
+
+    /// Runs `f` with the slab, returns `None` if it is in use or the reactor
+    /// cleaned it up.
+    fn try_with<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Slab<StreamItem>) -> R,
+    {
+        let mut streams = self.streams.take()?;
         let result = f(&mut streams);
         self.streams.set(Some(streams));
-        result
+        Some(result)
     }
 
     /// Initiate write operation for the stream
@@ -669,11 +679,15 @@ impl Drop for StreamCtl {
 }
 
 impl WeakStreamCtl {
-    pub(super) fn with_socket<F, R>(&self, f: F) -> R
+    /// Runs `f` with the socket, returns `None` if the slab is in use, by a
+    /// filter in the read path for example, or the reactor cleaned it up.
+    pub(super) fn with_socket<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&Socket) -> R,
     {
-        self.inner.with(|streams| f(&streams[self.id as usize].io))
+        self.inner
+            .try_with(|streams| streams.get(self.id as usize).map(|item| f(&item.io)))
+            .flatten()
     }
 
     /// Initiate write operation for the stream
@@ -917,6 +931,37 @@ mod tests {
             self.ctl.set(Some(ctl));
             Box::new(TestHandle { _ctl: weak })
         }
+    }
+
+    /// STATEMENT: A `PeerAddr` query made while the stream slab is unavailable, from a
+    /// filter in the read path or after the reactor cleaned up, returns nothing
+    /// instead of panicking.
+    ///
+    /// HOW:
+    /// - Register a loopback TCP stream through the reactor's `IoStream`.
+    /// - Take the slab, as `StreamOpsInner::with` and the cleanup do, and query
+    ///   `PeerAddr` through the io handle; expect `None`.
+    /// - Put the slab back; expect the address of the peer.
+    #[ntex::test]
+    async fn peer_addr_query_while_slab_unavailable() {
+        let reactor = Reactor::new().unwrap();
+        let ops = StreamOps::get(&reactor);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let io = Io::new(
+            super::super::TcpStream(Socket::from(socket), ops.clone(), Origin::Converted),
+            SharedCfg::default(),
+        );
+
+        let streams = ops.0.streams.take();
+        assert!(io.query::<ntex_io::types::PeerAddr>().get().is_none());
+        ops.0.streams.set(streams);
+        assert_eq!(
+            io.query::<ntex_io::types::PeerAddr>().get().map(|a| a.0),
+            Some(peer.local_addr().unwrap())
+        );
     }
 
     /// STATEMENT: Reactor cleanup closes a socket whose primary handle was dropped while the

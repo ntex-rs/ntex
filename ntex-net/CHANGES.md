@@ -47,6 +47,12 @@
   of a handler, or of a handler factory in `Reactor::register()`, dropped all
   handlers and left the reactor without them
 
+* polling: A `PeerAddr` query no longer panics while the reactor's streams are
+  in use or after it cleaned them up, it returns nothing, as with the IOCP
+  reactor. A query from a `Drop` while a panic unwound the runtime aborted the
+  process. After the reactor stopped, new streams, connects and listeners fail
+  with "reactor is stopped" instead of panicking or never completing
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
