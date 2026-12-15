@@ -234,6 +234,8 @@ pub struct Reactor {
     #[allow(clippy::box_collection)]
     handlers: Cell<Option<Box<Vec<HandlerItem>>>>,
     inner: Rc<ReactorInner>,
+    /// The reactor has shut down, see [`Reactor::check_running()`]
+    stopped: Cell<bool>,
     /// Error returned by the next shutdown wait instead of waiting.
     #[cfg(test)]
     wait_error: Cell<Option<i32>>,
@@ -265,10 +267,12 @@ struct TakenHandlers<'a> {
 }
 
 impl<'a> TakenHandlers<'a> {
+    /// Returns `None` if the handlers are taken already, by a registration or
+    /// a dispatch that is in progress, or by the shutdown.
     #[allow(clippy::box_collection)]
-    fn new(slot: &'a Cell<Option<Box<Vec<HandlerItem>>>>) -> Self {
-        let handlers = Some(slot.take().unwrap_or_default());
-        Self { slot, handlers }
+    fn new(slot: &'a Cell<Option<Box<Vec<HandlerItem>>>>) -> Option<Self> {
+        let handlers = Some(slot.take()?);
+        Some(Self { slot, handlers })
     }
 }
 
@@ -483,6 +487,7 @@ impl Reactor {
             notifier,
             hid: Cell::new(0),
             handlers: Cell::new(Some(Box::new(Vec::new()))),
+            stopped: Cell::new(false),
             #[cfg(test)]
             wait_error: Cell::new(None),
         })
@@ -494,12 +499,23 @@ impl Reactor {
     }
 
     /// Register updates handler
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from a handler callback while the reactor dispatches
+    /// completions, from `f`, or after the reactor has shut down.
     pub fn register<F>(&self, f: F)
     where
         F: FnOnce(ReactorApi) -> Box<dyn Handler>,
     {
         let id = self.hid.get();
-        let mut handlers = TakenHandlers::new(&self.handlers);
+        let Some(mut handlers) = TakenHandlers::new(&self.handlers) else {
+            assert!(
+                !self.stopped.get(),
+                "Cannot register an io-uring handler after the reactor stopped"
+            );
+            panic!("Cannot register an io-uring handler during registration or dispatch");
+        };
         handlers.push(HandlerItem {
             hnd: f(ReactorApi {
                 batch: id << Self::BATCH,
@@ -509,6 +525,18 @@ impl Reactor {
         });
         drop(handlers);
         self.hid.set(id + 1);
+    }
+
+    /// Fails once the reactor has shut down.
+    ///
+    /// Nothing submits operations or dispatches completions anymore, and the
+    /// handlers have been released.
+    fn check_running(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            Err(io::Error::other("reactor is stopped"))
+        } else {
+            Ok(())
+        }
     }
 
     fn apply_changes(&self, sq: SubmissionQueue<'_, SEntry>) -> bool {
@@ -570,6 +598,7 @@ impl Reactor {
         submitter: &Submitter<'_>,
         cq: &mut cqueue::CompletionQueue<'_, CEntry>,
     ) {
+        self.stopped.set(true);
         self.inner.notify_poll.stop();
         // publish the entries consumed in the last turn before entering the kernel
         cq.sync();
@@ -683,7 +712,9 @@ impl Reactor {
 
         if !cqueue::CompletionQueue::<'_, _>::is_empty(cq) {
             handled = ExactSizeIterator::len(cq).min(Self::CQES_PER_POLL);
-            let mut handlers = TakenHandlers::new(&self.handlers);
+            let mut handlers = TakenHandlers::new(&self.handlers).expect(
+                "Cannot dispatch io-uring completions during registration or dispatch, or after shutdown",
+            );
             for entry in (&mut *cq).take(Self::CQES_PER_POLL) {
                 let user_data = entry.user_data();
                 match user_data {
@@ -799,7 +830,9 @@ impl AsRawFd for Reactor {
 impl crate::Reactor for Reactor {
     fn tcp_connect(&self, addr: net::SocketAddr, cfg: SharedCfg) -> Receiver<Io> {
         let addr = SockAddr::from(addr);
-        let result = Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP))
+        let result = self
+            .check_running()
+            .and_then(|()| Socket::new(addr.domain(), Type::STREAM, Some(Protocol::TCP)))
             .and_then(crate::helpers::prep_tcp_socket)
             .map(move |sock| (addr, sock));
 
@@ -810,9 +843,12 @@ impl crate::Reactor for Reactor {
     }
 
     fn unix_connect(&self, addr: std::path::PathBuf, cfg: SharedCfg) -> Receiver<Io> {
-        let result = SockAddr::unix(addr).and_then(|addr| {
-            Socket::new(addr.domain(), Type::STREAM, None).map(move |sock| (addr, sock))
-        });
+        let result = self
+            .check_running()
+            .and_then(|()| SockAddr::unix(addr))
+            .and_then(|addr| {
+                Socket::new(addr.domain(), Type::STREAM, None).map(move |sock| (addr, sock))
+            });
 
         match result {
             Err(err) => Receiver::new(Err(err)),
@@ -821,6 +857,7 @@ impl crate::Reactor for Reactor {
     }
 
     fn from_tcp_stream(&self, stream: net::TcpStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             TcpStream(Socket::from(stream), StreamOps::get(self), false),
             cfg,
@@ -829,6 +866,7 @@ impl crate::Reactor for Reactor {
 
     #[cfg(unix)]
     fn from_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             UnixStream(Socket::from(stream), StreamOps::get(self), false),
             cfg,
@@ -841,6 +879,7 @@ impl crate::Reactor for Reactor {
         _: Option<net::SocketAddr>,
         cfg: SharedCfg,
     ) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             TcpStream(Socket::from(stream), StreamOps::get(self), true),
             cfg,
@@ -849,6 +888,7 @@ impl crate::Reactor for Reactor {
 
     #[cfg(unix)]
     fn from_prepared_unix_stream(&self, stream: OsUnixStream, cfg: SharedCfg) -> io::Result<Io> {
+        self.check_running()?;
         Ok(Io::new(
             UnixStream(Socket::from(stream), StreamOps::get(self), true),
             cfg,
@@ -856,6 +896,7 @@ impl crate::Reactor for Reactor {
     }
 
     fn tcp_listener(&self, sock: net::TcpListener) -> io::Result<crate::Listener> {
+        self.check_running()?;
         Ok(super::accept::AcceptOps::get(self).listener(sock))
     }
 
@@ -1002,6 +1043,7 @@ impl fmt::Debug for Reactor {
             .field("fd", &self.fd)
             .field("hid", &self.hid)
             .field("notifier", &self.notifier)
+            .field("stopped", &self.stopped)
             .finish()
     }
 }
@@ -1827,6 +1869,174 @@ mod tests {
         assert_eq!(Rc::strong_count(&events), 1);
         drop(buf);
         assert_pipe_unread(&rd, &wr);
+    }
+
+    /// STATEMENT: Registering a handler while the reactor dispatches completions, or
+    /// from the closure of another registration, panics and keeps the registered
+    /// handlers in place, so a later handler receives its own completions.
+    ///
+    /// HOW:
+    /// - Register a handler that registers another one on completion, complete a `Nop`
+    ///   for it and expect the dispatch to panic with the registration message.
+    /// - Register a handler from the closure of a registration and expect the same panic.
+    /// - Register a counting handler, complete a `Nop` for it, and check it counted the
+    ///   completion and the first handler saw only its own.
+    #[test]
+    fn register_during_dispatch_panics() {
+        struct RegisterOnComplete {
+            reactor: std::rc::Weak<Reactor>,
+            count: Rc<Cell<usize>>,
+        }
+        impl Handler for RegisterOnComplete {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {
+                self.count.set(self.count.get() + 1);
+                if let Some(reactor) = self.reactor.upgrade() {
+                    reactor.register(|_| Box::new(Noop));
+                }
+            }
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+        struct Count(Rc<Cell<usize>>);
+        impl Handler for Count {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {
+                self.0.set(self.0.get() + 1);
+            }
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+        let nop = |api: &ReactorApi| {
+            // SAFETY: `Nop` entries reference no memory or descriptors.
+            unsafe {
+                api.submit(1, |en| {
+                    Nop::new(en);
+                });
+            }
+        };
+
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let reactor = Rc::new(reactor);
+        let first = Rc::new(Cell::new(0));
+        reactor.register(|api| {
+            nop(&api);
+            Box::new(RegisterOnComplete {
+                reactor: Rc::downgrade(&reactor),
+                count: first.clone(),
+            })
+        });
+        let err = catch_unwind(AssertUnwindSafe(|| reactor.submit_and_dispatch())).unwrap_err();
+        assert_eq!(
+            panic_message(&*err),
+            "Cannot register an io-uring handler during registration or dispatch"
+        );
+        assert_eq!(first.get(), 1);
+
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            reactor.register(|_| {
+                reactor.register(|_| Box::new(Noop));
+                Box::new(Noop)
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic_message(&*err),
+            "Cannot register an io-uring handler during registration or dispatch"
+        );
+
+        let second = Rc::new(Cell::new(0));
+        reactor.register(|api| {
+            nop(&api);
+            Box::new(Count(second.clone()))
+        });
+        reactor.submit_and_dispatch();
+        assert_eq!(second.get(), 1);
+        assert_eq!(first.get(), 1);
+    }
+
+    /// STATEMENT: Once the reactor has shut down, new streams, connects and listeners
+    /// fail instead of queueing operations that are never submitted, and a handler
+    /// registration panics.
+    ///
+    /// HOW:
+    /// - Create the stream, connect and accept handlers, then shut the reactor down.
+    /// - Convert TCP and Unix streams with `from_*` and `from_prepared_*`, and a TCP
+    ///   listener with `tcp_listener`; expect each to fail with "reactor is stopped".
+    /// - Connect over TCP to a live listener and over a Unix socket; expect both
+    ///   receivers to be ready with the error, and the listener to see no connection.
+    /// - Register a handler and expect the panic for a stopped reactor.
+    #[test]
+    fn shutdown_rejects_new_streams_and_connects() {
+        let assert_stopped = |err: Option<io::Error>| {
+            let err = err.expect("succeeded after shutdown");
+            assert_eq!(err.to_string(), "reactor is stopped");
+        };
+        let assert_connect_stopped = |rx: Receiver<Io>| {
+            let mut rx = std::pin::pin!(rx);
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            match std::future::Future::poll(rx.as_mut(), &mut cx) {
+                Poll::Ready(res) => assert_stopped(res.err()),
+                Poll::Pending => panic!("connect did not fail at once"),
+            }
+        };
+
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        StreamOps::get(&reactor);
+        super::super::connect::ConnectOps::get(&reactor);
+        super::super::accept::AcceptOps::get(&reactor);
+        reactor.shutdown_now();
+
+        let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client1 = net::TcpStream::connect(addr).unwrap();
+        let _client2 = net::TcpStream::connect(addr).unwrap();
+        let (stream1, _) = listener.accept().unwrap();
+        let (stream2, _) = listener.accept().unwrap();
+        let cfg = SharedCfg::default;
+        assert_stopped(crate::Reactor::from_tcp_stream(&reactor, stream1, cfg()).err());
+        assert_stopped(
+            crate::Reactor::from_prepared_tcp_stream(&reactor, stream2, None, cfg()).err(),
+        );
+        let (uds1, _peer1) = OsUnixStream::pair().unwrap();
+        let (uds2, _peer2) = OsUnixStream::pair().unwrap();
+        assert_stopped(crate::Reactor::from_unix_stream(&reactor, uds1, cfg()).err());
+        assert_stopped(crate::Reactor::from_prepared_unix_stream(&reactor, uds2, cfg()).err());
+        let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_stopped(crate::Reactor::tcp_listener(&reactor, lst).err());
+
+        assert_connect_stopped(crate::Reactor::tcp_connect(&reactor, addr, cfg()));
+        let path = std::env::temp_dir().join("ntex-uring-stopped-reactor.sock");
+        assert_connect_stopped(crate::Reactor::unix_connect(&reactor, path, cfg()));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let err =
+            catch_unwind(AssertUnwindSafe(|| reactor.register(|_| Box::new(Noop)))).unwrap_err();
+        assert_eq!(
+            panic_message(&*err),
+            "Cannot register an io-uring handler after the reactor stopped"
+        );
+    }
+
+    struct Noop;
+
+    impl Handler for Noop {
+        fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {}
+        fn canceled(&mut self, _: usize) {}
+        fn tick(&mut self) {}
+        fn cleanup(&mut self) {}
+    }
+
+    fn panic_message(err: &(dyn std::any::Any + Send)) -> &str {
+        err.downcast_ref::<&str>().copied().unwrap_or_default()
     }
 
     fn sync_cancel_reactor() -> Option<Reactor> {
