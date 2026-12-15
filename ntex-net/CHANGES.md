@@ -53,6 +53,12 @@
   process. After the reactor stopped, new streams, connects and listeners fail
   with "reactor is stopped" instead of panicking or never completing
 
+* io-uring: A write buffer page of 2 GiB or more, for example a `Vec` passed
+  to `encode_bytes()`, is sent in parts instead of failing the connection.
+  Linux 6.10 and later reject a send of 2 GiB or more with `EINVAL`, and the
+  length of the send wrapped around at 4 GiB, so the send failed with
+  `WriteZero` once the rest of the page was a multiple of 4 GiB
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
