@@ -92,6 +92,9 @@ bitflags::bitflags! {
 
         /// new data is available in read buffer
         const BUF_R_READY         = 1 << 8;
+        /// the read buffer holds input the decoder was not called on, left
+        /// behind a decoded item or not decoded at all
+        const BUF_R_UNDECODED     = 1 << 18;
 
         /// flush write buf
         const WR_FLUSH            = 1 << 9;
@@ -291,6 +294,13 @@ impl Flags {
         self.contains(FlagsKind::BUF_R_READY)
     }
 
+    /// Checks whether the read buffer may hold input the dispatcher has not
+    /// consumed: input not reported yet, or input the decoder was not called
+    /// on.
+    pub(crate) fn is_read_unconsumed(&self) -> bool {
+        self.intersects(FlagsKind::BUF_R_READY | FlagsKind::BUF_R_UNDECODED)
+    }
+
     pub(crate) fn is_read_notify(&self) -> bool {
         self.contains(FlagsKind::RD_NOTIFY)
     }
@@ -485,6 +495,16 @@ impl Flags {
         self.remove(FlagsKind::WR_SEND_OP);
     }
 
+    /// Returns whether a write op was scheduled, and clears it.
+    pub(crate) fn take_wr_send_scheduled(&self) -> bool {
+        if self.contains(FlagsKind::WR_SEND_OP) {
+            self.remove(FlagsKind::WR_SEND_OP);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns whether write backpressure was enabled.
     pub(crate) fn unset_wr_backpressure(&self) -> bool {
         let disabled = self.contains(FlagsKind::DSP_W_BACKPRESSURE);
@@ -510,9 +530,74 @@ impl Flags {
         disabled
     }
 
+    /// Like `unset_read_ready_and_backpressure()`, but keeps read readiness.
+    ///
+    /// Returns whether read backpressure was enabled.
+    pub(crate) fn unset_read_backpressure(&self) -> bool {
+        let disabled = self.contains(FlagsKind::RD_BACKPRESSURE);
+        self.remove(FlagsKind::RD_BACKPRESSURE);
+        disabled
+    }
+
     #[inline]
     pub(crate) fn unset_read_ready(&self) {
         self.remove(FlagsKind::BUF_R_READY);
+    }
+
+    /// Clears read readiness after a decode attempt, `undecoded` reports
+    /// whether the attempt left input the decoder was not called on.
+    #[inline]
+    pub(crate) fn set_read_decoded(&self, undecoded: bool) {
+        let mut flags = self.bits.get();
+        flags.remove(FlagsKind::BUF_R_READY);
+        flags.set(FlagsKind::BUF_R_UNDECODED, undecoded);
+        self.bits.set(flags);
+    }
+
+    /// Clears read readiness without decoding, the reported input stays
+    /// undecoded.
+    pub(crate) fn unset_read_ready_undecoded(&self) {
+        let mut flags = self.bits.get();
+        if flags.contains(FlagsKind::BUF_R_READY) {
+            flags.remove(FlagsKind::BUF_R_READY);
+            flags.insert(FlagsKind::BUF_R_UNDECODED);
+            self.bits.set(flags);
+        }
+    }
+
+    /// Clears read readiness without decoding, like
+    /// `unset_read_ready_undecoded()`, and releases read backpressure and
+    /// every read pause.
+    ///
+    /// Returns whether read backpressure was enabled.
+    pub(crate) fn restart_read(&self) -> bool {
+        let mut flags = self.bits.get();
+        let disabled = flags.contains(FlagsKind::RD_BACKPRESSURE);
+        if flags.contains(FlagsKind::BUF_R_READY) {
+            flags.insert(FlagsKind::BUF_R_UNDECODED);
+        }
+        flags.remove(
+            FlagsKind::BUF_R_READY
+                | FlagsKind::RD_BACKPRESSURE
+                | FlagsKind::RD_PAUSED
+                | FlagsKind::RD_WR_BACKPRESSURE,
+        );
+        self.bits.set(flags);
+        disabled
+    }
+
+    /// Records that the read buffer holds no input the decoder was not
+    /// called on.
+    #[inline]
+    pub(crate) fn unset_read_undecoded(&self) {
+        self.remove(FlagsKind::BUF_R_UNDECODED);
+    }
+
+    /// Records that the read buffer holds no input the dispatcher has not
+    /// consumed, see `is_read_unconsumed()`.
+    #[inline]
+    pub(crate) fn unset_read_unconsumed(&self) {
+        self.remove(FlagsKind::BUF_R_READY | FlagsKind::BUF_R_UNDECODED);
     }
 
     pub(crate) fn unset_read_paused(&self) {
@@ -559,6 +644,12 @@ impl Flags {
     /// Clears the expiry of a dispatcher timer that is restarted or stopped.
     pub(crate) fn clear_timer_expired(&self) {
         self.remove(FlagsKind::DSP_TIMER_EXPIRED);
+    }
+
+    /// Clears the timer expiry and a pending timeout notification, for a
+    /// stopped dispatcher timer.
+    pub(crate) fn clear_timer_expired_and_timeout(&self) {
+        self.remove(FlagsKind::DSP_TIMER_EXPIRED | FlagsKind::DSP_TIMEOUT);
     }
 
     pub(crate) fn is_timer_expired(&self) -> bool {

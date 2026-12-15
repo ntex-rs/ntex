@@ -246,11 +246,13 @@ impl IoContext {
     /// a partial frame. A read into that buffer extends it in place. Any other
     /// buffer released through [`release_read_buf`](Self::release_read_buf)
     /// is appended to this input. Zero if there is no such input or the
-    /// dispatcher has not consumed the input yet, `take_read_buf` hands out
-    /// a buffer of its own then.
+    /// dispatcher still has input to consume: input it was not notified
+    /// about yet, or input the decoder was not called on, such as frames
+    /// behind a decoded item. `take_read_buf` hands out a buffer of its own
+    /// then.
     pub fn read_buf_size(&self) -> usize {
         let st = self.st();
-        if st.flags.is_read_ready() {
+        if st.flags.is_read_unconsumed() {
             0
         } else {
             st.buffer.read_src_size()
@@ -280,13 +282,15 @@ impl IoContext {
     ///
     /// This hands out a buffer of its own while the dispatcher still has input
     /// to consume, because the read buffer is moved out of the io state until
-    /// it is released and the dispatcher would not find it. A transport whose
+    /// it is released and the dispatcher would not find it. That is input the
+    /// dispatcher was not notified about yet, or input the decoder was not
+    /// called on, such as frames behind a decoded item. A transport whose
     /// read completes without suspending can avoid that with
     /// [`with_read_buf`](Self::with_read_buf).
     pub fn take_read_buf(&self) -> BytesMut {
         let st = self.st();
 
-        if st.flags.is_read_ready() {
+        if st.flags.is_read_unconsumed() {
             // The dispatcher has not consumed the read buffer yet, so it must
             // stay in place and the read goes to a buffer of its own.
             st.get_read_buf()
@@ -461,15 +465,7 @@ impl IoContext {
 
             // The destination read buffer has new data, wake up the dispatcher
             if size > orig {
-                if st.is_rd_backpressure_needed(size) {
-                    log::trace!("{}: Read buf({size}), enable back-pressure", st.tag());
-                    st.set_read_ready_and_backpressure();
-                } else {
-                    st.flags.set_read_ready();
-                }
-                #[cfg(feature = "trace")]
-                log::trace!("{}: New {size} bytes available", st.tag());
-                st.wake_dispatch_task();
+                st.report_read_input(size);
             }
 
             if st.flags.is_read_notify() {

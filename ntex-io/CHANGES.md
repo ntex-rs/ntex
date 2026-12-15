@@ -1,5 +1,24 @@
 # Changes
 
+## [4.10.4] - 2026-12-15
+
+* Fix a stalled read when a decoded item leaves complete input in the read
+  buffer. A transport that holds the read buffer across a suspension, such as
+  an io-uring direct receive, could take that input with it, so the next
+  decode found nothing until more data or EOF arrived. Input left behind a
+  decoded item, reported before a receive returned early for a timeout or
+  write backpressure, or reported while resuming paused reads, now stays in
+  place until the decoder sees it. #1279
+
+* Releasing read backpressure through `IoRef::with_buf` or
+  `IoRef::with_read_src` no longer clears read readiness, as documented. Input
+  left in the read buffer stays reported, so a transport read that holds the
+  buffer can no longer take it before the dispatcher decodes it.
+
+* `Io::add_filter` now reports application input that the new filter produces
+  from already buffered input to the dispatcher, and sends output the filter
+  writes for that input without waiting for the next application write.
+
 ## [4.10.3] - 2026-12-14
 
 * Raise the default write backpressure watermark from about 64 KiB to 256 KiB

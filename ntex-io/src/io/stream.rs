@@ -318,10 +318,9 @@ impl<F> Io<F> {
             // If the dispatcher requests more data but no read occurs,
             // restart the read task.
             if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
-                st.unset_read_ready_and_backpressure();
-                st.flags.unset_read_paused();
-                st.flags.unset_read_wr_backpressure();
-                st.wake_read_task();
+                // Reported input stays undecoded: the caller has not
+                // decoded it yet, and `poll_read_notify` discards the result
+                st.restart_read_task();
                 if ready {
                     Poll::Ready(Ok(Some(())))
                 } else {
@@ -445,8 +444,9 @@ impl<F> Io<F> {
         let st = self.st();
         if !st.flags.is_recv_ready() {
             // `decode_item` clears read readiness too, this only matters
-            // for the early returns
-            st.flags.unset_read_ready();
+            // for the early returns. They do not decode, the reported input
+            // stays with the codec
+            st.flags.unset_read_ready_undecoded();
 
             let closed = st.flags.is_stopping() || st.flags.is_terminating();
             if !closed {
@@ -502,7 +502,7 @@ impl<F> Io<F> {
     {
         let st = self.st();
         if !st.flags.is_recv_ready() {
-            st.flags.unset_read_ready();
+            st.flags.unset_read_ready_undecoded();
 
             if !st.flags.is_stopping_or_terminating() {
                 if st.flags.check_dispatcher_timeout() {

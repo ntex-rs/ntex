@@ -5342,6 +5342,273 @@ async fn read_dst_size_keeps_read_state() {
     assert!(!io.flags().is_read_ready());
 }
 
+/// STATEMENT: Input left behind a decoded item stays decodable while the transport holds a read
+/// buffer, and a partial frame the codec saw is still handed to the transport.
+///
+/// HOW:
+/// - For `decode`, `decode_item` and `decode_items`, deliver five bytes and decode one
+///   three-byte item.
+/// - Check `read_buf_size()` is zero and `take_read_buf()` hands out an empty buffer, while the
+///   codec still sees the two remaining bytes.
+/// - After the codec asked for more input, check the transport takes the two bytes and that one
+///   more byte completes the next item.
+#[ntex::test]
+async fn input_behind_decoded_item_stays_with_codec() {
+    let decoders: [fn(&Io, &FixedSize) -> Option<Bytes>; 3] = [
+        |io, codec| io.decode(codec).unwrap(),
+        |io, codec| io.decode_item(codec).unwrap().item,
+        |io, codec| {
+            let mut items = Vec::new();
+            io.decode_items(codec, &mut items, 1).unwrap();
+            items.pop()
+        },
+    ];
+    let codec = FixedSize(3);
+
+    for decode in decoders {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+
+        let mut buf = ctx.take_read_buf();
+        buf.extend_from_slice(b"12345");
+        let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(5)));
+        assert_eq!(decode(&io, &codec).unwrap(), b"123"[..]);
+
+        // the codec has not seen "45", a read in flight takes a buffer of its own
+        assert_eq!(ctx.read_buf_size(), 0);
+        let buf = ctx.take_read_buf();
+        assert!(buf.is_empty());
+        assert_eq!(io.read_dst_size(), 2);
+        assert_eq!(decode(&io, &codec), None);
+        let _ = ctx.release_read_buf(buf, Poll::Pending);
+
+        // the codec needs more input, the transport extends "45" in place
+        assert_eq!(ctx.read_buf_size(), 2);
+        let mut buf = ctx.take_read_buf();
+        assert_eq!(buf, b"45");
+        buf.extend_from_slice(b"6");
+        let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(1)));
+        assert_eq!(decode(&io, &codec).unwrap(), b"456"[..]);
+    }
+}
+
+/// STATEMENT: Input reported before a receive returns early for a timeout or write backpressure
+/// stays decodable while the transport holds a read buffer.
+///
+/// HOW:
+/// - For `poll_recv_decode` and `poll_recv_decode_items`, deliver a three-byte frame, then
+///   report a dispatcher timeout or enable write backpressure.
+/// - Check the receive returns that condition, then that `read_buf_size()` is zero and
+///   `take_read_buf()` hands out an empty buffer.
+/// - Clear the condition and check the next receive decodes the frame while the transport still
+///   holds its buffer.
+#[ntex::test]
+async fn input_behind_early_recv_return_stays_with_codec() {
+    let codec = FixedSize(3);
+
+    for (timeout, batch) in [(true, false), (false, false), (true, true), (false, true)] {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        let recv = |items: &mut Vec<Bytes>, cx: &mut Context<'_>| {
+            if batch {
+                io.poll_recv_decode_items(&codec, items, 1, cx).map(drop)
+            } else {
+                io.poll_recv_decode(&codec, cx)
+                    .map(|decoded| items.extend(decoded.item))
+            }
+        };
+
+        let mut buf = ctx.take_read_buf();
+        buf.extend_from_slice(b"123");
+        let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(3)));
+        if timeout {
+            io.st().notify_timeout();
+        } else {
+            io.st().set_wr_backpressure();
+        }
+
+        let mut items = Vec::new();
+        let res = lazy(|cx| recv(&mut items, cx)).await;
+        if timeout {
+            assert!(matches!(res, Err(RecvError::Timeout)));
+        } else {
+            assert!(matches!(res, Err(RecvError::WriteBackpressure)));
+            io.st().unset_wr_backpressure();
+        }
+
+        // the codec has not seen "123", a read in flight takes a buffer of its own
+        assert_eq!(ctx.read_buf_size(), 0);
+        let buf = ctx.take_read_buf();
+        assert!(buf.is_empty());
+        assert!(lazy(|cx| recv(&mut items, cx)).await.is_ok());
+        assert_eq!(items, [Bytes::from_static(b"123")]);
+        let _ = ctx.release_read_buf(buf, Poll::Pending);
+    }
+}
+
+/// STATEMENT: Input reported while resuming paused reads stays decodable while the transport
+/// holds a read buffer, also when `poll_read_notify` discards the report.
+///
+/// HOW:
+/// - With a three-byte read backpressure, deliver a three-byte frame so reads pause.
+/// - Resume reads with `poll_read_more`, which reports the frame, or with `poll_read_notify`,
+///   which stays pending.
+/// - Check `read_buf_size()` is zero, `take_read_buf()` hands out an empty buffer, and the
+///   next receive decodes the frame while the transport still holds its buffer.
+#[ntex::test]
+async fn input_reported_on_read_resume_stays_with_codec() {
+    let codec = FixedSize(3);
+
+    for notify in [false, true] {
+        let io = Io::new(
+            ManualTransport,
+            SharedCfg::new("SRV").add(IoConfig::default().set_read_backpressure(3)),
+        );
+        let ctx = IoContext::new(io.get_ref());
+
+        let mut buf = ctx.take_read_buf();
+        buf.extend_from_slice(b"123");
+        let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(3)));
+        assert!(io.flags().is_read_paused());
+
+        if notify {
+            assert!(lazy(|cx| io.poll_read_notify(cx)).await.is_pending());
+        } else {
+            assert!(matches!(
+                lazy(|cx| io.poll_read_more(cx)).await,
+                Poll::Ready(Ok(Some(())))
+            ));
+        }
+        assert!(!io.flags().is_read_paused());
+
+        // the codec has not seen "123", a read in flight takes a buffer of its own
+        assert_eq!(ctx.read_buf_size(), 0);
+        let buf = ctx.take_read_buf();
+        assert!(buf.is_empty());
+        let item = lazy(|cx| io.poll_recv(&codec, cx)).await;
+        assert!(matches!(item, Poll::Ready(Ok(item)) if item == b"123"[..]));
+        let _ = ctx.release_read_buf(buf, Poll::Pending);
+    }
+}
+
+/// STATEMENT: Input that releases read backpressure through `with_read_src` or `with_buf` and
+/// is left in the buffer stays reported and decodable while the transport holds a read buffer.
+///
+/// HOW:
+/// - With a four-byte read backpressure, deliver six bytes so reads pause.
+/// - For `with_read_src` and `with_buf`, consume four bytes and check reads resume while read
+///   readiness is kept.
+/// - Check `read_buf_size()` is zero, `take_read_buf()` hands out an empty buffer, and the next
+///   receive decodes the remaining two bytes while the transport still holds its buffer.
+#[ntex::test]
+async fn input_left_by_backpressure_release_stays_reported() {
+    let consumers: [fn(&Io) -> Bytes; 2] = [
+        |io| io.with_read_src(|buf| buf.split_to(4)),
+        |io| {
+            io.with_buf(|buf| buf.with_read_buffers(|_, dst| dst.split_to(4)))
+                .unwrap()
+        },
+    ];
+    let codec = FixedSize(2);
+
+    for consume in consumers {
+        let io = Io::new(
+            ManualTransport,
+            SharedCfg::new("SRV").add(IoConfig::default().set_read_backpressure(4)),
+        );
+        let ctx = IoContext::new(io.get_ref());
+
+        let mut buf = ctx.take_read_buf();
+        buf.extend_from_slice(b"123456");
+        let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(6)));
+        assert!(io.flags().is_read_paused());
+
+        assert_eq!(consume(&io), b"1234");
+        assert!(!io.flags().is_read_paused());
+        assert!(io.flags().is_read_ready());
+
+        // the codec has not seen "56", a read in flight takes a buffer of its own
+        assert_eq!(ctx.read_buf_size(), 0);
+        let buf = ctx.take_read_buf();
+        assert!(buf.is_empty());
+        let item = lazy(|cx| io.poll_recv(&codec, cx)).await;
+        assert!(matches!(item, Poll::Ready(Ok(item)) if item == b"56"[..]));
+        let _ = ctx.release_read_buf(buf, Poll::Pending);
+    }
+}
+
+/// STATEMENT: Application input an added filter produces from already buffered input is
+/// reported to the dispatcher, even after the raw input was seen.
+///
+/// HOW:
+/// - Deliver four bytes, look at them through `with_read_dst`, and register the dispatcher
+///   waker through a pending `poll_read_more`.
+/// - Add a passthrough filter, check the dispatcher waker was woken, `poll_read_more` reports
+///   input, and the filter's output is in the read buffer.
+#[ntex::test]
+async fn added_filter_reports_output_of_buffered_input() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+    let ctx = IoContext::new(io.get_ref());
+
+    let mut buf = ctx.take_read_buf();
+    buf.extend_from_slice(b"data");
+    let _ = ctx.release_read_buf(buf, Poll::Ready(Ok(4)));
+    assert_eq!(io.with_read_dst(|buf| buf.len()), 4);
+    assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
+    assert!(io.st().dispatch_task.is_set());
+
+    let io = io.add_filter(Passthrough);
+    assert!(!io.st().dispatch_task.is_set());
+    assert!(matches!(
+        lazy(|cx| io.poll_read_more(cx)).await,
+        Poll::Ready(Ok(Some(())))
+    ));
+    assert_eq!(io.with_read_dst(BytesMut::take), b"data");
+}
+
+/// STATEMENT: Output an added filter writes while processing already buffered input reaches the
+/// peer, and input the filter keeps is no longer reported to the dispatcher.
+///
+/// HOW:
+/// - Buffer peer input without decoding it, then add a filter that answers all input itself.
+/// - Check the read buffer is empty and read readiness is cleared.
+/// - Without any application write, check the peer receives the answer.
+#[ntex::test]
+async fn added_filter_output_for_buffered_input_is_written() {
+    #[derive(Debug)]
+    struct Reply;
+
+    impl FilterLayer for Reply {
+        fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            let data = buf.with_read_buffers(|src, _| src.as_mut().map(BytesMut::take));
+            if let Some(data) = data {
+                buf.with_write_buffers(|_, dst| dst.extend_from_slice(&data));
+            }
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_write_buffers(BytePages::move_to);
+            Ok(())
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = Io::new(server, SharedCfg::new("SRV"));
+
+    client.write("ping");
+    assert_eq!(io.read_notify().await.unwrap(), Some(()));
+    assert!(io.flags().is_read_ready());
+
+    let io = io.add_filter(Reply);
+    assert_eq!(io.read_dst_size(), 0);
+    assert!(!io.flags().is_read_ready());
+
+    sleep(Millis(25)).await;
+    assert_eq!(client.read_any(), b"ping".as_ref());
+}
+
 /// STATEMENT: Read-source and filter-buffer access that consumes nothing keeps an installed read pause.
 ///
 /// HOW:
