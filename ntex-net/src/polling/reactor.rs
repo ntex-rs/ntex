@@ -1,6 +1,7 @@
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::{cell::Cell, cell::UnsafeCell, fmt, io, net, rc::Rc};
 use std::{collections::VecDeque, num::NonZeroUsize, time::Instant};
+use std::{ops::Deref, ops::DerefMut, panic, panic::AssertUnwindSafe};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as OsUnixStream;
@@ -34,6 +35,46 @@ pub trait Handler {
 }
 
 type HandlerItem = Box<dyn Handler>;
+
+/// Handlers taken out of the reactor, put back when dropped.
+///
+/// Put back while unwinding, they are cleaned up when the reactor stops,
+/// instead of being dropped with the panic.
+#[allow(clippy::box_collection)]
+struct TakenHandlers<'a> {
+    slot: &'a Cell<Option<Box<Vec<HandlerItem>>>>,
+    handlers: Option<Box<Vec<HandlerItem>>>,
+}
+
+impl<'a> TakenHandlers<'a> {
+    /// Returns `None` if the handlers are taken already, by a registration or
+    /// event handling in progress, or by the cleanup.
+    #[allow(clippy::box_collection)]
+    fn new(slot: &'a Cell<Option<Box<Vec<HandlerItem>>>>) -> Option<Self> {
+        let handlers = Some(slot.take()?);
+        Some(Self { slot, handlers })
+    }
+}
+
+impl Deref for TakenHandlers<'_> {
+    type Target = Vec<HandlerItem>;
+
+    fn deref(&self) -> &Self::Target {
+        self.handlers.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for TakenHandlers<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.handlers.as_mut().unwrap()
+    }
+}
+
+impl Drop for TakenHandlers<'_> {
+    fn drop(&mut self) {
+        self.slot.set(self.handlers.take());
+    }
+}
 
 enum Change {
     Error {
@@ -296,14 +337,17 @@ impl Reactor {
     }
 
     /// Register updates handler
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from a handler callback while the reactor handles
+    /// events, from `f`, or after the reactor has stopped.
     pub fn register<F>(&self, f: F)
     where
         F: FnOnce(ReactorApi) -> Box<dyn Handler>,
     {
         let id = self.hid.get();
-        let mut handlers = self
-            .handlers
-            .take()
+        let mut handlers = TakenHandlers::new(&self.handlers)
             .expect("Cannot register handler during event handling");
 
         let api = ReactorApi {
@@ -314,7 +358,12 @@ impl Reactor {
         };
         handlers.push(f(api));
         self.hid.set(id + 1);
-        self.handlers.set(Some(handlers));
+    }
+
+    /// Takes the handlers for event handling.
+    fn taken(&self) -> TakenHandlers<'_> {
+        TakenHandlers::new(&self.handlers)
+            .expect("Polling handlers are taken, by a re-entrant run or the cleanup")
     }
 
     fn apply_changes(&self, handlers: &mut [HandlerItem]) {
@@ -451,66 +500,70 @@ impl ntex_rt::Driver for Reactor {
         // the reactor sends scheduled writes after running tasks
         let writes = ntex_io::DriverWrites::enable();
 
-        let result = loop {
-            let deadline = match crate::helpers::poll(rt, &writes) {
-                // Waits for the same runtime timer use the same deadline, so
-                // the poller does not re-arm its timer.
-                PollResult::Pending(timeout) => timeout.map(|timeout| {
-                    rt.next_deadline()
-                        .unwrap_or_else(|| Instant::now() + timeout)
-                }),
-                PollResult::PollAgain => Some(Instant::now()),
-                PollResult::Ready => break Ok(()),
-            };
-            // Runtime tasks can queue cleanup without receiving a stream event.
-            let mut handlers = self.handlers.take().unwrap();
-            self.tick(&mut handlers);
-            self.handlers.set(Some(handlers));
+        // A panic of a task or a handler must not skip the cleanup of the
+        // handlers, as it releases their sockets and pending operations.
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let deadline = match crate::helpers::poll(rt, &writes) {
+                    // Waits for the same runtime timer use the same deadline, so
+                    // the poller does not re-arm its timer.
+                    PollResult::Pending(timeout) => timeout.map(|timeout| {
+                        rt.next_deadline()
+                            .unwrap_or_else(|| Instant::now() + timeout)
+                    }),
+                    PollResult::PollAgain => Some(Instant::now()),
+                    PollResult::Ready => break Ok(()),
+                };
+                // Runtime tasks can queue cleanup without receiving a stream event.
+                self.tick(&mut self.taken());
 
-            events.clear();
-            let waited = match deadline {
-                Some(deadline) => self.poll.wait_deadline(&mut events, deadline),
-                None => self.poll.wait(&mut events, None),
-            };
-            if let Err(e) = waited {
-                // handlers are cleaned up after the loop
-                break Err(e);
-            }
-            // tasks woken until the runtime is polled do not need to notify
-            rt.awake();
-
-            let mut handlers = self.handlers.take().unwrap();
-            for (idx, event) in events.iter().enumerate() {
-                if idx != 0 && idx % Self::EVENTS_PER_CHUNK == 0 {
-                    // Run the tasks woken by the previous chunk within the
-                    // same runtime turn. Handlers are released, so tasks
-                    // can register new ones. A task can also release a
-                    // registration with events still queued, handlers check
-                    // the generation in their ids.
-                    self.tick(&mut handlers);
-                    self.handlers.set(Some(handlers));
-                    rt.run_ready();
-                    writes.flush();
-                    handlers = self.handlers.take().unwrap();
+                events.clear();
+                let waited = match deadline {
+                    Some(deadline) => self.poll.wait_deadline(&mut events, deadline),
+                    None => self.poll.wait(&mut events, None),
+                };
+                if let Err(e) = waited {
+                    // handlers are cleaned up after the loop
+                    break Err(e);
                 }
-                let key = event.key as u64;
-                let batch = ((key & Self::BATCH_MASK) >> Self::BATCH) as usize;
-                handlers[batch].event((key & Self::DATA_MASK) as usize, event);
-            }
-            self.tick(&mut handlers);
-            self.handlers.set(Some(handlers));
-            // Run the woken tasks and send their writes in this turn, the
-            // poll that ends the turn has to run the runtime again for
-            // writes scheduled in it. Their poller changes are applied
-            // before the wait.
-            rt.run_ready();
-            writes.flush();
-        };
+                // tasks woken until the runtime is polled do not need to notify
+                rt.awake();
 
-        for mut h in self.handlers.take().unwrap().into_iter() {
-            h.cleanup();
+                let mut handlers = self.taken();
+                for (idx, event) in events.iter().enumerate() {
+                    if idx != 0 && idx % Self::EVENTS_PER_CHUNK == 0 {
+                        // Run the tasks woken by the previous chunk within the
+                        // same runtime turn. Handlers are released, so tasks
+                        // can register new ones. A task can also release a
+                        // registration with events still queued, handlers check
+                        // the generation in their ids.
+                        self.tick(&mut handlers);
+                        drop(handlers);
+                        rt.run_ready();
+                        writes.flush();
+                        handlers = self.taken();
+                    }
+                    let key = event.key as u64;
+                    let batch = ((key & Self::BATCH_MASK) >> Self::BATCH) as usize;
+                    handlers[batch].event((key & Self::DATA_MASK) as usize, event);
+                }
+                self.tick(&mut handlers);
+                drop(handlers);
+                // Run the woken tasks and send their writes in this turn, the
+                // poll that ends the turn has to run the runtime again for
+                // writes scheduled in it. Their poller changes are applied
+                // before the wait.
+                rt.run_ready();
+                writes.flush();
+            }
+        }));
+
+        if let Some(handlers) = self.handlers.take() {
+            for mut h in handlers.into_iter() {
+                h.cleanup();
+            }
         }
-        result
+        result.unwrap_or_else(|payload| panic::resume_unwind(payload))
     }
 
     /// Get notification handle
@@ -625,6 +678,135 @@ mod tests {
         assert_ne!(err.kind(), io::ErrorKind::Interrupted);
         assert!(cleaned.get());
         assert_eq!(Rc::strong_count(&cleaned), 1);
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum PanicIn {
+        Never,
+        Tick,
+        Event,
+    }
+
+    /// Records its cleanup, and panics in the callback set by `panic_in`.
+    struct Tracked {
+        cleaned: Rc<Cell<bool>>,
+        panic_in: PanicIn,
+    }
+
+    impl Handler for Tracked {
+        fn event(&mut self, _: usize, _: Event) {
+            assert!(self.panic_in != PanicIn::Event, "handler panicked");
+        }
+        fn error(&mut self, _: usize, _: io::Error) {}
+        fn tick(&mut self) {
+            assert!(self.panic_in != PanicIn::Tick, "handler panicked");
+        }
+        fn cleanup(&mut self) {
+            self.cleaned.set(true);
+        }
+    }
+
+    /// Registers a [`Tracked`] handler, `attach` runs with its api.
+    fn track(
+        reactor: &Reactor,
+        panic_in: PanicIn,
+        attach: impl FnOnce(&ReactorApi),
+    ) -> Rc<Cell<bool>> {
+        let cleaned = Rc::new(Cell::new(false));
+        reactor.register(|api| {
+            attach(&api);
+            Box::new(Tracked {
+                cleaned: cleaned.clone(),
+                panic_in,
+            })
+        });
+        cleaned
+    }
+
+    /// Whether the handler was cleaned up and dropped.
+    fn released(cleaned: &Rc<Cell<bool>>) -> bool {
+        cleaned.get() && Rc::strong_count(cleaned) == 1
+    }
+
+    /// Runs `fut` on the reactor, expects a panic and returns its message.
+    fn run_until_panic(reactor: &Reactor, fut: impl Future<Output = ()>) -> &'static str {
+        let rt = Runtime::new(ntex_rt::Driver::handle(reactor));
+        let payload =
+            panic::catch_unwind(AssertUnwindSafe(|| rt.block_on(fut, reactor))).unwrap_err();
+        *payload.downcast::<&'static str>().unwrap()
+    }
+
+    /// STATEMENT: A panic of a task does not skip the cleanup of the handlers.
+    ///
+    /// HOW:
+    /// - Register a handler that records its cleanup.
+    /// - Run a future that panics; expect its panic to reach the caller of
+    ///   `block_on`, and the handler to be cleaned up and dropped.
+    #[test]
+    fn task_panic_runs_cleanup() {
+        let reactor = Reactor::new().unwrap();
+        let cleaned = track(&reactor, PanicIn::Never, |_| {});
+
+        let msg = run_until_panic(&reactor, async { panic!("task panicked") });
+        assert_eq!(msg, "task panicked");
+        assert!(released(&cleaned));
+    }
+
+    /// STATEMENT: A panic of a handler, while the reactor holds the handlers to
+    /// tick them or to deliver events, keeps them in the reactor, so all of them
+    /// are cleaned up.
+    ///
+    /// HOW:
+    /// - Register a handler that records its cleanup, and one that panics in
+    ///   `tick`, or in `event` for a readable socket attached with its api.
+    /// - Run a future that never completes; expect the handler's panic to reach
+    ///   the caller of `block_on`, and both handlers to be cleaned up and
+    ///   dropped.
+    #[test]
+    fn handler_panic_runs_cleanup() {
+        for panic_in in [PanicIn::Tick, PanicIn::Event] {
+            let reactor = Reactor::new().unwrap();
+            let (sock, mut peer) = OsUnixStream::pair().unwrap();
+            io::Write::write_all(&mut peer, b"x").unwrap();
+            let other = track(&reactor, PanicIn::Never, |_| {});
+            let panicking = track(&reactor, panic_in, |api| {
+                // SAFETY: The socket stays open until the reactor is dropped.
+                unsafe { api.attach(sock.as_raw_fd(), 0, Event::readable(0)) };
+            });
+
+            let msg = run_until_panic(&reactor, std::future::pending());
+            assert_eq!(msg, "handler panicked");
+            assert!(released(&other));
+            assert!(released(&panicking));
+            drop(reactor);
+        }
+    }
+
+    /// STATEMENT: A panic of a handler factory leaves the reactor's handlers in
+    /// place, and the next registration succeeds.
+    ///
+    /// HOW:
+    /// - Register a handler, then one whose factory panics, and catch the panic.
+    /// - Register another handler and run a future that completes; expect both
+    ///   handlers to be cleaned up and dropped.
+    #[test]
+    fn register_survives_factory_panic() {
+        let reactor = Reactor::new().unwrap();
+        let first = track(&reactor, PanicIn::Never, |_| {});
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            reactor.register(|_| panic!("factory panicked"));
+        }))
+        .unwrap_err();
+        assert_eq!(
+            *payload.downcast::<&'static str>().unwrap(),
+            "factory panicked"
+        );
+        let second = track(&reactor, PanicIn::Never, |_| {});
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(async {}, &reactor);
+        assert!(released(&first));
+        assert!(released(&second));
     }
 
     /// STATEMENT: Failed poller operations are reported to the handler that submitted them,
