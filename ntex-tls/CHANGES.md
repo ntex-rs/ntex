@@ -1,5 +1,12 @@
 # Changes
 
+## [4.12.5] - 2026-12-15
+
+* schannel: `SspiError` is public; failed SSPI calls in handshakes, record
+  encryption and decryption, and credential setup carry it in their
+  `ErrorKind::Other` errors, with the failed operation and its status, so
+  callers can tell them apart from other I/O errors
+
 ## [4.12.4] - 2026-12-15
 
 * client: new `TlsClientConfig::max_version` sets the maximum protocol
