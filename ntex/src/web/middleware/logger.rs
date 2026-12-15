@@ -54,10 +54,12 @@ use crate::web::{HttpResponse, WebRequest, WebResponse};
 ///
 /// `%b`  Size of response in bytes, excluding HTTP headers
 ///
-/// `%T`  Time taken to serve the request, in seconds with six decimal places
+/// `%T`  Time taken to serve the request, in seconds with six decimal places,
+/// measured on a monotonic clock from [`time::now()`](crate::time::now) when
+/// the request reaches the middleware
 ///
 /// `%D`  Time taken to serve the request, in milliseconds with six decimal
-/// places
+/// places, measured like `%T`
 ///
 /// `%U`  Request URL path, without the query string
 ///
@@ -151,8 +153,11 @@ where
         if self.inner.exclude.contains(req.path()) {
             ctx.call(&self.service, req).await
         } else {
-            let time = time::SystemTime::now();
-            let mut values = self.inner.format.render_request(time, &req);
+            let time = crate::time::now();
+            let mut values = self
+                .inner
+                .format
+                .render_request(time::SystemTime::now(), &req);
 
             let res = ctx.call(&self.service, req).await?;
             self.inner
@@ -178,7 +183,7 @@ struct StreamLog {
     inner: Rc<Inner>,
     values: Vec<Option<String>>,
     size: usize,
-    time: time::SystemTime,
+    time: time::Instant,
 }
 
 impl Drop for StreamLog {
@@ -294,7 +299,7 @@ impl Format {
         fmt: &mut fmt::Formatter<'_>,
         values: &[Option<String>],
         size: usize,
-        entry_time: time::SystemTime,
+        entry_time: time::Instant,
     ) -> Result<(), fmt::Error> {
         for (idx, unit) in self.0.iter().enumerate() {
             if let Some(Some(value)) = values.get(idx) {
@@ -332,19 +337,19 @@ impl FormatText {
         &self,
         fmt: &mut fmt::Formatter<'_>,
         size: usize,
-        entry_time: time::SystemTime,
+        entry_time: time::Instant,
     ) -> Result<(), fmt::Error> {
         match *self {
             FormatText::Str(ref string) => fmt.write_str(string),
             FormatText::Percent => "%".fmt(fmt),
             FormatText::ResponseSize => size.fmt(fmt),
             FormatText::Time => {
-                let rt = entry_time.elapsed().unwrap();
+                let rt = entry_time.elapsed();
                 let rt = rt.as_secs_f64();
                 fmt.write_fmt(format_args!("{rt:.6}"))
             }
             FormatText::TimeMillis => {
-                let rt = entry_time.elapsed().unwrap();
+                let rt = entry_time.elapsed();
                 let rt = (rt.as_nanos() as f64) / 1_000_000.0;
                 fmt.write_fmt(format_args!("{rt:.6}"))
             }
@@ -475,12 +480,13 @@ mod tests {
                 .to_srv_request();
 
         let now = time::SystemTime::now();
+        let start = crate::time::now();
         let mut values = format.render_request(now, &req);
 
         let resp = HttpResponse::builder(StatusCode::OK).force_close().build();
         format.render_response(&resp, &mut values);
 
-        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, now);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, start);
         let s = format!("{}", FormatDisplay(&render));
         assert_eq!(s, "GET /test/route/yeah?q=test HTTP/1.1");
     }
@@ -499,12 +505,13 @@ mod tests {
                 .to_srv_request();
 
         let now = time::SystemTime::now();
+        let start = crate::time::now();
         let mut values = format.render_request(now, &req);
 
         let resp = HttpResponse::builder(StatusCode::OK).force_close().build();
         format.render_response(&resp, &mut values);
 
-        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, now);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, start);
         let s = format!("{}", FormatDisplay(&render));
         assert!(s.contains("/test/route/yeah"));
     }
@@ -520,9 +527,10 @@ mod tests {
         let req = TestRequest::default().uri("/test").to_srv_request();
 
         let now = time::SystemTime::now();
+        let start = crate::time::now();
         let values = format.render_request(now, &req);
 
-        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, now);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, start);
         let s = format!("{}", FormatDisplay(&render));
         assert_eq!(s, "100% /test");
     }
@@ -546,7 +554,7 @@ mod tests {
         let resp = HttpResponse::builder(StatusCode::OK).force_close().build();
         format.render_response(&resp, &mut values);
 
-        let entry_time = time::SystemTime::now();
+        let entry_time = crate::time::now();
         let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, entry_time);
         let s = format!("{}", FormatDisplay(&render));
         assert!(s.contains("GET / HTTP/1.1"));
@@ -565,12 +573,13 @@ mod tests {
         let req = TestRequest::default().to_srv_request();
 
         let now = time::SystemTime::now();
+        let start = crate::time::now();
         let mut values = format.render_request(now, &req);
 
         let resp = HttpResponse::builder(StatusCode::OK).force_close().build();
         format.render_response(&resp, &mut values);
 
-        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, now);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 1024, start);
         let s = format!("{}", FormatDisplay(&render));
         assert!(s.contains(&httpdate::HttpDate::from(now).to_string()));
     }
@@ -586,12 +595,30 @@ mod tests {
         let req = TestRequest::default().to_srv_request();
 
         let now = time::SystemTime::now();
+        let start = crate::time::now();
         let mut values = format.render_request(now, &req);
         let resp = HttpResponse::builder(StatusCode::OK).build();
         format.render_response(&resp, &mut values);
 
-        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 12, now);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 12, start);
         assert_eq!(format!("{}", FormatDisplay(&render)), "- - - 12");
+    }
+
+    /// STATEMENT: Elapsed-time log values render zero instead of panicking when the entry time
+    /// is later than the current time.
+    ///
+    /// HOW:
+    /// - Render `%T %D` with an entry time one second after `crate::time::now()`.
+    /// - Assert the exact output is `0.000000 0.000000`.
+    #[crate::rt_test]
+    async fn test_elapsed_time_future_entry() {
+        let format = Format::new("%T %D");
+        let req = TestRequest::default().to_srv_request();
+        let values = format.render_request(time::SystemTime::now(), &req);
+
+        let entry_time = crate::time::now() + time::Duration::from_secs(1);
+        let render = |fmt: &mut fmt::Formatter<'_>| format.render(fmt, &values, 0, entry_time);
+        assert_eq!(format!("{}", FormatDisplay(&render)), "0.000000 0.000000");
     }
 
     /// STATEMENT: Logged response bodies retain their size metadata and readable bytes.
