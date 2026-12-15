@@ -23,6 +23,11 @@
   the connection kept its slot under `h1_connection_limit` until the payload
   stream was dropped
 
+* client: The connection pool closes idle connections in the background, every
+  15 seconds, when they pass their keep-alive or lifetime or the server closed
+  them; before, they stayed open, or in CLOSE_WAIT, until the next request to
+  the same host or until the `Client` was dropped
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a
