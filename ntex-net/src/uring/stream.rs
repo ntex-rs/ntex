@@ -156,6 +156,9 @@ const ZC_MAX_SIZE: u32 = 128 * 1024;
 /// Limits for the pages gathered into one send
 const SEND_MAX_PAGES: usize = 16;
 const SEND_MAX_SIZE: usize = 256 * 1024;
+/// Largest length of one send, the kernel rejects a longer one and sends at
+/// most `MAX_RW_COUNT` bytes at once anyway
+const SEND_MAX_LEN: usize = i32::MAX as usize;
 const IORING_RECVSEND_POLL_FIRST: u16 = 1;
 /// Ask the kernel to report in the notification whether data was copied
 const IORING_SEND_ZC_REPORT_USAGE: u16 = 8;
@@ -1445,17 +1448,20 @@ impl StreamOpsStorage {
                     }
                     _ => unreachable!(),
                 };
+                // a larger page is sent in parts, the rest goes back to the
+                // write buffer
+                let send_len = len.min(SEND_MAX_LEN) as u32;
 
                 // SAFETY: see above, the pointers stay valid until the send
                 // and its zero-copy notification complete
                 unsafe {
                     api.submit(op_id, move |entry| match (msg.is_null(), use_zc) {
                         (true, true) => {
-                            with_fd!(item, fd => opcode::SendZc::new(entry, fd, ptr, len as u32))
+                            with_fd!(item, fd => opcode::SendZc::new(entry, fd, ptr, send_len))
                                 .zc_flags(zc_flags);
                         }
                         (true, false) => {
-                            with_fd!(item, fd => opcode::Send::new(entry, fd, ptr, len as u32));
+                            with_fd!(item, fd => opcode::Send::new(entry, fd, ptr, send_len));
                         }
                         (false, true) => {
                             with_fd!(item, fd => opcode::SendMsgZc::new(entry, fd, msg))
@@ -2991,6 +2997,54 @@ mod tests {
             |op: &Operation| matches!(op, Operation::Send { .. } | Operation::SendOne { .. });
         assert!(find_op(&ops, is_send).is_some());
         assert!(ops.0.api.take_inline());
+    }
+
+    /// STATEMENT: A write buffer page of 4 GiB is sent in parts instead of failing the
+    /// stream: the length of a single-page send is limited to what the kernel accepts.
+    ///
+    /// HOW:
+    /// - Allocate 4 GiB of zeroed memory, which is mapped lazily, and skip the test if
+    ///   the allocation fails.
+    /// - Register a stream, buffer the memory as one static `Bytes` page, which
+    ///   advances without a copy, and resume writing.
+    /// - Dispatch while reading the peer until it received data or the stream failed,
+    ///   then check the stream is still active and the peer received data.
+    #[cfg(target_pointer_width = "64")]
+    #[ntex::test]
+    async fn send_page_of_4gib() {
+        const SIZE: usize = 1 << 32;
+
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let layout = std::alloc::Layout::array::<u8>(SIZE).unwrap();
+        // SAFETY: The layout has a non-zero size.
+        let data = unsafe { std::alloc::alloc_zeroed(layout) };
+        if data.is_null() {
+            return;
+        }
+        // The memory is leaked, the kernel only maps the shared zero page for the
+        // data it reads, so the test costs address space but no memory.
+        // SAFETY: `data` points to `SIZE` bytes that are initialized to zero, are
+        // never written and are never freed.
+        let data: &'static [u8] = unsafe { std::slice::from_raw_parts(data, SIZE) };
+
+        let ops = StreamOps::get(&reactor);
+        let (io, ctl, mut peer) = register(&ops);
+        io.encode_bytes(Bytes::from_static(data)).unwrap();
+        ctl.resume_write();
+
+        peer.set_nonblocking(true).unwrap();
+        let mut received = 0;
+        let mut buf = vec![0; 65536];
+        dispatch_until(&reactor, || {
+            if let Ok(n) = std::io::Read::read(&mut peer, &mut buf) {
+                received += n;
+            }
+            received > 0 || !io.is_active()
+        });
+        assert!(io.is_active());
+        assert!(received > 0);
     }
 
     /// STATEMENT: `SendBuf` debug output shows the number of gathered pages and their
