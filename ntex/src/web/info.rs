@@ -295,7 +295,11 @@ impl Forwarded {
                     .get_all(&header::FORWARDED)
                     .filter_map(|val| val.to_str().ok()),
             );
-            let el = &elements[client_hop(&elements, |el| el.for_.as_deref(), trusted)];
+            // no value is valid UTF-8
+            let Some(el) = elements.get(client_hop(&elements, |el| el.for_.as_deref(), trusted))
+            else {
+                return Forwarded::default();
+            };
             Forwarded {
                 scheme: el.proto.clone(),
                 host: el.host.clone().filter(|h| valid_host(h).is_some()),
@@ -646,6 +650,8 @@ mod tests {
     ///   invalid `X-Forwarded-Host` from peer `10.0.0.1`.
     /// - Assert the forwarded client is used while the scheme and host come from the
     ///   request, then repeat with an invalid `Forwarded` host.
+    /// - Send a `Forwarded` value that is not UTF-8 next to `X-Forwarded-For` and assert
+    ///   the remote address, scheme and host come from the connection and the request.
     #[crate::rt_test]
     async fn test_trust_proxies_invalid_values() {
         let mapped = || ForwardedPolicy::trust_proxies(["::ffff:10.0.0.1".parse().unwrap()]);
@@ -668,6 +674,20 @@ mod tests {
             .to_http_request();
         let info = conn_info(&req, mapped());
         assert_eq!(info.remote(), Some("203.0.113.9"));
+        assert_eq!(info.host(), "internal");
+
+        let req = TestRequest::default()
+            .peer_addr("10.0.0.1:1000".parse().unwrap())
+            .header(header::HOST, "internal")
+            .header(
+                header::FORWARDED,
+                header::HeaderValue::from_bytes(b"for=\xff;proto=https").unwrap(),
+            )
+            .header(X_FORWARDED_FOR, "203.0.113.9")
+            .to_http_request();
+        let info = conn_info(&req, mapped());
+        assert_eq!(info.remote(), Some("10.0.0.1:1000"));
+        assert_eq!(info.scheme(), "http");
         assert_eq!(info.host(), "internal");
     }
 

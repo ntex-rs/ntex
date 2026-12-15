@@ -1,10 +1,14 @@
 # Changes
 
-## [4.14.0] - unreleased
+## [4.13.1] - 2026-12-15
 
 * web: `HttpServer::bind_uds` works on Windows 10 1803 or later with the neon
   runtime, with the limits of ntex-server's `bind_uds`; on Windows the socket
   uses the server's `backlog()`
+
+* web: Fix a panic in `ConnectionInfo` with `ForwardedPolicy::trust_proxies`
+  or `trust_fn` when a trusted proxy sends no `Forwarded` value that is valid
+  UTF-8; connection information then comes from the connection and the request
 
 ## [4.13.0] - 2026-12-13
 
