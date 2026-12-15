@@ -18,6 +18,11 @@
   http/1 connections left; before, an empty entry stayed for every host whose
   idle connections were all used up or closed
 
+* client: An http/1 response body that ends when the server closes the
+  connection releases its connection as soon as it is read to the end; before,
+  the connection kept its slot under `h1_connection_limit` until the payload
+  stream was dropped
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a

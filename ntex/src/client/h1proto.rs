@@ -289,7 +289,7 @@ impl Stream for PlStream {
                 Err(RecvError::PeerGone(Some(err))) => Err(PayloadError::Incomplete(Some(err))),
                 Err(RecvError::PeerGone(None)) => {
                     if this.eof_delimited {
-                        return Poll::Ready(None);
+                        return Poll::Ready(this.finish());
                     }
                     Err(PayloadError::Incomplete(None))
                 }
