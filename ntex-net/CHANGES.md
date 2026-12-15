@@ -21,6 +21,12 @@
   fails, instead of failing every later accept. A connect whose socket fails
   to register fails at once, without a spurious error log
 
+* **Breaking:** polling: `ReactorApi::attach()`, `attach_with_mode()`,
+  `detach()`, `detach_closing()`, `modify()`, `modify_with_mode()` and
+  `modify_with_mode_deferred()` are `unsafe`. They take a raw file descriptor,
+  which must be open and owned by the caller, and an attached one must stay
+  open until it is detached
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They

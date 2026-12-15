@@ -99,7 +99,9 @@ impl ConnectOps {
             // a socket that fails to attach is not registered, so it is closed
             // without a detach
             let key = Key::new(id, generation).id();
-            if let Err(err) = self.0.api.try_attach(fd, key, Event::writable(0)) {
+            // SAFETY: The connect owns the socket until the stream takes it over,
+            // every path detaches it before closing it.
+            if let Err(err) = unsafe { self.0.api.try_attach(fd, key, Event::writable(0)) } {
                 crate::helpers::close_socket(sock);
                 return Receiver::new(Err(err));
             }
@@ -163,7 +165,8 @@ impl Handler for ConnectOpsBatcher {
 
                 match res {
                     Ok(_) if item.sender.is_canceled() => {
-                        self.inner.api.detach(item.fd(), key.id());
+                        // SAFETY: `item` owns the socket, it is closed below.
+                        unsafe { self.inner.api.detach(item.fd(), key.id()) };
                         crate::helpers::close_socket(item.sock);
                     }
                     // The socket stays attached, the stream takes the
@@ -182,16 +185,20 @@ impl Handler for ConnectOpsBatcher {
                         }
                     }
                     Err(err) => {
-                        self.inner.api.detach(item.fd(), key.id());
+                        // SAFETY: `item` owns the socket, it is closed below.
+                        unsafe { self.inner.api.detach(item.fd(), key.id()) };
                         let _ = item.sender.send(Err(err));
                         crate::helpers::close_socket(item.sock);
                     }
                 }
             } else {
                 // The socket is still registered, only rearm its interest.
-                self.inner
-                    .api
-                    .modify(item.fd(), key.id(), Event::writable(0));
+                // SAFETY: `item` owns the socket, it is still open.
+                unsafe {
+                    self.inner
+                        .api
+                        .modify(item.fd(), key.id(), Event::writable(0));
+                }
             }
         }
     }
@@ -211,7 +218,8 @@ impl Handler for ConnectOpsBatcher {
             log::trace!("{}: Connect {id:?} is failed {err:?}", cfg.tag());
 
             let _ = sender.send(Err(err));
-            self.inner.api.detach(sock.as_raw_fd(), key.id());
+            // SAFETY: The connect owns the socket, it is closed below.
+            unsafe { self.inner.api.detach(sock.as_raw_fd(), key.id()) };
             crate::helpers::close_socket(sock);
         } else {
             log::error!("Connect {id:?} is failed {err:?}");
@@ -234,9 +242,12 @@ impl Handler for ConnectOpsBatcher {
             {
                 let item = connects.remove(id);
                 log::trace!("{}: Connect {id:?} is canceled", item.cfg.tag());
-                self.inner
-                    .api
-                    .detach(item.fd(), Key::new(id as u32, item.generation).id());
+                // SAFETY: `item` owns the socket, it is closed below.
+                unsafe {
+                    self.inner
+                        .api
+                        .detach(item.fd(), Key::new(id as u32, item.generation).id());
+                }
                 crate::helpers::close_socket(item.sock);
             }
         }
@@ -431,9 +442,14 @@ mod tests {
         let sock = Socket::new(addr.domain(), socket2::Type::STREAM, None).unwrap();
         let sock = crate::helpers::prep_socket(sock).unwrap();
 
-        ops.0
-            .api
-            .attach(sock.as_raw_fd(), Key::new(1000, 0).id(), Event::none(0));
+        // SAFETY: The socket is open. The connect closes it still registered
+        // under this key, which only leaves a stale entry in the poller of this
+        // test, dropped with the reactor.
+        unsafe {
+            ops.0
+                .api
+                .attach(sock.as_raw_fd(), Key::new(1000, 0).id(), Event::none(0));
+        }
         assert!(!ops.0.api.has_changes());
 
         let mut rx = ops.connect(sock, &addr, SharedCfg::default(), false);
