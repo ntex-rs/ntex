@@ -8,6 +8,9 @@ use crate::{buf::UninitSlice, stvec::StorageVec, stvec::slices_len};
 ///
 /// Data is stored in fixed-capacity pages selected by [`BytePageSize`]. This
 /// avoids reallocating and copying one large contiguous buffer as data grows.
+///
+/// Pages can share data, so on 32-bit targets the total length can exceed
+/// `usize::MAX`. `BytePages` panics when it does.
 pub struct BytePages {
     st: Option<Box<Inner>>,
     current: Option<StorageVec>,
@@ -28,6 +31,13 @@ const CACHE_SIZE: usize = 128;
 
 /// Appended data up to this size is copied into the current page.
 const APPEND_COPY_LIMIT: usize = 4096;
+
+// shared pages can add up to more than `usize::MAX` on 32-bit targets
+#[inline]
+fn add_len(len: usize, n: usize) -> usize {
+    len.checked_add(n)
+        .expect("BytePages length overflows usize")
+}
 
 impl BytePages {
     /// Creates a new `BytePages` with the specified page size.
@@ -78,7 +88,7 @@ impl BytePages {
     // `Inner::len` up to date. A page in the list is never modified in place.
     fn push_front(&mut self, page: BytePage) {
         let st = self.st.as_mut().unwrap();
-        st.len += page.len();
+        st.len = add_len(st.len, page.len());
         st.pages.push_front(page);
     }
 
@@ -91,7 +101,7 @@ impl BytePages {
 
     fn push_back(&mut self, page: BytePage) {
         let st = self.st.as_mut().unwrap();
-        st.len += page.len();
+        st.len = add_len(st.len, page.len());
         st.pages.push_back(page);
     }
 
@@ -226,7 +236,7 @@ impl BytePages {
     #[inline]
     /// Returns the total number of buffered bytes.
     pub fn len(&self) -> usize {
-        self.st.as_ref().unwrap().len + self.current_len()
+        add_len(self.st.as_ref().unwrap().len, self.current_len())
     }
 
     #[inline]
@@ -551,6 +561,7 @@ impl BytePages {
         }
     }
 
+    // Calls `f` with a page that has spare capacity, see `take_writable`.
     fn with_current<F, R>(&mut self, f: F) -> R
     where
         F: FnOnce(&mut StorageVec) -> R,
@@ -663,7 +674,8 @@ impl BufMut for BytePages {
 
     #[inline]
     fn put_u8(&mut self, n: u8) {
-        self.with_current(|st| st.put_u8(n));
+        // SAFETY: `with_current` passes a page that has spare capacity.
+        self.with_current(|st| unsafe { st.put_u8(n) });
     }
 
     #[inline]
@@ -2471,5 +2483,32 @@ mod tests {
     fn advance_to_past_end() {
         let mut pages = mixed_pages();
         pages.advance_to(pages.len() + 1);
+    }
+
+    /// STATEMENT: Adding a page past a total length of `usize::MAX` panics instead of wrapping the length.
+    ///
+    /// HOW:
+    /// - Set the tracked length to `usize::MAX`, as shared pages can reach on 32-bit targets.
+    /// - Append a static page and expect the length-overflow panic.
+    #[test]
+    #[should_panic(expected = "BytePages length overflows usize")]
+    fn push_page_len_overflow() {
+        let mut pages = BytePages::default();
+        pages.st.as_mut().unwrap().len = usize::MAX;
+        pages.append(Bytes::from_static(b"a"));
+    }
+
+    /// STATEMENT: The current page cannot wrap the total length past `usize::MAX` around.
+    ///
+    /// HOW:
+    /// - Set the tracked length of the page list to `usize::MAX` and write one byte into the current page.
+    /// - Expect `len` to panic with the length-overflow message.
+    #[test]
+    #[should_panic(expected = "BytePages length overflows usize")]
+    fn current_page_len_overflow() {
+        let mut pages = BytePages::default();
+        pages.st.as_mut().unwrap().len = usize::MAX;
+        pages.put_slice(b"a");
+        let _ = pages.len();
     }
 }

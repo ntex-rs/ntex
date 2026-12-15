@@ -388,7 +388,8 @@ mod tests {
         let mut st = StorageVec::sized(BytePageSize::Size8);
         assert_eq!(st.page_size(), BytePageSize::Size8);
 
-        st.put_u8(b'h');
+        // SAFETY: The new page is empty.
+        unsafe { st.put_u8(b'h') };
         let addr = st.0;
         drop(st);
 

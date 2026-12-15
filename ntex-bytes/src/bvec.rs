@@ -56,7 +56,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if `capacity` exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -525,7 +526,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if `new_len` exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -611,7 +613,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if the new capacity exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -668,7 +671,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if the new capacity exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -712,7 +716,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if the new capacity exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -784,7 +789,8 @@ impl BytesMut {
     /// # Panics
     ///
     /// Panics if the new capacity exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     ///
     /// # Examples
     ///
@@ -877,7 +883,8 @@ impl BufMut for BytesMut {
     #[inline]
     fn put_u8(&mut self, n: u8) {
         self.reserve(1);
-        self.storage.put_u8(n);
+        // SAFETY: `reserve` above leaves at least one spare byte.
+        unsafe { self.storage.put_u8(n) };
     }
 
     #[inline]

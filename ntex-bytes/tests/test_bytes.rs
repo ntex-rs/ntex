@@ -1004,6 +1004,16 @@ fn with_capacity_over_u32() {
     let _ = BytesMut::with_capacity(u32::MAX as usize);
 }
 
+/// STATEMENT: A capacity above `isize::MAX` minus the header size is rejected with the maximum-capacity panic on every target.
+///
+/// HOW:
+/// - Request `isize::MAX` capacity, which exceeds the 32-bit and the 64-bit limit, and expect the `exceeds maximum` panic.
+#[test]
+#[should_panic(expected = "exceeds maximum")]
+fn with_capacity_over_isize() {
+    let _ = BytesMut::with_capacity(isize::MAX as usize);
+}
+
 /// STATEMENT: Reserving beyond supported allocation capacity panics instead of truncating the request.
 ///
 /// HOW:

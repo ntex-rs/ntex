@@ -88,7 +88,8 @@ impl SpareWriter<'_> {
     /// # Panics
     ///
     /// Panics if the new capacity exceeds `u32::MAX` minus the buffer
-    /// header size, just under 4 GiB.
+    /// header size, just under 4 GiB. On 32-bit targets the limit is
+    /// `isize::MAX` minus the header size, just under 2 GiB.
     #[inline(always)]
     pub fn reserve(&mut self, additional: usize) {
         if additional > self.cap - self.len {
