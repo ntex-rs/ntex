@@ -4210,6 +4210,60 @@ async fn filter_failure_discards_application_output() {
     assert!(io.is_closed());
 }
 
+/// STATEMENT: A filter error during a flush fails the filter chain, as one during a write task pass does.
+///
+/// HOW:
+/// - Install a filter whose first write pass drops the output, queues `err` and fails.
+/// - `send` an item, so `poll_flush` runs the chain first, and check the `InvalidData` error.
+/// - Verify the chain failed, the peer receives only `err`, the connection closes and a later `send` fails.
+#[ntex::test]
+async fn flush_filter_failure_fails_filters() {
+    /// Fails the first write pass only, later passes forward output.
+    #[derive(Debug, Default)]
+    struct FailOnce(Cell<bool>);
+
+    impl FilterLayer for FailOnce {
+        fn process_read_buf(&self, _: &FilterBuf<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            if self.0.replace(true) {
+                buf.with_write_buffers(BytePages::move_to);
+                Ok(())
+            } else {
+                buf.with_write_buffers(|src, dst| {
+                    src.clear();
+                    dst.extend_from_slice(b"err");
+                });
+                Err(io::Error::new(io::ErrorKind::InvalidData, "failed"))
+            }
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = Io::new(server, SharedCfg::new("SRV")).add_filter(FailOnce::default());
+
+    let err = io
+        .send(Bytes::from_static(b"first"), &BytesCodec)
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_inner().kind(), io::ErrorKind::InvalidData);
+    assert!(io.st().flags.is_filter_failed());
+    sleep(Millis(50)).await;
+
+    assert_eq!(client.read_any(), Bytes::from_static(b"err"));
+    assert!(io.is_closed());
+    assert!(
+        io.send(Bytes::from_static(b"second"), &BytesCodec)
+            .await
+            .is_err()
+    );
+    sleep(Millis(20)).await;
+    assert!(client.read_any().is_empty());
+}
+
 /// STATEMENT: Undeliverable output from a failing filter cannot hold shutdown open indefinitely.
 ///
 /// HOW:
