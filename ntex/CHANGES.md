@@ -51,6 +51,11 @@
   with `Debug`; before, a scope's resource map and its parent referred to each
   other with strong references
 
+* ws: Fix an arithmetic overflow when parsing a frame on 32-bit targets with
+  `Codec::max_size()` or a `Parser::parse()` limit close to `usize::MAX`; a
+  frame whose end does not fit in `usize` now fails with
+  `ProtocolError::Overflow`, before, its header alone made the parser panic
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a

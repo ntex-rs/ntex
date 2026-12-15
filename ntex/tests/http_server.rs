@@ -2307,7 +2307,8 @@ async fn test_h2_malformed_request_uri() {
             let io = ntex::connect::connect(srv.addr()).await.unwrap();
             let client = SimpleClient::new(io, false, authority.into());
             for (method, path, eof) in [
-                (Method::GET, "/a b", true),
+                // ntex-h2 resets streams whose `:path` has a space or control character
+                (Method::GET, "/a\"b", true),
                 (Method::POST, "/bad%zz", false),
                 (Method::GET, "relative", true),
                 (Method::OPTIONS, "*", true),
