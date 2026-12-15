@@ -14,6 +14,11 @@
   backward while a request is served; the request duration is measured on a
   monotonic clock from `time::now()`
 
+* web: The app router queues a cached handler for a readiness recheck once,
+  however often its readiness changes before the next check; before, every
+  notification added another entry, so the queue grew while the worker served
+  no requests
+
 * client: The connection pool removes a host's entry once it has no idle
   http/1 connections left; before, an empty entry stayed for every host whose
   idle connections were all used up or closed
