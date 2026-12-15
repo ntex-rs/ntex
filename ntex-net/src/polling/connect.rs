@@ -95,6 +95,15 @@ impl ConnectOps {
             let id = u32::try_from(entry.key()).expect("Too many connects");
             let generation = self.0.generation.get();
             self.0.generation.set(generation.wrapping_add(1));
+
+            // a socket that fails to attach is not registered, so it is closed
+            // without a detach
+            let key = Key::new(id, generation).id();
+            if let Err(err) = self.0.api.try_attach(fd, key, Event::writable(0)) {
+                crate::helpers::close_socket(sock);
+                return Receiver::new(Err(err));
+            }
+
             let (sender, rx) = channel::with_cancel(self.0.clone(), id);
             entry.insert(Item {
                 sock,
@@ -103,10 +112,6 @@ impl ConnectOps {
                 uds,
                 generation,
             });
-            drop(connects);
-            self.0
-                .api
-                .attach(fd, Key::new(id, generation).id(), Event::writable(0));
             rx
         }
     }
@@ -404,5 +409,42 @@ mod tests {
         assert!(!ops.0.api.has_changes(), "rearm failed in the poller");
         assert_eq!(ops.0.connects.borrow().len(), 1);
         handler.cleanup();
+    }
+
+    /// STATEMENT: A connect whose socket fails to attach to the poller fails
+    /// at once, without storing the connect or detaching the socket.
+    ///
+    /// HOW:
+    /// - Register the socket under another id, so attaching it for the
+    ///   connect fails with `AlreadyExists`.
+    /// - Start the connect and poll the receiver once; skip the test if the
+    ///   connect completed without waiting.
+    /// - Check the receiver returns the attach error, no connect is stored and
+    ///   no failed poller operation is queued; a detach of the unattached
+    ///   socket would fail and report a spurious error.
+    #[ntex::test]
+    async fn failed_attach_fails_connect() {
+        let reactor = Reactor::new().unwrap();
+        let ops = ConnectOps::get(&reactor);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = SockAddr::from(listener.local_addr().unwrap());
+        let sock = Socket::new(addr.domain(), socket2::Type::STREAM, None).unwrap();
+        let sock = crate::helpers::prep_socket(sock).unwrap();
+
+        ops.0
+            .api
+            .attach(sock.as_raw_fd(), Key::new(1000, 0).id(), Event::none(0));
+        assert!(!ops.0.api.has_changes());
+
+        let mut rx = ops.connect(sock, &addr, SharedCfg::default(), false);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::Pin::new(&mut rx).poll(&mut cx) {
+            // connected without waiting, nothing to attach
+            Poll::Ready(Ok(_)) => return,
+            Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::AlreadyExists),
+            Poll::Pending => panic!("the connect is pending"),
+        }
+        assert!(ops.0.connects.borrow().is_empty());
+        assert!(!ops.0.api.has_changes(), "a failed operation is queued");
     }
 }
