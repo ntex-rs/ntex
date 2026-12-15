@@ -1,6 +1,6 @@
 # Changes
 
-## [4.15.1] - unreleased
+## [4.15.1] - 2026-12-15
 
 * polling: Read input still queued when epoll reports a peer hang-up
   (`EPOLLHUP`), also while reads are paused, instead of stopping the

@@ -38,6 +38,10 @@
   them; before, they stayed open, or in CLOSE_WAIT, until the next request to
   the same host or until the `Client` was dropped
 
+* ws: Fix an arithmetic overflow when decompressing a `permessage-deflate`
+  message with `Codec::max_size(usize::MAX)`; before, a message whose decoded
+  payload outgrew the initial output buffer panicked in debug builds
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a

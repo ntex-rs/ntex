@@ -577,7 +577,11 @@ fn inflate(
             if out.len() > max_size {
                 return Err(ProtocolError::Overflow);
             }
-            out.reserve_exact(out.capacity().max(64).min(max_size + 1 - out.len()));
+            out.reserve_exact(
+                out.capacity()
+                    .max(64)
+                    .min(max_size.saturating_add(1) - out.len()),
+            );
         }
 
         let (total_in, total_out) = (decompress.total_in(), decompress.total_out());
@@ -1071,6 +1075,27 @@ mod tests {
             ),
             Err(ProtocolError::Overflow)
         ));
+    }
+
+    /// STATEMENT: Decompression with a `usize::MAX` size limit grows the output buffer
+    /// without overflowing the limit arithmetic.
+    ///
+    /// HOW:
+    /// - Compress 100,000 zero bytes, whose decoded size exceeds the initial output capacity.
+    /// - Decompress with a `usize::MAX` limit and compare the output.
+    #[test]
+    fn decompress_max_size_unlimited() {
+        let server = Deflate::new(DeflateConfig::new());
+        let client = Deflate::new(DeflateConfig::new());
+
+        let data = vec![0u8; 100_000];
+        let compressed = server.compress(&data, true, true);
+        assert_eq!(
+            client
+                .decompress(&compressed, true, false, usize::MAX)
+                .unwrap(),
+            data
+        );
     }
 
     /// STATEMENT: Fragment compression retains intermediate flush trailers and supports empty intermediate or final fragments.
