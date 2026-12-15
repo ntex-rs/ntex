@@ -36,6 +36,12 @@
   signal killed a process that does not ignore it; Rust programs ignore it by
   default. The tokio reactor raised it only for writes of several buffers
 
+* io-uring: `Reactor::register()` panics when called from a handler callback
+  during dispatch or from another registration, as the polling and IOCP
+  reactors do. The handler was lost, and its completions panicked the reactor
+  or went to another handler. After the reactor stopped, new streams, connects
+  and listeners fail with "reactor is stopped" instead of never completing
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They
