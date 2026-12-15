@@ -366,6 +366,7 @@ impl Inner {
                 }
                 return Acquire::Acquired(ConnectionType::H1(io), conn.created);
             }
+            self.available.remove(key);
         }
 
         if self.connecting.contains(key) {
@@ -645,6 +646,10 @@ impl Drop for Acquired {
     fn drop(&mut self) {
         let mut inner = self.1.borrow_mut();
         inner.acquired -= 1;
+        // a key without idle connections is not kept
+        if inner.available.get(&self.0).is_some_and(VecDeque::is_empty) {
+            inner.available.remove(&self.0);
+        }
         inner.check_availability();
     }
 }
@@ -1381,6 +1386,7 @@ mod tests {
     ///
     /// HOW:
     /// - Acquire, wait, release, close, cancel, and switch hosts while checking connector calls and pool counters.
+    /// - Drop a reused pooled connection without releasing it and assert no idle entry is left for its key.
     /// - Verify invalid authority rejection and readiness/shutdown completion.
     #[crate::rt_test]
     async fn test_basics() {
@@ -1440,6 +1446,7 @@ mod tests {
         assert_eq!(store.borrow().len(), 1);
         assert!(pool.0.waiters.borrow().waiters.is_empty());
         drop(conn);
+        assert!(pool.0.inner.borrow().available.is_empty());
 
         // close connection
         let conn = pipe.call(req.clone()).await.unwrap();
@@ -1498,7 +1505,8 @@ mod tests {
     ///
     /// HOW:
     /// - Close a peer before release and verify no idle entry is retained.
-    /// - Close another peer after release and check the next acquisition creates a fresh connection.
+    /// - Close another peer after release and check the next acquisition creates a fresh connection
+    ///   and leaves no idle entry for the key.
     #[crate::rt_test]
     async fn clean_eof_connections_are_not_reused() {
         let store = Rc::new(RefCell::new(Vec::new()));
@@ -1546,6 +1554,7 @@ mod tests {
 
         let conn = pipe.call(req).await.unwrap();
         assert_eq!(store.borrow().len(), 3);
+        assert!(pool.0.inner.borrow().available.is_empty());
         conn.release(true);
         assert!(lazy(|cx| pipe.poll_shutdown(cx)).await.is_ready());
     }
