@@ -744,6 +744,22 @@ fn extend_mut_keeps_bytes_before_panic() {
     assert_eq!(&bytes[..], &expected[..]);
 }
 
+/// STATEMENT: Collecting into `BytesMut` or `Bytes` allocates for the lower bound of the size hint, an upper bound above the maximum capacity does not panic.
+///
+/// HOW:
+/// - Collect `take_while` over `0..usize::MAX`, whose size hint is `(0, Some(usize::MAX))`, into `BytesMut` and `Bytes`.
+/// - Check that both hold the three yielded bytes.
+#[test]
+fn from_iter_ignores_size_hint_upper_bound() {
+    let items = || (0..usize::MAX).take_while(|i| *i < 3).map(|i| i as u8);
+    assert_eq!(items().size_hint(), (0, Some(usize::MAX)));
+
+    let bytes: BytesMut = items().collect();
+    assert_eq!(&bytes[..], &[0, 1, 2]);
+    let bytes: Bytes = items().collect();
+    assert_eq!(&bytes[..], &[0, 1, 2]);
+}
+
 /// STATEMENT: Consecutive slice extensions preserve byte order across short and longer first fragments.
 ///
 /// HOW:

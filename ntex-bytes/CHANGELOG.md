@@ -2,6 +2,11 @@
 
 ## [1.16.5] - unreleased
 
+* `BytesMut` and `Bytes` collected from an iterator allocate for the lower
+  bound of its size hint instead of the upper bound, an iterator such as
+  `filter` over a large range no longer panics or allocates for items it
+  does not yield
+
 * Sharing a buffer aborts once its reference count exceeds `i32::MAX`, like
   `Arc`, instead of when the count wraps around past `u32::MAX`; a concurrent
   clone could reuse the wrapped count before the abort and free a buffer that
