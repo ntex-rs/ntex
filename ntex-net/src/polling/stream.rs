@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_wrap)]
-use std::{cell::Cell, cmp, io, os, os::fd::AsRawFd, rc::Rc, task::Poll};
+use std::{cell::Cell, cmp, io, mem, os, os::fd::AsRawFd, rc::Rc, task::Poll};
 
 use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
@@ -8,7 +8,7 @@ use slab::Slab;
 use socket2::Socket;
 
 use super::{Event, Handler, Key, PollMode, Reactor, ReactorApi};
-use crate::helpers::Queue;
+use crate::helpers::{MSG_NOSIGNAL, Queue};
 
 const MAX_WRITE_SIZE: usize = 256 * 1024;
 const MAX_WRITE_ITEMS: usize = 32;
@@ -828,7 +828,9 @@ fn lingers(_: os::fd::RawFd) -> bool {
 /// Writes up to `MAX_WRITE_ITEMS` pages or `MAX_WRITE_SIZE` bytes of `wrt`.
 ///
 /// Returns the written bytes and the size of the attempted write, both are
-/// zero if `wrt` is empty. A write that would block writes zero bytes.
+/// zero if `wrt` is empty. A write that would block writes zero bytes. A write
+/// to a closed connection does not raise `SIGPIPE`, see
+/// [`MSG_NOSIGNAL`](crate::helpers::MSG_NOSIGNAL).
 #[allow(clippy::used_underscore_binding)]
 fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result<(usize, usize)> {
     let pages = wrt.num_pages();
@@ -838,7 +840,11 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
             return Ok((0, 0));
         };
         let size = chunk.len();
-        let res = syscall!(break libc::write(fd, chunk.as_ptr().cast(), size));
+        let res = if let Some(flags) = MSG_NOSIGNAL {
+            syscall!(break libc::send(fd, chunk.as_ptr().cast(), size, flags))
+        } else {
+            syscall!(break libc::write(fd, chunk.as_ptr().cast(), size))
+        };
         (res, size)
     } else {
         let mut bufs = [io::IoSlice::new(&[]); MAX_WRITE_ITEMS];
@@ -852,7 +858,16 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
                 break;
             }
         }
-        let res = syscall!(break libc::writev(fd, bufs.as_ptr().cast(), num as i32));
+        let res = if let Some(flags) = MSG_NOSIGNAL {
+            // SAFETY: an all-zero `msghdr` is valid, without an address or control data
+            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+            // `IoSlice` is ABI compatible with `iovec`
+            msg.msg_iov = bufs.as_mut_ptr().cast();
+            msg.msg_iovlen = num as _;
+            syscall!(break libc::sendmsg(fd, &raw const msg, flags))
+        } else {
+            syscall!(break libc::writev(fd, bufs.as_ptr().cast(), num as i32))
+        };
         (res, size)
     };
     #[cfg(feature = "trace")]

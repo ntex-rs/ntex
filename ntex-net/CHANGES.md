@@ -31,6 +31,11 @@
   peer already closed or reset it on Apple platforms. Setting `SO_NOSIGPIPE`
   failed with `EINVAL`, and the input still queued in the socket was lost
 
+* polling, tokio: Writes use `MSG_NOSIGNAL` on Linux and the BSDs, so a write
+  to a closed connection fails with `EPIPE` without raising `SIGPIPE`. The
+  signal killed a process that does not ignore it; Rust programs ignore it by
+  default. The tokio reactor raised it only for writes of several buffers
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They

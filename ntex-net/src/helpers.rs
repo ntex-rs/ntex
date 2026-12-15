@@ -131,6 +131,39 @@ pub(crate) fn prep_socket(sock: Socket) -> std::io::Result<Socket> {
     Ok(sock)
 }
 
+/// `MSG_NOSIGNAL` for socket writes, so that a write to a closed connection
+/// fails with `EPIPE` instead of raising `SIGPIPE`.
+///
+/// `None` where it is not available. Apple platforms set `SO_NOSIGPIPE` on the
+/// socket instead, see [`prep_socket()`].
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "illumos",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "solaris",
+))]
+pub(crate) const MSG_NOSIGNAL: Option<libc::c_int> = Some(libc::MSG_NOSIGNAL);
+
+/// `MSG_NOSIGNAL` for socket writes, not available on this platform.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "illumos",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "solaris",
+    ))
+))]
+pub(crate) const MSG_NOSIGNAL: Option<libc::c_int> = None;
+
 /// Disables Nagle on an outgoing TCP socket, as on accepted streams.
 #[allow(dead_code)]
 pub(crate) fn prep_tcp_socket(sock: Socket) -> std::io::Result<Socket> {
