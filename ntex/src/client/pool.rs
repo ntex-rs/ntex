@@ -1,5 +1,5 @@
 use std::{cell::Cell, cell::RefCell, collections::VecDeque, fmt, future, rc::Rc};
-use std::{net::SocketAddr, time::Instant};
+use std::{net::SocketAddr, task::Poll, time::Instant};
 
 use ntex_h2::{self as h2};
 use urly::{Authority, Url};
@@ -8,8 +8,9 @@ use crate::error::Error;
 use crate::io::{IoBoxed, types::HttpProtocol};
 use crate::service::pipeline::PipelineBinding;
 use crate::service::{Ctx, Service, cfg::Cfg, cfg::SharedCfg};
+use crate::time::{Millis, Sleep, now};
 use crate::util::{ByteString, Either, HashMap, HashSet, select};
-use crate::{channel::inplace, channel::oneshot, channel::pool, rt::spawn_detached, time::now};
+use crate::{channel::inplace, channel::oneshot, channel::pool, rt::spawn_detached};
 
 use super::connection::{Connection, ConnectionType};
 use super::h1proto::host_port;
@@ -32,6 +33,12 @@ impl Key {
         }
     }
 }
+
+/// How often the pool task checks pooled connections while the pool holds any.
+#[cfg(not(test))]
+const SWEEP_INTERVAL: Millis = Millis(15_000);
+#[cfg(test)]
+const SWEEP_INTERVAL: Millis = Millis(1_000);
 
 type Waiter = pool::Sender<Result<Connection, Error<ConnectError>>>;
 type WaiterReceiver = pool::Receiver<Result<Connection, Error<ConnectError>>>;
@@ -228,6 +235,29 @@ fn close_io(io: IoBoxed) {
     });
 }
 
+/// Checks whether an idle http/1 connection outlived its keep-alive or lifetime.
+fn h1_expired(cfg: &ClientConfig, conn: &AvailableConnection, now: Instant) -> bool {
+    (!cfg.h1_keep_alive.is_zero() && (now - conn.used) > cfg.h1_keep_alive)
+        || (!cfg.h1_lifetime.is_zero() && (now - conn.created) > cfg.h1_lifetime)
+}
+
+/// Checks whether a pooled http/2 connection can stay in the pool.
+///
+/// An expired connection is closed after its in-flight streams are completed.
+fn keep_h2(cfg: &ClientConfig, conn: &H2Client, now: Instant) -> bool {
+    if conn.is_closed() || conn.is_disconnecting() {
+        return false;
+    }
+    let expired = (!cfg.h2_lifetime.is_zero() && (now - conn.created()) > cfg.h2_lifetime)
+        || (!cfg.h2_keep_alive.is_zero()
+            && conn.is_idle()
+            && (now - conn.used()) > cfg.h2_keep_alive);
+    if expired {
+        conn.close();
+    }
+    !expired
+}
+
 #[derive(Debug)]
 struct Waiters {
     waiters: HashMap<Key, VecDeque<(Connect, Waiter)>>,
@@ -286,21 +316,7 @@ impl Inner {
         let mut h2_saturated = 0;
         if let Some(connections) = self.h2.get_mut(key) {
             let cfg = &self.cfg;
-            connections.retain(|conn| {
-                if conn.is_closed() || conn.is_disconnecting() {
-                    return false;
-                }
-                let expired = (!cfg.h2_lifetime.is_zero()
-                    && (now - conn.created()) > cfg.h2_lifetime)
-                    || (!cfg.h2_keep_alive.is_zero()
-                        && conn.is_idle()
-                        && (now - conn.used()) > cfg.h2_keep_alive);
-                if expired {
-                    // disconnects after in-flight streams are completed
-                    conn.close();
-                }
-                !expired
-            });
+            connections.retain(|conn| keep_h2(cfg, conn, now));
 
             // use least loaded connection
             while let Some(idx) = connections
@@ -341,10 +357,7 @@ impl Inner {
         if let Some(connections) = self.available.get_mut(key) {
             while let Some(conn) = connections.pop_back() {
                 // check if it is still usable
-                if (!self.cfg.h1_keep_alive.is_zero() && (now - conn.used) > self.cfg.h1_keep_alive)
-                    || (!self.cfg.h1_lifetime.is_zero()
-                        && (now - conn.created) > self.cfg.h1_lifetime)
-                {
+                if h1_expired(&self.cfg, &conn, now) {
                     close_io(conn.io);
                     continue;
                 }
@@ -385,6 +398,42 @@ impl Inner {
             let _ = self.waker.send(());
         }
     }
+
+    /// Returns whether the pool holds connections that the pool task checks.
+    fn has_pooled(&self) -> bool {
+        !self.available.is_empty() || !self.h2.is_empty()
+    }
+
+    /// Wakes the pool task to check pooled connections when the pool fills.
+    fn pooling(&self) {
+        if !self.has_pooled() {
+            let _ = self.waker.send(());
+        }
+    }
+
+    /// Closes pooled connections that expired or were closed by the peer,
+    /// hosts without pooled connections are removed.
+    fn sweep(&mut self) {
+        let now = now();
+        let cfg = &self.cfg;
+        self.available.retain(|_, connections| {
+            for _ in 0..connections.len() {
+                let Some(conn) = connections.pop_front() else {
+                    break;
+                };
+                if h1_expired(cfg, &conn, now) || !conn.io.is_active() || conn.io.is_read_eof() {
+                    close_io(conn.io);
+                } else {
+                    connections.push_back(conn);
+                }
+            }
+            !connections.is_empty()
+        });
+        self.h2.retain(|_, connections| {
+            connections.retain(|conn| keep_h2(cfg, conn, now));
+            !connections.is_empty()
+        });
+    }
 }
 
 async fn run_connection_pool(
@@ -395,6 +444,9 @@ async fn run_connection_pool(
     mut stop: oneshot::Receiver<()>,
 ) {
     log::trace!("{}: Starting connection pool support task", cfg.tag());
+
+    // checks pooled connections, armed while the pool holds any
+    let mut sweep: Option<Sleep> = None;
 
     loop {
         // check waiters, cleanup waiters at the same time
@@ -441,15 +493,34 @@ async fn run_connection_pool(
             !waiters.is_empty()
         });
 
+        if sweep.is_none() && inner.borrow().has_pooled() {
+            sweep = Some(Sleep::new(SWEEP_INTERVAL));
+        }
+
         let result = select(
             &mut stop,
-            future::poll_fn(|cx| inner.borrow().waker.poll_recv(cx)),
+            future::poll_fn(|cx| {
+                if inner.borrow().waker.poll_recv(cx).is_ready() {
+                    Poll::Ready(false)
+                } else if sweep
+                    .as_ref()
+                    .is_some_and(|s| s.poll_elapsed(cx).is_ready())
+                {
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
+                }
+            }),
         )
         .await;
 
         if matches!(result, Either::Left(_)) || inner.borrow().stopped {
             log::trace!("{}: Stopping connection pool support task", cfg.tag());
             break;
+        }
+        if matches!(result, Either::Right(true)) {
+            sweep = None;
+            inner.borrow_mut().sweep();
         }
     }
 }
@@ -556,8 +627,9 @@ fn add_h2_client(
         });
     }
     let client = H2Client::new(client);
+    let mut inner = inner.borrow_mut();
+    inner.pooling();
     inner
-        .borrow_mut()
         .h2
         .entry(key.clone())
         .or_default()
@@ -629,6 +701,7 @@ impl Acquired {
                 io.tag(),
                 self.0.authority
             );
+            inner.pooling();
             inner
                 .available
                 .entry(self.0.clone())
@@ -992,6 +1065,30 @@ mod tests {
         assert!(pool.0.inner.borrow().h2.is_empty());
         wait_closed(&h2).await;
         assert!(h2.is_closed());
+        assert!(server.is_closed());
+    }
+
+    /// STATEMENT: The pool task closes an idle-expired HTTP/2 connection without a request to its host.
+    ///
+    /// HOW:
+    /// - Let the pool task park on an empty pool, then add a connection aged beyond keepalive,
+    ///   without acquiring it.
+    /// - Wait for the pool to drop it and verify the peer is closed.
+    #[crate::rt_test]
+    async fn idle_h2_connection_expires_in_background() {
+        let (_, pool) = h2_pool(ClientConfig::new().set_h2_keepalive(Seconds(1)));
+        sleep(Millis(10)).await;
+        let (h2, server) = h2_conn(&pool);
+        h2.set_times(secs_ago(2), secs_ago(2));
+
+        for _ in 0..150 {
+            if pool.0.inner.borrow().h2.is_empty() {
+                break;
+            }
+            sleep(Millis(20)).await;
+        }
+        assert!(pool.0.inner.borrow().h2.is_empty());
+        wait_closed(&h2).await;
         assert!(server.is_closed());
     }
 
@@ -1557,5 +1654,69 @@ mod tests {
         assert!(pool.0.inner.borrow().available.is_empty());
         conn.release(true);
         assert!(lazy(|cx| pipe.poll_shutdown(cx)).await.is_ready());
+    }
+
+    /// STATEMENT: The pool task closes idle HTTP/1 connections that expired or were closed by the peer without a request to their host, and keeps usable ones.
+    ///
+    /// HOW:
+    /// - Pool one connection to each of three hosts, age the first beyond keepalive and close the
+    ///   second from the server.
+    /// - Without acquiring again, wait until only the third host has an idle connection.
+    /// - Verify the client closed the first two connections and kept the third open.
+    #[crate::rt_test]
+    async fn idle_h1_connections_expire_in_background() {
+        let store = Rc::new(RefCell::new(Vec::new()));
+        let store2 = store.clone();
+
+        let cfg = SharedCfg::new("C").add(ClientConfig::new()).build();
+        let pool = ConnectionPool::new(
+            ConnectorPipeline::new(boxed::service(fn_service(move |_| {
+                let (client, server) = IoTest::create();
+                store2.borrow_mut().push(server);
+                Box::pin(
+                    async move { Ok(IoBoxed::from(nio::Io::new(client, SharedCfg::default()))) },
+                )
+            }))),
+            cfg.get(),
+        );
+        let pipe = Pipeline::new(cfg, pool.clone());
+        for host in ["host1", "host2", "host3"] {
+            let req = Connect {
+                uri: Url::try_from(format!("http://{host}/test")).unwrap(),
+                addr: None,
+            };
+            pipe.call(req).await.unwrap().release(false);
+        }
+        assert_eq!(pool.0.inner.borrow().available.len(), 3);
+
+        let key = |host| Key::new(Authority::from_static(host), None);
+        for conn in pool
+            .0
+            .inner
+            .borrow_mut()
+            .available
+            .get_mut(&key("host1"))
+            .unwrap()
+        {
+            conn.used = secs_ago(3600);
+        }
+        let peers = store.borrow().clone();
+        peers[1].close().await;
+
+        for _ in 0..150 {
+            if pool.0.inner.borrow().available.len() == 1
+                && peers[0].is_closed()
+                && peers[1].is_closed()
+            {
+                break;
+            }
+            sleep(Millis(20)).await;
+        }
+        let inner = pool.0.inner.borrow();
+        assert_eq!(inner.available.len(), 1);
+        assert!(inner.available.contains_key(&key("host3")));
+        assert!(peers[0].is_closed());
+        assert!(peers[1].is_closed());
+        assert!(!peers[2].is_closed());
     }
 }
