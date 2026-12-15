@@ -2,6 +2,10 @@
 
 ## [1.16.5] - unreleased
 
+* Allocating a buffer and `BytesMut::resize` write the new bytes through a
+  raw pointer instead of creating a `&mut [u8]` that covers uninitialized
+  memory, which is undefined behavior
+
 * `BytesMut` and `Bytes` collected from an iterator allocate for the lower
   bound of its size hint instead of the upper bound, an iterator such as
   `filter` over a large range no longer panics or allocates for items it
