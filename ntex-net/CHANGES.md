@@ -17,6 +17,10 @@
   buffer past the read backpressure, and an idle paused connection held a
   read buffer
 
+* polling: Register a listener with the poller again when its registration
+  fails, instead of failing every later accept. A connect whose socket fails
+  to register fails at once, without a spurious error log
+
 ## [4.15.0] - 2026-12-15
 
 * Add `from_unix_socket()` and `is_unix_socket_supported()` on Windows. They

@@ -131,17 +131,21 @@ impl ListenerOps for TcpListener {
 
         // an interest armed before the pause wakes the task at most once
         if !entry.armed && !self.paused {
-            entry.armed = true;
             if entry.attached {
                 self.ops
                     .api
                     .modify(self.fd(), self.key.id(), Event::readable(0));
-            } else {
-                entry.attached = true;
+            } else if let Err(err) =
                 self.ops
                     .api
-                    .attach(self.fd(), self.key.id(), Event::readable(0));
+                    .try_attach(self.fd(), self.key.id(), Event::readable(0))
+            {
+                // the socket stays unregistered, the next poll attaches it again
+                return Poll::Ready(Err(err));
+            } else {
+                entry.attached = true;
             }
+            entry.armed = true;
         }
 
         match entry.waker {
@@ -310,6 +314,56 @@ mod tests {
                 .iter()
                 .all(|(_, e)| e.armed && e.attached)
         );
+    }
+
+    /// STATEMENT: An accept whose socket fails to attach to the poller returns
+    /// the failure at once, and the next poll attaches the socket again.
+    ///
+    /// HOW:
+    /// - Register the listener socket under another id, so attaching it for
+    ///   the accept fails with `AlreadyExists`.
+    /// - Poll an accept and check it returns that error, the entry is neither
+    ///   attached nor armed, and no failed poller operation is queued.
+    /// - Detach the other registration, poll again and check the poll is
+    ///   pending, attached and armed, with no failed operation queued; a
+    ///   socket kept as attached would get a failing `modify`.
+    /// - Connect a client and check the next poll accepts it.
+    #[test]
+    fn failed_attach_is_retried() {
+        let (_reactor, ops, _handler) = setup();
+        let sock = listen();
+        let fd = sock.as_raw_fd();
+        let mut listener = ops.listener(sock);
+        let addr = listener.local_addr().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let state = || {
+            let entries = ops.0.entries.borrow();
+            let (_, e) = entries.iter().next().unwrap();
+            (e.attached, e.armed)
+        };
+
+        let other = Key::new(1000, 0).id();
+        ops.0.api.attach(fd, other, Event::none(0));
+        assert!(!ops.0.api.has_changes());
+
+        let Poll::Ready(Err(err)) = listener.0.poll_accept(&mut cx) else {
+            panic!("expected the attach error");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(state(), (false, false));
+        assert!(!ops.0.api.has_changes());
+
+        ops.0.api.detach(fd, other);
+        assert!(listener.0.poll_accept(&mut cx).is_pending());
+        assert_eq!(state(), (true, true));
+        assert!(!ops.0.api.has_changes(), "attach failed in the poller");
+
+        let client = net::TcpStream::connect(addr).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let Poll::Ready(Ok((_, addr))) = listener.poll_accept(&mut cx) else {
+            panic!("expected a connection");
+        };
+        assert_eq!(addr, client.local_addr().unwrap());
     }
 
     /// STATEMENT: Events and errors for a released listener do not reach a

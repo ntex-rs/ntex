@@ -68,16 +68,29 @@ impl ReactorApi {
     ///
     /// `fd` must be attached to the driver before using register/unregister
     /// methods.
-    pub fn attach_with_mode(&self, fd: RawFd, id: u64, mut event: Event, mode: PollMode) {
+    pub fn attach_with_mode(&self, fd: RawFd, id: u64, event: Event, mode: PollMode) {
+        let result = self.try_attach_with_mode(fd, id, event, mode);
+        self.check(id, result);
+    }
+
+    /// Attach an fd to the driver, returning a failure instead of reporting
+    /// it to the handler.
+    ///
+    /// A failed fd is not attached.
+    pub(crate) fn try_attach(&self, fd: RawFd, id: u64, event: Event) -> io::Result<()> {
+        self.try_attach_with_mode(fd, id, event, PollMode::Oneshot)
+    }
+
+    fn try_attach_with_mode(
+        &self,
+        fd: RawFd,
+        id: u64,
+        mut event: Event,
+        mode: PollMode,
+    ) -> io::Result<()> {
         event.key = self.key(id);
         // SAFETY: Internal stream callers keep `fd` open and detach it before closing it.
-        if let Err(err) = unsafe { self.poll.add_with_mode(fd, event, mode) } {
-            self.change(Change::Error {
-                batch: self.id,
-                user_data: id,
-                error: err,
-            });
-        }
+        unsafe { self.poll.add_with_mode(fd, event, mode) }
     }
 
     /// Detach an fd from the driver.
