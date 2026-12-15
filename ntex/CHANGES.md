@@ -10,6 +10,10 @@
   or `trust_fn` when a trusted proxy sends no `Forwarded` value that is valid
   UTF-8; connection information then comes from the connection and the request
 
+* web: Fix a panic in `Logger` with `%T` or `%D` when the system clock steps
+  backward while a request is served; the request duration is measured on a
+  monotonic clock from `time::now()`
+
 ## [4.13.0] - 2026-12-13
 
 * client: `ClientBuilder::tls(cfg, backend)` configures HTTPS with a
