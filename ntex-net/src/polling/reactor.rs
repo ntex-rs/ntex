@@ -60,16 +60,28 @@ impl ReactorApi {
     ///
     /// `fd` must be attached to the driver before using register/unregister
     /// methods.
-    pub fn attach(&self, fd: RawFd, id: u64, event: Event) {
-        self.attach_with_mode(fd, id, event, PollMode::Oneshot);
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller. It must stay
+    /// open until it is detached with [`detach`](Self::detach) or
+    /// [`detach_closing`](Self::detach_closing).
+    pub unsafe fn attach(&self, fd: RawFd, id: u64, event: Event) {
+        // SAFETY: The caller upholds the contract of `attach`.
+        unsafe { self.attach_with_mode(fd, id, event, PollMode::Oneshot) };
     }
 
     /// Attach an fd to the driver with specific mode.
     ///
     /// `fd` must be attached to the driver before using register/unregister
     /// methods.
-    pub fn attach_with_mode(&self, fd: RawFd, id: u64, event: Event, mode: PollMode) {
-        let result = self.try_attach_with_mode(fd, id, event, mode);
+    ///
+    /// # Safety
+    ///
+    /// See [`attach`](Self::attach).
+    pub unsafe fn attach_with_mode(&self, fd: RawFd, id: u64, event: Event, mode: PollMode) {
+        // SAFETY: The caller upholds the contract of `attach`.
+        let result = unsafe { self.try_attach_with_mode(fd, id, event, mode) };
         self.check(id, result);
     }
 
@@ -77,11 +89,19 @@ impl ReactorApi {
     /// it to the handler.
     ///
     /// A failed fd is not attached.
-    pub(crate) fn try_attach(&self, fd: RawFd, id: u64, event: Event) -> io::Result<()> {
-        self.try_attach_with_mode(fd, id, event, PollMode::Oneshot)
+    ///
+    /// # Safety
+    ///
+    /// See [`attach`](Self::attach).
+    pub(crate) unsafe fn try_attach(&self, fd: RawFd, id: u64, event: Event) -> io::Result<()> {
+        // SAFETY: The caller upholds the contract of `attach`.
+        unsafe { self.try_attach_with_mode(fd, id, event, PollMode::Oneshot) }
     }
 
-    fn try_attach_with_mode(
+    /// # Safety
+    ///
+    /// See [`attach`](Self::attach).
+    unsafe fn try_attach_with_mode(
         &self,
         fd: RawFd,
         id: u64,
@@ -89,13 +109,17 @@ impl ReactorApi {
         mode: PollMode,
     ) -> io::Result<()> {
         event.key = self.key(id);
-        // SAFETY: Internal stream callers keep `fd` open and detach it before closing it.
+        // SAFETY: The caller keeps `fd` open and detaches it before closing it.
         unsafe { self.poll.add_with_mode(fd, event, mode) }
     }
 
     /// Detach an fd from the driver.
-    pub fn detach(&self, fd: RawFd, id: u64) {
-        // SAFETY: Internal stream callers keep `fd` open until detachment returns.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller.
+    pub unsafe fn detach(&self, fd: RawFd, id: u64) {
+        // SAFETY: The caller keeps `fd` open during the call.
         if let Err(err) = self.poll.delete(unsafe { BorrowedFd::borrow_raw(fd) }) {
             self.change(Change::Error {
                 batch: self.id,
@@ -109,8 +133,12 @@ impl ReactorApi {
     ///
     /// Closing the fd removes its kqueue filters, so kqueue only forgets it,
     /// without a system call. Other pollers delete it as `detach` does.
-    pub fn detach_closing(&self, fd: RawFd, id: u64) {
-        // SAFETY: Internal stream callers keep `fd` open until detachment returns.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller.
+    pub unsafe fn detach_closing(&self, fd: RawFd, id: u64) {
+        // SAFETY: The caller keeps `fd` open during the call.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         if let Err(err) = self.poll.delete_before_close(fd) {
             self.change(Change::Error {
@@ -122,17 +150,26 @@ impl ReactorApi {
     }
 
     /// Register interest for specified file descriptor.
-    pub fn modify(&self, fd: RawFd, id: u64, event: Event) {
-        self.modify_with_mode(fd, id, event, PollMode::Oneshot);
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller.
+    pub unsafe fn modify(&self, fd: RawFd, id: u64, event: Event) {
+        // SAFETY: The caller upholds the contract of `modify`.
+        unsafe { self.modify_with_mode(fd, id, event, PollMode::Oneshot) };
     }
 
     /// Register interest for specified file descriptor.
-    pub fn modify_with_mode(&self, fd: RawFd, id: u64, mut event: Event, mode: PollMode) {
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller.
+    pub unsafe fn modify_with_mode(&self, fd: RawFd, id: u64, mut event: Event, mode: PollMode) {
         event.key = self.key(id);
 
         let result = self
             .poll
-            // SAFETY: Internal stream callers keep `fd` open during registration.
+            // SAFETY: The caller keeps `fd` open during the call.
             .modify_with_mode(unsafe { BorrowedFd::borrow_raw(fd) }, event, mode);
         self.check(id, result);
     }
@@ -143,12 +180,25 @@ impl ReactorApi {
     /// On kqueue the change is submitted together with the next wait, saving
     /// a syscall. A failure of a deferred change is reported as a readable
     /// and writable event.
-    pub fn modify_with_mode_deferred(&self, fd: RawFd, id: u64, mut event: Event, mode: PollMode) {
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be an open file descriptor owned by the caller. It must stay
+    /// open until the next poll, which applies the change on kqueue, or until
+    /// it is detached.
+    pub unsafe fn modify_with_mode_deferred(
+        &self,
+        fd: RawFd,
+        id: u64,
+        mut event: Event,
+        mode: PollMode,
+    ) {
         event.key = self.key(id);
 
         let result = self
             .poll
-            // SAFETY: Internal stream callers keep `fd` open until detachment.
+            // SAFETY: The caller keeps `fd` open until the change is applied or
+            // the fd is detached.
             .modify_with_mode_deferred(unsafe { BorrowedFd::borrow_raw(fd) }, event, mode);
         self.check(id, result);
     }
@@ -597,8 +647,11 @@ mod tests {
 
         // the socket is not attached
         let (sock, _peer) = OsUnixStream::pair().unwrap();
-        api.modify(sock.as_raw_fd(), 1, Event::readable(0));
-        api.detach(sock.as_raw_fd(), 2);
+        // SAFETY: The test owns the socket, it is still open.
+        unsafe {
+            api.modify(sock.as_raw_fd(), 1, Event::readable(0));
+            api.detach(sock.as_raw_fd(), 2);
+        }
         assert!(errors.borrow().is_empty());
 
         let mut handlers = reactor.handlers.take().unwrap();
@@ -641,8 +694,11 @@ mod tests {
             fn tick(&mut self) {
                 if let Some(id) = self.next.take() {
                     // The socket is not attached, so the operation fails.
-                    self.api
-                        .modify(self.socket.as_raw_fd(), id, Event::readable(0));
+                    // SAFETY: The handler owns the socket, it is still open.
+                    unsafe {
+                        self.api
+                            .modify(self.socket.as_raw_fd(), id, Event::readable(0));
+                    }
                 }
             }
 

@@ -132,13 +132,20 @@ impl ListenerOps for TcpListener {
         // an interest armed before the pause wakes the task at most once
         if !entry.armed && !self.paused {
             if entry.attached {
-                self.ops
-                    .api
-                    .modify(self.fd(), self.key.id(), Event::readable(0));
+                // SAFETY: The listener owns the socket, it is still open.
+                unsafe {
+                    self.ops
+                        .api
+                        .modify(self.fd(), self.key.id(), Event::readable(0));
+                }
             } else if let Err(err) =
-                self.ops
-                    .api
-                    .try_attach(self.fd(), self.key.id(), Event::readable(0))
+                // SAFETY: The listener owns the socket and detaches it before
+                // closing it, see `Drop`.
+                unsafe {
+                    self.ops
+                        .api
+                        .try_attach(self.fd(), self.key.id(), Event::readable(0))
+                }
             {
                 // the socket stays unregistered, the next poll attaches it again
                 return Poll::Ready(Err(err));
@@ -188,7 +195,8 @@ impl Drop for TcpListener {
         {
             // detach before the socket is closed, its fd number can be reused
             if entries.remove(idx).attached {
-                self.ops.api.detach(self.fd(), self.key.id());
+                // SAFETY: The listener owns the socket, it is closed after `drop`.
+                unsafe { self.ops.api.detach(self.fd(), self.key.id()) };
             }
         }
     }
@@ -343,7 +351,8 @@ mod tests {
         };
 
         let other = Key::new(1000, 0).id();
-        ops.0.api.attach(fd, other, Event::none(0));
+        // SAFETY: The listener keeps the socket open, it is detached below.
+        unsafe { ops.0.api.attach(fd, other, Event::none(0)) };
         assert!(!ops.0.api.has_changes());
 
         let Poll::Ready(Err(err)) = listener.0.poll_accept(&mut cx) else {
@@ -353,7 +362,8 @@ mod tests {
         assert_eq!(state(), (false, false));
         assert!(!ops.0.api.has_changes());
 
-        ops.0.api.detach(fd, other);
+        // SAFETY: The listener keeps the socket open.
+        unsafe { ops.0.api.detach(fd, other) };
         assert!(listener.0.poll_accept(&mut cx).is_pending());
         assert_eq!(state(), (true, true));
         assert!(!ops.0.api.has_changes(), "attach failed in the poller");

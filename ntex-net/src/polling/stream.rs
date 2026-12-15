@@ -200,11 +200,17 @@ impl StreamOps {
         if origin == Origin::Attached {
             // The connect registration is taken over under the key of the
             // stream, which saves a delete and an add.
-            self.0
-                .api
-                .modify_with_mode_deferred(fd, key, event, self.0.mode);
+            // SAFETY: The stream owns the socket in `streams` and detaches it
+            // before closing it, see `drop_stream`.
+            unsafe {
+                self.0
+                    .api
+                    .modify_with_mode_deferred(fd, key, event, self.0.mode);
+            }
         } else {
-            self.0.api.attach_with_mode(fd, key, event, self.0.mode);
+            // SAFETY: The stream owns the socket in `streams` and detaches it
+            // before closing it, see `drop_stream`.
+            unsafe { self.0.api.attach_with_mode(fd, key, event, self.0.mode) };
         }
 
         let weak = WeakStreamCtl {
@@ -443,18 +449,31 @@ impl StreamOpsInner {
         if item.flags.contains(Flags::UNREGISTERED) {
             if rd || wr {
                 item.flags.remove(Flags::UNREGISTERED);
-                self.api
-                    .attach_with_mode(item.fd(), key, Event::new(0, rd, wr), self.mode);
+                // SAFETY: `item` owns the socket and detaches it before closing
+                // it, see `drop_stream`.
+                unsafe {
+                    self.api
+                        .attach_with_mode(item.fd(), key, Event::new(0, rd, wr), self.mode);
+                }
             }
         } else if !(rd || wr)
             && (item.flags.contains(Flags::HUP)
                 || (item.flags.contains(Flags::RD_EOF) && self.delete_on_eof.get()))
         {
             item.flags.insert(Flags::UNREGISTERED);
-            self.api.detach(item.fd(), key);
+            // SAFETY: `item` owns the socket, it is still open.
+            unsafe { self.api.detach(item.fd(), key) };
         } else {
-            self.api
-                .modify_with_mode_deferred(item.fd(), key, Event::new(0, rd, wr), self.mode);
+            // SAFETY: `item` owns the socket and detaches it before closing it,
+            // which drops a deferred change.
+            unsafe {
+                self.api.modify_with_mode_deferred(
+                    item.fd(),
+                    key,
+                    Event::new(0, rd, wr),
+                    self.mode,
+                );
+            }
         }
     }
 
@@ -462,8 +481,11 @@ impl StreamOpsInner {
         if !item.flags.contains(Flags::DETACHED) {
             item.flags.insert(Flags::DETACHED);
             if !item.flags.contains(Flags::UNREGISTERED) {
-                self.api
-                    .detach(item.fd(), Key::new(id, item.generation).id());
+                // SAFETY: `item` owns the socket, it is still open.
+                unsafe {
+                    self.api
+                        .detach(item.fd(), Key::new(id, item.generation).id());
+                }
             }
         }
     }
@@ -482,8 +504,11 @@ impl StreamOpsInner {
             if !item.flags.intersects(Flags::DETACHED | Flags::UNREGISTERED) {
                 // `close_fd` closes the descriptor inline where kqueue is used,
                 // the close removes its filters.
-                self.api
-                    .detach_closing(fd, Key::new(id, item.generation).id());
+                // SAFETY: `item` owns the socket, `close_fd` closes it afterwards.
+                unsafe {
+                    self.api
+                        .detach_closing(fd, Key::new(id, item.generation).id());
+                }
             }
             close_fd(item.io, item.flags);
         } else {
