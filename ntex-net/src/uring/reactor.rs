@@ -415,7 +415,8 @@ impl Reactor {
             builder
                 .setup_coop_taskrun()
                 .setup_single_issuer()
-                .setup_defer_taskrun();
+                .setup_defer_taskrun()
+                .setup_submit_all();
             if no_sqarray {
                 // available since 6.6
                 builder.setup_no_sqarray();
@@ -426,14 +427,14 @@ impl Reactor {
         // Create ring
         let ring = if let Ok(ring) = build(true) {
             log::info!(
-                "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, no-sqarray"
+                "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all, no-sqarray"
             );
             ring
         } else {
             match build(false) {
                 Ok(ring) => {
                     log::info!(
-                        "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun"
+                        "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all"
                     );
                     ring
                 }
@@ -1408,6 +1409,60 @@ mod tests {
         cq.sync();
         let entries: Vec<_> = (&mut cq).map(|e| (e.user_data(), e.result())).collect();
         assert_eq!(entries, [(Reactor::CANCEL, -libc::EBADF)]);
+    }
+
+    /// STATEMENT: An entry that fails during submission does not stop the kernel from
+    /// submitting the remaining entries in the batch.
+    ///
+    /// HOW:
+    /// - Queue a `Nop` with `BUFFER_SELECT` (rejected during submission prep with
+    ///   `EOPNOTSUPP`) followed by a valid `Nop`.
+    /// - Call `submit()` once and check it submitted both entries and emptied the
+    ///   submission queue.
+    /// - Sync the completion queue and check it contains both the first `Nop`'s
+    ///   `EOPNOTSUPP` and the second `Nop`'s `0` completion.
+    #[test]
+    fn submit_continues_after_failed_entry() {
+        struct Noop;
+        impl Handler for Noop {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {}
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        let bad_id = Cell::new(0);
+        let nop_id = Cell::new(0);
+        reactor.register(|api| {
+            // SAFETY: `Nop` entries reference no memory or descriptors.
+            unsafe {
+                api.submit(1, |en| {
+                    Nop::new(en);
+                    en.set_flags(squeue::Flags::BUFFER_SELECT);
+                });
+                api.submit(2, |en| {
+                    Nop::new(en);
+                });
+            }
+            bad_id.set(1 | api.batch);
+            nop_id.set(2 | api.batch);
+            Box::new(Noop)
+        });
+        let ring = &reactor.inner.ring;
+        let submitted = ring.submitter().submit().unwrap();
+        assert_eq!(submitted, 2);
+        assert_eq!(ring.submission().len(), 0);
+        // SAFETY: The test is the only consumer of the completion queue.
+        let mut cq = unsafe { ring.completion_shared() };
+        cq.sync();
+        let entries: Vec<_> = (&mut cq).map(|e| (e.user_data(), e.result())).collect();
+        assert_eq!(
+            entries,
+            [(bad_id.get(), -libc::EOPNOTSUPP), (nop_id.get(), 0)]
+        );
     }
 
     /// STATEMENT: A cancel that finds its request posts no completion of its own, a
