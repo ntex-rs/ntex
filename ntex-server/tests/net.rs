@@ -2655,3 +2655,134 @@ async fn test_reuseport_graceful_stop() {
     wait_for(|| stopped.load(Relaxed) == 1).await;
     assert_eq!(drained.load(Relaxed), 2);
 }
+
+/// STATEMENT: With `LoadBalancing::Reuseport` and worker affinity, cBPF
+/// steering routes connections arriving on a worker's CPU to that worker,
+/// and a restarted worker rebinds to its original reuseport slot.
+///
+/// HOW:
+/// - Start `min(cpu_count, 3)` workers with `Affinity::Cpu` and
+///   `LoadBalancing::Reuseport`; each worker reports its own CPU on every
+///   connection and panics when sent `b"P"`.
+/// - From a client thread pinned to each worker's CPU, open 5 connections
+///   and assert every one is served by the worker on that CPU.
+/// - Send `b"P"` from the first worker's CPU to force a restart, wait for
+///   the replacement worker to start, and verify connections from every
+///   worker CPU still steer to the matching worker.
+#[cfg(target_os = "linux")]
+#[ntex::test]
+async fn test_reuseport_cbpf_steers_to_pinned_worker() {
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    if !reuseport_active() {
+        return;
+    }
+    let workers = ntex_server::cpu_count().min(3);
+    if workers < 2 {
+        return;
+    }
+
+    fn pin_thread(cpu: usize) -> bool {
+        // SAFETY: zeroed `cpu_set_t` and `CPU_SET` within `CPU_SETSIZE`.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(cpu, &mut set);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+        }
+    }
+
+    let (lst, addr) = local_listener();
+    let started = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let st = started.clone();
+    let srv = build()
+        .name("rpcbpf")
+        .workers(workers)
+        .affinity(Affinity::Cpu)
+        .load_balancing(LoadBalancing::Reuseport)
+        .disable_signals()
+        .listen("test", lst, SharedCfg::default(), async move |_: &()| {
+            // SAFETY: `sched_getcpu` has no safety preconditions.
+            let cpu = usize::try_from(unsafe { libc::sched_getcpu() }).unwrap();
+            st.lock().unwrap().push(cpu);
+            fn_service(async move |io: Io| {
+                if let Ok(Some(bytes)) = io.recv(&BytesCodec).await
+                    && bytes.starts_with(b"P")
+                {
+                    panic!("forced worker restart");
+                }
+                let _ = io
+                    .send(Bytes::copy_from_slice(&cpu.to_le_bytes()), &BytesCodec)
+                    .await;
+                let _ = io.shutdown().await;
+                Ok::<_, ()>(())
+            })
+        })
+        .unwrap()
+        .run();
+    wait_ready(&srv).await;
+
+    let cpus = started.lock().unwrap().clone();
+    assert_eq!(cpus.len(), workers);
+
+    let probe = |cpu: usize| {
+        std::thread::spawn(move || {
+            assert!(pin_thread(cpu));
+            let mut seen = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let mut stream = net::TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                stream.write_all(b"Q").unwrap();
+                let mut resp = [0u8; std::mem::size_of::<usize>()];
+                stream.read_exact(&mut resp).unwrap();
+                seen.push(usize::from_le_bytes(resp));
+            }
+            seen
+        })
+        .join()
+        .unwrap()
+    };
+
+    for &cpu in &cpus {
+        let seen = probe(cpu);
+        assert!(
+            seen.iter().all(|&got| got == cpu),
+            "pinned CPU {cpu} steered to {seen:?}"
+        );
+    }
+
+    // Force a restart on the first worker and verify it rebinds to the same slot.
+    let target = cpus[0];
+    std::thread::spawn(move || {
+        assert!(pin_thread(target));
+        let mut stream = net::TcpStream::connect(addr).unwrap();
+        let _ = stream.write_all(b"P");
+    })
+    .join()
+    .unwrap();
+
+    wait_for(|| {
+        srv.metrics()
+            .workers
+            .iter()
+            .map(|w| w.restarts)
+            .sum::<u64>()
+            == 1
+            && started.lock().unwrap().len() > workers
+    })
+    .await;
+    wait_ready(&srv).await;
+
+    for &cpu in &cpus {
+        let seen = probe(cpu);
+        assert!(
+            seen.iter().all(|&got| got == cpu),
+            "after restart, pinned CPU {cpu} steered to {seen:?}"
+        );
+    }
+
+    srv.stop(false).await;
+}

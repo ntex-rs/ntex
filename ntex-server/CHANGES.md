@@ -1,5 +1,17 @@
 # Changes
 
+## [4.10.0] - 2026-12-17
+
+* On Linux and Android, `LoadBalancing::Reuseport` attaches a classic BPF
+  program (`SO_ATTACH_REUSEPORT_CBPF`) to each `SO_REUSEPORT` listener group
+  when worker placement spans multiple CPUs. The program steers incoming
+  connections by `SKF_AD_CPU` directly to the worker placed on that CPU (or an
+  unclaimed SMT sibling of the same core), spreads shared placements and
+  unmapped CPUs by `SKF_AD_RXHASH`, and works on Linux 4.6+ without requiring
+  Linux 6.1's `SO_INCOMING_CPU` lookup. Workers bind deterministic listener
+  slots across startup and restarts; if attaching fails or a group shrinks on
+  stop/error, it detaches and falls back to `SO_INCOMING_CPU` and kernel hash
+
 ## [4.9.0] - 2026-12-15
 
 * `ServerBuilder::bind_uds`, `Listeners::bind_uds` and `Listeners::bind_uds_cfg`

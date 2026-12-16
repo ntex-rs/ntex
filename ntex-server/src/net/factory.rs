@@ -153,7 +153,7 @@ mod tests {
             for fac in [first, second] {
                 let barrier = &barrier;
                 scope.spawn(move || {
-                    let wrk = WorkerCtx::new("test".to_owned(), None, None);
+                    let wrk = WorkerCtx::new("test".to_owned(), None, None, None);
                     barrier.wait();
                     drop(fac.create((), &wrk));
                 });

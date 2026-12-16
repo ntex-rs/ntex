@@ -9,7 +9,7 @@ use ntex_util::future::{Either, join_all, select};
 use ntex_util::time::{Millis, interval, sleep, timeout};
 use parking_lot::{Mutex, MutexGuard};
 
-use crate::affinity::{self, Placement};
+use crate::affinity::Placement;
 use crate::endpoint::{EndpointOps, IncomingCpuFn};
 use crate::server::{ServerRef, ServerShared};
 use crate::wrk::KeySet;
@@ -400,7 +400,7 @@ impl<T: Send + 'static> RouteOps for Route<T> {
 }
 
 impl ServerManager {
-    pub(crate) fn start(mut cfg: ServerPool) -> Server {
+    pub(crate) fn start(mut cfg: ServerPool, plan: &[Placement]) -> Server {
         log::info!("Starting {:?} {} workers", cfg.name, cfg.num);
 
         let (tx, rx) = unbounded();
@@ -410,7 +410,6 @@ impl ServerManager {
             !endpoints.is_empty(),
             "ServerPool should have at least one endpoint"
         );
-        let affinity = cfg.affinity;
         let no_signals = cfg.no_signals;
         let shared = Arc::new(ServerShared::new(Metrics::new(
             cfg.num,
@@ -441,13 +440,10 @@ impl ServerManager {
         // handle cmd
         ntex_rt::spawn_detached(handle_cmd(mgr.clone(), rx));
 
-        // CPU placement of each worker
-        let plan = affinity::plan(affinity);
-
         // start workers
         for idx in 0..mgr.0.cfg.num {
             let placement = (!plan.is_empty()).then(|| plan[idx % plan.len()].clone());
-            start_worker(mgr.clone(), placement);
+            start_worker(mgr.clone(), idx, placement);
         }
 
         // the handles submit items once started, the endpoints are started
@@ -606,12 +602,13 @@ impl ServerManager {
     }
 }
 
-fn start_worker(mgr: ServerManager, placement: Option<Placement>) {
+fn start_worker(mgr: ServerManager, idx: usize, placement: Option<Placement>) {
     let id = mgr.next_id();
     let name = format!("{}:worker:{}", mgr.0.cfg.name, id.0);
     let slot = mgr.0.shared.metrics.worker(id);
     let mut wrk = Worker::start_with(
         name.clone(),
+        Some(idx),
         mgr.endpoints(),
         placement.clone(),
         slot.clone(),
@@ -646,6 +643,7 @@ fn start_worker(mgr: ServerManager, placement: Option<Placement>) {
                     }
                     wrk = Worker::start_with(
                         name.clone(),
+                        Some(idx),
                         mgr.endpoints(),
                         placement.clone(),
                         slot.clone(),

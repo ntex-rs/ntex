@@ -89,11 +89,12 @@ impl Worker {
             "ServerPool should have at least one endpoint"
         );
         let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
-        Self::start_with(name, endpoints, cpu.map(Placement::cpu), None)
+        Self::start_with(name, None, endpoints, cpu.map(Placement::cpu), None)
     }
 
     pub(crate) fn start_with(
         name: String,
+        index: Option<usize>,
         endpoints: Vec<Box<dyn EndpointOps>>,
         placement: Option<Placement>,
         metrics: Option<Arc<WorkerSlot>>,
@@ -147,7 +148,7 @@ impl Worker {
             }
             let task = spawn(async move {
                 let cpu = cpus.get().and_then(|cpus| cpus.first().copied());
-                let ctx = Rc::new(WorkerCtx::new(n.clone(), cpu, metrics.clone()));
+                let ctx = Rc::new(WorkerCtx::new(n.clone(), index, cpu, metrics.clone()));
                 let runners = endpoints
                     .iter()
                     .enumerate()
@@ -1134,7 +1135,7 @@ pub(crate) mod tests {
         let mut pool = ServerPool::new();
         let handles = endpoints.into_iter().map(|ep| pool.endpoint(ep)).collect();
         let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
-        let wrk = Worker::start_with("test".into(), endpoints, placement, metrics);
+        let wrk = Worker::start_with("test".into(), None, endpoints, placement, metrics);
         (wrk, handles)
     }
 

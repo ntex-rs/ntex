@@ -55,13 +55,13 @@ pub enum LoadBalancing {
     /// the `io-uring` runtime, the few connections the runtime took before
     /// that wait in the worker.
     ///
-    /// The kernel chooses the socket of a new connection. A socket of a
-    /// worker placed on a CPU has `SO_INCOMING_CPU` set to that CPU, so the
-    /// connection goes to the worker on the CPU that processes its packets,
-    /// with Linux 6.1 or later. Otherwise, and for packets processed on a
-    /// CPU without a worker, the kernel chooses by a hash of the connection
-    /// address. Spread the network interrupts, e.g. with RSS or RPS, over
-    /// the worker CPUs, see [`Affinity`](crate::Affinity).
+    /// The kernel chooses the socket of a new connection. When worker CPU
+    /// affinity is enabled, a classic BPF program (`SO_ATTACH_REUSEPORT_CBPF`,
+    /// Linux 4.5+) steers packets arriving on a worker's CPU or an unclaimed
+    /// SMT sibling of its physical core directly to that worker's socket, and
+    /// hashes across all workers for unmapped CPUs. `SO_INCOMING_CPU` is also
+    /// set on each socket as a fallback. Spread the network interrupts, e.g.
+    /// with RSS or RPS, over the worker CPUs, see [`Affinity`](crate::Affinity).
     ///
     /// Connections are not rebalanced: connections waiting for a busy or
     /// restarting worker are not taken by other workers. Connections queued
