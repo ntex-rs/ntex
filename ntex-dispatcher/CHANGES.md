@@ -1,5 +1,18 @@
 # Changes
 
+## [4.6.1] - unreleased
+
+* Fix a stall when the stop call outlives the shutdown timeout while other
+  calls are in flight: the task that finished the stop call took over the
+  dispatcher's waker, so the dispatcher was not woken during the io shutdown.
+  The native runtime cancelled the dispatcher, tokio and compio hung. The stop
+  call and the in-flight drain now run in the dispatcher during the io shutdown
+
+* Deliver `Control::WBackPressureDisabled` while the service is paused at
+  `max_inflight` or not ready. It was delivered only after a call completed, so
+  a handler that waited for it never finished. The write timeout now stops on
+  this release, a later backpressure period no longer keeps its deadline
+
 ## [4.6.0] - 2026-11-30
 
 * Use valid pipeline readiness without `Pipeline::poll_ready()`, which
