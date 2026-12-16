@@ -30,6 +30,7 @@ pub(super) struct BufRing {
     bufs: Box<[BytesMut]>,
     size: BytePageSize,
     tail: u16,
+    published: u16,
     mask: u16,
     bgid: u16,
     registered: bool,
@@ -63,6 +64,7 @@ impl BufRing {
             size,
             bufs: Box::default(),
             tail: 0,
+            published: 0,
             mask: entries - 1,
             bgid: api.id(),
             registered: false,
@@ -95,22 +97,36 @@ impl BufRing {
         self.bufs.first().map_or(0, |b| b.remaining_mut() as u32)
     }
 
+    #[cfg(test)]
+    /// Number of buffers in the ring.
+    pub(super) fn entries(&self) -> usize {
+        self.bufs.len()
+    }
+
+    #[cfg(test)]
+    /// Kernel-visible ring tail.
+    pub(super) fn kernel_tail(&self) -> u16 {
+        // SAFETY: `BufRingEntry::tail` points to the aligned `u16` tail in the ring.
+        unsafe {
+            (*BufRingEntry::tail(self.ring.as_ptr()).cast::<AtomicU16>()).load(Ordering::Acquire)
+        }
+    }
+
     /// Takes buffer `bid` with `len` bytes received into it, a fresh page
-    /// takes its place in the ring.
+    /// takes its place in the ring once [`publish`](Self::publish) is called.
     pub(super) fn take(&mut self, bid: u16, len: usize) -> BytesMut {
         let fresh = BytesMut::with_page_size(self.size);
         let mut buf = mem::replace(&mut self.bufs[usize::from(bid)], fresh);
         // SAFETY: the kernel received `len` bytes into the buffer
         unsafe { buf.advance_mut(len) };
         self.push(bid);
-        self.publish();
         buf
     }
 
-    /// Returns unused buffer `bid` to the ring.
+    /// Returns unused buffer `bid` to the ring, it becomes visible to the
+    /// kernel once [`publish`](Self::publish) is called.
     pub(super) fn recycle(&mut self, bid: u16) {
         self.push(bid);
-        self.publish();
     }
 
     /// Unregisters the ring, the kernel must not use it afterwards.
@@ -139,7 +155,11 @@ impl BufRing {
     }
 
     /// Publishes pushed buffers to the kernel.
-    fn publish(&self) {
+    pub(super) fn publish(&mut self) {
+        if self.tail == self.published {
+            return;
+        }
+        self.published = self.tail;
         // SAFETY: the tail is a properly aligned `u16` within the ring, the
         // kernel reads it with acquire ordering
         unsafe {
@@ -211,6 +231,44 @@ mod tests {
                         BytePageSize::Size4
                     )
                 );
+                ring.unregister(&api).unwrap();
+            }
+            Box::new(Noop)
+        });
+    }
+
+    /// STATEMENT: `take` and `recycle` push replenished buffers without advancing the
+    /// kernel-visible tail until `publish` is called.
+    ///
+    /// HOW:
+    /// - Register a ring of four pages, skip if provided buffer rings are not supported.
+    /// - Read `BufRingEntry::tail` and check it starts at `4`.
+    /// - Call `take` on buffer `0` and `recycle` on buffer `1`, then check the tail is
+    ///   still `4`.
+    /// - Call `publish` and check the tail advances to `6`, and a second `publish` leaves
+    ///   it unchanged.
+    #[test]
+    fn publish_batches_replenished_buffers() {
+        let Ok(reactor) = Reactor::new(4) else {
+            return;
+        };
+        reactor.register(|api| {
+            if let Some(mut ring) = BufRing::with_size(&api, 4, BytePageSize::Size4) {
+                assert_eq!(ring.kernel_tail(), 4);
+                assert_eq!(ring.published, 4);
+
+                let buf = ring.take(0, 10);
+                assert_eq!(buf.len(), 10);
+                ring.recycle(1);
+                assert_eq!(ring.kernel_tail(), 4);
+
+                ring.publish();
+                assert_eq!(ring.kernel_tail(), 6);
+                assert_eq!(ring.published, 6);
+
+                ring.publish();
+                assert_eq!(ring.kernel_tail(), 6);
+
                 ring.unregister(&api).unwrap();
             }
             Box::new(Noop)

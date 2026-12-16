@@ -1,5 +1,13 @@
 # Changes
 
+## [4.15.2] - unreleased
+
+* io-uring: Batch provided buffer ring tail updates once per reactor tick
+  instead of publishing after each receive completion
+
+* io-uring: Enable `IORING_SETUP_SUBMIT_ALL` so an entry that fails during
+  submission does not stop the kernel from submitting the rest of the batch
+
 ## [4.15.1] - 2026-12-15
 
 * polling: Read input still queued when epoll reports a peer hang-up

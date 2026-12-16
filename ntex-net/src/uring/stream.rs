@@ -896,7 +896,7 @@ impl Handler for StreamOpsHandler {
     }
 
     fn tick(&mut self) {
-        self.inner.check_delayed_feed();
+        self.inner.tick();
     }
 
     fn in_flight(&self) -> usize {
@@ -1673,10 +1673,14 @@ impl StreamOpsInner {
         Some(result)
     }
 
-    /// Releases streams dropped while the storage was in use, and closes
-    /// lingering descriptors nothing refers to anymore.
-    fn check_delayed_feed(&self) {
+    /// Publishes replenished provided buffers, releases streams dropped while
+    /// the storage was in use, and closes lingering descriptors nothing refers
+    /// to anymore.
+    fn tick(&self) {
         self.try_with(|storage| {
+            if let Some(ring) = &mut storage.bufs {
+                ring.publish();
+            }
             while let Some(id) = self.delayed_feed.pop() {
                 match id {
                     IdType::Stream(id) => storage.drop_stream(id, &self.api),
@@ -2609,6 +2613,54 @@ mod tests {
             io.read_dst_size() > 0 && ops.0.with(|st| st.streams[ctl.id].rd_op.is_none())
         });
         assert!(io.read_dst_size() <= page as usize);
+    }
+
+    /// STATEMENT: Provided buffers consumed by ring receives are published back to the
+    /// kernel on `tick`, so receiving more inputs than the ring capacity stays on ring
+    /// receives without falling back to `RD_DIRECT`.
+    ///
+    /// HOW:
+    /// - Register a stream over a socket pair and resume reading. Skip if the kernel has
+    ///   no provided buffer rings.
+    /// - Record the initial kernel-visible ring tail, then write and drain one byte at a
+    ///   time for `entries + 32` iterations (past the ring's initial capacity).
+    /// - Check every byte is received, the kernel-visible tail advanced by `entries + 32`
+    ///   (proving every input used a replenished ring buffer rather than falling back to
+    ///   `RD_DIRECT`), and the stream still holds an armed `RecvRing` operation.
+    #[ntex::test]
+    async fn ring_replenishes_buffers_on_tick() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let Some((entries, initial_tail)) = ops
+            .0
+            .with(|st| st.bufs.as_ref().map(|r| (r.entries(), r.kernel_tail())))
+        else {
+            // kernel without provided buffer rings
+            return;
+        };
+
+        let (io, ctl, mut peer) = register(&ops);
+        ctl.resume_read();
+        let count = entries + 32;
+        for _ in 0..count {
+            std::io::Write::write_all(&mut peer, b"x").unwrap();
+            dispatch_until(&reactor, || io.read_dst_size() == 1);
+            io.with_read_dst(|buf| {
+                assert_eq!(&buf[..], b"x");
+                buf.clear();
+            });
+        }
+        let tail = ops
+            .0
+            .with(|st| st.bufs.as_ref().map(BufRing::kernel_tail))
+            .unwrap();
+        assert_eq!(usize::from(tail.wrapping_sub(initial_tail)), count);
+        assert!(rd_op_is(&ops, ctl.id, |op| matches!(
+            op,
+            Operation::RecvRing { .. }
+        )));
     }
 
     /// STATEMENT: A multishot receive the kernel rejects is reissued as a ring receive of
