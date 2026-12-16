@@ -1,5 +1,11 @@
 # Changes
 
+## [5.10.3] - unreleased
+
+* A readiness check completed by the caller's own poll, through
+  `Pipeline::ready()`, a binding's `ready()` or a `ReadyBinding`, no longer
+  wakes the caller's task for a result it already received.
+
 ## [5.10.2] - 2026-12-09
 
 * Readiness notifications scan empty observer slots without borrowing the slot

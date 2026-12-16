@@ -262,6 +262,8 @@ impl WaitersRef {
         if result.is_pending() {
             self.queue_wake(idx);
         } else {
+            // The caller receives the result, don't wake it.
+            self.get_wakers().retain(|&queued| queued != idx);
             self.notify();
         }
         self.running.set(false);
