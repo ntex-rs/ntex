@@ -582,12 +582,15 @@ let builder = ntex::server::build()
     .load_balancing(LoadBalancing::Reuseport);
 ```
 
-The kernel chooses the socket for each new connection. ntex sets
-`SO_INCOMING_CPU` on the sockets of each worker placed on a CPU. On Linux 6.1
-or later, the kernel then sends the connection to the worker on the CPU that
-processed its packets. Connections processed on a CPU without a worker are
-spread by a hash of their addresses and ports, as are all connections with
-`Affinity::Disabled`. Spread the receive queues, or RPS, over the worker CPUs
+The kernel chooses the socket for each new connection. When worker placement
+spans multiple CPUs, ntex attaches a classic BPF program
+(`SO_ATTACH_REUSEPORT_CBPF`) to each `SO_REUSEPORT` group so the kernel steers
+connections by `SKF_AD_CPU` directly to the worker on the CPU (or unclaimed SMT
+sibling) that processed its packets, spreading shared placements and unmapped
+CPUs by `SKF_AD_RXHASH`. ntex also sets `SO_INCOMING_CPU` on each worker's
+sockets as a fallback if BPF attachment is unavailable or detached; with
+`Affinity::Disabled` or a single CPU, connections are spread by the kernel's
+default hash. Spread the receive queues, or RPS, over the worker CPUs
 as described in the previous section.
 
 A worker accepts on a listener only while it is below `max_connections()` and

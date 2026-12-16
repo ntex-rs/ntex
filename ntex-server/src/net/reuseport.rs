@@ -10,6 +10,8 @@ use parking_lot::Mutex;
 use crate::{Source, affinity, metrics::AcceptSlot};
 
 use super::accept::{ERR_TIMEOUT, connection_error};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::cbpf;
 use super::socket::{Connection, Stream as IoStream};
 
 /// Listeners of one worker, with their metrics indexes and endpoint ids.
@@ -38,9 +40,53 @@ struct Inner {
     state: State,
     /// `None` if the slot's listeners are closed.
     slots: Vec<Option<Slot>>,
+    /// Whether a cBPF steering program is attached to the listener groups.
+    cbpf: bool,
     /// Whether the pause is counted in the listener metrics.
     paused_reported: bool,
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn attach_cbpf(slots: &[Sockets], plan: &[affinity::Placement]) -> bool {
+    let Some(first) = slots.first() else {
+        return false;
+    };
+    let Some(prog) = cbpf::build_reuseport_cbpf(slots.len(), plan) else {
+        return false;
+    };
+    for (i, (_, _, lst)) in first.iter().enumerate() {
+        if let Err(e) = cbpf::attach(lst, &prog) {
+            log::warn!("Cannot attach reuseport cBPF for {lst:?}: {e}");
+            for (_, _, prev) in &first[..i] {
+                let _ = cbpf::detach(prev);
+            }
+            return false;
+        }
+    }
+    log::debug!(
+        "Attached reuseport cBPF ({} insns) for {} workers",
+        prog.len(),
+        slots.len()
+    );
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn attach_cbpf(_: &[Sockets], _: &[affinity::Placement]) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn detach_cbpf(slots: &[Option<Slot>]) {
+    if let Some(slot) = slots.iter().flatten().next() {
+        for (_, _, lst) in &slot.socks {
+            let _ = cbpf::detach(lst);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn detach_cbpf(_: &[Option<Slot>]) {}
 
 /// `SO_REUSEPORT` listeners shared by the workers, one slot per worker.
 ///
@@ -53,8 +99,10 @@ pub(crate) struct Reuseport {
 }
 
 impl Reuseport {
-    /// Creates paused listener slots.
-    pub(crate) fn new(slots: Vec<Sockets>) -> Self {
+    /// Creates paused listener slots and attaches a cBPF steering program on
+    /// Linux/Android when worker CPU affinity is active.
+    pub(crate) fn new(slots: Vec<Sockets>, plan: &[affinity::Placement]) -> Self {
+        let cbpf = attach_cbpf(&slots, plan);
         Reuseport {
             inner: Mutex::new(Inner {
                 state: State::Paused,
@@ -62,6 +110,7 @@ impl Reuseport {
                     .into_iter()
                     .map(|socks| Some(Slot { socks, busy: false }))
                     .collect(),
+                cbpf,
                 paused_reported: false,
             }),
             event: Event::new(),
@@ -98,6 +147,10 @@ impl Reuseport {
         }
         inner.state = state;
         if state == State::Stopped {
+            if inner.cbpf {
+                inner.cbpf = false;
+                detach_cbpf(&inner.slots);
+            }
             inner.slots.iter_mut().for_each(|slot| *slot = None);
         } else {
             // like the accept loop, only a pause after the start is counted
@@ -113,22 +166,37 @@ impl Reuseport {
         self.event.notify(usize::MAX);
     }
 
-    /// Takes a free slot for the current worker thread, placed on `cpu`.
-    pub(crate) fn local(self: &Arc<Self>, cpu: Option<usize>) -> Option<LocalSlot> {
+    /// Takes a free slot for the current worker thread, preferring `index`
+    /// so each worker binds to the socket slot targeted by the cBPF program.
+    pub(crate) fn local(
+        self: &Arc<Self>,
+        index: Option<usize>,
+        cpu: Option<usize>,
+    ) -> Option<LocalSlot> {
         let (slot, socks) = {
             let mut inner = self.inner.lock();
             if inner.state == State::Stopped {
                 return None;
             }
-            let Some((idx, slot)) = inner
-                .slots
-                .iter_mut()
-                .enumerate()
-                .find_map(|(idx, slot)| slot.as_mut().filter(|s| !s.busy).map(|s| (idx, s)))
-            else {
+            let idx = index
+                .filter(|&idx| {
+                    inner
+                        .slots
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|s| !s.busy)
+                })
+                .or_else(|| {
+                    inner
+                        .slots
+                        .iter()
+                        .position(|slot| slot.as_ref().is_some_and(|s| !s.busy))
+                });
+            let Some(idx) = idx else {
                 log::warn!("No free reuseport listeners for the worker");
                 return None;
             };
+            let slot = inner.slots[idx].as_mut().expect("free slot");
             slot.busy = true;
 
             let socks = slot
@@ -175,9 +243,16 @@ impl Reuseport {
                 guard,
             }),
             Err(e) => {
-                // the kernel sends the connections to the other listeners
+                // Detach cBPF before closing the slot: closing shrinks the
+                // kernel's reuseport array and swap-removes the last socket,
+                // which would make the program return an out-of-range index.
                 log::error!("Cannot accept connections on the worker: {e}");
-                self.inner.lock().slots[slot] = None;
+                let mut inner = self.inner.lock();
+                if inner.cbpf {
+                    inner.cbpf = false;
+                    detach_cbpf(&inner.slots);
+                }
+                inner.slots[slot] = None;
                 None
             }
         }
@@ -375,7 +450,7 @@ mod tests {
 
     /// Takes a free slot.
     fn local(rp: &Arc<Reuseport>) -> Rc<LocalSlot> {
-        Rc::new(rp.local(None).unwrap())
+        Rc::new(rp.local(None, None).unwrap())
     }
 
     /// Polls `src` with the service readiness `ready`, `None` if it returns
@@ -424,25 +499,25 @@ mod tests {
             return;
         }
         let (lst, _) = listener();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]]));
+        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]], &[]));
         assert!(format!("{rp:?}").contains("Paused"));
 
         let slot = local(&rp);
         let src = slot.source(0).unwrap();
         assert!(slot.source(0).is_none());
         assert!(slot.source(1).is_none());
-        assert!(rp.local(None).is_none());
+        assert!(rp.local(None, None).is_none());
         drop(slot);
-        assert!(rp.local(None).is_none());
+        assert!(rp.local(None, None).is_none());
         drop(src);
         let mut src = local(&rp).source(0).unwrap();
 
         rp.stop();
         assert!(matches!(next(&mut src, true).await, Some(None)));
-        assert!(rp.local(None).is_none());
+        assert!(rp.local(None, None).is_none());
         // a stopped server is not resumed
         rp.resume();
-        assert!(rp.local(None).is_none());
+        assert!(rp.local(None, None).is_none());
     }
 
     /// STATEMENT: Connections are accepted only while the server runs and
@@ -461,7 +536,7 @@ mod tests {
             return;
         }
         let (lst, addr) = listener();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]]));
+        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]], &[]));
         let mut src = local(&rp).source(0).unwrap();
 
         rp.resume();
@@ -502,7 +577,10 @@ mod tests {
         socket2::SockRef::from(&lingers)
             .set_linger(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, plain), (1, 1, lingers)]]));
+        let rp = Arc::new(Reuseport::new(
+            vec![vec![(0, 0, plain), (1, 1, lingers)]],
+            &[],
+        ));
         let slot = local(&rp);
         let mut srcs = [slot.source(0).unwrap(), slot.source(1).unwrap()];
         let metrics = Metrics::new(1, [String::new()]);
@@ -548,7 +626,10 @@ mod tests {
         let (a, a_addr) = listener();
         let (b, b_addr) = listener();
         let (c, c_addr) = listener();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 5, a), (1, 9, b), (2, 5, c)]]));
+        let rp = Arc::new(Reuseport::new(
+            vec![vec![(0, 5, a), (1, 9, b), (2, 5, c)]],
+            &[],
+        ));
         let slot = local(&rp);
         let mut src9 = slot.source(9).unwrap();
         let mut src5 = slot.source(5).unwrap();
@@ -602,7 +683,10 @@ mod tests {
         }
         let (first, first_addr) = listener();
         let (second, second_addr) = listener();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, first), (1, 1, second)]]));
+        let rp = Arc::new(Reuseport::new(
+            vec![vec![(0, 0, first), (1, 1, second)]],
+            &[],
+        ));
         let slot = local(&rp);
         let (mut src0, mut src1) = (slot.source(0).unwrap(), slot.source(1).unwrap());
         let metrics = Metrics::new(1, [String::new()]);
@@ -651,7 +735,10 @@ mod tests {
         }
         let (first, first_addr) = listener();
         let (second, second_addr) = listener();
-        let rp = Arc::new(Reuseport::new(vec![vec![(0, 0, first), (1, 1, second)]]));
+        let rp = Arc::new(Reuseport::new(
+            vec![vec![(0, 0, first), (1, 1, second)]],
+            &[],
+        ));
         let slot = local(&rp);
         let mut srcs = [slot.source(0).unwrap(), slot.source(1).unwrap()];
         let metrics = Metrics::new(1, [String::new()]);
@@ -680,5 +767,50 @@ mod tests {
         for (addr, src) in [first_addr, second_addr].into_iter().zip(&mut srcs) {
             assert_eq!(accepted(src).await, Some(addr));
         }
+    }
+
+    /// STATEMENT: `Reuseport::local` binds a worker to its preferred slot
+    /// index rather than the first free slot, and rebinds to the same slot
+    /// after release (matching worker restarts and cBPF slot indices).
+    ///
+    /// HOW:
+    /// - Create two reuseport slots with distinct listeners `addr0` and `addr1`.
+    /// - Acquire slot `Some(1)` while slot 0 is free, connect to `addr1`, and
+    ///   confirm the source accepts on `addr1` (not `addr0`).
+    /// - Release slot 1, acquire `Some(0)`, then re-acquire `Some(1)` and
+    ///   confirm `Some(0)` accepts `addr0` and `Some(1)` accepts `addr1`.
+    #[ntex::test]
+    async fn local_binds_preferred_slot_index() {
+        if !ntex_net::is_tcp_listener_supported() {
+            return;
+        }
+        let (l0, addr0) = listener();
+        let (l1, addr1) = listener();
+        let rp = Arc::new(Reuseport::new(
+            vec![vec![(0, 0, l0)], vec![(0, 0, l1)]],
+            &[],
+        ));
+        let metrics = Metrics::new(2, [String::new()]);
+        metrics.listeners([(String::new(), addr0.to_string(), 0)]);
+        rp.set_metrics(metrics.accept_slot().unwrap());
+        rp.resume();
+
+        let slot1 = Rc::new(rp.local(Some(1), None).unwrap());
+        let mut src1 = slot1.source(0).unwrap();
+        let _c1 = net::TcpStream::connect(addr1).unwrap();
+        assert_eq!(accepted(&mut src1).await, Some(addr1));
+
+        drop(src1);
+        drop(slot1);
+
+        let slot0 = Rc::new(rp.local(Some(0), None).unwrap());
+        let slot1 = Rc::new(rp.local(Some(1), None).unwrap());
+        let mut src0 = slot0.source(0).unwrap();
+        let mut src1 = slot1.source(0).unwrap();
+
+        let _c0 = net::TcpStream::connect(addr0).unwrap();
+        let _c1 = net::TcpStream::connect(addr1).unwrap();
+        assert_eq!(accepted(&mut src0).await, Some(addr0));
+        assert_eq!(accepted(&mut src1).await, Some(addr1));
     }
 }

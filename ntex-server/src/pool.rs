@@ -2,6 +2,7 @@ use std::fmt;
 
 use ntex_util::time::Millis;
 
+use crate::affinity::{self, Placement};
 use crate::endpoint::{EndpointEntry, EndpointOps};
 use crate::{Affinity, Endpoint, EndpointHandle, LoadBalancing, Server, manager::ServerManager};
 
@@ -197,7 +198,16 @@ impl ServerPool {
             !self.endpoints.is_empty(),
             "ServerPool should have at least one endpoint"
         );
-        ServerManager::start(self)
+        let plan = affinity::plan(self.affinity);
+        self.start_with_plan(&plan)
+    }
+
+    pub(crate) fn start_with_plan(self, plan: &[Placement]) -> Server {
+        assert!(
+            !self.endpoints.is_empty(),
+            "ServerPool should have at least one endpoint"
+        );
+        ServerManager::start(self, plan)
     }
 }
 

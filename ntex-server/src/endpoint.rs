@@ -155,15 +155,22 @@ impl<S: Stream + Unpin> Source<S::Item> for StreamSource<S> {
 /// Shared by the endpoints of the worker, see [`Endpoint::create`].
 pub struct WorkerCtx {
     name: String,
+    index: Option<usize>,
     cpu: Option<usize>,
     pub(crate) metrics: Option<Arc<WorkerSlot>>,
     shared: RefCell<HashMap<(TypeId, usize), Rc<dyn Any>>>,
 }
 
 impl WorkerCtx {
-    pub(crate) fn new(name: String, cpu: Option<usize>, metrics: Option<Arc<WorkerSlot>>) -> Self {
+    pub(crate) fn new(
+        name: String,
+        index: Option<usize>,
+        cpu: Option<usize>,
+        metrics: Option<Arc<WorkerSlot>>,
+    ) -> Self {
         WorkerCtx {
             name,
+            index,
             cpu,
             metrics,
             shared: RefCell::default(),
@@ -173,6 +180,11 @@ impl WorkerCtx {
     /// Returns the worker name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the worker's slot index in the server pool, if pool-managed.
+    pub(crate) fn index(&self) -> Option<usize> {
+        self.index
     }
 
     /// Returns the index of the logical CPU the worker is placed on, if any.

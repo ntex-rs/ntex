@@ -6,7 +6,9 @@ use ntex_service::{IntoService, Service, cfg::SharedCfg};
 use ntex_util::time::Millis;
 use socket2::{Domain, SockAddr, Socket, Type};
 
-use crate::{Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig, ServerPool};
+use crate::{
+    Affinity, Endpoint, LoadBalancing, NoConfig, Server, ServerAppConfig, ServerPool, affinity,
+};
 
 use super::accept::{AcceptLoop, replicate};
 use super::config::ServiceConfig;
@@ -549,8 +551,9 @@ where
                 accept_socks.push((idx, ep, lst));
             }
         }
+        let plan = affinity::plan(self.pool.affinity);
         let reuseport = (use_reuseport && slots.iter().any(|s| !s.is_empty()))
-            .then(|| Arc::new(Reuseport::new(slots)));
+            .then(|| Arc::new(Reuseport::new(slots, &plan)));
 
         let shared = Arc::new(NetShared::new(
             self.state,
@@ -575,7 +578,7 @@ where
                 }
             }
         }
-        let svc = self.pool.start();
+        let svc = self.pool.start_with_plan(&plan);
 
         svc.metrics_ref().listeners(names);
         if let Some(rp) = reuseport

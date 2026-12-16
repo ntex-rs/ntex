@@ -185,7 +185,9 @@ impl<Cfg: ServerAppConfig> Endpoint for NetEndpoint<Cfg> {
     fn source(&self, wrk: &WorkerCtx) -> Option<Box<dyn Source<Connection>>> {
         let rp = self.shared.reuseport.as_ref()?;
         let worker = self.worker(wrk);
-        let slot = worker.slot.get_or_init(|| rp.local(wrk.cpu()).map(Rc::new));
+        let slot = worker
+            .slot
+            .get_or_init(|| rp.local(wrk.index(), wrk.cpu()).map(Rc::new));
         Some(Box::new(LocalSlot::source(slot.as_ref()?, self.id)?))
     }
 
@@ -493,7 +495,7 @@ mod tests {
             Ok(())
         });
 
-        let wrk = WorkerCtx::new("test".to_owned(), None, None);
+        let wrk = WorkerCtx::new("test".to_owned(), None, None, None);
         let mut svcs = Vec::new();
         for ep in endpoints(config, NoConfig) {
             let svc = ep.create(&wrk).await.unwrap();
@@ -556,7 +558,7 @@ mod tests {
         let eps = endpoints(config, Counted(states.clone()));
         let count = || (states.load(Ordering::SeqCst), runs.load(Ordering::SeqCst));
 
-        let wrk = WorkerCtx::new("w1".to_owned(), None, None);
+        let wrk = WorkerCtx::new("w1".to_owned(), None, None, None);
         for ep in &eps {
             assert!(ep.create(&wrk).await.unwrap().svc.is_some());
         }
@@ -567,7 +569,7 @@ mod tests {
         assert!(eps[0].create(&wrk).await.unwrap().svc.is_some());
         assert_eq!(count(), (1, 3));
 
-        let wrk = WorkerCtx::new("w2".to_owned(), None, None);
+        let wrk = WorkerCtx::new("w2".to_owned(), None, None, None);
         for ep in &eps {
             assert!(ep.create(&wrk).await.unwrap().svc.is_some());
         }
@@ -601,12 +603,12 @@ mod tests {
             NoConfig,
             AcceptLoop::new().notify(),
             DEFAULT_MAX_CONNS,
-            Some(Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]]))),
+            Some(Arc::new(Reuseport::new(vec![vec![(0, 0, lst)]], &[]))),
             Vec::new(),
         ));
         let ep = NetEndpoint::new(shared, 0, true, &name, factory);
 
-        let wrk = WorkerCtx::new("w".to_owned(), Some(1), None);
+        let wrk = WorkerCtx::new("w".to_owned(), Some(0), Some(1), None);
         assert!(ep.source(&wrk).is_some());
         assert_eq!(incoming_cpu(), 1);
     }

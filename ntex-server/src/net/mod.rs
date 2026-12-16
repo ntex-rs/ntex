@@ -5,6 +5,7 @@
 //! connections on a single-threaded runtime.
 mod accept;
 mod builder;
+mod cbpf;
 mod config;
 mod factory;
 mod listeners;
@@ -117,7 +118,7 @@ mod tests {
             "NetEndpoint { id: 0, name: \"debug-listener\", shared: NetShared { \
              max_conns: 25600, reuseport: None, open: 0, stopped: false, terminated: false } }"
         );
-        let wrk = WorkerCtx::new("test".to_owned(), None, None);
+        let wrk = WorkerCtx::new("test".to_owned(), None, None, None);
         assert_eq!(
             format!("{wrk:?}"),
             "WorkerCtx { name: \"test\", cpu: None, shared: 0 }"
