@@ -112,7 +112,8 @@ fn counting_waker() -> (&'static WakeCounter, Waker) {
 ///
 /// HOW:
 /// - Register three waiters and repeatedly complete their shared readiness owner.
-/// - Check wake counts, empty active storage, and stable buffer pointers and capacity.
+/// - Check that only the two queued waiters are woken, not the completing owner.
+/// - Check empty active storage, and stable buffer pointers and capacity.
 #[test]
 fn notify_reuses_waiter_buffers() {
     let waiters = WaitersRef::new();
@@ -130,7 +131,7 @@ fn notify_reuses_waiter_buffers() {
             assert!(waiters.run(*i, &mut cx, |_| Poll::Ready(())).is_pending());
         }
         assert!(waiters.run(idx[0], &mut cx, |_| Poll::Ready(())).is_ready());
-        assert_eq!(cnt.wakes.get(), round * 3);
+        assert_eq!(cnt.wakes.get(), round * 2);
         assert_eq!(waiters.get_wakers().as_slice(), [0u32; 0]);
 
         let current = (
@@ -358,6 +359,67 @@ fn completing_a_woken_check_wakes_the_caller_once() {
     sw.open(true);
     assert_eq!(cnt.wakes.get(), 1);
     assert_eq!(srv.poll_ready(&mut cx), Poll::Ready(Ok(())));
+    assert_eq!(cnt.wakes.get(), 1);
+}
+
+/// Forwards readiness and calls to a `ReadyBinding` child.
+struct Bound(crate::ReadyBinding<SingleWaker>);
+
+impl Service<(), ()> for Bound {
+    type Res = ();
+    type Error = ();
+
+    crate::forward!((), 0);
+
+    async fn call(&self, (): (), ctx: Ctx<'_, Self>) -> Result<(), ()> {
+        ctx.call(&self.0, ()).await
+    }
+}
+
+/// STATEMENT: A `Pipeline::ready` caller that completes its woken check is not woken again.
+///
+/// HOW:
+/// - Poll `ready()` of a pipeline over a closed `SingleWaker` and verify it is pending
+///   without a wake.
+/// - Open the gate through the check's waker and verify one caller wake.
+/// - Poll again and verify readiness without a second wake from the waiter gate.
+#[test]
+fn completing_a_woken_ready_call_wakes_the_caller_once() {
+    let sw = SingleWaker::new(false);
+    let srv = Pipeline::new((), sw.clone());
+    let (cnt, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut ready = std::pin::pin!(srv.ready());
+
+    assert_eq!(ready.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(cnt.wakes.get(), 0);
+    sw.open(true);
+    assert_eq!(cnt.wakes.get(), 1);
+    assert_eq!(ready.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert_eq!(cnt.wakes.get(), 1);
+}
+
+/// STATEMENT: A task that completes a woken `ReadyBinding` check is not woken again.
+///
+/// HOW:
+/// - Poll `ready()` of a pipeline whose service forwards to a `ReadyBinding` over a closed
+///   `SingleWaker`, and verify it is pending without a wake.
+/// - Open the gate through the check's waker and verify one caller wake.
+/// - Poll again and verify readiness without a second wake when the binding's check
+///   releases ownership.
+#[test]
+fn completing_a_woken_binding_check_wakes_the_caller_once() {
+    let sw = SingleWaker::new(false);
+    let srv = Pipeline::new((), Bound(crate::ReadyBinding::new(sw.clone())));
+    let (cnt, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut ready = std::pin::pin!(srv.ready());
+
+    assert_eq!(ready.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(cnt.wakes.get(), 0);
+    sw.open(true);
+    assert_eq!(cnt.wakes.get(), 1);
+    assert_eq!(ready.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     assert_eq!(cnt.wakes.get(), 1);
 }
 

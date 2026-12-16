@@ -810,6 +810,8 @@ impl ReadyScope {
                     let result = RunCheck::new(self, &mut check).await.map(|generation| {
                         self.set_ready(generation);
                     });
+                    // The task receives the result, releasing ownership must not wake it.
+                    observer.clear();
                     drop(owner);
                     result?;
                 }
