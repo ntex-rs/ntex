@@ -296,12 +296,14 @@ pub enum Reason<U: Encoder + Decoder> {
 /// applies to transport failures; it has no general service-call deadline.
 ///
 /// If pending stop delivery is blocked by readiness beyond the transport's
-/// [`shutdown_timeout`](ntex_io::IoConfig::shutdown_timeout), stop delivery,
-/// draining, and service shutdown continue in a background task while the
-/// dispatcher finishes transport shutdown. At this handoff, the response
-/// future held by the dispatcher is cancelled; already-detached calls
-/// continue to drain. The dispatcher may therefore complete before service
-/// shutdown, and errors reported after handoff are not returned by it.
+/// [`shutdown_timeout`](ntex_io::IoConfig::shutdown_timeout), the dispatcher
+/// starts transport shutdown without waiting for it. Stop delivery, draining,
+/// and service shutdown continue while the transport shuts down; whatever is
+/// left when transport shutdown completes continues in a background task. At
+/// this handoff, the response future held by the dispatcher is cancelled;
+/// already-detached calls continue to drain. The dispatcher may therefore
+/// complete before service shutdown, and errors reported after handoff are not
+/// returned by it.
 ///
 /// Only service errors are returned as `Err`; other stop reasons are reported
 /// as events, so `Ok(())` may follow a codec, I/O, or timeout failure. Keep an
@@ -409,6 +411,7 @@ enum DispatcherState<U: Encoder + Decoder, Err> {
     Backpressure,
     Stop(StopCall<U, Err>),
     Shutdown,
+    HandoffIo(Handoff<U, Err>),
     ShutdownIo,
 }
 
@@ -417,6 +420,34 @@ struct StopCall<U: Encoder + Decoder, Err> {
     fut: Call<U, Err>,
     // started while the stop call waits for service readiness
     timeout: Option<Sleep>,
+}
+
+/// The stop sequence after the stop call waited too long for readiness:
+/// stop delivery, draining of in-flight calls and service shutdown.
+#[derive(Debug)]
+struct Handoff<U: Encoder + Decoder, Err> {
+    stop: Option<Call<U, Err>>,
+}
+
+impl<U, Err> Handoff<U, Err>
+where
+    U: Encoder + Decoder + 'static,
+    Err: 'static,
+{
+    fn poll(&mut self, shared: &DispatcherShared<U, Err>, cx: &mut Context<'_>) -> Poll<()> {
+        // service may rely on poll_ready for response results
+        let _ = shared.service.poll_ready(cx);
+
+        if let Some(fut) = self.stop.as_mut() {
+            ready!(Pin::new(fut).poll(cx));
+            self.stop = None;
+        }
+        if shared.inflight.get() != 0 {
+            shared.io.register_dispatch(cx);
+            return Poll::Pending;
+        }
+        shared.service.poll_shutdown(cx)
+    }
 }
 
 #[derive(Debug)]
@@ -693,9 +724,20 @@ where
                 }
                 // handle write back-pressure
                 DispatcherState::Backpressure => {
-                    match ready!(inner.poll_service(cx)) {
-                        PollService::Ready | PollService::Backpressure => {}
-                        PollService::Continue => continue,
+                    match inner.poll_service(cx) {
+                        Poll::Ready(PollService::Ready | PollService::Backpressure) => {}
+                        Poll::Ready(PollService::Continue) => continue,
+                        // a paused service, at the in-flight limit or not ready,
+                        // polls the io status, which releases backpressure
+                        // without reporting it
+                        Poll::Pending if !inner.shared.io.is_wr_backpressure() => {
+                            inner.stop_timer();
+                            inner.st = DispatcherState::Processing;
+                            let item = DispatchItem::Control(Control::WBackPressureDisabled);
+                            inner.call_service(cx, item);
+                            continue;
+                        }
+                        Poll::Pending => return Poll::Pending,
                     }
 
                     // check write timeout
@@ -759,22 +801,28 @@ where
                     };
                     inner.shared.io.stop_timer();
                     inner.response = None;
+                    inner.st = DispatcherState::HandoffIo(Handoff {
+                        stop: Some(stop.fut),
+                    });
+                }
+                // shutdown io while the handed off stop sequence runs
+                DispatcherState::HandoffIo(ref mut handoff) => {
+                    if handoff.poll(&inner.shared, cx).is_ready() {
+                        inner.st = DispatcherState::ShutdownIo;
+                        continue;
+                    }
+                    let _ = ready!(inner.shared.io.poll_shutdown(cx));
 
-                    // the task owns the readiness check from now on
+                    // The rest continues in the background. It waits for
+                    // in-flight calls in the io dispatch waker slot, which is
+                    // only safe once the dispatcher stops using it.
+                    let DispatcherState::HandoffIo(mut handoff) =
+                        mem::replace(&mut inner.st, DispatcherState::ShutdownIo)
+                    else {
+                        unreachable!()
+                    };
                     let shared = inner.shared.clone();
-                    let mut fut = Some(stop.fut);
-                    spawn_detached(poll_fn(move |cx| {
-                        let _ = shared.service.poll_ready(cx);
-                        if let Some(f) = fut.as_mut() {
-                            ready!(Pin::new(f).poll(cx));
-                            fut = None;
-                        }
-                        if shared.inflight.get() != 0 {
-                            shared.io.register_dispatch(cx);
-                            return Poll::Pending;
-                        }
-                        shared.service.poll_shutdown(cx)
-                    }));
+                    spawn_detached(poll_fn(move |cx| handoff.poll(&shared, cx)));
                 }
                 // drain service responses and shutdown service
                 DispatcherState::Shutdown => {
@@ -1248,7 +1296,7 @@ where
                 }
                 Err(Reason::ReadTimeout)
             }
-            // backpressure can be released unnoticed while the service is paused
+            // backpressure was released before the timeout was reported
             Timer::Write if !self.shared.io.is_wr_backpressure() => {
                 self.timers.active = Timer::Stopped;
                 Ok(())

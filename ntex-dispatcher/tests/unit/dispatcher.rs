@@ -632,6 +632,173 @@ async fn stop_handoff_cancels_owned_response() {
     }
 }
 
+/// Passes data through, its shutdown never completes.
+#[derive(Debug)]
+struct StuckShutdown;
+
+impl ntex_io::FilterLayer for StuckShutdown {
+    fn process_read_buf(&self, buf: &ntex_io::FilterBuf<'_>) -> io::Result<()> {
+        buf.with_read_buffers(|src, dst| {
+            if let Some(src) = src {
+                dst.extend_from_slice(src);
+                src.clear();
+            }
+        });
+        Ok(())
+    }
+
+    fn process_write_buf(&self, buf: &ntex_io::FilterBuf<'_>) -> io::Result<()> {
+        buf.with_write_buffers(BytePages::move_to);
+        Ok(())
+    }
+
+    fn shutdown(&self, _: &ntex_io::FilterBuf<'_>) -> io::Result<Poll<()>> {
+        Ok(Poll::Pending)
+    }
+}
+
+/// STATEMENT: After stop handoff the dispatcher completes when readiness returns with a call in
+/// flight before transport shutdown finishes, and the rest of the stop sequence still runs.
+///
+/// HOW:
+/// - Start two blocked requests, then fail a third call that blocks readiness, so the stop call
+///   waits past the shutdown deadline; the filter shutdown never completes.
+/// - After handoff, restore readiness during transport shutdown and verify the stop call runs
+///   while one request is still in flight.
+/// - Check the dispatcher returns the service error once the filter shutdown times out, then
+///   release the request and verify service shutdown runs and the service is released.
+#[ntex::test]
+async fn stop_handoff_during_io_shutdown() {
+    #[derive(Default)]
+    struct Data {
+        blocked: Cell<bool>,
+        dropped: Cell<usize>,
+        stopped: Cell<usize>,
+        shutdown: Cell<usize>,
+        ready: Condition,
+        requests: Condition,
+        changed: ReadyNotifier,
+    }
+
+    struct Request(Rc<Data>);
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            self.0.dropped.set(self.0.dropped.get() + 1);
+        }
+    }
+
+    struct Srv {
+        data: Rc<Data>,
+        _token: Rc<()>,
+    }
+
+    impl Service<(), DispatchItem<BCodec>> for Srv {
+        type Res = Option<Bytes>;
+        type Error = ();
+
+        fn bind(&self, ctx: BindCtx<'_>) {
+            ctx.subscribe(&self.data.changed);
+        }
+
+        async fn ready(&self, _: Ctx<'_, Self>) -> Result<(), ()> {
+            while self.data.blocked.get() {
+                self.data.ready.wait().await;
+            }
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            item: DispatchItem<BCodec>,
+            _: Ctx<'_, Self>,
+        ) -> Result<Self::Res, ()> {
+            match item {
+                DispatchItem::Item(req) if req == "e" => {
+                    // the stop call waits for readiness
+                    self.data.blocked.set(true);
+                    self.data.changed.notify();
+                    return Err(());
+                }
+                DispatchItem::Item(_) => {
+                    let _request = Request(self.data.clone());
+                    self.data.requests.wait().await;
+                }
+                DispatchItem::Stop(_) => {
+                    self.data.stopped.set(self.data.stopped.get() + 1);
+                }
+                DispatchItem::Control(_) => (),
+            }
+            Ok(None)
+        }
+
+        async fn shutdown(&self, _: Ctx<'_, Self>) {
+            self.data.shutdown.set(self.data.shutdown.get() + 1);
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds::ZERO)
+                .set_shutdown_timeout(Seconds(1)),
+        ),
+    )
+    .add_filter(StuckShutdown);
+    let ioref = io.get_ref();
+    let data = Rc::new(Data::default());
+    let token = Rc::new(());
+    let weak = Rc::downgrade(&token);
+    let disp = Dispatcher::new(
+        io,
+        BCodec(1),
+        Pipeline::new(
+            (),
+            Srv {
+                data: data.clone(),
+                _token: token,
+            },
+        ),
+    );
+    let (tx, rx) = oneshot::channel();
+    spawn(async move {
+        let _ = tx.send(disp.await);
+    });
+    client.write("abe");
+
+    // the handoff cancels the owned request and starts the transport shutdown
+    wait_until(Millis(2000), || data.dropped.get() == 1).await;
+    assert_eq!(data.dropped.get(), 1);
+    assert!(!ioref.is_closed());
+
+    // the stop call completes while the other request is in flight
+    data.blocked.set(false);
+    data.ready.notify(());
+    wait_until(Millis(500), || data.stopped.get() == 1).await;
+    assert_eq!(data.stopped.get(), 1);
+    assert!(!ioref.is_closed());
+
+    // the filter shutdown times out and closes the transport
+    let result = timeout(Millis(2000), rx).await;
+    assert!(
+        matches!(result, Ok(Ok(Err(())))),
+        "dispatcher did not complete"
+    );
+    assert!(ioref.is_closed());
+    assert_eq!(data.shutdown.get(), 0);
+
+    // the request drains in the background, then the service shuts down
+    data.requests.notify(());
+    wait_until(Millis(1000), || data.shutdown.get() == 1).await;
+    assert_eq!(data.shutdown.get(), 1);
+    assert_eq!(data.dropped.get(), 2);
+    wait_until(Millis(1000), || weak.upgrade().is_none()).await;
+    assert!(weak.upgrade().is_none());
+}
+
 /// STATEMENT: The dispatcher defers requests beyond its configured in-flight limit, also when
 /// they are buffered together.
 ///
@@ -3118,6 +3285,149 @@ async fn keepalive_after_write_backpressure() {
     assert_eq!(
         &events.borrow()[..],
         &["item", "bp-on", "bp-off", "keepalive"]
+    );
+}
+
+/// Starts a dispatcher limited to one in-flight call. The frame handler
+/// queues 8,192 bytes itself and then awaits `hold`, so its call keeps the
+/// only slot while the output enables write backpressure. `hold` gets a
+/// receiver that resolves once `WBackPressureDisabled` is delivered.
+fn hold_slot_dispatcher<F, Fut>(server: IoTest, cfg: IoConfig, hold: F) -> Events
+where
+    F: Fn(IoRef, oneshot::Receiver<()>) -> Fut + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(cfg.set_write_backpressure(1024)),
+    );
+    let ioref = io.get_ref();
+    let events: Events = Rc::new(RefCell::new(Vec::new()));
+    let ev = events.clone();
+    let (tx, rx) = oneshot::channel();
+    let tx = RefCell::new(Some(tx));
+    let rx = RefCell::new(Some(rx));
+    let disp = Dispatcher::new(
+        io,
+        BCodec(8),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let waiting = match msg {
+                    DispatchItem::Item(_) => {
+                        ev.borrow_mut().push("item");
+                        ioref
+                            .encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
+                            .unwrap();
+                        rx.borrow_mut().take().map(|rx| hold(ioref.clone(), rx))
+                    }
+                    DispatchItem::Control(ctl) => {
+                        if matches!(ctl, Control::WBackPressureEnabled) {
+                            ev.borrow_mut().push("bp-on");
+                        } else {
+                            ev.borrow_mut().push("bp-off");
+                            if let Some(tx) = tx.borrow_mut().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        None
+                    }
+                    DispatchItem::Stop(Reason::WriteTimeout) => {
+                        ev.borrow_mut().push("write-timeout");
+                        None
+                    }
+                    DispatchItem::Stop(_) => {
+                        ev.borrow_mut().push("stop");
+                        None
+                    }
+                };
+                let ev = ev.clone();
+                async move {
+                    if let Some(fut) = waiting {
+                        fut.await;
+                        ev.borrow_mut().push("done");
+                    }
+                    Ok::<_, ()>(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1);
+    spawn(async move {
+        let _ = disp.await;
+    });
+    events
+}
+
+/// STATEMENT: Write backpressure release is delivered while the in-flight limit is reached.
+///
+/// HOW:
+/// - With `max_inflight(1)`, the frame handler queues output above the watermark against a
+///   blocked peer and completes only after `WBackPressureDisabled` is delivered.
+/// - Let the peer drain the output and verify the release is delivered and the handler completes.
+#[ntex::test]
+async fn write_backpressure_release_at_max_inflight() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let events = hold_slot_dispatcher(server, IoConfig::new(), |_, released| async move {
+        let _ = released.await;
+    });
+
+    client.write("12345678");
+    wait_until(Millis(1000), || events.borrow().len() == 2).await;
+    assert_eq!(&events.borrow()[..], &["item", "bp-on"]);
+
+    client.remote_buffer_cap(65536);
+    wait_until(Millis(1000), || events.borrow().len() == 4).await;
+    assert_eq!(client.read_any().len(), 8192);
+    assert_eq!(&events.borrow()[..], &["item", "bp-on", "bp-off", "done"]);
+    assert!(!client.is_closed());
+}
+
+/// STATEMENT: A backpressure episode started after a release at the in-flight limit gets a full
+/// write timeout.
+///
+/// HOW:
+/// - With `max_inflight(1)` and a 3s write timeout, the frame handler queues output against a
+///   blocked peer, the peer drains it, and the handler queues more output 2.5s later.
+/// - Verify the connection is still open 4.5s after the first output, when a timer kept from the
+///   first episode would have fired, then drain and verify the second release.
+#[ntex::test]
+async fn write_timeout_restarts_after_release_at_max_inflight() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let events = hold_slot_dispatcher(
+        server,
+        IoConfig::new().set_write_timeout(Seconds(3)),
+        |io, _| async move {
+            sleep(Millis(2500)).await;
+            io.encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
+                .unwrap();
+        },
+    );
+
+    client.write("12345678");
+    wait_until(Millis(1000), || events.borrow().len() == 2).await;
+    client.remote_buffer_cap(65536);
+    sleep(Millis(200)).await;
+    assert_eq!(client.read_any().len(), 8192);
+    client.remote_buffer_cap(0);
+
+    // the first timer fires within 4s of the first output, a timer started
+    // for the second output not before 5.5s
+    sleep(Millis(4200)).await;
+    assert!(!client.is_closed());
+    assert_eq!(
+        &events.borrow()[..],
+        &["item", "bp-on", "bp-off", "done", "bp-on"]
+    );
+
+    client.remote_buffer_cap(65536);
+    sleep(Millis(200)).await;
+    assert_eq!(client.read_any().len(), 8192);
+    assert_eq!(
+        &events.borrow()[..],
+        &["item", "bp-on", "bp-off", "done", "bp-on", "bp-off"]
     );
 }
 
