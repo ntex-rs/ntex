@@ -8,6 +8,11 @@
 * io-uring: Enable `IORING_SETUP_SUBMIT_ALL` so an entry that fails during
   submission does not stop the kernel from submitting the rest of the batch
 
+* io-uring: Size the provided buffer ring adaptively between 64 and 1024
+  buffers (256 KiB to 4 MiB), doubling on sustained `ENOBUFS` pressure and
+  shrinking back down after sustained low utilization while retiring replaced
+  rings cleanly once in-flight receives drain
+
 ## [4.15.1] - 2026-12-15
 
 * polling: Read input still queued when epoll reports a peer hang-up

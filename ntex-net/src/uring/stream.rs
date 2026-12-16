@@ -9,7 +9,7 @@ use slab::Slab;
 use socket2::Socket;
 
 use super::{
-    bufring::BufRing,
+    bufring::BufRings,
     reactor::{Handler, Reactor, ReactorApi},
 };
 use crate::helpers::Queue;
@@ -214,6 +214,7 @@ enum Operation {
     RecvRing {
         id: StreamId,
         multi: bool,
+        bgid: u16,
     },
     /// Send of gathered pages, or of an inline page
     Send {
@@ -503,7 +504,7 @@ struct StreamOpsStorage {
     ops: Slab<Option<Operation>>,
     streams: Streams,
     /// Provided buffers for receives that wait for input
-    bufs: Option<BufRing>,
+    bufs: Option<BufRings>,
     /// Registered file table of the ring
     files: FixedFiles,
     /// `IORING_SEND_ZC_REPORT_USAGE` is supported, cleared on first `EINVAL`
@@ -667,7 +668,7 @@ impl StreamOps {
             reactor.register(|api| {
                 let mut ops = Slab::new();
                 ops.insert(Some(Operation::Nop));
-                let bufs = BufRing::new(&api);
+                let bufs = BufRings::new(&api);
                 let files = FixedFiles::new(&api);
 
                 let ops = Rc::new(StreamOpsInner {
@@ -738,7 +739,12 @@ impl Handler for StreamOpsHandler {
             .with(|st| match st.ops.remove(user_data).unwrap() {
                 Operation::Recv { id, buf } => st.recv_canceled(id, Some(buf), &self.inner.api),
                 // the kernel returns a selected buffer to the ring by itself
-                Operation::RecvRing { id, .. } => st.recv_canceled(id, None, &self.inner.api),
+                Operation::RecvRing { id, bgid, .. } => {
+                    if let Some(bufs) = &mut st.bufs {
+                        bufs.disarm(bgid);
+                    }
+                    st.recv_canceled(id, None, &self.inner.api);
+                }
                 op @ (Operation::Send { .. } | Operation::SendOne { .. }) => {
                     let (id, buf, _) = op.into_send();
                     if let Some(item) = st.streams.get_mut(id) {
@@ -766,10 +772,10 @@ impl Handler for StreamOpsHandler {
                 Operation::Recv { id, buf } => {
                     st.recv_done(id, buf, flags, res, &self.inner.api);
                 }
-                Operation::RecvRing { id, multi } => {
-                    if st.recv_ring_done(id, multi, flags, res, &self.inner.api) {
+                Operation::RecvRing { id, multi, bgid } => {
+                    if st.recv_ring_done(id, multi, bgid, flags, res, &self.inner.api) {
                         // the multishot receive is still armed, it keeps its id
-                        st.ops[user_data] = Some(Operation::RecvRing { id, multi });
+                        st.ops[user_data] = Some(Operation::RecvRing { id, multi, bgid });
                         return;
                     }
                 }
@@ -1010,7 +1016,7 @@ impl StreamOpsStorage {
                 // armed while the input is consumed, the kernel ends it once
                 // it delivered the read budget. Input that completes a partial
                 // frame is received into its buffer without a copy
-                if let Some(ring) = &self.bufs
+                if let Some(bufs) = &mut self.bufs
                     && !item.flags.contains(Flags::RD_DIRECT)
                     && item.ctx.read_buf_size() == 0
                 {
@@ -1018,10 +1024,12 @@ impl StreamOpsStorage {
                     log::trace!("{}: RcvRing({id})", item.ctx.tag());
 
                     let multi = self.recv_multi;
-                    let op_id = self.ops.insert(Some(Operation::RecvRing { id, multi })) as u32;
+                    let (bgid, buf_len) = bufs.arm();
+                    let op_id = self
+                        .ops
+                        .insert(Some(Operation::RecvRing { id, multi, bgid }))
+                        as u32;
                     item.rd_op = NonZeroU32::new(op_id);
-
-                    let (bgid, buf_len) = (ring.bgid(), ring.buf_len());
                     // zero would not limit the receive
                     let limit = u32::try_from(item.ctx.read_budget())
                         .unwrap_or(u32::MAX)
@@ -1155,26 +1163,30 @@ impl StreamOpsStorage {
         &mut self,
         id: StreamId,
         multi: bool,
+        group: u16,
         flags: u32,
         res: io::Result<usize>,
         api: &ReactorApi,
     ) -> bool {
         let bid = cqueue::buffer_select(flags);
         if cqueue::more(flags) {
-            self.recv_ring_input(id, bid, flags, res, api);
+            self.recv_ring_input(id, group, bid, flags, res, api);
             return true;
+        }
+        if let Some(bufs) = &mut self.bufs {
+            bufs.disarm(group);
         }
         if matches!(res, Err(ref e) if e.raw_os_error() == Some(libc::ECANCELED)) {
             // canceled after a buffer was selected
-            if let (Some(bid), Some(ring)) = (bid, &mut self.bufs) {
-                ring.recycle(bid);
+            if let (Some(bid), Some(bufs)) = (bid, &mut self.bufs) {
+                bufs.recycle(group, bid);
             }
             self.recv_canceled(id, None, api);
             return false;
         }
         let Some(item) = self.streams.get_mut(id) else {
-            if let (Some(bid), Some(ring)) = (bid, &mut self.bufs) {
-                ring.recycle(bid);
+            if let (Some(bid), Some(bufs)) = (bid, &mut self.bufs) {
+                bufs.recycle(group, bid);
             }
             return false;
         };
@@ -1193,14 +1205,14 @@ impl StreamOpsStorage {
         let _ = item.rd_op.take();
         item.flags.remove(Flags::RD_CANCELING | Flags::RD_REISSUE);
 
-        if let (Some(bid), Some(ring)) = (bid, &mut self.bufs) {
+        if let (Some(bid), Some(bufs)) = (bid, &mut self.bufs) {
             if let Ok(size) = res
                 && size > 0
             {
                 // the received page becomes the read buffer, it is charged
                 // to the connection's tracker once it leaves the ring
                 #[cfg_attr(not(feature = "tracker"), allow(unused_mut))]
-                let mut buf = ring.take(bid, size);
+                let mut buf = bufs.take(group, bid, size);
                 #[cfg(feature = "tracker")]
                 if let Some(t) = item.ctx.buf_tracker() {
                     buf.set_tracker(t);
@@ -1209,13 +1221,21 @@ impl StreamOpsStorage {
                 self.recv_complete(id, buf, flags, res, api);
                 return false;
             }
-            ring.recycle(bid);
+            bufs.recycle(group, bid);
         }
 
         match res {
             Err(ref e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                // all ring buffers are in use, receive into a buffer of its own
-                item.flags.insert(Flags::RD_DIRECT);
+                // all ring buffers are in use, receive into a buffer of its own.
+                // A retiring ring intentionally stops replenishing, so migrate
+                // its stream to the active ring without setting `RD_DIRECT`.
+                if self
+                    .bufs
+                    .as_mut()
+                    .is_none_or(|bufs| bufs.note_enobufs(group))
+                {
+                    item.flags.insert(Flags::RD_DIRECT);
+                }
                 if !paused {
                     self.recv(id, false, api);
                 }
@@ -1259,24 +1279,25 @@ impl StreamOpsStorage {
     fn recv_ring_input(
         &mut self,
         id: StreamId,
+        group: u16,
         bid: Option<u16>,
         flags: u32,
         res: io::Result<usize>,
         api: &ReactorApi,
     ) {
-        let Some(ring) = &mut self.bufs else {
+        let Some(bufs) = &mut self.bufs else {
             return;
         };
         let (Some(bid), Ok(size)) = (bid, res) else {
             // the kernel keeps a receive armed only after it delivered input
             if let Some(bid) = bid {
-                ring.recycle(bid);
+                bufs.recycle(group, bid);
             }
             return;
         };
         let Some(item) = self.streams.get_mut(id) else {
             // the stream is gone, the final completion releases the operation
-            ring.recycle(bid);
+            bufs.recycle(group, bid);
             return;
         };
 
@@ -1288,7 +1309,7 @@ impl StreamOpsStorage {
         );
 
         #[cfg_attr(not(feature = "tracker"), allow(unused_mut))]
-        let mut buf = ring.take(bid, size);
+        let mut buf = bufs.take(group, bid, size);
         #[cfg(feature = "tracker")]
         if let Some(t) = item.ctx.buf_tracker() {
             buf.set_tracker(t);
@@ -1673,13 +1694,13 @@ impl StreamOpsInner {
         Some(result)
     }
 
-    /// Publishes replenished provided buffers, releases streams dropped while
-    /// the storage was in use, and closes lingering descriptors nothing refers
-    /// to anymore.
+    /// Publishes replenished provided buffers, retires drained rings, releases
+    /// streams dropped while the storage was in use, and closes lingering
+    /// descriptors nothing refers to anymore.
     fn tick(&self) {
         self.try_with(|storage| {
-            if let Some(ring) = &mut storage.bufs {
-                ring.publish();
+            if let Some(bufs) = &mut storage.bufs {
+                bufs.tick(&self.api);
             }
             while let Some(id) = self.delayed_feed.pop() {
                 match id {
@@ -2599,7 +2620,7 @@ mod tests {
             return;
         };
         let ops = StreamOps::get(&reactor);
-        let Some(page) = ops.0.with(|st| st.bufs.as_ref().map(BufRing::buf_len)) else {
+        let Some(page) = ops.0.with(|st| st.bufs.as_ref().map(BufRings::buf_len)) else {
             // kernel without provided buffer rings
             return;
         };
@@ -2654,13 +2675,207 @@ mod tests {
         }
         let tail = ops
             .0
-            .with(|st| st.bufs.as_ref().map(BufRing::kernel_tail))
+            .with(|st| st.bufs.as_ref().map(BufRings::kernel_tail))
             .unwrap();
         assert_eq!(usize::from(tail.wrapping_sub(initial_tail)), count);
         assert!(rd_op_is(&ops, ctl.id, |op| matches!(
             op,
             Operation::RecvRing { .. }
         )));
+    }
+
+    /// STATEMENT: Sustained `ENOBUFS` on the active buffer ring doubles the ring in the
+    /// kernel, migrates streams still armed on the retiring ring onto the new active
+    /// ring without setting `RD_DIRECT`, unregisters the retiring ring once drained,
+    /// and shrinks back down under sustained low peak utilization.
+    ///
+    /// HOW:
+    /// - Replace the stream handler's buffer rings with a `4..=16` adaptive ring
+    ///   (`shrink_enters = 4`, `shrink_window = 0`), skip if provided buffer rings are
+    ///   not supported.
+    /// - Register six streams over socket pairs, resume reading on all six, and submit
+    ///   so all six arm `RecvRing` on the initial 4-entry `bgid0`.
+    /// - Write one byte to all six peers in two separate bursts so two enters hit
+    ///   `ENOBUFS`, checking the ring stays at `4` after the first burst and doubles to
+    ///   `8` with a new `bgid1` after the second burst.
+    /// - Keep sending single bytes to any stream still armed on `bgid0` until `bgid0`
+    ///   drains and unregisters (`retiring_count == 0`), checking every stream receives
+    ///   all bytes in order and re-arms on `bgid1` without `RD_DIRECT`.
+    /// - Drop five streams so one remains armed on `bgid1`, send one byte per enter
+    ///   until the ring halves back to `4`, then drain the retiring 8-entry ring and
+    ///   verify `retiring_count == 0`.
+    #[ntex::test]
+    async fn ring_grows_migrates_and_shrinks_with_kernel() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let replaced = ops.0.with(|st| {
+            let Some(mut old) = st.bufs.take() else {
+                return false;
+            };
+            old.unregister(&ops.0.api).unwrap();
+            st.bufs = BufRings::with_config(
+                &ops.0.api,
+                4,
+                16,
+                ntex_bytes::BytePageSize::Size4,
+                4,
+                std::time::Duration::ZERO,
+            );
+            st.bufs.is_some()
+        });
+        if !replaced {
+            return;
+        }
+
+        let bgid0 = ops.0.with(|st| st.bufs.as_ref().unwrap().bgid());
+        let mut streams: Vec<_> = (0..6).map(|_| register(&ops)).collect();
+        for (_, ctl, _) in &streams {
+            ctl.resume_read();
+        }
+        reactor.submit_and_dispatch();
+        assert_eq!(ops.0.with(|st| st.bufs.as_ref().unwrap().entries()), 4);
+        assert!(streams.iter().all(|(_, ctl, _)| {
+            rd_op_is(
+                &ops,
+                ctl.id,
+                |op| matches!(op, Operation::RecvRing { bgid, .. } if *bgid == bgid0),
+            )
+        }));
+
+        // Burst 1: 6 simultaneous reads on a 4-entry ring produce ENOBUFS on enter 1.
+        for (_, _, peer) in &mut streams {
+            std::io::Write::write_all(peer, b"1").unwrap();
+        }
+        dispatch_until(&reactor, || {
+            streams.iter().all(|(io, _, _)| io.read_dst_size() == 1)
+        });
+        for (io, _, _) in &streams {
+            io.with_read_dst(|buf| {
+                assert_eq!(&buf[..], b"1");
+                buf.clear();
+            });
+        }
+        dispatch_until(&reactor, || {
+            streams.iter().all(|(_, ctl, _)| {
+                rd_op_is(&ops, ctl.id, |op| matches!(op, Operation::RecvRing { .. }))
+            })
+        });
+        assert_eq!(ops.0.with(|st| st.bufs.as_ref().unwrap().entries()), 4);
+
+        // Burst 2: a second ENOBUFS enter doubles the ring from 4 to 8.
+        for (_, _, peer) in &mut streams {
+            std::io::Write::write_all(peer, b"2").unwrap();
+        }
+        dispatch_until(&reactor, || {
+            streams.iter().all(|(io, _, _)| io.read_dst_size() == 1)
+        });
+        for (io, _, _) in &streams {
+            io.with_read_dst(|buf| {
+                assert_eq!(&buf[..], b"2");
+                buf.clear();
+            });
+        }
+        let (entries, bgid1) = ops.0.with(|st| {
+            let bufs = st.bufs.as_ref().unwrap();
+            (bufs.entries(), bufs.bgid())
+        });
+        assert_eq!(entries, 8);
+        assert_ne!(bgid1, bgid0);
+
+        // Drain every stream still armed on retiring `bgid0` until `bgid0` unregisters.
+        for round in 0..16u8 {
+            if ops
+                .0
+                .with(|st| st.bufs.as_ref().unwrap().retiring_count() == 0)
+            {
+                break;
+            }
+            let byte = [b'a' + round];
+            let mut active = Vec::new();
+            for (idx, (_, ctl, peer)) in streams.iter_mut().enumerate() {
+                if rd_op_is(
+                    &ops,
+                    ctl.id,
+                    |op| matches!(op, Operation::RecvRing { bgid, .. } if *bgid == bgid0),
+                ) {
+                    std::io::Write::write_all(peer, &byte).unwrap();
+                    active.push(idx);
+                }
+            }
+            assert_ne!(active.len(), 0);
+            dispatch_until(&reactor, || {
+                active
+                    .iter()
+                    .all(|&idx| streams[idx].0.read_dst_size() == 1)
+            });
+            for idx in active {
+                streams[idx].0.with_read_dst(|buf| {
+                    assert_eq!(&buf[..], &byte);
+                    buf.clear();
+                });
+            }
+        }
+        assert_eq!(
+            ops.0.with(|st| st.bufs.as_ref().unwrap().retiring_count()),
+            0
+        );
+        for (_, ctl, _) in &streams {
+            assert!(
+                !ops.0
+                    .with(|st| st.streams[ctl.id].flags.contains(Flags::RD_DIRECT))
+            );
+            assert!(rd_op_is(&ops, ctl.id, |op| {
+                matches!(op, Operation::RecvRing { bgid, .. } if *bgid == bgid1)
+            }));
+        }
+
+        // Keep one stream open and run single-byte enters until the 8-entry ring
+        // shrinks back to 4 (peak 1 <= 8/4, >= 8 takes, >= 4 enters).
+        streams.truncate(1);
+        dispatch_until(&reactor, || {
+            ops.0
+                .with(|st| st.bufs.as_ref().unwrap().active_armed() == 1)
+        });
+        let (io, ctl, peer) = &mut streams[0];
+        for _ in 0..16 {
+            std::io::Write::write_all(peer, b"s").unwrap();
+            dispatch_until(&reactor, || io.read_dst_size() == 1);
+            io.with_read_dst(|buf| {
+                assert_eq!(&buf[..], b"s");
+                buf.clear();
+            });
+            if ops.0.with(|st| st.bufs.as_ref().unwrap().entries() == 4) {
+                break;
+            }
+        }
+        assert_eq!(ops.0.with(|st| st.bufs.as_ref().unwrap().entries()), 4);
+        let bgid2 = ops.0.with(|st| st.bufs.as_ref().unwrap().bgid());
+        assert_ne!(bgid2, bgid1);
+
+        // Drain the retiring 8-entry ring so it unregisters cleanly.
+        for _ in 0..16 {
+            if ops
+                .0
+                .with(|st| st.bufs.as_ref().unwrap().retiring_count() == 0)
+            {
+                break;
+            }
+            std::io::Write::write_all(peer, b"d").unwrap();
+            dispatch_until(&reactor, || io.read_dst_size() == 1);
+            io.with_read_dst(|buf| {
+                assert_eq!(&buf[..], b"d");
+                buf.clear();
+            });
+        }
+        assert_eq!(
+            ops.0.with(|st| st.bufs.as_ref().unwrap().retiring_count()),
+            0
+        );
+        assert!(rd_op_is(&ops, ctl.id, |op| {
+            matches!(op, Operation::RecvRing { bgid, .. } if *bgid == bgid2)
+        }));
     }
 
     /// STATEMENT: A multishot receive the kernel rejects is reissued as a ring receive of
@@ -2715,8 +2930,10 @@ mod tests {
     /// - Check the stream has no receive and the receive's operation was released
     ///   without another one being stored.
     /// - Resume reading and check the receive the error asks for is armed: a direct
-    ///   `Recv` after `ENOBUFS` or a direct `EAGAIN`, a single-input `RecvRing` after
-    ///   `EINVAL`, a multishot `RecvRing` after a ring `EAGAIN`.
+    ///   `Recv` after active-ring `ENOBUFS` or a direct `EAGAIN`, a single-input
+    ///   `RecvRing` after `EINVAL`, a multishot `RecvRing` after a ring `EAGAIN`.
+    /// - Repeat for `ENOBUFS` on a retiring ring after growth: check `RD_DIRECT` is
+    ///   not set and the next resume arms `RecvRing` on the new active `bgid`.
     #[ntex::test]
     async fn receive_ended_while_paused_is_not_reissued() {
         let Ok(reactor) = Reactor::new(64) else {
@@ -2770,6 +2987,39 @@ mod tests {
             ctl.resume_read();
             assert!(rd_op_is(&ops, ctl.id, next), "{err} direct:{direct}");
         }
+
+        // Retiring ring `ENOBUFS` while paused does not set `RD_DIRECT`; the
+        // next resume re-arms `RecvRing` on the new active `bgid`.
+        ops.0.with(|st| st.recv_multi = true);
+        let (_io, ctl, _peer) = register(&ops);
+        ctl.resume_read();
+        let rd_op = ops.0.with(|st| st.streams[ctl.id].rd_op.unwrap());
+        let old_bgid = ops.0.with(|st| st.bufs.as_ref().unwrap().bgid());
+        // Force a ring growth so `old_bgid` moves to `retiring`.
+        ops.0.with(|st| {
+            let bufs = st.bufs.as_mut().unwrap();
+            for _ in 0..2 {
+                ops.0.api.bump_enter_gen();
+                assert!(bufs.note_enobufs(old_bgid));
+                bufs.tick(&ops.0.api);
+            }
+        });
+        let new_bgid = ops.0.with(|st| st.bufs.as_ref().unwrap().bgid());
+        assert_ne!(new_bgid, old_bgid);
+
+        ctl.pause_read();
+        let res = Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+        handler.completed(rd_op.get() as usize, 0, res);
+        assert!(ops.0.with(|st| st.streams[ctl.id].rd_op.is_none()));
+        assert!(
+            !ops.0
+                .with(|st| st.streams[ctl.id].flags.contains(Flags::RD_DIRECT))
+        );
+
+        ctl.resume_read();
+        assert!(rd_op_is(&ops, ctl.id, |op| {
+            matches!(op, Operation::RecvRing { bgid, .. } if *bgid == new_bgid)
+        }));
     }
 
     /// STATEMENT: A completion that arrives after its stream was removed does not reach
