@@ -1,6 +1,6 @@
 # Changes
 
-## [4.15.2] - unreleased
+## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
   instead of publishing after each receive completion
@@ -12,6 +12,10 @@
   buffers (256 KiB to 4 MiB), doubling on sustained `ENOBUFS` pressure and
   shrinking back down after sustained low utilization while retiring replaced
   rings cleanly once in-flight receives drain
+
+* io-uring: Enable `IORING_SETUP_TASKRUN_FLAG` and adaptive user-space
+  busy-spinning (up to 30 µs, bounded by active work credit and hit rate with
+  exponential backoff) before blocking on `io_uring_enter`
 
 ## [4.15.1] - 2026-12-15
 

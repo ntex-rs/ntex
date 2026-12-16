@@ -265,11 +265,178 @@ pub struct Reactor {
     #[allow(clippy::box_collection)]
     handlers: Cell<Option<Box<Vec<HandlerItem>>>>,
     inner: Rc<ReactorInner>,
+    /// Maximum adaptive user-space busy-spin duration before blocking (`Duration::ZERO` disables).
+    spin_max: Duration,
     /// The reactor has shut down, see [`Reactor::check_running()`]
     stopped: Cell<bool>,
     /// Error returned by the next shutdown wait instead of waiting.
     #[cfg(test)]
     wait_error: Cell<Option<i32>>,
+    /// Number of waits satisfied by `sq.taskrun()` without blocking.
+    #[cfg(test)]
+    spin_hits: Cell<usize>,
+    /// Number of spins whose budget expired before `sq.taskrun()` fired.
+    #[cfg(test)]
+    spin_misses: Cell<usize>,
+}
+
+/// Default maximum adaptive `sq.taskrun()` busy-spin duration in microseconds.
+const SPIN_DEFAULT_US: u64 = 30;
+/// Upper bound on the busy-spin duration (10 ms).
+const SPIN_MAX_US: u64 = 10_000;
+/// Shortest adaptive spin budget before backing off to cooldown (1 us).
+const SPIN_MIN_NS: u64 = 1_000;
+/// Floor on hit-adapted budget so tight bursts keep jitter headroom (4 us).
+const SPIN_HIT_FLOOR_NS: u64 = 4_000;
+/// Maximum spin-to-work credit ratio (spin at most 2x recent active work time).
+const SPIN_WORK_RATIO: u64 = 2;
+/// Fixed-point EWMA threshold (168 / 256 ≈ 66% hit rate, i.e. ~2 hits per miss)
+/// required to stay out of exponential backoff; below this, alternating or
+/// isolated lucky hits do not reset cooldown.
+const SPIN_HIT_RATE_INIT: u16 = 208;
+const SPIN_HIT_RATE_MIN: u16 = 168;
+/// Maximum exponential cooldown shift (`1 << 6 = 64` I/O turns between probes).
+const SPIN_MAX_SHIFT: u32 = 6;
+/// Tight `spin_loop` polls of `sq.taskrun()` between `Instant::now` checks.
+const SPIN_CHECK_ITERS: u32 = 16;
+
+/// Self-tuning user-space busy-spin controller for `sq.taskrun()`.
+///
+/// Tracks an asymmetric EWMA of actual time-to-hit and a work-proportional
+/// spin credit bucket (`credit <= max`, refilled by `SPIN_WORK_RATIO * work`).
+/// When completions arrive slower than the credit allows or spins miss, it
+/// skips partial spins and backs off exponentially between probes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct SpinState {
+    max_ns: u64,
+    budget_ns: u64,
+    ema_hit_ns: u64,
+    credit_ns: u64,
+    last_wake: Option<Instant>,
+    hit_rate: u16,
+    cooldown: u32,
+    miss_streak: u32,
+}
+
+impl SpinState {
+    fn new(max: Duration) -> Self {
+        let max_ns = dur_to_ns(max.min(Duration::from_micros(SPIN_MAX_US)));
+        Self {
+            max_ns,
+            budget_ns: max_ns,
+            ema_hit_ns: 0,
+            credit_ns: max_ns,
+            last_wake: None,
+            hit_rate: SPIN_HIT_RATE_INIT,
+            cooldown: 0,
+            miss_streak: 0,
+        }
+    }
+
+    const fn is_enabled(&self) -> bool {
+        self.max_ns != 0
+    }
+
+    /// Record the end of a wait so the next wait measures active work since
+    /// this wakeup rather than time spent sleeping or spinning.
+    fn mark_wake(&mut self, now: Instant) {
+        self.last_wake = Some(now);
+    }
+
+    /// Current spin budget for a wait at `now` after a turn that processed
+    /// `events` completions.
+    ///
+    /// Idle turns (`events == 0`, e.g. periodic timers) never spin, do not
+    /// refill spin credit, and do not advance cooldown.
+    fn budget_for_wait(&mut self, events: usize, now: Instant) -> Duration {
+        if self.max_ns == 0 || events == 0 {
+            return Duration::ZERO;
+        }
+        if let Some(wake) = self.last_wake {
+            let work_ns = dur_to_ns(now.saturating_duration_since(wake));
+            let add = work_ns.min(self.max_ns).saturating_mul(SPIN_WORK_RATIO);
+            self.credit_ns = self.credit_ns.saturating_add(add).min(self.max_ns);
+        }
+        self.last_wake = Some(now);
+
+        if self.budget_ns == 0 {
+            if self.cooldown > 1 {
+                self.cooldown -= 1;
+                return Duration::ZERO;
+            }
+            if self.credit_ns < SPIN_MIN_NS {
+                return Duration::ZERO;
+            }
+            self.cooldown = 0;
+            self.budget_ns = self.max_ns;
+        }
+
+        // Skip spinning when remaining work credit is below the expected
+        // time-to-hit, avoiding partial spins that would likely miss.
+        if self.ema_hit_ns > 0 && self.credit_ns < self.ema_hit_ns {
+            return Duration::ZERO;
+        }
+        let allowed = self.budget_ns.min(self.credit_ns);
+        if allowed < SPIN_MIN_NS {
+            return Duration::ZERO;
+        }
+        Duration::from_nanos(allowed)
+    }
+
+    fn on_hit(&mut self, elapsed: Duration) {
+        let elapsed_ns = dur_to_ns(elapsed).min(self.max_ns);
+        self.credit_ns = self.credit_ns.saturating_sub(elapsed_ns);
+        self.hit_rate = self.hit_rate - (self.hit_rate >> 3) + 32;
+        if elapsed_ns > 0 {
+            self.ema_hit_ns = if self.ema_hit_ns == 0 {
+                elapsed_ns.max(SPIN_MIN_NS)
+            } else if elapsed_ns > self.ema_hit_ns {
+                (self.ema_hit_ns * 3 + elapsed_ns) / 4
+            } else {
+                (self.ema_hit_ns * 7 + elapsed_ns) / 8
+            };
+            let floor = SPIN_HIT_FLOOR_NS.min(self.max_ns);
+            self.budget_ns = self.ema_hit_ns.saturating_mul(2).clamp(floor, self.max_ns);
+        }
+        self.cooldown = 0;
+        if self.hit_rate >= SPIN_HIT_RATE_MIN {
+            self.miss_streak /= 2;
+        }
+    }
+
+    fn on_timeout(&mut self, elapsed: Duration) {
+        let elapsed_ns = dur_to_ns(elapsed).min(self.max_ns);
+        self.credit_ns = self.credit_ns.saturating_sub(elapsed_ns);
+    }
+
+    fn on_miss(&mut self, elapsed: Duration) {
+        let elapsed_ns = dur_to_ns(elapsed).min(self.max_ns);
+        self.credit_ns = self.credit_ns.saturating_sub(elapsed_ns);
+        self.hit_rate -= self.hit_rate >> 3;
+        if self.miss_streak > 0 || self.hit_rate < SPIN_HIT_RATE_MIN {
+            // A post-cooldown probe missed, or hit rate fell below the
+            // threshold: enter or deepen exponential backoff directly.
+            self.budget_ns = 0;
+            self.ema_hit_ns = 0;
+            self.miss_streak = self.miss_streak.saturating_add(1).min(SPIN_MAX_SHIFT);
+            self.cooldown = 1u32 << self.miss_streak;
+            return;
+        }
+        let next = self.budget_ns / 2;
+        if next < SPIN_MIN_NS {
+            self.budget_ns = 0;
+            self.ema_hit_ns = 0;
+            self.miss_streak = 1;
+            self.cooldown = 1u32 << self.miss_streak;
+        } else {
+            self.budget_ns = next;
+        }
+    }
+}
+
+#[inline]
+fn dur_to_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 struct HandlerItem {
@@ -482,6 +649,11 @@ impl Reactor {
     /// detected by the ring setup flags, features and opcodes the kernel
     /// supports.
     pub fn new(capacity: u32) -> io::Result<Self> {
+        Self::with_spin(capacity, Duration::from_micros(SPIN_DEFAULT_US))
+    }
+
+    fn with_spin(capacity: u32, max_spin: Duration) -> io::Result<Self> {
+        let spin_max = max_spin.min(Duration::from_micros(SPIN_MAX_US));
         let build = |no_sqarray: bool| {
             let mut builder = IoUring::builder();
             builder
@@ -489,6 +661,9 @@ impl Reactor {
                 .setup_single_issuer()
                 .setup_defer_taskrun()
                 .setup_submit_all();
+            if !spin_max.is_zero() {
+                builder.setup_taskrun_flag();
+            }
             if no_sqarray {
                 // available since 6.6
                 builder.setup_no_sqarray();
@@ -498,16 +673,30 @@ impl Reactor {
 
         // Create ring
         let ring = if let Ok(ring) = build(true) {
-            log::info!(
-                "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all, no-sqarray"
-            );
+            if spin_max.is_zero() {
+                log::info!(
+                    "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all, no-sqarray"
+                );
+            } else {
+                log::info!(
+                    "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all, no-sqarray, taskrun-flag (spin {}us)",
+                    spin_max.as_micros()
+                );
+            }
             ring
         } else {
             match build(false) {
                 Ok(ring) => {
-                    log::info!(
-                        "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all"
-                    );
+                    if spin_max.is_zero() {
+                        log::info!(
+                            "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all"
+                        );
+                    } else {
+                        log::info!(
+                            "New io-uring driver with single-issuer, coop-taskrun, defer-taskrun, submit-all, taskrun-flag (spin {}us)",
+                            spin_max.as_micros()
+                        );
+                    }
                     ring
                 }
                 // unknown setup flags, `IORING_SETUP_DEFER_TASKRUN` is available since 6.1
@@ -564,9 +753,14 @@ impl Reactor {
             notifier,
             hid: Cell::new(0),
             handlers: Cell::new(Some(Box::new(Vec::new()))),
+            spin_max,
             stopped: Cell::new(false),
             #[cfg(test)]
             wait_error: Cell::new(None),
+            #[cfg(test)]
+            spin_hits: Cell::new(0),
+            #[cfg(test)]
+            spin_misses: Cell::new(0),
         })
     }
 
@@ -835,6 +1029,107 @@ impl Reactor {
         }
         (handled, has_more)
     }
+
+    /// Wait for the next completion, optionally spinning briefly in user space
+    /// on `sq.taskrun()` before blocking in `io_uring_enter`.
+    ///
+    /// Returns the submit result and whether the kernel was entered.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn wait_or_spin(
+        &self,
+        sq: SubmissionQueue<'_, SEntry>,
+        cq: &mut cqueue::CompletionQueue<'_, CEntry>,
+        submitter: &Submitter<'_>,
+        spin: &mut SpinState,
+        events: usize,
+        timeout: Option<Duration>,
+    ) -> (io::Result<usize>, bool) {
+        if !spin.is_enabled() {
+            return (wait_for_events(submitter, timeout), true);
+        }
+
+        sq.sync();
+        let now = Instant::now();
+        let budget = spin.budget_for_wait(events, now);
+        if budget.is_zero() {
+            // During idle, cooldown, or credit-gating: reap already-queued task
+            // work or CQ overflow without resetting backoff state, otherwise block.
+            let res = if sq.is_empty() && (sq.taskrun() || sq.cq_overflow()) {
+                submit_getevents(sq, submitter)
+            } else {
+                wait_for_events(submitter, timeout)
+            };
+            spin.mark_wake(Instant::now());
+            return (res, true);
+        }
+
+        // Submit pending SQEs (or flush CQ overflow) before spinning so peer
+        // replies and armed receives are in flight while we poll `sq.taskrun()`.
+        let mut entered = false;
+        if !sq.is_empty() || sq.cq_overflow() {
+            match submit_getevents(sq, submitter) {
+                Ok(n) => {
+                    entered = true;
+                    cq.sync();
+                    if !cqueue::CompletionQueue::<'_, _>::is_empty(cq) {
+                        return (Ok(n), true);
+                    }
+                }
+                Err(e) => {
+                    spin.mark_wake(Instant::now());
+                    return (Err(e), true);
+                }
+            }
+        }
+
+        if sq.taskrun() {
+            let res = submit_getevents(sq, submitter);
+            spin.mark_wake(Instant::now());
+            return (res, true);
+        }
+
+        let spin_for = timeout.map_or(budget, |t| budget.min(t));
+        if spin_for.is_zero() {
+            let out = if entered {
+                (Ok(0), true)
+            } else {
+                (wait_for_events(submitter, timeout), true)
+            };
+            spin.mark_wake(Instant::now());
+            return out;
+        }
+
+        let start = if entered { Instant::now() } else { now };
+        loop {
+            for _ in 0..SPIN_CHECK_ITERS {
+                core::hint::spin_loop();
+                if sq.taskrun() {
+                    let elapsed = start.elapsed();
+                    spin.on_hit(elapsed);
+                    #[cfg(test)]
+                    self.spin_hits.set(self.spin_hits.get() + 1);
+                    let res = submit_getevents(sq, submitter);
+                    spin.mark_wake(Instant::now());
+                    return (res, true);
+                }
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= spin_for {
+                if timeout.is_some_and(|t| elapsed >= t) {
+                    spin.on_timeout(elapsed);
+                    spin.mark_wake(Instant::now());
+                    return (Ok(0), entered);
+                }
+                spin.on_miss(elapsed);
+                #[cfg(test)]
+                self.spin_misses.set(self.spin_misses.get() + 1);
+                let remaining = timeout.map(|t| t.saturating_sub(elapsed));
+                let res = wait_for_events(submitter, remaining);
+                spin.mark_wake(Instant::now());
+                return (res, true);
+            }
+        }
+    }
 }
 
 /// The result of a completion, a zero-copy notification result is a set of flags.
@@ -844,6 +1139,34 @@ fn cqe_result(result: i32, flags: u32) -> io::Result<usize> {
     } else {
         #[allow(clippy::cast_sign_loss)]
         Ok(result as u32 as usize)
+    }
+}
+
+/// Submit queued entries without running deferred task work.
+///
+/// Unlike `Submitter::submit()`, this does not upgrade to `GETEVENTS` when
+/// `IORING_SETUP_TASKRUN_FLAG` is enabled on the ring.
+fn submit_only(sq: SubmissionQueue<'_, SEntry>, submitter: &Submitter<'_>) -> io::Result<usize> {
+    sq.sync();
+    let len = sq.len() as u32;
+    let overflow = sq.cq_overflow();
+    if len == 0 && !overflow {
+        return Ok(0);
+    }
+    let flags = if overflow { EnterFlags::GETEVENTS.bits() } else { 0 };
+    // SAFETY: Valid arguments for an enter without extra arguments.
+    let res = unsafe { submitter.enter::<libc::sigset_t>(len, 0, flags, None) };
+    sq.sync();
+    res
+}
+
+fn wait_for_events(submitter: &Submitter<'_>, timeout: Option<Duration>) -> io::Result<usize> {
+    if let Some(timeout) = timeout {
+        // wake up for the next batch of runtime timers
+        let ts = Timespec::from(timeout);
+        submitter.submit_with_args(1, &SubmitArgs::new().timespec(&ts))
+    } else {
+        submitter.submit_and_wait(1)
     }
 }
 
@@ -994,6 +1317,7 @@ impl ntex_rt::Driver for Reactor {
         // the reactor sends scheduled writes after running tasks, so their
         // submissions are made in the same turn
         let writes = ntex_io::DriverWrites::enable();
+        let mut spin = SpinState::new(self.spin_max);
         // A panic of a task or a handler must not skip the shutdown, which
         // releases handlers only after the kernel is done with their memory.
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1078,19 +1402,15 @@ impl ntex_rt::Driver for Reactor {
                 // submit publishes the queue tail, and skips the syscall if
                 // there is nothing to submit and no deferred completions to post.
                 let cq_empty = !more_cqes && cqueue::CompletionQueue::<'_, _>::is_empty(&cq);
-                let result = if more_tasks {
+                let (result, entered) = if more_tasks {
                     // a task that keeps the runtime busy would starve completions
-                    submit_getevents(sq, &submitter)
+                    (submit_getevents(sq, &submitter), true)
                 } else if more_changes || !cq_empty {
-                    submitter.submit()
-                } else if let Some(timeout) = timeout {
-                    // wake up for the next batch of runtime timers
-                    let ts = Timespec::from(timeout);
-                    submitter.submit_with_args(1, &SubmitArgs::new().timespec(&ts))
+                    (submit_only(sq, &submitter), true)
                 } else {
-                    submitter.submit_and_wait(1)
+                    self.wait_or_spin(sq, &mut cq, &submitter, &mut spin, events, timeout)
                 };
-                if cq_empty {
+                if cq_empty && entered {
                     self.inner.bump_enter_gen();
                 } else if more_tasks && result.is_ok() {
                     self.inner.bump_saturated_enter_gen();
@@ -2727,6 +3047,311 @@ mod tests {
             ticks[1],
             (2, 1),
             "second chunk tick after SQ flush: {ticks:?}"
+        );
+    }
+
+    /// STATEMENT: `SpinState` skips idle turns, enforces work-proportional spin
+    /// credit, adapts its budget to observed hit times, and backs off
+    /// exponentially on misses.
+    ///
+    /// HOW:
+    /// - Verify a disabled `SpinState` always returns `Duration::ZERO`.
+    /// - On an enabled 50 us `SpinState`, confirm `events == 0` returns zero
+    ///   without consuming budget or cooldown.
+    /// - Record hits at 10 us with ample work credit and verify the budget
+    ///   self-tunes to `2 * ema_hit` (20 us).
+    /// - Record a 40 us hit followed by a 10 us work turn (`credit = 20 us <
+    ///   ema_hit`) and verify the credit gate skips partial spinning cleanly.
+    /// - Exhaust misses into exponential cooldown (`2`, then `4` on probe miss)
+    ///   and confirm a single hit decays `miss_streak` gradually rather than
+    ///   immediately re-entering the full halving ladder.
+    #[test]
+    fn spin_state_adapts_on_hits_misses_and_idle_turns() {
+        let mut t = Instant::now();
+        let mut disabled = SpinState::new(Duration::ZERO);
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.budget_for_wait(4, t), Duration::ZERO);
+
+        // 1. Hit-time EMA and work-proportional credit gating.
+        let mut spin = SpinState::new(Duration::from_micros(50));
+        assert!(spin.is_enabled());
+        assert_eq!(spin.budget_for_wait(0, t), Duration::ZERO);
+        assert_eq!(spin.budget_for_wait(1, t), Duration::from_micros(50));
+        spin.on_hit(Duration::from_micros(10));
+        t += Duration::from_micros(20);
+        spin.mark_wake(t);
+        t += Duration::from_micros(10); // +20 us work credit -> full 50 us
+        assert_eq!(spin.budget_for_wait(1, t), Duration::from_micros(20));
+
+        // 2. Credit gate skips partial spin when credit < ema_hit.
+        let mut gated = SpinState::new(Duration::from_micros(50));
+        assert_eq!(gated.budget_for_wait(1, t), Duration::from_micros(50));
+        gated.on_hit(Duration::from_micros(40)); // credit 10 us, ema_hit 40 us
+        t += Duration::from_micros(40);
+        gated.mark_wake(t);
+        t += Duration::from_micros(10); // +20 us credit -> 30 us (< 40 us ema_hit)
+        assert_eq!(gated.budget_for_wait(1, t), Duration::ZERO);
+        gated.mark_wake(t);
+        t += Duration::from_micros(10); // +20 us credit -> 50 us (>= 40 us)
+        assert_eq!(gated.budget_for_wait(1, t), Duration::from_micros(50));
+
+        // 3. Miss halving ladder, exponential cooldown, and hit-rate gate.
+        let max = Duration::from_micros(8);
+        let mut backoff = SpinState::new(max);
+        // Two misses keep hit_rate >= 66% (208 -> 182 -> 160 < 168 enters cooldown).
+        t += Duration::from_micros(10);
+        let b = backoff.budget_for_wait(1, t);
+        assert_eq!(b, Duration::from_micros(8));
+        backoff.on_miss(b);
+        backoff.mark_wake(t);
+        t += Duration::from_micros(10);
+        let b = backoff.budget_for_wait(1, t);
+        assert_eq!(b, Duration::from_micros(4));
+        backoff.on_miss(b);
+        backoff.mark_wake(t);
+        // Now in cooldown = 2 (hit_rate dropped below 66%); idle turns do not advance it.
+        assert_eq!(backoff.budget_for_wait(0, t), Duration::ZERO);
+        assert_eq!(backoff.budget_for_wait(0, t), Duration::ZERO);
+        t += Duration::from_micros(10);
+        assert_eq!(backoff.budget_for_wait(1, t), Duration::ZERO);
+        t += Duration::from_micros(10);
+        assert_eq!(backoff.budget_for_wait(1, t), max);
+
+        // Missing a probe jumps straight to cooldown 4.
+        backoff.on_miss(max);
+        backoff.mark_wake(t);
+        for _ in 0..3 {
+            t += Duration::from_micros(10);
+            assert_eq!(backoff.budget_for_wait(1, t), Duration::ZERO);
+        }
+        t += Duration::from_micros(10);
+        assert_eq!(backoff.budget_for_wait(1, t), max);
+
+        // Isolated probe hit while hit_rate < 66% keeps miss_streak, so a
+        // subsequent miss deepens cooldown directly (to 8) instead of resetting.
+        backoff.on_hit(Duration::from_micros(4));
+        backoff.mark_wake(t);
+        t += Duration::from_micros(10);
+        let b = backoff.budget_for_wait(1, t);
+        assert_eq!(b, max);
+        backoff.on_miss(b);
+        backoff.mark_wake(t);
+        for _ in 0..7 {
+            t += Duration::from_micros(10);
+            assert_eq!(backoff.budget_for_wait(1, t), Duration::ZERO);
+        }
+        t += Duration::from_micros(10);
+        assert_eq!(backoff.budget_for_wait(1, t), max);
+
+        // Sustained hits raise hit_rate past 66% and clear miss_streak so a
+        // single later miss halves budget instead of entering cooldown.
+        for _ in 0..8 {
+            backoff.on_hit(Duration::from_micros(4));
+            backoff.mark_wake(t);
+            t += Duration::from_micros(10);
+            assert_eq!(backoff.budget_for_wait(1, t), max);
+        }
+        backoff.on_miss(max);
+        backoff.mark_wake(t);
+        t += Duration::from_micros(10);
+        assert_eq!(backoff.budget_for_wait(1, t), Duration::from_micros(4));
+    }
+
+    /// STATEMENT: Adaptive busy-spinning reaps delayed cross-thread completions
+    /// via `sq.taskrun()` without blocking.
+    ///
+    /// HOW:
+    /// - Run `Reactor::with_spin(16, 10ms)` with a two-step pipe read where a
+    ///   helper thread writes byte 1 immediately and byte 2 after 1 ms.
+    /// - Verify both bytes arrive and `spin_hits >= 1`.
+    #[test]
+    fn taskrun_spin_reaps_delayed_completion() {
+        use std::future::poll_fn;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Poll, Waker};
+
+        struct TwoReads {
+            api: ReactorApi,
+            rd_fd: RawFd,
+            buf_ptr: *mut u8,
+            reads: usize,
+            first_done: Arc<AtomicBool>,
+            done: Rc<Cell<bool>>,
+            waker: Rc<RefCell<Option<Waker>>>,
+        }
+        impl Handler for TwoReads {
+            fn completed(&mut self, _: usize, _: u32, res: io::Result<usize>) {
+                assert_eq!(res.unwrap(), 1);
+                self.reads += 1;
+                if self.reads == 1 {
+                    // Queue the second read and signal the helper thread to write after 1 ms.
+                    // SAFETY: `rd` and `buf` outlive the reactor run.
+                    unsafe {
+                        self.api.submit(2, |en| {
+                            Read::new(en, Fd(self.rd_fd), self.buf_ptr, 1);
+                        });
+                    }
+                    self.first_done.store(true, Ordering::Release);
+                } else {
+                    self.done.set(true);
+                    if let Some(w) = self.waker.borrow_mut().take() {
+                        w.wake();
+                    }
+                }
+            }
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(reactor) = Reactor::with_spin(16, Duration::from_millis(10)) else {
+            return;
+        };
+        let mut fds = [0; 2];
+        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
+        // SAFETY: `pipe` returned two fresh descriptors owned by this test.
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let rd_fd = rd.as_raw_fd();
+        let wr_fd = wr.as_raw_fd();
+
+        let mut buf = Box::new([0u8; 8]);
+        let buf_ptr = buf.as_mut_ptr();
+        let first_done = Arc::new(AtomicBool::new(false));
+        let done = Rc::new(Cell::new(false));
+        let waker = Rc::new(RefCell::new(None::<Waker>));
+
+        reactor.register(|api| {
+            // SAFETY: `rd` and `buf` outlive the reactor run.
+            unsafe {
+                api.submit(1, |en| {
+                    Read::new(en, Fd(rd_fd), buf_ptr, 1);
+                });
+            }
+            Box::new(TwoReads {
+                api,
+                rd_fd,
+                buf_ptr,
+                reads: 0,
+                first_done: first_done.clone(),
+                done: done.clone(),
+                waker: waker.clone(),
+            })
+        });
+
+        let helper_flag = first_done.clone();
+        let writer = std::thread::spawn(move || {
+            let b = [1u8];
+            syscall!(libc::write(wr_fd, b.as_ptr().cast(), 1)).unwrap();
+            while !helper_flag.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            syscall!(libc::write(wr_fd, b.as_ptr().cast(), 1)).unwrap();
+            drop(wr);
+        });
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(
+            poll_fn(|cx| {
+                if done.get() {
+                    Poll::Ready(())
+                } else {
+                    *waker.borrow_mut() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }),
+            &reactor,
+        );
+        writer.join().unwrap();
+        drop(rd);
+        drop(buf);
+        assert!(
+            reactor.spin_hits.get() >= 1,
+            "expected at least one taskrun spin hit, got {}",
+            reactor.spin_hits.get()
+        );
+    }
+
+    /// STATEMENT: Adaptive busy-spinning is enabled by default on `Reactor::new`,
+    /// caps its duration by pending runtime timers without double-waiting, and
+    /// records a miss when its budget expires before a longer timer.
+    ///
+    /// HOW:
+    /// - Verify `Reactor::new(16)` uses the default `SPIN_DEFAULT_US` cap.
+    /// - Run `Reactor::with_spin(16, 10ms)` with one `Nop` and a 1 ms precise
+    ///   timer; verify completion takes less than 8 ms and `spin_misses == 0`.
+    /// - Run `Reactor::with_spin(16, 50us)` with one `Nop` and a 2 ms precise
+    ///   timer; verify `spin_misses >= 1`.
+    #[test]
+    fn taskrun_spin_respects_timer_and_records_miss() {
+        use std::future::poll_fn;
+
+        struct OnceNop;
+        impl Handler for OnceNop {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {}
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(default_reactor) = Reactor::new(16) else {
+            return;
+        };
+        assert_eq!(
+            default_reactor.spin_max,
+            Duration::from_micros(SPIN_DEFAULT_US)
+        );
+        drop(default_reactor);
+
+        let reactor = Reactor::with_spin(16, Duration::from_millis(10)).unwrap();
+        reactor.register(|api| {
+            // SAFETY: `Nop` references no memory.
+            unsafe {
+                api.submit(1, |en| {
+                    Nop::new(en);
+                });
+            }
+            Box::new(OnceNop)
+        });
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        let start = Instant::now();
+        rt.block_on(
+            async {
+                let timer = ntex_rt::time::TimerHandle::precise(1);
+                poll_fn(|cx| timer.poll_elapsed(cx)).await;
+            },
+            &reactor,
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(8),
+            "timer exceeded spin cap: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(reactor.spin_misses.get(), 0);
+
+        let reactor = Reactor::with_spin(16, Duration::from_micros(50)).unwrap();
+        reactor.register(|api| {
+            // SAFETY: `Nop` references no memory.
+            unsafe {
+                api.submit(1, |en| {
+                    Nop::new(en);
+                });
+            }
+            Box::new(OnceNop)
+        });
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(
+            async {
+                let timer = ntex_rt::time::TimerHandle::precise(2);
+                poll_fn(|cx| timer.poll_elapsed(cx)).await;
+            },
+            &reactor,
+        );
+        assert!(
+            reactor.spin_misses.get() >= 1,
+            "expected spin miss before 2ms timer, got {}",
+            reactor.spin_misses.get()
         );
     }
 }
