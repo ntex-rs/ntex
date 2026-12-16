@@ -1,4 +1,4 @@
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, RawFd};
 use std::panic::{self, AssertUnwindSafe};
@@ -193,6 +193,37 @@ impl ReactorApi {
         self.inner.ring.submitter().unregister_buf_ring(bgid)
     }
 
+    /// Allocates an internal buffer group id outside the low handler-id range.
+    pub(crate) fn alloc_bgid(&self) -> Option<u16> {
+        self.inner.alloc_bgid()
+    }
+
+    /// Returns a buffer group id after its ring has been unregistered.
+    pub(crate) fn release_bgid(&self, bgid: u16) {
+        self.inner.release_bgid(bgid);
+    }
+
+    /// Monotonic counter incremented after each `io_uring_enter` cycle.
+    pub(crate) fn enter_gen(&self) -> u64 {
+        self.inner.enter_gen.get()
+    }
+
+    /// Monotonic counter incremented alongside [`enter_gen`](Self::enter_gen)
+    /// when the enter ran while completions remained in the CQ.
+    pub(crate) fn saturated_enter_gen(&self) -> u64 {
+        self.inner.saturated_gen.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_enter_gen(&self) {
+        self.inner.bump_enter_gen();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_saturated_enter_gen(&self) {
+        self.inner.bump_saturated_enter_gen();
+    }
+
     /// Marks a submitted request that usually completes during its
     /// submission, a send to a socket with buffer space for example.
     ///
@@ -325,6 +356,11 @@ fn unsupported(what: &str) -> io::Error {
     )
 }
 
+/// Lowest internal buffer group id handed out by [`ReactorInner::alloc_bgid`].
+/// Public handlers use `ReactorApi::id()` starting at `0`, so internal rings
+/// allocate downward from `u16::MAX` to avoid collisions.
+const INTERNAL_BGID_MIN: u16 = 0x8000;
+
 struct ReactorInner {
     probe: Probe,
     ring: IoUring<SEntry, CEntry>,
@@ -333,6 +369,15 @@ struct ReactorInner {
     /// A request submitted in the current turn usually completes during the
     /// submission, see `ReactorApi::submitted_inline`
     inline: Cell<bool>,
+    /// Incremented after each `io_uring_enter` cycle.
+    enter_gen: Cell<u64>,
+    /// Incremented alongside `enter_gen` when the enter ran with unread
+    /// completions still in the CQ (partial/saturated flush).
+    saturated_gen: Cell<u64>,
+    /// Next internal buffer group id to allocate downward from `u16::MAX`.
+    next_bgid: Cell<u16>,
+    /// Recycled internal buffer group ids freed after `unregister_buf_ring`.
+    free_bgids: RefCell<Vec<u16>>,
     #[cfg(debug_assertions)]
     pushing: Cell<bool>,
 }
@@ -348,6 +393,33 @@ impl Drop for PushGuard<'_> {
 }
 
 impl ReactorInner {
+    fn bump_enter_gen(&self) {
+        self.enter_gen.set(self.enter_gen.get().wrapping_add(1));
+    }
+
+    fn bump_saturated_enter_gen(&self) {
+        self.bump_enter_gen();
+        self.saturated_gen
+            .set(self.saturated_gen.get().wrapping_add(1));
+    }
+
+    fn alloc_bgid(&self) -> Option<u16> {
+        if let Some(bgid) = self.free_bgids.borrow_mut().pop() {
+            return Some(bgid);
+        }
+        let next = self.next_bgid.get();
+        if next < INTERNAL_BGID_MIN {
+            return None;
+        }
+        self.next_bgid.set(next - 1);
+        Some(next)
+    }
+
+    fn release_bgid(&self, bgid: u16) {
+        debug_assert!(bgid >= INTERNAL_BGID_MIN);
+        self.free_bgids.borrow_mut().push(bgid);
+    }
+
     fn push<F>(&self, f: F)
     where
         F: FnOnce(&mut SEntry),
@@ -475,6 +547,10 @@ impl Reactor {
             changes: UnsafeCell::new(VecDeque::with_capacity(32)),
             notify_poll: NotifierPoll::new(),
             inline: Cell::new(false),
+            enter_gen: Cell::new(0),
+            saturated_gen: Cell::new(0),
+            next_bgid: Cell::new(u16::MAX),
+            free_bgids: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
             pushing: Cell::new(false),
         });
@@ -801,6 +877,7 @@ impl Reactor {
         let mut cq = unsafe { ring.completion_shared() };
         cq.sync();
         submit_getevents(ring.submission(), &ring.submitter()).unwrap();
+        self.inner.bump_enter_gen();
         cq.sync();
         while self.poll_completions(&mut cq).1 {
             cq.sync();
@@ -958,6 +1035,7 @@ impl ntex_rt::Driver for Reactor {
                             // the end of the turn retries and reports the error
                             break false;
                         }
+                        self.inner.bump_enter_gen();
                         self.apply_changes(sq);
                         cq.sync();
                         continue;
@@ -974,6 +1052,7 @@ impl ntex_rt::Driver for Reactor {
                             // the end of the turn retries and reports the error
                             break true;
                         }
+                        self.inner.bump_saturated_enter_gen();
                         self.apply_changes(sq);
                         // SAFETY: No other borrow of the change queue is live.
                         if unsafe { !(*self.inner.changes.get()).is_empty() } {
@@ -998,13 +1077,11 @@ impl ntex_rt::Driver for Reactor {
 
                 // submit publishes the queue tail, and skips the syscall if
                 // there is nothing to submit and no deferred completions to post.
+                let cq_empty = !more_cqes && cqueue::CompletionQueue::<'_, _>::is_empty(&cq);
                 let result = if more_tasks {
                     // a task that keeps the runtime busy would starve completions
                     submit_getevents(sq, &submitter)
-                } else if more_changes
-                    || more_cqes
-                    || !cqueue::CompletionQueue::<'_, _>::is_empty(&cq)
-                {
+                } else if more_changes || !cq_empty {
                     submitter.submit()
                 } else if let Some(timeout) = timeout {
                     // wake up for the next batch of runtime timers
@@ -1013,6 +1090,11 @@ impl ntex_rt::Driver for Reactor {
                 } else {
                     submitter.submit_and_wait(1)
                 };
+                if cq_empty {
+                    self.inner.bump_enter_gen();
+                } else if more_tasks && result.is_ok() {
+                    self.inner.bump_saturated_enter_gen();
+                }
 
                 if let Err(e) = result {
                     match e.raw_os_error() {
@@ -2540,5 +2622,111 @@ mod tests {
             &reactor,
         );
         th.join().unwrap();
+    }
+
+    /// STATEMENT: A mid-turn full-SQ `submit_getevents` while completions remain in
+    /// the CQ advances both `enter_gen` and `saturated_enter_gen`.
+    ///
+    /// HOW:
+    /// - Register a handler on a 128-entry reactor that queues `2 * CQES_PER_POLL`
+    ///   initial `Nop`s so the first completion chunk leaves `more == true`.
+    /// - On the first chunk's `tick`, queue 96 more `Nop`s so `Driver::run` hits the
+    ///   mid-turn `sq.len() >= 96` flush before draining the rest of the CQ.
+    /// - Record `(enter_gen, saturated_enter_gen)` on each `tick` until all 128 `Nop`s
+    ///   complete, and check that `ticks[0]` is `(1, 0)` while `ticks[1]` advances to
+    ///   `(2, 1)`.
+    #[test]
+    fn mid_turn_sq_flush_advances_saturated_enter_gen() {
+        use std::future::poll_fn;
+
+        struct Flood {
+            api: ReactorApi,
+            completed: Rc<Cell<usize>>,
+            ticks: Rc<RefCell<Vec<(u64, u64)>>>,
+            waker: Rc<RefCell<Option<Waker>>>,
+            flooded: bool,
+            target: usize,
+        }
+
+        impl Handler for Flood {
+            fn completed(&mut self, _: usize, _: u32, _: io::Result<usize>) {
+                let n = self.completed.get() + 1;
+                self.completed.set(n);
+                if n >= self.target
+                    && let Some(w) = self.waker.borrow_mut().take()
+                {
+                    w.wake();
+                }
+            }
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {
+                self.ticks
+                    .borrow_mut()
+                    .push((self.api.enter_gen(), self.api.saturated_enter_gen()));
+                if !self.flooded {
+                    self.flooded = true;
+                    for i in 0..96u32 {
+                        // SAFETY: `Nop` entries reference no memory or descriptors.
+                        unsafe {
+                            self.api.submit(100 + i, |en| {
+                                Nop::new(en);
+                            });
+                        }
+                    }
+                }
+            }
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(reactor) = Reactor::new(128) else {
+            return;
+        };
+        let initial = 2 * Reactor::CQES_PER_POLL;
+        let target = initial + 96;
+        let completed = Rc::new(Cell::new(0));
+        let ticks = Rc::new(RefCell::new(Vec::new()));
+        let waker = Rc::new(RefCell::new(None));
+
+        reactor.register(|api| {
+            for i in 0..u32::try_from(initial).unwrap() {
+                // SAFETY: `Nop` entries reference no memory or descriptors.
+                unsafe {
+                    api.submit(i, |en| {
+                        Nop::new(en);
+                    });
+                }
+            }
+            Box::new(Flood {
+                api,
+                completed: completed.clone(),
+                ticks: ticks.clone(),
+                waker: waker.clone(),
+                flooded: false,
+                target,
+            })
+        });
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(
+            poll_fn(|cx| {
+                if completed.get() >= target {
+                    Poll::Ready(())
+                } else {
+                    *waker.borrow_mut() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }),
+            &reactor,
+        );
+
+        let ticks = ticks.borrow();
+        assert_eq!(completed.get(), target);
+        assert!(ticks.len() >= 2, "expected at least 2 ticks, got {ticks:?}");
+        assert_eq!(ticks[0], (1, 0), "first chunk tick: {ticks:?}");
+        assert_eq!(
+            ticks[1],
+            (2, 1),
+            "second chunk tick after SQ flush: {ticks:?}"
+        );
     }
 }
