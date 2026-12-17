@@ -1,7 +1,7 @@
 #![allow(clippy::missing_panics_doc, clippy::box_collection)]
 use std::{borrow::Borrow, cell::Cell, cmp, collections::VecDeque, fmt, io, mem, ops};
 
-use crate::{Buf, BufMut, BytePageSize, ByteString, Bytes, BytesMut};
+use crate::{Buf, BufMut, BytePageSize, ByteString, Bytes, BytesMut, PageWriter};
 use crate::{buf::UninitSlice, stvec::StorageVec, stvec::slices_len};
 
 /// A growable sequence of byte pages.
@@ -182,6 +182,18 @@ impl BytePages {
     /// needed, and the remaining data is copied into them.
     pub fn extend_from_slice(&mut self, extend: &[u8]) {
         self.put_slice(extend);
+    }
+
+    /// Returns a [`PageWriter`] that appends bytes into the spare capacity of
+    /// the current page.
+    ///
+    /// Prefer this over repeated small [`extend_from_slice`](Self::extend_from_slice)
+    /// or [`put_slices`](Self::put_slices) calls: the writer keeps the write
+    /// cursor and remaining space in local state and updates the page length
+    /// once on drop or when moving to another page.
+    #[inline]
+    pub fn writer(&mut self) -> PageWriter<'_> {
+        PageWriter::new(self)
     }
 
     /// Appends the given slices in order.
@@ -542,6 +554,18 @@ impl BytePages {
         let res = f(&mut buf);
         self.append(buf);
         res
+    }
+
+    #[inline]
+    pub(crate) fn current_mut(&mut self) -> Option<&mut StorageVec> {
+        self.current.as_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_writable(&mut self) -> &mut StorageVec {
+        let st = self.take_writable();
+        self.current.insert(st)
     }
 
     // Returns the current page if it has spare capacity, or a new page.

@@ -630,6 +630,12 @@ impl StorageVec {
         (*self.as_inner()).len = len as u32;
     }
 
+    #[inline]
+    pub(crate) unsafe fn set_len_unchecked(&mut self, len: usize) {
+        debug_assert!(len <= self.capacity());
+        (*self.as_inner()).len = len as u32;
+    }
+
     /// Moves the start of the view forward by `start` bytes.
     ///
     /// `start` is checked against the view length as `usize`, before it is
@@ -896,7 +902,7 @@ pub(crate) fn slices_len(src: &[&[u8]]) -> usize {
 /// `dst` must be valid for writes of `src.len()` bytes and must not overlap
 /// `src`.
 #[inline]
-unsafe fn copy_small(dst: *mut u8, src: &[u8]) {
+pub(crate) unsafe fn copy_small(dst: *mut u8, src: &[u8]) {
     let n = src.len();
     let src = src.as_ptr();
     match n {
