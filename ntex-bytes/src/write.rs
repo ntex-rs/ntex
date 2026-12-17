@@ -1,6 +1,7 @@
 use std::{fmt, io, mem::MaybeUninit, ptr, slice};
 
-use crate::BytesMut;
+use crate::stvec::{copy_small, slices_len};
+use crate::{BufMut, BytePages, BytesMut};
 
 /// Appends bytes to the spare capacity of a [`BytesMut`].
 ///
@@ -193,9 +194,234 @@ impl fmt::Debug for SpareWriter<'_> {
     }
 }
 
+/// Appends bytes to the spare capacity of a [`BytePages`].
+///
+/// Created by [`BytePages::writer`]. Bytes are written directly into the
+/// current page's spare capacity, and the page length is updated when the
+/// writer is dropped or spills into a new page. If the writer is leaked,
+/// the buffer may not include bytes written since the last page roll.
+pub struct PageWriter<'a> {
+    pages: &'a mut BytePages,
+    /// Write cursor in `pages.current`'s spare capacity, or null while no page
+    /// is checked out (during a cold spill or after an exact page fill).
+    ptr: *mut u8,
+    /// Remaining spare bytes at `ptr`.
+    rem: usize,
+}
+
+// SAFETY: The writer exclusively borrows the pages, `ptr` points into the
+// active page's spare capacity (or is null).
+unsafe impl Send for PageWriter<'_> {}
+// SAFETY: A shared reference cannot read or mutate the buffer through the writer.
+unsafe impl Sync for PageWriter<'_> {}
+
+impl<'a> PageWriter<'a> {
+    #[inline]
+    pub(crate) fn new(pages: &'a mut BytePages) -> Self {
+        let st = match pages.current_mut() {
+            Some(st) if !st.is_full() => st,
+            _ => pages.ensure_writable(),
+        };
+        let spare = st.spare_mut();
+        let (ptr, rem) = (spare.as_mut_ptr(), spare.len());
+        PageWriter { pages, ptr, rem }
+    }
+}
+
+#[allow(clippy::inline_always)]
+impl PageWriter<'_> {
+    /// Appends a single byte.
+    #[inline(always)]
+    pub fn push(&mut self, byte: u8) {
+        let rem = self.rem;
+        if rem == 0 {
+            self.push_cold(byte);
+        } else {
+            let dst = self.ptr;
+            // SAFETY: `rem > 0`, so `dst` points into the current page's spare capacity.
+            unsafe {
+                dst.write(byte);
+                self.ptr = dst.add(1);
+            }
+            self.rem = rem - 1;
+        }
+    }
+
+    /// Appends a byte slice.
+    #[inline(always)]
+    pub fn extend_from_slice(&mut self, src: &[u8]) {
+        let n = src.len();
+        let rem = self.rem;
+        if n <= rem {
+            let dst = self.ptr;
+            // SAFETY: `n <= rem`; when `n == 0`, `copy_small` is a no-op and
+            // `dst.add(0)` is valid even if `dst` is null; when `n > 0`, `rem > 0`
+            // guarantees `dst` points into the current page's spare capacity.
+            unsafe {
+                copy_small(dst, src);
+                self.ptr = dst.add(n);
+            }
+            self.rem = rem - n;
+        } else {
+            self.extend_cold(src);
+        }
+    }
+
+    /// Appends the given slices in order.
+    #[inline(always)]
+    pub fn put_slices(&mut self, src: &[&[u8]]) {
+        let len = slices_len(src);
+        let rem = self.rem;
+        if len <= rem {
+            let mut dst = self.ptr;
+            for s in src {
+                // SAFETY: All slices fit within `rem` spare bytes; for every
+                // non-empty slice `rem > 0` guarantees `dst` is valid.
+                unsafe {
+                    copy_small(dst, s);
+                    dst = dst.add(s.len());
+                }
+            }
+            self.ptr = dst;
+            self.rem = rem - len;
+        } else {
+            self.put_slices_cold(src);
+        }
+    }
+
+    /// Appends `first`, `sep`, `second`, and `end` in order.
+    ///
+    /// Optimized for delimited key-value lines such as HTTP headers: checks
+    /// spare space once, copies the dynamic slices with small-copy fast paths,
+    /// and writes the fixed-size `sep` and `end` literals directly.
+    #[inline(always)]
+    pub fn put_separated<const S: usize, const E: usize>(
+        &mut self,
+        first: &[u8],
+        sep: &[u8; S],
+        second: &[u8],
+        end: &[u8; E],
+    ) {
+        let total = first
+            .len()
+            .saturating_add(second.len())
+            .saturating_add(S.saturating_add(E));
+        let rem = self.rem;
+        if total <= rem {
+            let mut dst = self.ptr;
+            // SAFETY: `total <= rem`; every non-zero write implies `rem > 0`,
+            // so `dst` points into the current page's spare capacity.
+            unsafe {
+                copy_small(dst, first);
+                dst = dst.add(first.len());
+                if S > 0 {
+                    dst.cast::<[u8; S]>().write_unaligned(*sep);
+                    dst = dst.add(S);
+                }
+                copy_small(dst, second);
+                dst = dst.add(second.len());
+                if E > 0 {
+                    dst.cast::<[u8; E]>().write_unaligned(*end);
+                    dst = dst.add(E);
+                }
+            }
+            self.ptr = dst;
+            self.rem = rem - total;
+        } else {
+            self.put_slices_cold(&[first, sep, second, end]);
+        }
+    }
+
+    #[inline]
+    fn commit(&mut self) {
+        if !self.ptr.is_null() {
+            if let Some(st) = self.pages.current_mut() {
+                let len = st.capacity() - self.rem;
+                // SAFETY: `self.ptr` came from `st`'s spare capacity and advanced by
+                // `st.remaining() - self.rem` initialized bytes.
+                unsafe { st.set_len_unchecked(len) };
+            }
+            self.ptr = ptr::null_mut();
+            self.rem = 0;
+        }
+    }
+
+    #[inline]
+    fn reload(&mut self) {
+        if let Some(st) = self.pages.current_mut() {
+            let rem = st.remaining();
+            if rem != 0 {
+                self.ptr = st.spare_mut().as_mut_ptr();
+                self.rem = rem;
+                return;
+            }
+        }
+        self.ptr = ptr::null_mut();
+        self.rem = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_cold(&mut self, byte: u8) {
+        self.commit();
+        self.pages.put_u8(byte);
+        self.reload();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extend_cold(&mut self, src: &[u8]) {
+        self.commit();
+        self.pages.put_slice(src);
+        self.reload();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_slices_cold(&mut self, src: &[&[u8]]) {
+        self.commit();
+        self.pages.put_slices(src);
+        self.reload();
+    }
+}
+
+impl Drop for PageWriter<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.commit();
+    }
+}
+
+#[allow(clippy::inline_always)]
+impl io::Write for PageWriter<'_> {
+    #[inline(always)]
+    fn write(&mut self, src: &[u8]) -> Result<usize, io::Error> {
+        self.extend_from_slice(src);
+        Ok(src.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), io::Error> {
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PageWriter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageWriter")
+            .field("remaining", &self.rem)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BytePageSize;
+
+    fn collect(pages: &BytePages) -> Vec<u8> {
+        pages.iter().flatten().copied().collect()
+    }
 
     /// STATEMENT: A `SpareWriter` keeps every written byte when it grows the buffer,
     /// including a buffer shared with split off `Bytes`.
@@ -276,5 +502,197 @@ mod tests {
         expected.extend((0..need).map(|i| (i % 251) as u8));
         expected.push(b'z');
         assert_eq!(&buf[..], &expected[..]);
+    }
+
+    /// STATEMENT: A `PageWriter` preserves every written byte across page
+    /// boundaries for `push`, `extend_from_slice`, `put_slices`, `put_separated`,
+    /// and `io::Write`, and leaves `BytePages` usable for further writes.
+    ///
+    /// HOW:
+    /// - Write across several `Size4` pages using all five write methods.
+    /// - Drop the writer, append a trailing slice directly to `BytePages`,
+    ///   and compare `len()` and `freeze()` against the expected bytes.
+    #[test]
+    fn page_writer_grows_across_pages() {
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        let mut expected = Vec::new();
+
+        {
+            let mut w = pages.writer();
+            for i in 0..400_u32 {
+                let b = (i % 251) as u8;
+                let name = [b'a' + (i % 26) as u8; 7];
+                let val = [b; 11];
+                w.push(b);
+                w.extend_from_slice(&[b, b.wrapping_add(1)]);
+                w.put_slices(&[&[b], b"/", &val[..3]]);
+                w.put_separated(&name, b": ", &val, b"\r\n");
+                io::Write::write_all(&mut w, b"tail").unwrap();
+                io::Write::flush(&mut w).unwrap();
+
+                expected.push(b);
+                expected.extend_from_slice(&[b, b.wrapping_add(1)]);
+                expected.push(b);
+                expected.push(b'/');
+                expected.extend_from_slice(&val[..3]);
+                expected.extend_from_slice(&name);
+                expected.extend_from_slice(b": ");
+                expected.extend_from_slice(&val);
+                expected.extend_from_slice(b"\r\n");
+                expected.extend_from_slice(b"tail");
+            }
+            assert!(format!("{w:?}").starts_with("PageWriter"));
+        }
+
+        assert!(pages.num_pages() > 2);
+        pages.extend_from_slice(b"done");
+        expected.extend_from_slice(b"done");
+        assert_eq!(pages.len(), expected.len());
+        assert_eq!(&pages.freeze()[..], &expected[..]);
+    }
+
+    /// STATEMENT: An empty or leaked `PageWriter` leaves buffered data intact
+    /// and never exposes uncommitted bytes, and zero-length writes are no-ops.
+    ///
+    /// HOW:
+    /// - Open and drop a writer on empty `BytePages` and verify it stays empty.
+    /// - Perform empty writes (including `put_separated` with zero-length
+    ///   separators) and verify only the non-empty bytes appear.
+    /// - Write bytes into spare capacity without spilling, leak the writer with
+    ///   `mem::forget`, and confirm `BytePages` keeps only the earlier bytes.
+    #[test]
+    fn page_writer_empty_and_leaked() {
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        drop(pages.writer());
+        assert!(pages.is_empty());
+        assert_eq!(pages.num_pages(), 0);
+        assert!(pages.take().is_none());
+
+        {
+            let mut w = pages.writer();
+            w.extend_from_slice(b"");
+            w.put_slices(&[]);
+            w.put_slices(&[b"", b""]);
+            w.put_separated(b"", b"", b"", b"");
+            w.put_separated(b"k", b"", b"v", b"");
+            w.put_separated(b"", b": ", b"", b"\r\n");
+        }
+        assert_eq!(collect(&pages), b"kv: \r\n");
+
+        let mut w = pages.writer();
+        w.extend_from_slice(b"uncommitted");
+        std::mem::forget(w);
+        assert_eq!(&pages.freeze()[..], b"kv: \r\n");
+    }
+
+    /// STATEMENT: Filling a page to zero remaining spare bytes, spilling mid-call,
+    /// writing values larger than a page, and reopening a writer on a full current
+    /// page all preserve exact byte order and lengths.
+    ///
+    /// HOW:
+    /// - Fill a `Size4` page to exact capacity, drop the writer, and confirm a
+    ///   second writer opens cleanly onto a fresh page.
+    /// - Leave 1..=6 bytes remaining at the end of a page and spill via `push`,
+    ///   `extend_from_slice`, `put_slices`, `put_separated` (splitting across the
+    ///   separator and value), and a payload larger than a full page.
+    /// - Verify the frozen output matches the reference vector byte-for-byte.
+    #[test]
+    fn page_writer_exact_fill_and_spill() {
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        let mut expected = Vec::new();
+
+        // Fill the first page to exact capacity and drop with rem == 0.
+        let cap = {
+            let w = pages.writer();
+            w.rem
+        };
+        assert!(cap > 32);
+        let fill = vec![b'x'; cap];
+        {
+            let mut w = pages.writer();
+            w.extend_from_slice(&fill);
+            assert_eq!(w.rem, 0);
+            // Zero-length writes when rem == 0 stay on the fast path safely.
+            w.extend_from_slice(b"");
+            w.put_slices(&[b""]);
+            w.put_separated(b"", b"", b"", b"");
+        }
+        expected.extend_from_slice(&fill);
+
+        // Reopen a writer when `pages.current` is completely full.
+        {
+            let mut w = pages.writer();
+            assert!(w.rem > 0);
+            let leave = w.rem - 3;
+            let pad = vec![b'a'; leave];
+            w.extend_from_slice(&pad);
+            expected.extend_from_slice(&pad);
+            assert_eq!(w.rem, 3);
+
+            // Spill across `put_separated` boundary (mid-separator / mid-value).
+            w.put_separated(b"ab", b": ", b"value-after-split", b"\r\n");
+            expected.extend_from_slice(b"ab: value-after-split\r\n");
+
+            // Fill remaining space to 0, then spill with `push`.
+            let rem = w.rem;
+            let pad2 = vec![b'b'; rem];
+            w.extend_from_slice(&pad2);
+            expected.extend_from_slice(&pad2);
+            assert_eq!(w.rem, 0);
+            w.push(b'!');
+            expected.push(b'!');
+
+            // Spill with a slice larger than an entire page.
+            let huge = vec![b'Z'; cap * 2 + 17];
+            w.extend_from_slice(&huge);
+            expected.extend_from_slice(&huge);
+
+            // Spill `put_slices` when total exceeds remaining space.
+            let rem = w.rem;
+            let pad3 = vec![b'c'; rem.saturating_sub(2)];
+            w.extend_from_slice(&pad3);
+            expected.extend_from_slice(&pad3);
+            w.put_slices(&[b"123", b"456", b"789"]);
+            expected.extend_from_slice(b"123456789");
+        }
+
+        assert_eq!(pages.len(), expected.len());
+        assert_eq!(&pages.freeze()[..], &expected[..]);
+    }
+
+    /// STATEMENT: `PageWriter` computes the right committed length when the
+    /// current page already has a non-zero start offset from `advance_to` or
+    /// `split_to`, both before and after spilling to a new page.
+    ///
+    /// HOW:
+    /// - Write into `BytePages`, advance past a prefix and split off another
+    ///   prefix so `current` has a non-zero offset and shared head bytes.
+    /// - Write with `PageWriter` inside the same page, drop and check the output,
+    ///   then write enough to spill into a second page and check both outputs and
+    ///   the preserved split-off prefix.
+    #[test]
+    fn page_writer_after_advance_and_split() {
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        pages.extend_from_slice(b"drop-me|keep-split|remain:");
+        pages.advance_to(8);
+        let mut split = pages.split_to(11);
+        assert_eq!(&split.freeze()[..], b"keep-split|");
+
+        {
+            let mut w = pages.writer();
+            w.put_separated(b"hdr", b": ", b"val", b"\r\n");
+        }
+        assert_eq!(collect(&pages), b"remain:hdr: val\r\n");
+
+        let mut expected = b"remain:hdr: val\r\n".to_vec();
+        let big = vec![b'q'; 5000];
+        {
+            let mut w = pages.writer();
+            w.extend_from_slice(&big);
+            w.push(b'.');
+        }
+        expected.extend_from_slice(&big);
+        expected.push(b'.');
+        assert_eq!(&pages.freeze()[..], &expected[..]);
     }
 }

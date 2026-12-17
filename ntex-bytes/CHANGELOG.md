@@ -1,5 +1,11 @@
 # Changes
 
+## [1.18.0] - 2026-12-19
+
+* Add `BytePages::writer()` and `PageWriter` for amortized writes into the
+  current page's spare capacity, including `PageWriter::put_separated` for
+  delimited lines
+
 ## [1.17.0] - 2026-12-15
 
 * The buffer capacity on 32-bit targets is limited to `isize::MAX` minus the

@@ -54,7 +54,7 @@ urly = { path = "urly" }
 
 [workspace.dependencies]
 ntex = "4.13.1"
-ntex-bytes = "1.17.0"
+ntex-bytes = "1.18.0"
 ntex-codec = "2.0.0"
 ntex-dispatcher = "4.6.0"
 ntex-error = "3.1.0"
