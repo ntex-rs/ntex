@@ -1,17 +1,12 @@
-#![allow(
-    unsafe_op_in_unsafe_fn,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::too_many_arguments
-)]
-use std::{cell::Cell, cmp, marker::PhantomData, ptr, slice};
+#![allow(clippy::too_many_arguments)]
+use std::{cell::Cell, cmp, marker::PhantomData};
 
 use crate::http::config::DateService;
 use crate::http::error::EncodeError;
 use crate::http::header::{CONNECTION, CONTENT_LENGTH, DATE, HeaderName, TRANSFER_ENCODING, Value};
 use crate::http::message::{ConnectionType, RequestHead};
 use crate::http::{HeaderMap, Method, Response, StatusCode, Version, body::BodySize};
-use crate::{util::BufMut, util::BytePages, util::Bytes};
+use crate::{util::BytePages, util::Bytes};
 
 #[derive(Debug)]
 pub(crate) struct MessageEncoder<T: MessageType> {
@@ -494,11 +489,18 @@ fn put_header(dst: &mut BytePages, name: &[u8], value: &[u8]) {
     dst.put_slices(&[name, b": ", value, b"\r\n"]);
 }
 
-const DEC_DIGITS_LUT: &[u8] = b"0001020304050607080910111213141516171819\
-      2021222324252627282930313233343536373839\
-      4041424344454647484950515253545556575859\
-      6061626364656667686970717273747576777879\
-      8081828384858687888990919293949596979899";
+#[repr(align(2))]
+struct DecPairs([[u8; 2]; 100]);
+
+const DEC_DIGITS_LUT: DecPairs = {
+    let mut pairs = [[0u8; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    DecPairs(pairs)
+};
 
 /// Writes `HTTP/1.1 <code> <reason>`.
 fn write_status_line(status: StatusCode, reason: &[u8], dst: &mut BytePages) {
@@ -527,104 +529,55 @@ fn write_chunk_size(n: usize, bytes: &mut BytePages) {
     bytes.extend_from_slice(&buf[..digits + 2]);
 }
 
-/// NOTE: bytes object has to contain enough space
-fn write_content_length(mut n: u64, bytes: &mut BytePages) {
+fn write_content_length(n: u64, bytes: &mut BytePages) {
     if n < 10 {
-        let mut buf: [u8; 21] = *b"\r\ncontent-length: 0\r\n";
+        let mut buf = *b"\r\ncontent-length: 0\r\n";
         buf[18] = (n as u8) + b'0';
         bytes.extend_from_slice(&buf);
     } else if n < 100 {
-        let mut buf: [u8; 22] = *b"\r\ncontent-length: 00\r\n";
-        let d1 = n << 1;
-        // SAFETY: `n < 100` selects a complete LUT pair, copied into two bytes of the separate local buffer.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                DEC_DIGITS_LUT.as_ptr().add(d1 as usize),
-                buf.as_mut_ptr().add(18),
-                2,
-            );
-        }
+        let mut buf = *b"\r\ncontent-length: 00\r\n";
+        buf[18..20].copy_from_slice(&DEC_DIGITS_LUT.0[n as usize]);
         bytes.extend_from_slice(&buf);
     } else if n < 1000 {
-        let mut buf: [u8; 23] = *b"\r\ncontent-length: 000\r\n";
-        // decode 2 more chars, if > 2 chars
-        let d1 = (n % 100) << 1;
-        n /= 100;
-        // SAFETY: `n % 100` selects a complete LUT pair; positions 19 and 20 are within the local buffer.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                DEC_DIGITS_LUT.as_ptr().add(d1 as usize),
-                buf.as_mut_ptr().add(19),
-                2,
-            );
-        };
-
-        // decode last 1
-        buf[18] = (n as u8) + b'0';
-
+        let mut buf = *b"\r\ncontent-length: 000\r\n";
+        buf[18] = ((n / 100) as u8) + b'0';
+        buf[19..21].copy_from_slice(&DEC_DIGITS_LUT.0[(n % 100) as usize]);
         bytes.extend_from_slice(&buf);
     } else {
-        bytes.extend_from_slice(b"\r\ncontent-length: ");
-        convert_usize(n, bytes, true);
+        let mut buf = [0u8; 22];
+        let digits = format_u64_crlf(n, &mut buf);
+        bytes.put_slices(&[b"\r\ncontent-length: ", digits]);
     }
 }
 
-pub(crate) fn convert_usize<B: BufMut>(mut n: u64, bytes: &mut B, eol: bool) {
-    // SAFETY: A `u64` needs at most 20 digits, within this 41-byte buffer; every LUT pair index
-    // is below 100, copies use disjoint storage, and the final slice covers initialized bytes.
-    unsafe {
-        let mut curr: isize = 39;
-        let mut buf = [0u8; 41];
-        buf[39] = b'\r';
-        buf[40] = b'\n';
-        let buf_ptr = buf.as_mut_ptr();
-        let lut_ptr = DEC_DIGITS_LUT.as_ptr();
+fn format_u64_crlf(mut n: u64, buf: &mut [u8; 22]) -> &[u8] {
+    let mut curr = 20;
+    buf[20] = b'\r';
+    buf[21] = b'\n';
 
-        // eagerly decode 4 characters at a time
-        while n >= 10_000 {
-            let rem = (n % 10_000) as isize;
-            n /= 10_000;
-
-            let d1 = (rem / 100) << 1;
-            let d2 = (rem % 100) << 1;
-            curr -= 4;
-            ptr::copy_nonoverlapping(lut_ptr.offset(d1), buf_ptr.offset(curr), 2);
-            ptr::copy_nonoverlapping(lut_ptr.offset(d2), buf_ptr.offset(curr + 2), 2);
-        }
-
-        // if we reach here numbers are <= 9999, so at most 4 chars long
-        let mut n = n as isize; // possibly reduce 64bit math
-
-        // decode 2 more chars, if > 2 chars
-        if n >= 100 {
-            let d1 = (n % 100) << 1;
-            n /= 100;
-            curr -= 2;
-            ptr::copy_nonoverlapping(lut_ptr.offset(d1), buf_ptr.offset(curr), 2);
-        }
-
-        // decode last 1 or 2 chars
-        if n < 10 {
-            curr -= 1;
-            *buf_ptr.offset(curr) = (n as u8) + b'0';
-        } else {
-            let d1 = n << 1;
-            curr -= 2;
-            ptr::copy_nonoverlapping(lut_ptr.offset(d1), buf_ptr.offset(curr), 2);
-        }
-
-        if eol {
-            bytes.put_slice(slice::from_raw_parts(
-                buf_ptr.offset(curr),
-                41 - curr as usize,
-            ));
-        } else {
-            bytes.put_slice(slice::from_raw_parts(
-                buf_ptr.offset(curr),
-                39 - curr as usize,
-            ));
-        }
+    while n >= 10_000 {
+        let rem = (n % 10_000) as usize;
+        n /= 10_000;
+        curr -= 4;
+        buf[curr..curr + 2].copy_from_slice(&DEC_DIGITS_LUT.0[rem / 100]);
+        buf[curr + 2..curr + 4].copy_from_slice(&DEC_DIGITS_LUT.0[rem % 100]);
     }
+
+    let mut n = n as usize;
+    if n >= 100 {
+        curr -= 2;
+        buf[curr..curr + 2].copy_from_slice(&DEC_DIGITS_LUT.0[n % 100]);
+        n /= 100;
+    }
+    if n < 10 {
+        curr -= 1;
+        buf[curr] = (n as u8) + b'0';
+    } else {
+        curr -= 2;
+        buf[curr..curr + 2].copy_from_slice(&DEC_DIGITS_LUT.0[n]);
+    }
+
+    &buf[curr..]
 }
 
 #[cfg(test)]
@@ -632,6 +585,7 @@ mod tests {
     use super::*;
     use crate::http::RequestHead;
     use crate::http::header::{AUTHORIZATION, HeaderValue};
+    use crate::util::BufMut;
 
     /// STATEMENT: Chunked transfer encoding ignores empty chunks and stops accepting data after explicit EOF.
     ///
@@ -898,19 +852,33 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Decimal length encoding preserves values across digit widths and optional line termination.
+    /// STATEMENT: Decimal length encoding preserves values across digit widths with CRLF termination.
     ///
     /// HOW:
-    /// - Encode zero, representative widths, and the maximum integer with and without CRLF and compare text.
+    /// - Encode zero, digit-width boundaries, four-iteration loop edges, and `u64::MAX`, comparing exact bytes.
     #[test]
-    fn test_convert_usize() {
-        for n in [0, 7, 42, 999, 10_000, 123_456_789, u64::MAX] {
-            let mut b = BytePages::default();
-            convert_usize(n, &mut b, false);
-            assert_eq!(b.take().unwrap().as_ref(), n.to_string().as_bytes());
-
-            convert_usize(n, &mut b, true);
-            assert_eq!(b.take().unwrap().as_ref(), format!("{n}\r\n").as_bytes());
+    fn test_format_u64_crlf() {
+        for n in [
+            0,
+            7,
+            9,
+            10,
+            42,
+            99,
+            100,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            99_999,
+            100_000,
+            999_999,
+            123_456_789,
+            10_000_000_000_000_000,
+            u64::MAX,
+        ] {
+            let mut buf = [0u8; 22];
+            assert_eq!(format_u64_crlf(n, &mut buf), format!("{n}\r\n").as_bytes());
         }
     }
 
@@ -947,33 +915,35 @@ mod tests {
     /// STATEMENT: Content-length formatting preserves decimal values and HTTP line boundaries.
     ///
     /// HOW:
-    /// - Encode lengths across one-, two-, three-, four-, and five-digit cases and compare exact header bytes.
+    /// - Encode lengths across digit boundaries up to `u64::MAX` and compare exact header bytes.
     #[test]
     fn test_write_content_length() {
         let mut b = BytePages::default();
 
-        write_content_length(0, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 0\r\n");
-        write_content_length(9, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 9\r\n");
-        write_content_length(10, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 10\r\n");
-        write_content_length(99, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 99\r\n");
-        write_content_length(100, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 100\r\n");
-        write_content_length(101, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 101\r\n");
-        write_content_length(998, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 998\r\n");
-        write_content_length(1000, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 1000\r\n");
-        write_content_length(1001, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 1001\r\n");
-        write_content_length(5909, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 5909\r\n");
-        write_content_length(25999, &mut b);
-        assert_eq!(b.take().unwrap().as_ref(), b"\r\ncontent-length: 25999\r\n");
+        for n in [
+            0,
+            9,
+            10,
+            99,
+            100,
+            101,
+            998,
+            999,
+            1000,
+            1001,
+            5909,
+            9999,
+            10_000,
+            25999,
+            123_456_789,
+            u64::MAX,
+        ] {
+            write_content_length(n, &mut b);
+            assert_eq!(
+                b.take().unwrap().as_ref(),
+                format!("\r\ncontent-length: {n}\r\n").as_bytes()
+            );
+        }
     }
 
     /// STATEMENT: Status-line formatting supports standard and custom three-digit statuses.

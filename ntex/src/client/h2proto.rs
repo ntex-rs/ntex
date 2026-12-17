@@ -8,7 +8,7 @@ use crate::http::body::{Body, BodySize, MessageBody};
 use crate::http::header::{self, HeaderMap, HeaderValue};
 use crate::http::{Method, Payload, ResponseHead, Version, h2::Payload as H2Payload};
 use crate::time::{Millis, now, timeout_checked};
-use crate::util::{ByteString, Bytes, BytesMut, Either, select};
+use crate::util::{ByteString, Bytes, Either, select};
 
 use super::{ClientRawRequest, error::ClientError, error::ConnectError};
 
@@ -55,13 +55,7 @@ async fn send_request_inner(
             hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         BodySize::Sized(len) => {
-            let mut buf = BytesMut::new();
-            crate::http::h1::encoder::convert_usize(len, &mut buf, false);
-
-            hdrs.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_shared(buf.freeze()).unwrap(),
-            );
+            hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
         }
     }
 
@@ -482,7 +476,7 @@ mod tests {
     use super::*;
     use crate::http::{Message, StatusCode};
     use crate::io::{Io, IoBoxed, testing::IoTest};
-    use crate::{SharedCfg, time::sleep};
+    use crate::{SharedCfg, time::sleep, util::BytesMut};
 
     /// STATEMENT: HTTP/2 requests discard connection-specific headers and normalize the permitted trailers declaration.
     ///
