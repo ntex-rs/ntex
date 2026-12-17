@@ -1248,6 +1248,10 @@ By default, the server does not ask for client certificates. You can change
 ALPN with `set_alpn_protocols` on either configuration. The available TLS
 versions and cipher suites depend on Windows policy and OS support.
 
+Schannel builds the certificate chain it sends from the identity and the
+Windows certificate stores. To send the intermediates of an imported archive,
+see [PKCS#12 and Windows stores](#pkcs12-and-windows-stores).
+
 This client configuration has no separate root store for verifying servers.
 For local development, follow the example README to add the example CA in an
 isolated Windows account, then remove it afterward. Keep verification enabled
@@ -1566,11 +1570,24 @@ chain to an intermediate CA store the first time a Schannel configuration uses
 the identity, as .NET does. It uses the local machine's store, or the current
 user's store if the process isn't elevated, and doesn't remove them later.
 Nothing is added if the chain fails to verify for a reason other than a missing
-or untrusted root. If you import archives from untrusted sources, such as
-customer uploads, call
-`ntex::tls::schannel::set_chain_publishing(ChainPublishing::UserOnly)` and run
-the service under its own account, or select `ChainPublishing::Off`. With
-`Off`, Schannel may send the leaf alone, so install the intermediates yourself.
+or untrusted root.
+
+If you import archives from untrusted sources, such as customer uploads, call
+`ntex::tls::schannel::set_chain_publishing(ChainPublishing::MemoryStore)`
+before creating a Schannel `ServerConfig` or calling `set_client_cert`. Each
+configuration keeps the setting it read then. With `MemoryStore`, no store is
+changed. Schannel also searches the certificates imported with each identity,
+and sends the chain it builds from them, for servers and client certificates
+alike. This relies on the `SCH_CRED_MEMORY_STORE_CERT` credential flag, which
+Microsoft does not document. The system stores still take part in building the
+chain, so an issuer they hold, such as the self-signed version of a
+cross-signed root in the archive, can change the chain sent. An identity loaded
+from a Windows store, or imported without intermediates, sends what the system
+stores complete.
+
+Alternatively, select `ChainPublishing::UserOnly` and run the service under its
+own account, or select `ChainPublishing::Off`. With `Off`, Schannel may send the
+leaf alone, so install the intermediates yourself.
 
 ### Using an identity with each backend
 

@@ -99,6 +99,7 @@ mod tests {
 
     use super::*;
     use crate::schannel::{Certificate, ClientConfig, PeerCert, accept as accept_io, connect};
+    use crate::x509::testgen;
     use crate::{PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
     const PFX: &[u8] = include_bytes!("../../examples/identity.pfx");
@@ -402,6 +403,282 @@ mod tests {
         let client_cfg = client_config().set_client_cert(cert);
         let (_client, server) = connected(&config, client_cfg, "localhost").await;
         assert!(server.query::<PeerCert>().as_ref().is_none());
+    }
+
+    /// A leaf with its key, issued through its own intermediate and root.
+    struct IssuedChain {
+        leaf: crate::x509::Certificate,
+        inter: crate::x509::Certificate,
+        key: testgen::Key,
+    }
+
+    impl IssuedChain {
+        /// Issues the leaf `name` through the intermediate `{name} inter` and the root
+        /// `{name} root`, with keys from `new_key`.
+        ///
+        /// The names differ because Schannel builds no chain for a leaf that looks
+        /// self-issued.
+        fn new(name: &str, new_key: fn() -> testgen::Key) -> Self {
+            let san = testgen::San::default();
+            let root_key = new_key();
+            let root_name = format!("{name} root");
+            let root = testgen::cert(&root_name, true, None, &root_key, &san, (-1, 10));
+            let inter_key = new_key();
+            let inter_name = format!("{name} inter");
+            let issuer = Some((&root, &root_key));
+            let inter = testgen::cert(&inter_name, true, issuer, &inter_key, &san, (-1, 10));
+            let key = new_key();
+            let issuer = Some((&inter, &inter_key));
+            let leaf = testgen::cert(name, false, issuer, &key, &san, (-1, 10));
+            Self { leaf, inter, key }
+        }
+
+        /// The leaf and the intermediate, as the peer receives them.
+        fn der(&self) -> Vec<Bytes> {
+            vec![self.leaf.der().clone(), self.inter.der().clone()]
+        }
+
+        /// Imports the leaf with the intermediate from a PKCS#12 archive.
+        fn pkcs12(&self) -> Certificate {
+            let pfx = testgen::pkcs12(&self.leaf, &self.key, &[&self.inter], "pw");
+            Certificate::from_pkcs12(&pfx, "pw").unwrap()
+        }
+
+        /// Loads the leaf with the intermediate and a PKCS#8 key from PEM as an identity,
+        /// which imports them with `Certificate::from_pkcs8`.
+        fn identity(&self) -> crate::x509::Identity {
+            let certs = self.leaf.to_pem() + &self.inter.to_pem();
+            let key = crate::x509::pem_encode("PRIVATE KEY", &self.key.pkcs8_der());
+            crate::x509::Identity::from_pem(certs.as_bytes(), key.as_bytes()).unwrap()
+        }
+    }
+
+    /// Reruns `test` alone in a child process and checks that it passes. Returns `false` in
+    /// the child, which runs the test.
+    ///
+    /// The chain publishing tests change the process-wide setting, which must not affect tests
+    /// running in parallel.
+    fn rerun_in_child(test: &str) -> bool {
+        const CHILD: &str = "NTEX_TLS_MEMORY_STORE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        true
+    }
+
+    /// STATEMENT: With `ChainPublishing::MemoryStore`, servers and clients send the intermediate
+    /// imported with their identity without adding it to a store. This holds on TLS 1.3, where
+    /// Windows supports it, and TLS 1.2, for PKCS#12 and PKCS#8 imports. With `Off`, a server
+    /// sends the leaf alone.
+    ///
+    /// HOW:
+    /// - Rerun this test in a child process, so that the process-wide setting does not affect
+    ///   tests running in parallel.
+    /// - In the child, issue three leaves, each through its own intermediate and root. No
+    ///   store holds the roots or intermediates.
+    /// - With `Off`, accept a connection with the first leaf, imported with its intermediate
+    ///   from a PKCS#12 archive. Check that the client receives the leaf alone.
+    /// - With `MemoryStore`, import the second leaf for the server and the third for the
+    ///   client, each with its intermediate. Import them from PKCS#12 archives, and as an
+    ///   `Identity` from PEM with a PKCS#8 key, through `ClientIdentity::from_identity` for
+    ///   the client.
+    /// - For each import, accept a connection requesting a client certificate, once without a
+    ///   maximum version and once with the client limited to TLS 1.2. Check that the limited
+    ///   connection negotiates TLS 1.2, and the other TLS 1.3 exactly when Windows supports it.
+    ///   Check that each side receives the peer's leaf and intermediate.
+    /// - Check that neither intermediate is in an intermediate CA store.
+    #[ntex::test]
+    async fn test_memory_store_chain() {
+        use crate::schannel::{ChainPublishing, set_chain_publishing};
+        use crate::x509::{ClientIdentity, digest::sha1};
+
+        if rerun_in_child("schannel::accept::tests::test_memory_store_chain") {
+            return;
+        }
+        let off = IssuedChain::new("memory store off", testgen::key);
+        let server = IssuedChain::new("memory store server", testgen::key);
+        let client = IssuedChain::new("memory store client", testgen::key);
+
+        set_chain_publishing(ChainPublishing::Off);
+        let config = ServerConfig::new(off.pkcs12()).unwrap();
+        let (client_io, _server_io) = connected(&config, client_config(), "localhost").await;
+        let chain = client_io.query::<PeerCertChainDer>().into_inner().unwrap();
+        assert_eq!(chain.0, off.der()[..1]);
+
+        set_chain_publishing(ChainPublishing::MemoryStore);
+        let client_identity = ClientIdentity::from_identity(client.identity()).unwrap();
+        let imports = [
+            ("PKCS#12", server.pkcs12(), client.pkcs12()),
+            (
+                "PKCS#8",
+                server.identity().schannel().clone(),
+                client_identity.key().schannel_cert().unwrap(),
+            ),
+        ];
+        for (import, server_cert, client_cert) in imports {
+            for max_version in [None, Some(TlsVersion::Tls12)] {
+                let case = format!("{import}, maximum {max_version:?}");
+                let config = ServerConfig::new(server_cert.clone())
+                    .unwrap()
+                    .request_client_cert(true);
+                let client_cfg = client_config()
+                    .set_client_cert(client_cert.clone())
+                    .set_max_version(max_version);
+                let (client_io, server_io) = connected(&config, client_cfg, "localhost").await;
+                let version = client_io.query::<TlsVersion>().as_ref().copied();
+                match max_version {
+                    Some(max) => assert_eq!(version, Some(max), "{case}"),
+                    None => assert_eq!(
+                        version == Some(TlsVersion::Tls13),
+                        crate::schannel::supports_tls13(),
+                        "{case}"
+                    ),
+                }
+                let chain = client_io.query::<PeerCertChainDer>().into_inner().unwrap();
+                assert_eq!(chain.0, server.der(), "{case}");
+                let chain = server_io.query::<PeerCertChainDer>().into_inner().unwrap();
+                assert_eq!(chain.0, client.der(), "{case}");
+            }
+        }
+
+        // the current user's store includes the local machine's
+        let store = crate::win::CertStore::open_system(
+            windows_sys::Win32::Security::Cryptography::CERT_SYSTEM_STORE_CURRENT_USER,
+            "CA",
+        )
+        .unwrap();
+        for issued in [&server, &client] {
+            assert!(store.find_sha1(&sha1(issued.inter.der())).is_none());
+        }
+    }
+
+    /// STATEMENT: With `ChainPublishing::MemoryStore`, a server with an RSA and an ECDSA
+    /// identity sends each with its own intermediate, on TLS 1.3 and TLS 1.2. This holds when
+    /// both are imported, and when the ECDSA one is loaded from a system store, whose chain the
+    /// system stores complete.
+    ///
+    /// HOW:
+    /// - Rerun this test in a child process, so that the process-wide setting does not affect
+    ///   tests running in parallel.
+    /// - Issue an RSA and two ECDSA leaves, each through its own intermediate and root. Import
+    ///   the RSA leaf and the first ECDSA leaf with their intermediates from PKCS#12 archives.
+    /// - Install the second ECDSA leaf with its key in `Cert:\CurrentUser\My` and its
+    ///   intermediate in `Cert:\CurrentUser\CA`, and load it with `Certificate::from_store`.
+    /// - Build servers with either ECDSA identity followed by the RSA identity, so that the
+    ///   imported identity that enables the flag isn't always first. Connect rustls clients
+    ///   that offer only RSA or only ECDSA signatures, limited to TLS 1.3 or TLS 1.2. Check
+    ///   that each receives the leaf with that key type and its intermediate.
+    /// - Remove the installed certificates and key.
+    #[ntex::test]
+    async fn test_memory_store_two_identities() {
+        use crate::schannel::{CertStoreLocation, ChainPublishing, set_chain_publishing};
+
+        /// Certificates installed in the current user's stores, removed with the leaf's key on
+        /// drop.
+        struct Installed {
+            leaf: String,
+            inter: String,
+            dir: std::path::PathBuf,
+        }
+
+        impl Drop for Installed {
+            fn drop(&mut self) {
+                powershell(&format!(
+                    "Remove-Item Cert:\\CurrentUser\\My\\{} -DeleteKey; \
+                     Remove-Item Cert:\\CurrentUser\\CA\\{}",
+                    self.leaf, self.inter
+                ));
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn powershell(script: &str) -> bool {
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env_remove("PSModulePath")
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+
+        if rerun_in_child("schannel::accept::tests::test_memory_store_two_identities") {
+            return;
+        }
+        set_chain_publishing(ChainPublishing::MemoryStore);
+        let rsa = IssuedChain::new("two identities rsa", testgen::rsa_key);
+        let ecdsa = IssuedChain::new("two identities ecdsa", testgen::key);
+        let stored = IssuedChain::new("two identities stored", testgen::key);
+
+        let dir =
+            std::env::temp_dir().join(format!("ntex-tls-{}-two-identities", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pfx, cer) = (dir.join("leaf.pfx"), dir.join("inter.cer"));
+        let _installed = Installed {
+            leaf: hex::encode_upper(stored.leaf.sha1()),
+            inter: hex::encode_upper(stored.inter.sha1()),
+            dir,
+        };
+        std::fs::write(&pfx, testgen::pkcs12(&stored.leaf, &stored.key, &[], "pw")).unwrap();
+        std::fs::write(&cer, stored.inter.der()).unwrap();
+        assert!(powershell(&format!(
+            "Import-PfxCertificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
+             -Password (ConvertTo-SecureString pw -AsPlainText -Force) | Out-Null; \
+             Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\CA \
+             | Out-Null",
+            pfx.display(),
+            cer.display()
+        )));
+        let stored_cert =
+            Certificate::from_store(CertStoreLocation::CurrentUser, "MY", stored.leaf.sha1())
+                .unwrap();
+
+        let rsa_cert = rsa.pkcs12();
+        for (ecdsa_cert, ecdsa_chain) in
+            [(ecdsa.pkcs12(), ecdsa.der()), (stored_cert, stored.der())]
+        {
+            let certs = vec![ecdsa_cert, rsa_cert.clone()];
+            let config = ServerConfig::with_min_version(certs, None).unwrap();
+            for version in tls_versions() {
+                for (use_ecdsa, expected) in [(false, rsa.der()), (true, ecdsa_chain.clone())] {
+                    let alg = if use_ecdsa {
+                        tls_rustls::SignatureAlgorithm::ECDSA
+                    } else {
+                        tls_rustls::SignatureAlgorithm::RSA
+                    };
+                    let recorder = Arc::new(ChainRecorder {
+                        ecdsa: use_ecdsa,
+                        chain: std::sync::Mutex::default(),
+                    });
+                    let mut provider = tls_rustls::crypto::ring::default_provider();
+                    provider
+                        .cipher_suites
+                        .retain(|suite| suite.usable_for_signature_algorithm(alg));
+                    let cfg = tls_rustls::ClientConfig::builder_with_provider(provider.into())
+                        .with_protocol_versions(&[version])
+                        .unwrap()
+                        .dangerous()
+                        .with_custom_certificate_verifier(recorder.clone())
+                        .with_no_client_auth();
+                    let (server_io, end, _) =
+                        negotiate(&config, cfg, usize::MAX, Tamper::None).await;
+                    let case = format!("{:?}, {alg:?}", version.version);
+                    server_io.unwrap();
+                    assert_eq!(end, ClientEnd::Done, "{case}");
+                    assert_eq!(*recorder.chain.lock().unwrap(), expected, "{case}");
+                }
+            }
+        }
     }
 
     /// STATEMENT: Peer certificate chains start with the leaf and order available issuers after it.
@@ -792,6 +1069,67 @@ mod tests {
             tls_rustls::crypto::ring::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
+        }
+    }
+
+    /// Accepts any server certificate and records the chain it receives.
+    ///
+    /// Only the signature schemes of ECDSA keys, with `ecdsa`, or of RSA keys are offered, so
+    /// that the server sends its certificate with that key type.
+    #[derive(Debug)]
+    struct ChainRecorder {
+        ecdsa: bool,
+        chain: std::sync::Mutex<Vec<Bytes>>,
+    }
+
+    impl ServerCertVerifier for ChainRecorder {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, tls_rustls::Error> {
+            *self.chain.lock().unwrap() = std::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|cert| Bytes::copy_from_slice(cert))
+                .collect();
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tls_rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tls_rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            if self.ecdsa {
+                vec![
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ECDSA_NISTP384_SHA384,
+                ]
+            } else {
+                vec![
+                    SignatureScheme::RSA_PSS_SHA256,
+                    SignatureScheme::RSA_PSS_SHA384,
+                    SignatureScheme::RSA_PKCS1_SHA256,
+                    SignatureScheme::RSA_PKCS1_SHA384,
+                ]
+            }
         }
     }
 

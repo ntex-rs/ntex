@@ -42,9 +42,11 @@
 //! certificates stay there. Nothing is added when the chain fails to verify, unless the only
 //! problems are a missing or untrusted root or the leaf's validity period.
 //!
-//! On Windows, use `schannel::set_chain_publishing` to choose the store or turn this off. For
-//! archives from untrusted sources, turn it off or use the current user's store under a
-//! dedicated account.
+//! On Windows, use `schannel::set_chain_publishing` to choose the store or turn this off, or
+//! select `ChainPublishing::MemoryStore` to let Schannel find the chain among the imported
+//! certificates without changing a store. For archives from untrusted sources, use
+//! `MemoryStore`, turn publishing off, or use the current user's store under a dedicated
+//! account.
 //!
 //! Key material is never logged, and `Debug` redacts the key.
 //!

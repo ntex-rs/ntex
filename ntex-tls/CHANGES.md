@@ -1,5 +1,18 @@
 # Changes
 
+## [4.12.6] - 2026-12-16
+
+* schannel: new `ChainPublishing::MemoryStore` sends the chain of imported
+  identities from their own archive certificates, without adding them to a
+  system store, by acquiring credentials with the undocumented
+  `SCH_CRED_MEMORY_STORE_CERT` flag; imported identities keep their import
+  store open for this
+
+* schannel: a `ClientConfig` keeps the `set_chain_publishing` setting read in
+  `set_client_cert`; before, a client certificate set while publishing was off
+  was still published when the credentials were acquired on the first
+  connection, if the setting had changed by then
+
 ## [4.12.5] - 2026-12-15
 
 * schannel: `SspiError` is public; failed SSPI calls in handshakes, record

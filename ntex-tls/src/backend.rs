@@ -83,7 +83,8 @@ pub struct Rustls;
 /// certificates of their chain to an intermediate CA store (see
 /// [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12)).
 /// [`set_chain_publishing`](crate::schannel::set_chain_publishing) selects the
-/// store or turns this off.
+/// store, turns this off, or lets Schannel find the chain among the imported
+/// certificates without changing a store.
 ///
 /// With custom trust roots, Schannel's own validation is disabled. The server
 /// certificate is checked when the server sends it, before the client sends
