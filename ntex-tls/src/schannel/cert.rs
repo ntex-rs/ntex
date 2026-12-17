@@ -42,8 +42,9 @@ use crate::win::{self, Cert, CertStore, ChainContext, NcryptHandle, wide};
 /// Schannel sends the chain it builds from the system stores. For imported
 /// identities, the chain certificates that Schannel can't find there are added
 /// to an intermediate CA store. This happens when the identity is set on a client
-/// configuration or when a server configuration is created with it. See
-/// [`Self::from_pkcs12`] and [`set_chain_publishing`].
+/// configuration or when a server configuration is created with it. With
+/// [`ChainPublishing::MemoryStore`], Schannel finds them among the imported
+/// certificates instead. See [`Self::from_pkcs12`] and [`set_chain_publishing`].
 #[derive(Clone)]
 pub struct Certificate(Arc<CertContext>);
 
@@ -65,7 +66,8 @@ pub enum CertStoreLocation {
 /// which every service on the machine shares. Only a chain that verifies is
 /// added, but it may end in an untrusted root that came with the archive. For
 /// archives from untrusted sources, such as tenant uploads, select
-/// [`Self::UserOnly`] and run under a dedicated account, or select [`Self::Off`].
+/// [`Self::MemoryStore`], [`Self::UserOnly`] and run under a dedicated account,
+/// or [`Self::Off`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChainPublishing {
@@ -80,6 +82,18 @@ pub enum ChainPublishing {
     /// No store is changed. Schannel sends as much of the chain as it can build
     /// from the system stores, which is often the leaf alone.
     Off,
+    /// No store is changed. Credentials with an identity that was imported
+    /// with other certificates are acquired with the `SCH_CRED_MEMORY_STORE_CERT`
+    /// flag. Schannel then also searches the identity's own in-memory store,
+    /// which holds those certificates, and sends the chain it builds without
+    /// adding them to a system store.
+    ///
+    /// Microsoft does not document the flag. The system stores still take part
+    /// in building the chain, and Schannel sends the chain it ranks best. If
+    /// they hold another issuer, for example the self-signed version of a
+    /// cross-signed root in the archive, the chain sent can differ from the
+    /// archive's.
+    MemoryStore,
 }
 
 static CHAIN_PUBLISHING: AtomicU8 = AtomicU8::new(ChainPublishing::MachineThenUser as u8);
@@ -92,19 +106,21 @@ static CHAIN_PUBLISHING: AtomicU8 = AtomicU8::new(ChainPublishing::MachineThenUs
 /// The setting is read when an imported certificate is set on a
 /// [`ClientConfig`](super::ClientConfig::set_client_cert) or when a
 /// [`ServerConfig`](super::ServerConfig::new) is created with it, so call this
-/// function before either. A certificate adds its chain only once, to the stores
-/// selected at that time. While [`ChainPublishing::Off`] is selected, the
-/// certificate adds nothing and is left for a later configuration. Added
-/// certificates stay in their store.
+/// function before either. The configuration keeps the setting it read. A
+/// certificate adds its chain only once, to the stores selected at that time.
+/// While [`ChainPublishing::Off`] or [`ChainPublishing::MemoryStore`] is
+/// selected, the certificate adds nothing and is left for a later configuration.
+/// Added certificates stay in their store.
 pub fn set_chain_publishing(mode: ChainPublishing) {
     CHAIN_PUBLISHING.store(mode as u8, Ordering::Relaxed);
 }
 
 /// The setting of [`set_chain_publishing`].
-fn chain_publishing() -> ChainPublishing {
+pub(crate) fn chain_publishing() -> ChainPublishing {
     match CHAIN_PUBLISHING.load(Ordering::Relaxed) {
         v if v == ChainPublishing::UserOnly as u8 => ChainPublishing::UserOnly,
         v if v == ChainPublishing::Off as u8 => ChainPublishing::Off,
+        v if v == ChainPublishing::MemoryStore as u8 => ChainPublishing::MemoryStore,
         _ => ChainPublishing::MachineThenUser,
     }
 }
@@ -136,7 +152,8 @@ impl Certificate {
     /// machine's store is used. The current user's store is used instead when
     /// access to it is denied, as for a process that is not elevated.
     /// [`set_chain_publishing`] selects the current user's store only, or no
-    /// store.
+    /// store. With [`ChainPublishing::MemoryStore`], no store is changed and
+    /// Schannel searches the archive certificates itself.
     ///
     /// A self-signed root is added only if the chain is still partial, and
     /// adding it does not make it trusted. Added certificates stay in the
@@ -165,7 +182,6 @@ impl Certificate {
         let mut cert = CertContext::new(cert);
         persist_key(&cert.cert)?;
         cert.temp_key = true;
-        // the store can't be enumerated through the context once it is closed
         let mut certs = Vec::new();
         store.find_map(|c| {
             if c.der() != cert.cert.der() {
@@ -173,7 +189,7 @@ impl Certificate {
             }
             None::<()>
         });
-        cert.chain = Some(Chain::new(certs));
+        cert.chain = Some(Chain::new(certs, store));
         Ok(Self(Arc::new(cert)))
     }
 
@@ -319,27 +335,23 @@ impl Certificate {
             .collect::<io::Result<_>>()?;
         persist_pkcs8(&cert.cert, key)?;
         cert.temp_key = true;
-        cert.chain = Some(Chain::new(chain));
+        cert.chain = Some(Chain::new(chain, store));
         Ok(Self(Arc::new(cert)))
     }
 
-    /// Makes the imported chain available to Schannel in the stores selected by
+    /// Makes the imported chain available to Schannel in the stores of `mode`, a setting of
     /// [`set_chain_publishing`], once per certificate.
     ///
-    /// Certificates loaded from system stores are skipped. See [`publish_chain`].
-    pub(crate) fn publish_chain(&self) {
-        self.publish_chain_as(chain_publishing());
-    }
-
-    /// Same as [`Self::publish_chain`], but with the stores of `mode`.
-    ///
-    /// With [`ChainPublishing::Off`], the chain is left for a later call.
-    fn publish_chain_as(&self, mode: ChainPublishing) {
+    /// Certificates loaded from system stores are skipped. With [`ChainPublishing::Off`] and
+    /// [`ChainPublishing::MemoryStore`], the chain is left for a later call. See
+    /// [`publish_chain`].
+    pub(crate) fn publish_chain_as(&self, mode: ChainPublishing) {
         let Some(chain) = &self.0.chain else { return };
-        if mode != ChainPublishing::Off {
-            chain
+        match mode {
+            ChainPublishing::MachineThenUser | ChainPublishing::UserOnly => chain
                 .once
-                .call_once(|| publish_chain(&self.0.cert, &chain.certs, mode));
+                .call_once(|| publish_chain(&self.0.cert, &chain.certs, mode)),
+            ChainPublishing::Off | ChainPublishing::MemoryStore => {}
         }
     }
 }
@@ -363,13 +375,17 @@ struct CertContext {
 struct Chain {
     once: Once,
     certs: Vec<win::CertContext>,
+    /// The store of the leaf, which holds `certs`. A closed store can't be searched through the
+    /// leaf, so it stays open for [`ChainPublishing::MemoryStore`].
+    _store: CertStore,
 }
 
 impl Chain {
-    fn new(certs: Vec<win::CertContext>) -> Self {
+    fn new(certs: Vec<win::CertContext>, store: CertStore) -> Self {
         Self {
             once: Once::new(),
             certs,
+            _store: store,
         }
     }
 }
@@ -790,7 +806,7 @@ fn ca_stores(mode: ChainPublishing) -> io::Result<Vec<(CertStore, &'static str)>
             (CERT_SYSTEM_STORE_CURRENT_USER, "current user"),
         ],
         ChainPublishing::UserOnly => &[(CERT_SYSTEM_STORE_CURRENT_USER, "current user")],
-        ChainPublishing::Off => &[],
+        ChainPublishing::Off | ChainPublishing::MemoryStore => &[],
     };
     let mut stores = Vec::new();
     let mut error = None;
@@ -1310,13 +1326,13 @@ mod tests {
 
         let first = leaf(&[&inter]);
         assert!(!system_builds_chain(first.context()).unwrap());
-        first.publish_chain();
+        first.publish_chain_as(ChainPublishing::MachineThenUser);
         assert!(published(&inter_sha1));
         assert!(!published(&root_sha1));
 
         let second = leaf(&[&inter, &root]);
         assert!(!system_builds_chain(second.context()).unwrap());
-        second.publish_chain();
+        second.publish_chain_as(ChainPublishing::MachineThenUser);
         assert!(published(&inter_sha1));
         assert!(published(&root_sha1));
         assert!(system_builds_chain(second.context()).unwrap());
@@ -1350,7 +1366,7 @@ mod tests {
         let extras = [&other_leaf.0, &other_inter.0, &other_root.0, &inter.0];
         let cert = import(&leaf, &extras);
         assert!(!system_builds_chain(cert.context()).unwrap());
-        cert.publish_chain();
+        cert.publish_chain_as(ChainPublishing::MachineThenUser);
         assert!(published(&inter_sha1));
         for thumbprint in &others {
             assert!(!published(thumbprint));
@@ -1483,7 +1499,7 @@ mod tests {
             assert!(!system_builds_chain(cert.context()).unwrap());
             let (_, errors) = imported_chain(cert.context(), imported(&cert)).unwrap();
             assert_ne!(errors & error, 0, "{}", win::error_names(errors));
-            cert.publish_chain();
+            cert.publish_chain_as(ChainPublishing::MachineThenUser);
         }
         for thumbprint in &thumbprints {
             assert!(!published(thumbprint));
@@ -1517,7 +1533,7 @@ mod tests {
         let cert = import(&leaf, &[&inter.0]);
         let status = build_chain(cert.context(), None).unwrap().error_status();
         assert_ne!(status & CERT_TRUST_IS_NOT_TIME_VALID, 0);
-        cert.publish_chain();
+        cert.publish_chain_as(ChainPublishing::MachineThenUser);
         assert!(published(&inter_sha1));
     }
 
@@ -1547,8 +1563,9 @@ mod tests {
     /// intermediate CA store and does not open the local machine's.
     ///
     /// HOW:
-    /// - Check that `UserOnly` selects only the current user's store, and that
-    ///   `MachineThenUser` selects the local machine's store, then the current user's.
+    /// - Check that `UserOnly` selects only the current user's store, that `MachineThenUser`
+    ///   selects the local machine's store, then the current user's, and that `Off` and
+    ///   `MemoryStore` select none.
     /// - Import a leaf with its intermediate, leaving out the root so that the chain stays
     ///   partial, and publish it with `UserOnly`.
     /// - Check that the intermediate is published and is not in the local machine store.
@@ -1568,6 +1585,8 @@ mod tests {
             names(ChainPublishing::MachineThenUser),
             ["local machine", "current user"]
         );
+        assert!(names(ChainPublishing::Off).is_empty());
+        assert!(names(ChainPublishing::MemoryStore).is_empty());
 
         let root = issue("user only root", true, None);
         let inter = issue("user only inter", true, Some(&root));
@@ -1581,12 +1600,13 @@ mod tests {
         assert!(!in_local_machine(&inter_sha1));
     }
 
-    /// STATEMENT: `ChainPublishing::Off` adds nothing, and the chain is added later when the
-    /// certificate is used with another setting.
+    /// STATEMENT: `ChainPublishing::Off` and `ChainPublishing::MemoryStore` add nothing, and the
+    /// chain is added later when the certificate is used with another setting.
     ///
     /// HOW:
     /// - Import a leaf with its intermediate, leaving out the root so the chain stays partial.
-    /// - Publish it with `Off`, and check that the intermediate is not published.
+    /// - Publish it with `Off` and with `MemoryStore`, and check that the intermediate is not
+    ///   published.
     /// - Publish it again with `MachineThenUser`. Check that the intermediate is published now.
     #[test]
     fn test_publish_chain_off() {
@@ -1599,8 +1619,10 @@ mod tests {
         let _unpublish = Unpublish(vec![inter_sha1]);
 
         let cert = import(&leaf, &[&inter.0]);
-        cert.publish_chain_as(ChainPublishing::Off);
-        assert!(!published(&inter_sha1));
+        for mode in [ChainPublishing::Off, ChainPublishing::MemoryStore] {
+            cert.publish_chain_as(mode);
+            assert!(!published(&inter_sha1), "{mode:?}");
+        }
         cert.publish_chain_as(ChainPublishing::MachineThenUser);
         assert!(published(&inter_sha1));
     }
@@ -1614,8 +1636,10 @@ mod tests {
     /// - In the child, import a leaf with its intermediate, leaving out the root, and set
     ///   `Off`. Set the certificate on a `ClientConfig` and create a `ServerConfig` with it.
     ///   Check that the intermediate is not published.
-    /// - Set `UserOnly` and create another `ServerConfig` with the certificate. Check that the
-    ///   intermediate is published and is not in the local machine store.
+    /// - Set `UserOnly` and acquire the client's credentials. Check that the intermediate is
+    ///   still not published, because the client keeps the setting it read.
+    /// - Create another `ServerConfig` with the certificate. Check that the intermediate is
+    ///   published and is not in the local machine store.
     #[test]
     fn test_set_chain_publishing() {
         use crate::x509::digest::sha1;
@@ -1648,11 +1672,13 @@ mod tests {
 
         let cert = import(&leaf, &[&inter.0]);
         set_chain_publishing(ChainPublishing::Off);
-        let _client = crate::schannel::ClientConfig::new().set_client_cert(cert.clone());
+        let client = crate::schannel::ClientConfig::new().set_client_cert(cert.clone());
         let _server = crate::schannel::ServerConfig::new(cert.clone()).unwrap();
         assert!(!published(&inter_sha1));
 
         set_chain_publishing(ChainPublishing::UserOnly);
+        client.credentials().unwrap();
+        assert!(!published(&inter_sha1));
         let _server = crate::schannel::ServerConfig::new(cert).unwrap();
         assert!(published(&inter_sha1));
         assert!(!in_local_machine(&inter_sha1));
