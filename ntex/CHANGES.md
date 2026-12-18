@@ -1,6 +1,6 @@
 # Changes
 
-## [4.13.2] - unreleased
+## [4.13.2] - 2026-12-18
 
 * http: Encode HTTP/1 request and response heads through a single
   `ntex_bytes::PageWriter`, using `put_separated` for header lines
