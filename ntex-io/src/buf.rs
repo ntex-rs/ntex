@@ -316,6 +316,9 @@ impl Stack {
         let layers = self.borrow();
         let buffer = layers.transport();
         if let Some(mut first_buf) = buffer.read.take() {
+            // read slots hold only non-empty buffers, so the released bytes
+            // must follow the stored ones
+            debug_assert!(!first_buf.is_empty(), "read slot holds an empty buffer");
             first_buf.extend_from_slice(&buf);
             buffer.read.set(Some(first_buf));
         } else if !buf.is_empty() {

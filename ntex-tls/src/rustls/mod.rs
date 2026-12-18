@@ -1113,7 +1113,7 @@ mod tests {
     ///
     /// HOW:
     /// - Complete a handshake, then queue three application data records in the client.
-    /// - Call `write_tls` once with `Records` and check that no record stays queued.
+    /// - Call `write_tls` once with the output pages and check that no record stays queued.
     /// - Decrypt the output and compare it with the written plaintext.
     #[test]
     fn write_tls_takes_all_records() {
@@ -1155,7 +1155,7 @@ mod tests {
         let data = vec![7; 40_000];
         client.writer().write_all(&data).unwrap();
         let mut dst = BytePages::new(BytePageSize::Size16);
-        let n = client.write_tls(&mut stream::Records(&mut dst)).unwrap();
+        let n = client.write_tls(&mut dst).unwrap();
         assert!(!client.wants_write());
         assert_eq!(n, dst.len());
 

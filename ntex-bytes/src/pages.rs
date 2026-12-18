@@ -795,6 +795,15 @@ impl io::Write for BytePages {
         Ok(src.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> Result<usize, io::Error> {
+        let len = bufs.iter().map(|buf| buf.len()).sum();
+        // a writer makes room in a page, skip it when there is nothing to write
+        if len != 0 {
+            io::Write::write_vectored(&mut self.writer(), bufs)?;
+        }
+        Ok(len)
+    }
+
     fn flush(&mut self) -> Result<(), io::Error> {
         Ok(())
     }
@@ -1713,6 +1722,47 @@ mod tests {
         expected.extend_from_slice(b"abcd");
         expected.extend_from_slice(&[4; 100]);
         assert_eq!(&pages.freeze()[..], &expected[..]);
+    }
+
+    /// STATEMENT: `BytePages::write_vectored` appends every slice in order across pages, and a
+    /// write of empty slices leaves a full current page in place.
+    ///
+    /// HOW:
+    /// - Write slices, one empty, that span three `Size4` pages in one call and check the
+    ///   returned length, the page count, and the frozen bytes.
+    /// - Fill the current page, write only empty slices, and check that nothing is written and no
+    ///   new page is started.
+    #[test]
+    fn pages_write_vectored() {
+        let parts = [
+            vec![1; 3000],
+            Vec::new(),
+            vec![2; 3000],
+            vec![3; 5],
+            vec![4; 6000],
+        ];
+        let bufs: Vec<_> = parts.iter().map(|p| io::IoSlice::new(p)).collect();
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        assert_eq!(
+            io::Write::write_vectored(&mut pages, &bufs).unwrap(),
+            12_005
+        );
+        assert!(pages.num_pages() > 2);
+        assert_eq!(&pages.freeze()[..], &parts.concat()[..]);
+
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        let n = pages.chunk_mut().len();
+        // SAFETY: The writable chunk has `n` bytes, all initialized by `write_bytes` before
+        // advancing.
+        unsafe {
+            std::ptr::write_bytes(pages.chunk_mut().as_mut_ptr(), 1, n);
+            pages.advance_mut(n);
+        }
+        assert_eq!(pages.spare(), 0);
+        let empty = [io::IoSlice::new(&[]); 2];
+        assert_eq!(io::Write::write_vectored(&mut pages, &empty).unwrap(), 0);
+        assert_eq!(pages.spare(), 0);
+        assert_eq!(pages.len(), n);
     }
 
     /// STATEMENT: Single-byte writes after a full current page allocate usable storage without adding empty pages.

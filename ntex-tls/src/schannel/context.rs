@@ -1432,8 +1432,8 @@ pub(super) fn handshake_records_len(src: &[u8]) -> usize {
 /// return `InvalidData`. Trailing incomplete messages and non-handshake
 /// records are kept for later steps.
 fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
-    // The records are only scanned until a message is complete. The payload
-    // is copied once, when they are repacked.
+    // The records are only scanned until a message is complete. Then they are
+    // repacked in place.
     let mut rest = &src[..];
     let mut version = [3, 1];
     let mut count = 0;
@@ -1517,7 +1517,7 @@ fn coalesce_handshake_records(src: &mut BytesMut) -> io::Result<Option<usize>> {
 }
 
 /// Rewrites the leading `count` handshake records of `src`, which hold
-/// `total` payload bytes.
+/// `total` payload bytes, in place.
 ///
 /// The first `complete` payload bytes go into new records, followed by records
 /// for the rest of the payload. Returns the length of the records that hold
@@ -1530,39 +1530,60 @@ fn repack_handshake_records(
     total: usize,
 ) -> usize {
     let partial = total - complete;
-    let rest = &src[5 * count + total..];
     let headers = complete.div_ceil(MAX_RECORD) + partial.div_ceil(MAX_RECORD);
-    let mut out = Vec::with_capacity(5 * headers + total + rest.len());
-    let mut payloads = records(src).take(count).map(|(_, payload)| payload);
-    let mut payload: &[u8] = &[];
-    let mut len = 0;
-    for part in [complete, partial] {
-        let mut left = part;
-        while left != 0 {
-            let chunk = left.min(MAX_RECORD);
-            out.extend_from_slice(&[CONTENT_HANDSHAKE, version[0], version[1]]);
-            out.extend_from_slice(&u16::try_from(chunk).unwrap().to_be_bytes());
-            let mut need = chunk;
-            while need != 0 {
-                if payload.is_empty() {
-                    payload = payloads.next().unwrap();
-                }
-                let n = need.min(payload.len());
-                out.extend_from_slice(&payload[..n]);
-                payload = &payload[n..];
-                need -= n;
-            }
-            left -= chunk;
+    let old = 5 * count + total;
+    let new = 5 * headers + total;
+    let rest = src.len() - old;
+
+    // Move the payloads together, after the first header. Each one moves
+    // left, so the headers that are still to be read stay in place.
+    let mut pos = 0;
+    let mut end = 5;
+    for _ in 0..count {
+        let len = usize::from(u16::from_be_bytes([src[pos + 3], src[pos + 4]]));
+        if pos + 5 != end {
+            src.copy_within(pos + 5..pos + 5 + len, end);
         }
-        if len == 0 {
-            len = out.len();
+        pos += 5 + len;
+        end += len;
+    }
+
+    // Move the records that follow to the end of the new records, which is
+    // after the payload.
+    if new > old {
+        src.resize(new + rest, 0);
+    }
+    if new != old {
+        src.copy_within(old..old + rest, new);
+        src.truncate(new + rest);
+    }
+
+    // Spread the payload over the new records, from the last one, so it
+    // moves right over bytes that are already in place.
+    let mut idx = headers;
+    let mut end = total;
+    for part in [partial, complete] {
+        let mut left = part;
+        // the last record of a part holds the remainder
+        let mut size = match part % MAX_RECORD {
+            0 => MAX_RECORD,
+            n => n,
+        };
+        while left != 0 {
+            idx -= 1;
+            let start = end - size;
+            let to = 5 * (idx + 1) + start;
+            if to != 5 + start {
+                src.copy_within(5 + start..5 + end, to);
+            }
+            let [hi, lo] = u16::try_from(size).unwrap().to_be_bytes();
+            src[to - 5..to].copy_from_slice(&[CONTENT_HANDSHAKE, version[0], version[1], hi, lo]);
+            left -= size;
+            end = start;
+            size = MAX_RECORD;
         }
     }
-    drop(payloads);
-    out.extend_from_slice(rest);
-    src.clear();
-    src.extend_from_slice(&out);
-    len
+    5 * complete.div_ceil(MAX_RECORD) + complete
 }
 
 /// Size of a handshake message, including its type and 24-bit length.
@@ -2213,13 +2234,14 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Fragmented handshakes are copied only once the full message is available.
+    /// STATEMENT: Fragmented handshakes are repacked only once the full message is available, and
+    /// in place.
     ///
     /// HOW:
     /// - Check that each incomplete prefix stays unchanged, returns no completed length, and
     ///   allocates nothing.
-    /// - Check that the complete fragmented message is repacked into one record with exactly one
-    ///   allocation.
+    /// - Check that the complete fragmented message is repacked into one record without
+    ///   allocating.
     #[test]
     fn test_fragmented_handshake_allocations() {
         let msg = message(HANDSHAKE_CLIENT_HELLO, 300);
@@ -2237,7 +2259,7 @@ mod tests {
         let (len, count) = allocations(|| coalesce_handshake_records(&mut buf).unwrap());
         assert_eq!(len, Some(full.len()));
         assert_eq!(&buf[..], full);
-        assert_eq!(count, 1, "a complete message is repacked with one copy");
+        assert_eq!(count, 0, "a complete message is repacked in place");
     }
 
     /// STATEMENT: Certificate validation statuses map to the appropriate TLS alerts.
@@ -2440,12 +2462,88 @@ mod tests {
         let mut expected = record(CONTENT_HANDSHAKE, &data[..104]);
         let first = expected.len();
         expected.extend(record(CONTENT_HANDSHAKE, &next[..20]));
-        assert_eq!((len, buf), (Some(first), expected));
+        assert_eq!((len, buf), (Some(first), expected.clone()));
 
         // a single record holding a message and a partial one is split too
-        let (len, buf) = coalesce(&record(CONTENT_HANDSHAKE, &data));
-        assert_eq!(len, Some(first));
-        assert_eq!(buf.len(), first + 25);
+        let src = record(CONTENT_HANDSHAKE, &data);
+        assert_eq!(coalesce(&src), (Some(first), expected));
+    }
+
+    /// STATEMENT: Repacking in place gives the same records as building them in a new buffer, for
+    /// records that shrink, grow, or exceed `MAX_RECORD`, and keeps the bytes that follow.
+    ///
+    /// HOW:
+    /// - Lay out a payload over records of many sizes, from 1,024 one-byte records to two
+    ///   65,535-byte records, and follow them with nothing, one record, or 20,000 bytes.
+    /// - Repack with several `complete` lengths, including `MAX_RECORD` multiples and `total`.
+    /// - Compare the bytes and the returned length with records built from `MAX_RECORD` chunks.
+    #[test]
+    fn test_repack_in_place() {
+        fn expected(payload: &[u8], complete: usize, rest: &[u8]) -> (usize, Vec<u8>) {
+            let mut out = Vec::new();
+            let mut len = 0;
+            for part in [&payload[..complete], &payload[complete..]] {
+                for chunk in part.chunks(MAX_RECORD) {
+                    out.extend(record(CONTENT_HANDSHAKE, chunk));
+                    // `repack_handshake_records` is given version 3.1
+                    let minor = out.len() - chunk.len() - 3;
+                    out[minor] = 1;
+                }
+                if len == 0 {
+                    len = out.len();
+                }
+            }
+            out.extend_from_slice(rest);
+            (len, out)
+        }
+
+        let layouts: [&[usize]; 8] = [
+            &[1, 1, 1, 300],
+            &[300],
+            &[40_000],
+            &[65_535, 65_535],
+            &[MAX_RECORD, MAX_RECORD, 1],
+            &[5, MAX_RECORD - 5, 100, MAX_RECORD],
+            &[3, 70, 4, 9_000, 2, 30_000],
+            &[1; 1024],
+        ];
+        let tails = [
+            Vec::new(),
+            record(CONTENT_APPLICATION_DATA, b"data"),
+            (0..13).cycle().take(20_000).collect(),
+        ];
+        for layout in layouts {
+            let total: usize = layout.iter().sum();
+            let payload: Vec<u8> = (0..251).cycle().take(total).collect();
+            let mut cuts: Vec<usize> = layout
+                .iter()
+                .scan(0, |end, len| {
+                    *end += len;
+                    Some(*end)
+                })
+                .collect();
+            cuts.pop();
+            let records = fragments(&payload, &cuts);
+            let completes = [
+                1,
+                total / 2,
+                MAX_RECORD,
+                2 * MAX_RECORD + 1,
+                total - 1,
+                total,
+            ];
+            for complete in completes.into_iter().filter(|n| (1..=total).contains(n)) {
+                for tail in &tails {
+                    let mut buf = BytesMut::copy_from_slice([&records[..], tail].concat());
+                    let len =
+                        repack_handshake_records(&mut buf, layout.len(), [3, 1], complete, total);
+                    let what = format!("{layout:?} complete {complete} tail {}", tail.len());
+                    let (exp_len, exp) = expected(&payload, complete, tail);
+                    assert_eq!(len, exp_len, "{what}");
+                    assert!(buf[..] == exp[..], "{what}");
+                }
+            }
+        }
     }
 
     /// STATEMENT: Large handshake messages are repacked into records bounded by `MAX_RECORD`.
