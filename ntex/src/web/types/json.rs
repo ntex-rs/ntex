@@ -118,9 +118,12 @@ where
             Err(e) => return e.error_response(st),
         };
 
-        Response::builder(StatusCode::OK)
-            .content_type("application/json")
-            .body(body)
+        let mut resp = Response::with_body(StatusCode::OK, crate::http::body::Body::from(body));
+        resp.headers_mut().insert(
+            crate::http::header::CONTENT_TYPE,
+            crate::http::APPLICATION_JSON,
+        );
+        resp
     }
 }
 

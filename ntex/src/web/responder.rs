@@ -195,55 +195,43 @@ where
 
 impl<St: State> Responder<St> for &'static str {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("text/plain; charset=utf-8")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl<St: State> Responder<St> for &'static [u8] {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("application/octet-stream")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl<St: State> Responder<St> for String {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("text/plain; charset=utf-8")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl<St: State> Responder<St> for &String {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("text/plain; charset=utf-8")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl<St: State> Responder<St> for Bytes {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("application/octet-stream")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl<St: State> Responder<St> for BytesMut {
     async fn respond_to(self, _: &St, _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK)
-            .content_type("application/octet-stream")
-            .body(self)
+        Response::from(self)
     }
 }
 
 impl Responder<()> for () {
     async fn respond_to(self, (): &(), _: &HttpRequest) -> Response {
-        Response::builder(StatusCode::OK).build()
+        Response::new(StatusCode::OK)
     }
 }
 

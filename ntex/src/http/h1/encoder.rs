@@ -1,16 +1,21 @@
 #![allow(clippy::too_many_arguments)]
 use std::{cell::Cell, cmp, marker::PhantomData};
 
+use ntex_bytes::PageWriter;
+
 use crate::http::config::DateService;
 use crate::http::error::EncodeError;
 use crate::http::header::{CONNECTION, CONTENT_LENGTH, DATE, HeaderName, TRANSFER_ENCODING, Value};
-use crate::http::message::{ConnectionType, RequestHead};
+use crate::http::message::{ConnectionType, RequestHead, ResponseHead};
 use crate::http::{HeaderMap, Method, Response, StatusCode, Version, body::BodySize};
 use crate::{util::BytePages, util::Bytes};
 
+/// Bodies and chunks up to this size are copied directly into the current page.
+/// Matches `APPEND_COPY_LIMIT` in `ntex-bytes`.
+pub(super) const SMALL_BODY_SIZE: usize = 4096;
+
 #[derive(Debug)]
 pub(crate) struct MessageEncoder<T: MessageType> {
-    pub(super) length: BodySize,
     pub(super) te: Cell<TransferEncoding>,
     _t: PhantomData<T>,
 }
@@ -18,7 +23,6 @@ pub(crate) struct MessageEncoder<T: MessageType> {
 impl<T: MessageType> Default for MessageEncoder<T> {
     fn default() -> Self {
         MessageEncoder {
-            length: BodySize::None,
             te: Cell::new(TransferEncoding::empty()),
             _t: PhantomData,
         }
@@ -28,7 +32,6 @@ impl<T: MessageType> Default for MessageEncoder<T> {
 impl<T: MessageType> Clone for MessageEncoder<T> {
     fn clone(&self) -> Self {
         MessageEncoder {
-            length: self.length,
             te: self.te.clone(),
             _t: PhantomData,
         }
@@ -42,43 +45,21 @@ pub(crate) trait MessageType: Sized {
 
     fn chunked(&self) -> bool;
 
-    fn encode_status(&self, dst: &mut BytePages);
+    /// Writes the start line and framing header (`content-length` or
+    /// `transfer-encoding: chunked`). Returns whether user-provided
+    /// `content-length` and `transfer-encoding` headers should be skipped.
+    fn encode_start(&self, dst: &mut PageWriter<'_>, version: Version, length: BodySize) -> bool;
 
+    #[inline]
     fn encode_headers(
         &self,
-        dst: &mut BytePages,
+        dst: &mut PageWriter<'_>,
         version: Version,
-        mut length: BodySize,
+        length: BodySize,
         ctype: ConnectionType,
-        extra_headers: Option<HeaderMap>,
-    ) -> Result<(), EncodeError> {
-        let chunked = self.chunked();
-        let mut skip_len = length != BodySize::Stream;
-
-        // Content length
-        if let Some(status) = self.status() {
-            if status == StatusCode::SWITCHING_PROTOCOLS {
-                // no framing headers in 1xx responses, see RFC 9112 section 6.1
-                skip_len = true;
-                length = BodySize::None;
-            } else if is_bodyless(status) {
-                length = BodySize::None;
-            }
-        }
-        match length {
-            BodySize::None => dst.extend_from_slice(b"\r\n"),
-            BodySize::Empty => dst.extend_from_slice(b"\r\ncontent-length: 0\r\n"),
-            BodySize::Sized(len) => write_content_length(len, dst),
-            BodySize::Stream => {
-                if chunked {
-                    skip_len = true;
-                    dst.extend_from_slice(b"\r\ntransfer-encoding: chunked\r\n");
-                } else {
-                    skip_len = false;
-                    dst.extend_from_slice(b"\r\n");
-                }
-            }
-        }
+        extra_headers: Option<&HeaderMap>,
+    ) {
+        let skip_len = self.encode_start(dst, version, length);
 
         // Connection
         match ctype {
@@ -111,7 +92,7 @@ pub(crate) trait MessageType: Sized {
                 }
             }
         };
-        if let Some(extra) = extra_headers.as_ref() {
+        if let Some(extra) = extra_headers {
             for (key, value) in self.headers().iter_inner() {
                 if !extra.contains_key(key) {
                     write(key, value);
@@ -132,10 +113,8 @@ pub(crate) trait MessageType: Sized {
             // msg eof
             dst.extend_from_slice(b"\r\n");
         } else {
-            DateService.set_date_header2(dst);
+            DateService::write_date_header(dst);
         }
-
-        Ok(())
     }
 }
 
@@ -144,20 +123,26 @@ impl MessageType for Response<()> {
         Some(self.head().status)
     }
 
-    /// HTTP/1.0 does not support chunked transfer coding.
     fn chunked(&self) -> bool {
-        self.head().chunked() && self.head().version >= Version::HTTP_11
+        self.head().chunked()
     }
 
     fn headers(&self) -> &HeaderMap {
         &self.head().headers
     }
 
-    fn encode_status(&self, dst: &mut BytePages) {
+    #[inline]
+    fn encode_start(&self, dst: &mut PageWriter<'_>, version: Version, length: BodySize) -> bool {
         let head = self.head();
-
         // the highest supported version, see RFC 9110 section 2.5
-        write_status_line(head.status, head.reason().as_bytes(), dst);
+        if head.status == StatusCode::OK && head.reason.is_none() {
+            let chunked =
+                length == BodySize::Stream && head.chunked() && version >= Version::HTTP_11;
+            write_ok_start(length, chunked, dst);
+            length != BodySize::Stream || chunked
+        } else {
+            encode_non_ok_start(head, version, length, dst)
+        }
     }
 }
 
@@ -166,49 +151,76 @@ impl MessageType for RequestHead {
         None
     }
 
-    /// HTTP/1.0 does not support chunked transfer coding.
     fn chunked(&self) -> bool {
-        self.chunked() && self.version >= Version::HTTP_11
+        RequestHead::chunked(self)
     }
 
     fn headers(&self) -> &HeaderMap {
         self.headers()
     }
 
-    fn encode_status(&self, dst: &mut BytePages) {
-        let method = self.method.as_str().as_bytes();
-        // only HTTP-0.9/1.1
-        let version = match self.version {
-            Version::HTTP_09 => b"HTTP/0.9",
-            Version::HTTP_10 => b"HTTP/1.0",
-            // Version::HTTP_11 => "HTTP/1.1",
-            _ => b"HTTP/1.1",
-        };
-
-        if let (&Method::CONNECT, Some(host)) = (&self.method, self.uri.host()) {
-            // authority-form, see RFC 9112 section 3.2.3
-            let port = self
-                .uri
-                .port_u16()
-                .unwrap_or_else(|| match self.uri.scheme_str() {
-                    Some("https" | "wss") => 443,
-                    _ => 80,
-                });
-            let port = port.to_string();
-            dst.put_slices(&[
-                method,
-                b" ",
-                host.as_bytes(),
-                b":",
-                port.as_bytes(),
-                b" ",
-                version,
-            ]);
-        } else {
-            let target = self.uri.path_and_query().as_str();
-            let target = if target.is_empty() { "/" } else { target };
-            dst.put_slices(&[method, b" ", target.as_bytes(), b" ", version]);
+    #[inline]
+    fn encode_start(&self, dst: &mut PageWriter<'_>, version: Version, length: BodySize) -> bool {
+        encode_request_status(self, dst);
+        match length {
+            BodySize::None => {
+                dst.extend_from_slice(b"\r\n");
+                true
+            }
+            BodySize::Empty => {
+                dst.extend_from_slice(b"\r\ncontent-length: 0\r\n");
+                true
+            }
+            BodySize::Sized(len) => {
+                write_content_length(len, dst);
+                true
+            }
+            BodySize::Stream => {
+                if RequestHead::chunked(self) && version >= Version::HTTP_11 {
+                    dst.extend_from_slice(b"\r\ntransfer-encoding: chunked\r\n");
+                    true
+                } else {
+                    dst.extend_from_slice(b"\r\n");
+                    false
+                }
+            }
         }
+    }
+}
+
+fn encode_request_status(head: &RequestHead, dst: &mut PageWriter<'_>) {
+    let method = head.method.as_str().as_bytes();
+    // only HTTP-0.9/1.1
+    let version = match head.version {
+        Version::HTTP_09 => b"HTTP/0.9",
+        Version::HTTP_10 => b"HTTP/1.0",
+        // Version::HTTP_11 => "HTTP/1.1",
+        _ => b"HTTP/1.1",
+    };
+
+    if let (&Method::CONNECT, Some(host)) = (&head.method, head.uri.host()) {
+        // authority-form, see RFC 9112 section 3.2.3
+        let port = head
+            .uri
+            .port_u16()
+            .unwrap_or_else(|| match head.uri.scheme_str() {
+                Some("https" | "wss") => 443,
+                _ => 80,
+            });
+        let port = port.to_string();
+        dst.put_slices(&[
+            method,
+            b" ",
+            host.as_bytes(),
+            b":",
+            port.as_bytes(),
+            b" ",
+            version,
+        ]);
+    } else {
+        let target = head.uri.path_and_query().as_str();
+        let target = if target.is_empty() { "/" } else { target };
+        dst.put_slices(&[method, b" ", target.as_bytes(), b" ", version]);
     }
 }
 
@@ -243,7 +255,8 @@ impl<T: MessageType> MessageEncoder<T> {
         }
     }
 
-    pub(crate) fn encode(
+    #[inline]
+    fn encode_inner(
         &self,
         dst: &mut BytePages,
         message: &T,
@@ -252,7 +265,8 @@ impl<T: MessageType> MessageEncoder<T> {
         version: Version,
         length: BodySize,
         ctype: ConnectionType,
-        extra_headers: Option<HeaderMap>,
+        extra_headers: Option<&HeaderMap>,
+        body: Option<&[u8]>,
     ) -> Result<ConnectionType, EncodeError> {
         // a response with a bodyless status never sends body bytes
         let length = match message.status() {
@@ -270,43 +284,39 @@ impl<T: MessageType> MessageEncoder<T> {
         };
 
         // transfer encoding
-        if head {
-            self.te.set(TransferEncoding::empty());
+        let mut te = if head {
+            TransferEncoding::empty()
         } else if message.status() == Some(StatusCode::SWITCHING_PROTOCOLS)
             && matches!(length, BodySize::Sized(_) | BodySize::Stream)
         {
             // a `101` response has no framing headers, its body belongs to
             // the new protocol, see RFC 9110 section 15.2.2
-            self.te.set(TransferEncoding::eof());
+            TransferEncoding::eof()
         } else {
-            self.te.set(match length {
+            match length {
                 BodySize::Empty | BodySize::None => TransferEncoding::empty(),
                 BodySize::Sized(len) => TransferEncoding::length(len),
                 BodySize::Stream => {
                     if stream {
                         TransferEncoding::eof()
-                    } else if message.chunked() {
+                    } else if message.chunked() && version >= Version::HTTP_11 {
                         TransferEncoding::chunked()
-                    } else if let Some(len) =
-                        declared_length(message.headers(), extra_headers.as_ref())?
-                    {
+                    } else if let Some(len) = declared_length(message.headers(), extra_headers)? {
                         // an unchunked stream is framed by its declared length
                         TransferEncoding::length(len)
                     } else {
                         TransferEncoding::eof()
                     }
                 }
-            });
-        }
+            }
+        };
 
         // a request body cannot be delimited by connection close, it must have
         // a declared length, see RFC 9112 section 6.3
         if message.status().is_none()
-            && self.te.get().kind == TransferEncodingKind::Eof
+            && te.kind == TransferEncodingKind::Eof
             && !message.headers().contains_key(CONTENT_LENGTH)
-            && !extra_headers
-                .as_ref()
-                .is_some_and(|h| h.contains_key(CONTENT_LENGTH))
+            && !extra_headers.is_some_and(|h| h.contains_key(CONTENT_LENGTH))
         {
             return Err(EncodeError::UnknownLength);
         }
@@ -314,7 +324,7 @@ impl<T: MessageType> MessageEncoder<T> {
         // a response body delimited by connection close ends the connection
         let ctype = if message.status().is_some()
             && !stream
-            && self.te.get().kind == TransferEncodingKind::Eof
+            && te.kind == TransferEncodingKind::Eof
             && ctype == ConnectionType::KeepAlive
         {
             ConnectionType::Close
@@ -322,9 +332,96 @@ impl<T: MessageType> MessageEncoder<T> {
             ctype
         };
 
-        message.encode_status(dst);
-        message.encode_headers(dst, version, length, ctype, extra_headers)?;
+        let mut writer = dst.writer();
+        message.encode_headers(&mut writer, version, length, ctype, extra_headers);
+        if let Some(body) = body {
+            match te.kind {
+                TransferEncodingKind::Length(remaining) if remaining > 0 => {
+                    let len = cmp::min(remaining, body.len() as u64);
+                    writer.extend_from_slice(&body[..len as usize]);
+                    te.kind = TransferEncodingKind::Length(remaining - len);
+                }
+                TransferEncodingKind::Eof if !body.is_empty() => {
+                    writer.extend_from_slice(body);
+                }
+                TransferEncodingKind::Chunked(false) if !body.is_empty() => {
+                    let mut buf = [0u8; 18];
+                    let size = format_chunk_size(body.len(), &mut buf);
+                    writer.put_slices(&[size, body, b"\r\n"]);
+                }
+                _ => (),
+            }
+        }
+        self.te.set(te);
         Ok(ctype)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode(
+        &self,
+        dst: &mut BytePages,
+        message: &T,
+        head: bool,
+        stream: bool,
+        version: Version,
+        length: BodySize,
+        ctype: ConnectionType,
+        extra_headers: Option<&HeaderMap>,
+        body: Option<&[u8]>,
+    ) -> Result<ConnectionType, EncodeError> {
+        self.encode_inner(
+            dst,
+            message,
+            head,
+            stream,
+            version,
+            length,
+            ctype,
+            extra_headers,
+            body,
+        )
+    }
+}
+
+impl MessageEncoder<Response<()>> {
+    pub(crate) fn encode_response(
+        &self,
+        dst: &mut BytePages,
+        message: &Response<()>,
+        head: bool,
+        stream: bool,
+        version: Version,
+        length: BodySize,
+        ctype: ConnectionType,
+        body: Option<&[u8]>,
+    ) -> Result<ConnectionType, EncodeError> {
+        self.encode_inner(
+            dst, message, head, stream, version, length, ctype, None, body,
+        )
+    }
+}
+
+impl MessageEncoder<RequestHead> {
+    pub(crate) fn encode_request(
+        &self,
+        dst: &mut BytePages,
+        message: &RequestHead,
+        version: Version,
+        length: BodySize,
+        ctype: ConnectionType,
+        extra_headers: Option<&HeaderMap>,
+    ) -> Result<ConnectionType, EncodeError> {
+        self.encode_inner(
+            dst,
+            message,
+            false,
+            false,
+            version,
+            length,
+            ctype,
+            extra_headers,
+            None,
+        )
     }
 }
 
@@ -422,7 +519,11 @@ impl TransferEncoding {
                 if msg.is_empty() {
                     true
                 } else {
-                    buf.append(msg);
+                    if msg.len() <= SMALL_BODY_SIZE && !buf.is_empty() {
+                        buf.extend_from_slice(&msg);
+                    } else {
+                        buf.append(msg);
+                    }
                     false
                 }
             }
@@ -444,13 +545,19 @@ impl TransferEncoding {
             TransferEncodingKind::Length(mut remaining) => {
                 if remaining > 0 {
                     if msg.is_empty() {
-                        return remaining == 0;
+                        return false;
                     }
-                    let len = cmp::min(remaining, msg.len() as u64);
+                    let len = cmp::min(remaining, msg.len() as u64) as usize;
 
-                    buf.append(msg.split_to(len as usize));
+                    if len == msg.len() && (len > SMALL_BODY_SIZE || buf.is_empty()) {
+                        buf.append(msg);
+                    } else if len <= SMALL_BODY_SIZE {
+                        buf.extend_from_slice(&msg[..len]);
+                    } else {
+                        buf.append(msg.split_to(len));
+                    }
 
-                    remaining -= len;
+                    remaining -= len as u64;
                     self.kind = TransferEncodingKind::Length(remaining);
                     remaining == 0
                 } else {
@@ -485,8 +592,8 @@ impl TransferEncoding {
 
 /// Writes a `name: value` header line.
 #[inline]
-fn put_header(dst: &mut BytePages, name: &[u8], value: &[u8]) {
-    dst.put_slices(&[name, b": ", value, b"\r\n"]);
+fn put_header(dst: &mut PageWriter<'_>, name: &[u8], value: &[u8]) {
+    dst.put_separated(name, b": ", value, b"\r\n");
 }
 
 #[repr(align(2))]
@@ -502,34 +609,123 @@ const DEC_DIGITS_LUT: DecPairs = {
     DecPairs(pairs)
 };
 
-/// Writes `HTTP/1.1 <code> <reason>`.
-fn write_status_line(status: StatusCode, reason: &[u8], dst: &mut BytePages) {
-    let n = status.as_u16();
+/// Formats `HTTP/1.1 <code> ` for a three-digit status code.
+#[inline]
+fn format_status_line(status: StatusCode) -> [u8; 13] {
+    let n = status.as_u16() as usize;
     let mut line = *b"HTTP/1.1 000 ";
     line[9] = b'0' + (n / 100) as u8;
-    line[10] = b'0' + (n / 10 % 10) as u8;
-    line[11] = b'0' + (n % 10) as u8;
-    dst.put_slices(&[&line, reason]);
+    line[10..12].copy_from_slice(&DEC_DIGITS_LUT.0[n % 100]);
+    line
 }
 
-/// Writes the chunk size line, the size in uppercase hex and CRLF.
-fn write_chunk_size(n: usize, bytes: &mut BytePages) {
+/// Writes `HTTP/1.1 200 OK\r\n` fused with its framing header in a single write.
+#[inline]
+fn write_ok_start(length: BodySize, chunked: bool, dst: &mut PageWriter<'_>) {
+    match length {
+        BodySize::Empty => dst.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n"),
+        BodySize::Sized(n) if n < 10 => {
+            let mut buf = *b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n";
+            buf[33] = (n as u8) + b'0';
+            dst.extend_from_slice(&buf);
+        }
+        BodySize::Sized(n) if n < 100 => {
+            let mut buf = *b"HTTP/1.1 200 OK\r\ncontent-length: 00\r\n";
+            buf[33..35].copy_from_slice(&DEC_DIGITS_LUT.0[n as usize]);
+            dst.extend_from_slice(&buf);
+        }
+        BodySize::Sized(n) if n < 1000 => {
+            let mut buf = *b"HTTP/1.1 200 OK\r\ncontent-length: 000\r\n";
+            buf[33] = ((n / 100) as u8) + b'0';
+            buf[34..36].copy_from_slice(&DEC_DIGITS_LUT.0[(n % 100) as usize]);
+            dst.extend_from_slice(&buf);
+        }
+        BodySize::Sized(n) if n < 10_000 => {
+            let mut buf = *b"HTTP/1.1 200 OK\r\ncontent-length: 0000\r\n";
+            let n = n as usize;
+            buf[33..35].copy_from_slice(&DEC_DIGITS_LUT.0[n / 100]);
+            buf[35..37].copy_from_slice(&DEC_DIGITS_LUT.0[n % 100]);
+            dst.extend_from_slice(&buf);
+        }
+        BodySize::Sized(n) => write_ok_content_length_large(n, dst),
+        BodySize::Stream if chunked => {
+            dst.extend_from_slice(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n");
+        }
+        BodySize::None | BodySize::Stream => dst.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
+    }
+}
+
+fn write_ok_content_length_large(n: u64, dst: &mut PageWriter<'_>) {
+    let mut buf = [0u8; 22];
+    let digits = format_u64_crlf(n, &mut buf);
+    dst.put_slices(&[b"HTTP/1.1 200 OK\r\ncontent-length: ", digits]);
+}
+
+/// Writes a non-200 or custom-reason response status line fused with its framing header.
+fn encode_non_ok_start(
+    head: &ResponseHead,
+    version: Version,
+    mut length: BodySize,
+    dst: &mut PageWriter<'_>,
+) -> bool {
+    let status = head.status;
+    let mut skip_len = length != BodySize::Stream;
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        // no framing headers in 1xx responses, see RFC 9112 section 6.1
+        skip_len = true;
+        length = BodySize::None;
+    } else if is_bodyless(status) {
+        length = BodySize::None;
+    }
+
+    let line = format_status_line(status);
+    let reason = head.reason().as_bytes();
+
+    match length {
+        BodySize::None => dst.put_separated(&line, b"", reason, b"\r\n"),
+        BodySize::Empty => dst.put_separated(&line, b"", reason, b"\r\ncontent-length: 0\r\n"),
+        BodySize::Sized(len) => {
+            let mut buf = [0u8; 22];
+            let digits = format_u64_crlf(len, &mut buf);
+            dst.put_slices(&[&line, reason, b"\r\ncontent-length: ", digits]);
+        }
+        BodySize::Stream => {
+            if head.chunked() && version >= Version::HTTP_11 {
+                skip_len = true;
+                dst.put_separated(&line, b"", reason, b"\r\ntransfer-encoding: chunked\r\n");
+            } else {
+                skip_len = false;
+                dst.put_separated(&line, b"", reason, b"\r\n");
+            }
+        }
+    }
+    skip_len
+}
+
+/// Formats the chunk size line as uppercase hex followed by CRLF.
+#[inline]
+fn format_chunk_size(mut n: usize, buf: &mut [u8; 18]) -> &[u8] {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
     // up to 16 digits for a 64-bit size and CRLF
-    let mut buf = [0u8; 18];
     let digits = if n == 0 { 1 } else { n.ilog2() as usize / 4 + 1 };
-    let mut n = n;
     for pos in (0..digits).rev() {
         buf[pos] = HEX[n & 0xf];
         n >>= 4;
     }
     buf[digits] = b'\r';
     buf[digits + 1] = b'\n';
-    bytes.extend_from_slice(&buf[..digits + 2]);
+    &buf[..digits + 2]
 }
 
-fn write_content_length(n: u64, bytes: &mut BytePages) {
+/// Writes the chunk size line, the size in uppercase hex and CRLF.
+fn write_chunk_size(n: usize, bytes: &mut BytePages) {
+    let mut buf = [0u8; 18];
+    bytes.extend_from_slice(format_chunk_size(n, &mut buf));
+}
+
+#[inline]
+fn write_content_length(n: u64, bytes: &mut PageWriter<'_>) {
     if n < 10 {
         let mut buf = *b"\r\ncontent-length: 0\r\n";
         buf[18] = (n as u8) + b'0';
@@ -631,12 +827,12 @@ mod tests {
         );
         extra_headers.insert(DATE, HeaderValue::from_static("date"));
 
-        let _ = head.encode_headers(
-            &mut bytes,
+        head.encode_headers(
+            &mut bytes.writer(),
             Version::HTTP_11,
             BodySize::Empty,
             ConnectionType::Close,
-            Some(extra_headers),
+            Some(&extra_headers),
         );
         let data = String::from_utf8(Vec::from(bytes.take().unwrap().as_ref())).unwrap();
         assert!(data.contains("content-length: 0\r\n"));
@@ -659,7 +855,7 @@ mod tests {
                 ..Default::default()
             };
             let mut bytes = BytePages::default();
-            head.encode_status(&mut bytes);
+            encode_request_status(&head, &mut bytes.writer());
             String::from_utf8(Vec::from(bytes.take().unwrap().as_ref())).unwrap()
         };
 
@@ -698,8 +894,8 @@ mod tests {
     async fn test_request_without_date() {
         let mut bytes = BytePages::default();
         let head = RequestHead::default();
-        let _ = head.encode_headers(
-            &mut bytes,
+        head.encode_headers(
+            &mut bytes.writer(),
             Version::HTTP_11,
             BodySize::None,
             ConnectionType::KeepAlive,
@@ -729,11 +925,9 @@ mod tests {
             }
             let mut bytes = BytePages::default();
             let enc = MessageEncoder::<RequestHead>::default();
-            enc.encode(
+            enc.encode_request(
                 &mut bytes,
                 &head,
-                false,
-                false,
                 version,
                 BodySize::Stream,
                 ConnectionType::KeepAlive,
@@ -802,7 +996,8 @@ mod tests {
                     Version::HTTP_11,
                     BodySize::Stream,
                     ConnectionType::KeepAlive,
-                    extra,
+                    extra.as_ref(),
+                    None,
                 )?;
                 let _ = bytes.take();
                 Ok::<_, EncodeError>((enc, bytes, ctype))
@@ -938,7 +1133,7 @@ mod tests {
             123_456_789,
             u64::MAX,
         ] {
-            write_content_length(n, &mut b);
+            write_content_length(n, &mut b.writer());
             assert_eq!(
                 b.take().unwrap().as_ref(),
                 format!("\r\ncontent-length: {n}\r\n").as_bytes()
@@ -949,16 +1144,27 @@ mod tests {
     /// STATEMENT: Status-line formatting supports standard and custom three-digit statuses.
     ///
     /// HOW:
-    /// - Encode several status classes with a supplied reason and compare the complete HTTP/1.1 line.
+    /// - Format several status classes and verify the `HTTP/1.1 <code> ` prefix, and encode custom reasons via `encode_non_ok_start`.
     #[test]
     fn test_write_status_line() {
         for n in [100, 101, 200, 204, 404, 599, 999] {
             let status = StatusCode::from_u16(n).unwrap();
+            assert_eq!(
+                &format_status_line(status),
+                format!("HTTP/1.1 {n} ").as_bytes()
+            );
+            let mut res = Response::with_body(status, ());
+            res.head_mut().reason = Some("Reason");
             let mut b = BytePages::default();
-            write_status_line(status, b"Reason", &mut b);
+            encode_non_ok_start(
+                res.head(),
+                Version::HTTP_11,
+                BodySize::None,
+                &mut b.writer(),
+            );
             assert_eq!(
                 b.take().unwrap().as_ref(),
-                format!("HTTP/1.1 {n} Reason").as_bytes()
+                format!("HTTP/1.1 {n} Reason\r\n").as_bytes()
             );
         }
     }
@@ -966,7 +1172,7 @@ mod tests {
     /// STATEMENT: Header and status-line writes preserve data across byte-page boundaries.
     ///
     /// HOW:
-    /// - Vary prefilled capacity so the header ends before, on, and after a page boundary.
+    /// - Vary prefilled capacity so the header and fused `200 OK` start line end before, on, and after a page boundary.
     /// - Drain pages and compare both the untouched prefix and appended header/status bytes.
     #[test]
     fn test_put_header_page_boundary() {
@@ -981,15 +1187,642 @@ mod tests {
         for fill in spare - line.len() - 2..=spare {
             let mut b = BytePages::new(BytePageSize::Size4);
             b.extend_from_slice(&vec![b'.'; fill]);
-            put_header(&mut b, b"x-name", b"value");
-            write_status_line(StatusCode::OK, b"OK", &mut b);
+            {
+                let mut w = b.writer();
+                put_header(&mut w, b"x-name", b"value");
+                write_ok_start(BodySize::Sized(42), false, &mut w);
+            }
 
             let mut data = Vec::new();
             while let Some(chunk) = b.take() {
                 data.extend_from_slice(&chunk);
             }
             assert_eq!(&data[..fill], &vec![b'.'; fill][..]);
-            assert_eq!(&data[fill..], b"x-name: value\r\nHTTP/1.1 200 OK");
+            assert_eq!(
+                &data[fill..],
+                b"x-name: value\r\nHTTP/1.1 200 OK\r\ncontent-length: 42\r\n"
+            );
+        }
+    }
+
+    /// STATEMENT: `MessageEncoder::encode_response` with an inline body writes payload bytes
+    /// directly for length-delimited, EOF, and chunked framing while skipping bodies on `HEAD`
+    /// and bodyless statuses.
+    ///
+    /// HOW:
+    /// - Encode responses with explicit `Date` headers for exact `Sized`, clamped `Sized`, short
+    ///   `Sized`, `HEAD`, `204`/`304`/`100`, `101 Switching Protocols`, chunked `Stream`, and a
+    ///   page-boundary spill.
+    /// - Verify the emitted wire bytes, `is_body_complete()`, and follow-up chunk/EOF behavior for
+    ///   each case.
+    #[test]
+    fn test_encode_with_direct_body() {
+        use crate::util::BytePageSize;
+
+        let drain = |pages: &mut BytePages| -> Vec<u8> {
+            let mut out = Vec::new();
+            while let Some(chunk) = pages.take() {
+                out.extend_from_slice(&chunk);
+            }
+            out
+        };
+
+        let make_res = |status: StatusCode| -> Response<()> {
+            let mut res = Response::with_body(status, ());
+            res.headers_mut().insert(
+                crate::http::header::DATE,
+                HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+            );
+            res
+        };
+
+        // Exact Sized match completes in a single encode call.
+        let enc = MessageEncoder::<Response<()>>::default();
+        let mut pages = BytePages::default();
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(5),
+            ConnectionType::KeepAlive,
+            Some(b"hello"),
+        )
+        .unwrap();
+        assert!(enc.is_body_complete());
+        enc.encode_eof(&mut pages).unwrap();
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(wire.contains("content-length: 5\r\n"), "{wire:?}");
+        assert!(wire.ends_with("\r\n\r\nhello"), "{wire:?}");
+
+        // HEAD response carries Content-Length and no body bytes.
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            true,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(5),
+            ConnectionType::KeepAlive,
+            Some(b"hello"),
+        )
+        .unwrap();
+        assert!(enc.is_body_complete());
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(wire.contains("content-length: 5\r\n"), "{wire:?}");
+        assert!(wire.ends_with("\r\n\r\n"), "{wire:?}");
+
+        // Bodyless statuses (204, 304, 100) omit Content-Length and inline body bytes.
+        for status in [
+            StatusCode::NO_CONTENT,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::CONTINUE,
+        ] {
+            let res = make_res(status);
+            enc.encode_response(
+                &mut pages,
+                &res,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Sized(5),
+                ConnectionType::KeepAlive,
+                Some(b"hello"),
+            )
+            .unwrap();
+            assert!(enc.is_body_complete(), "{status}");
+            let wire = String::from_utf8(drain(&mut pages)).unwrap();
+            assert!(!wire.contains("content-length"), "{status} {wire:?}");
+            assert!(wire.ends_with("\r\n\r\n"), "{status} {wire:?}");
+        }
+
+        // 101 Switching Protocols writes body bytes directly under EOF framing (not complete).
+        let res = make_res(StatusCode::SWITCHING_PROTOCOLS);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(4),
+            ConnectionType::Upgrade,
+            Some(b"tail"),
+        )
+        .unwrap();
+        assert!(!enc.is_body_complete());
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(!wire.contains("content-length"), "{wire:?}");
+        assert!(wire.ends_with("\r\n\r\ntail"), "{wire:?}");
+
+        // Inline body longer than declared Sized is clamped to declared length.
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(3),
+            ConnectionType::KeepAlive,
+            Some(b"abcdef"),
+        )
+        .unwrap();
+        assert!(enc.is_body_complete());
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(wire.ends_with("\r\n\r\nabc"), "{wire:?}");
+
+        // Inline body shorter than declared Sized leaves the remainder for follow-up chunks.
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(6),
+            ConnectionType::KeepAlive,
+            Some(b"ab"),
+        )
+        .unwrap();
+        assert!(!enc.is_body_complete());
+        assert_eq!(enc.remaining_length(), Some(4));
+        assert!(enc.encode_chunk(Bytes::from_static(b"cdef"), &mut pages));
+        assert!(enc.is_body_complete());
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(wire.ends_with("\r\n\r\nabcdef"), "{wire:?}");
+
+        // Chunked Stream with inline body emits chunk framing and leaves EOF trailer pending.
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Stream,
+            ConnectionType::KeepAlive,
+            Some(b"hello"),
+        )
+        .unwrap();
+        assert!(!enc.is_body_complete());
+        enc.encode_eof(&mut pages).unwrap();
+        assert_eq!(enc.te.get().kind, TransferEncodingKind::Chunked(true));
+        let wire = String::from_utf8(drain(&mut pages)).unwrap();
+        assert!(wire.contains("transfer-encoding: chunked\r\n"), "{wire:?}");
+        assert!(
+            wire.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+            "{wire:?}"
+        );
+
+        // Page-boundary spill during inline body write preserves prefix, headers, and body.
+        let mut probe = BytePages::new(BytePageSize::Size4);
+        probe.put_u8(b'x');
+        let cap = probe.chunk_mut().len() + 1;
+        let fill = cap - 20;
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        pages.extend_from_slice(&vec![b'.'; fill]);
+        let body = vec![b'z'; 128];
+        let res = make_res(StatusCode::OK);
+        enc.encode_response(
+            &mut pages,
+            &res,
+            false,
+            false,
+            Version::HTTP_11,
+            BodySize::Sized(body.len() as u64),
+            ConnectionType::KeepAlive,
+            Some(&body),
+        )
+        .unwrap();
+        assert!(enc.is_body_complete());
+        let wire = drain(&mut pages);
+        assert_eq!(&wire[..fill], &vec![b'.'; fill][..]);
+        assert!(wire[fill..].starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(wire.ends_with(&body));
+    }
+
+    /// STATEMENT: `TransferEncoding::encode` preserves framing and clamping for small and large
+    /// chunks on both empty and non-empty `BytePages` buffers.
+    ///
+    /// HOW:
+    /// - Exercise `TransferEncoding::length` with empty chunks, small (`<= 4096 B`) and large
+    ///   (`> 4096 B`) chunks, exact and clamped lengths, into both empty and non-empty `BytePages`.
+    /// - Exercise `TransferEncoding::eof` with small and large chunks on empty and non-empty
+    ///   `BytePages`, verifying output bytes and remaining encoder state.
+    #[test]
+    fn test_transfer_encoding_length_and_eof_chunks() {
+        let drain = |pages: &mut BytePages| -> Vec<u8> {
+            let mut out = Vec::new();
+            while let Some(chunk) = pages.take() {
+                out.extend_from_slice(&chunk);
+            }
+            out
+        };
+
+        // Empty chunk leaves remaining length intact and reports incomplete.
+        let mut te = TransferEncoding::length(5);
+        let mut pages = BytePages::default();
+        assert!(!te.encode(Bytes::new(), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(5));
+
+        // Small chunk into non-empty buffer coalesces and clamps when msg > remaining.
+        pages.extend_from_slice(b"hdr:");
+        assert!(te.encode(Bytes::from_static(b"1234567"), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(0));
+        assert_eq!(drain(&mut pages), b"hdr:12345");
+
+        // Small exact chunk into empty buffer preserves payload.
+        let mut te = TransferEncoding::length(4);
+        assert!(te.encode(Bytes::from_static(b"abcd"), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(0));
+        assert_eq!(drain(&mut pages), b"abcd");
+
+        // Small clamped chunk into empty buffer truncates to remaining length.
+        let mut te = TransferEncoding::length(2);
+        assert!(te.encode(Bytes::from_static(b"abcd"), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(0));
+        assert_eq!(drain(&mut pages), b"ab");
+
+        // Large exact chunk (> SMALL_BODY_SIZE) into non-empty buffer appends intact.
+        let big = Bytes::from(vec![b'B'; SMALL_BODY_SIZE + 50]);
+        let mut te = TransferEncoding::length(big.len() as u64);
+        pages.extend_from_slice(b"pre:");
+        assert!(te.encode(big.clone(), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(0));
+        let out = drain(&mut pages);
+        assert_eq!(&out[..4], b"pre:");
+        assert_eq!(&out[4..], big.as_ref());
+
+        // Large clamped chunk into non-empty buffer emits only remaining bytes.
+        let mut te = TransferEncoding::length((SMALL_BODY_SIZE + 10) as u64);
+        pages.extend_from_slice(b"pre:");
+        assert!(te.encode(big.clone(), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Length(0));
+        let out = drain(&mut pages);
+        assert_eq!(&out[..4], b"pre:");
+        assert_eq!(&out[4..], &big[..SMALL_BODY_SIZE + 10]);
+
+        // EOF encoding: small into empty, small into non-empty, and large into non-empty.
+        let mut te = TransferEncoding::eof();
+        assert!(!te.encode(Bytes::from_static(b"a"), &mut pages));
+        assert!(!te.encode(Bytes::from_static(b"bc"), &mut pages));
+        assert!(!te.encode(big.clone(), &mut pages));
+        assert_eq!(te.kind, TransferEncodingKind::Eof);
+        let out = drain(&mut pages);
+        assert_eq!(&out[..3], b"abc");
+        assert_eq!(&out[3..], big.as_ref());
+    }
+
+    /// STATEMENT: Response start-line encoding produces identical HTTP/1.1 status and framing
+    /// lines across the `200 OK` fast path, custom reasons, non-200 statuses, and page spills.
+    ///
+    /// HOW:
+    /// - Encode `200 OK` responses across `None` (`HEAD`), `Empty`, `Sized` digit boundaries
+    ///   through `u64::MAX`, and chunked/unchunked `Stream` variants, verifying user framing
+    ///   headers are skipped or preserved appropriately.
+    /// - Encode `200` with a custom reason, `101`, `204`, `304`, `404`, and `599` (no canonical
+    ///   reason), plus page-boundary spills for both fast and general paths.
+    #[test]
+    fn test_response_start_line_fast_and_general_paths() {
+        use crate::util::BytePageSize;
+
+        let drain = |pages: &mut BytePages| -> String {
+            let mut out = Vec::new();
+            while let Some(chunk) = pages.take() {
+                out.extend_from_slice(&chunk);
+            }
+            String::from_utf8(out).unwrap()
+        };
+
+        let make_res = |status: StatusCode| -> Response<()> {
+            let mut res = Response::with_body(status, ());
+            res.headers_mut().insert(
+                DATE,
+                HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+            );
+            res
+        };
+
+        // 200 OK across all Sized digit-width branches up to u64::MAX.
+        let enc = MessageEncoder::<Response<()>>::default();
+        for n in [
+            0,
+            1,
+            9,
+            10,
+            13,
+            99,
+            100,
+            999,
+            1_000,
+            4_096,
+            9_999,
+            10_000,
+            99_999,
+            123_456_789,
+            u64::MAX,
+        ] {
+            let mut pages = BytePages::default();
+            let mut res = make_res(StatusCode::OK);
+            res.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("999"));
+            enc.encode_response(
+                &mut pages,
+                &res,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Sized(n),
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            let wire = drain(&mut pages);
+            assert_eq!(
+                wire,
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {n}\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+                )
+            );
+        }
+
+        // 200 OK with Empty, HEAD (BodySize::None), chunked Stream, and unchunked Stream.
+        {
+            let mut pages = BytePages::default();
+            let res = make_res(StatusCode::OK);
+            enc.encode_response(
+                &mut pages,
+                &res,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Empty,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            enc.encode_response(
+                &mut pages,
+                &res,
+                true,
+                false,
+                Version::HTTP_11,
+                BodySize::None,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 200 OK\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            let mut chunked_res = make_res(StatusCode::OK);
+            chunked_res
+                .headers_mut()
+                .insert(TRANSFER_ENCODING, HeaderValue::from_static("custom"));
+            enc.encode_response(
+                &mut pages,
+                &chunked_res,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Stream,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            let mut unchunked = make_res(StatusCode::OK);
+            unchunked.head_mut().no_chunking(true);
+            unchunked
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("7"));
+            enc.encode_response(
+                &mut pages,
+                &unchunked,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Stream,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            let wire = drain(&mut pages);
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire:?}");
+            assert!(wire.contains("content-length: 7\r\n"), "{wire:?}");
+            assert!(
+                wire.contains("date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
+                "{wire:?}"
+            );
+            assert!(wire.ends_with("\r\n\r\n"), "{wire:?}");
+
+            // HTTP/1.0 stream disables chunking and preserves user content-length.
+            let mut h10 = make_res(StatusCode::OK);
+            h10.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("7"));
+            enc.encode_response(
+                &mut pages,
+                &h10,
+                false,
+                false,
+                Version::HTTP_10,
+                BodySize::Stream,
+                ConnectionType::Close,
+                None,
+            )
+            .unwrap();
+            let wire = drain(&mut pages);
+            assert!(
+                wire.starts_with("HTTP/1.1 200 OK\r\nconnection: close\r\n"),
+                "{wire:?}"
+            );
+            assert!(wire.contains("content-length: 7\r\n"), "{wire:?}");
+            assert!(
+                wire.contains("date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
+                "{wire:?}"
+            );
+            assert!(wire.ends_with("\r\n\r\n"), "{wire:?}");
+        }
+
+        // 200 with a custom reason must bypass the "200 OK" fast path.
+        {
+            let mut pages = BytePages::default();
+            let mut res = make_res(StatusCode::OK);
+            res.head_mut().reason = Some("All Good");
+            enc.encode_response(
+                &mut pages,
+                &res,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Sized(12),
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 200 All Good\r\ncontent-length: 12\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+        }
+
+        // Non-200 statuses: 101, 204, 304, 404 (Empty/Sized/Stream), and 599 (empty reason).
+        {
+            let mut pages = BytePages::default();
+            let mut s101 = make_res(StatusCode::SWITCHING_PROTOCOLS);
+            s101.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+            enc.encode_response(
+                &mut pages,
+                &s101,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Sized(5),
+                ConnectionType::Upgrade,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            for (status, expected_line) in [
+                (StatusCode::NO_CONTENT, "HTTP/1.1 204 No Content\r\n"),
+                (StatusCode::NOT_MODIFIED, "HTTP/1.1 304 Not Modified\r\n"),
+            ] {
+                let res = make_res(status);
+                enc.encode_response(
+                    &mut pages,
+                    &res,
+                    false,
+                    false,
+                    Version::HTTP_11,
+                    BodySize::Sized(10),
+                    ConnectionType::KeepAlive,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    drain(&mut pages),
+                    format!("{expected_line}date: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n")
+                );
+            }
+
+            let res404 = make_res(StatusCode::NOT_FOUND);
+            enc.encode_response(
+                &mut pages,
+                &res404,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Empty,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            enc.encode_response(
+                &mut pages,
+                &res404,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Stream,
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 404 Not Found\r\ntransfer-encoding: chunked\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+
+            let res599 = make_res(StatusCode::from_u16(599).unwrap());
+            enc.encode_response(
+                &mut pages,
+                &res599,
+                false,
+                false,
+                Version::HTTP_11,
+                BodySize::Sized(3),
+                ConnectionType::KeepAlive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                drain(&mut pages),
+                "HTTP/1.1 599 \r\ncontent-length: 3\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+            );
+        }
+
+        // Page-boundary spills for fast-path small, fast-path large, chunked, and non-200 starts.
+        let mut probe = BytePages::new(BytePageSize::Size4);
+        probe.put_u8(b'x');
+        let spare = probe.chunk_mut().len() + 1;
+        for fill in [spare - 40, spare - 20, spare - 1, spare] {
+            for (status, size, expected) in [
+                (
+                    StatusCode::OK,
+                    BodySize::Sized(13),
+                    "HTTP/1.1 200 OK\r\ncontent-length: 13\r\n",
+                ),
+                (
+                    StatusCode::OK,
+                    BodySize::Sized(100_000),
+                    "HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n",
+                ),
+                (
+                    StatusCode::OK,
+                    BodySize::Stream,
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n",
+                ),
+                (
+                    StatusCode::NOT_FOUND,
+                    BodySize::Sized(9),
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n",
+                ),
+            ] {
+                let mut pages = BytePages::new(BytePageSize::Size4);
+                pages.extend_from_slice(&vec![b'.'; fill]);
+                let res = make_res(status);
+                enc.encode_response(
+                    &mut pages,
+                    &res,
+                    false,
+                    false,
+                    Version::HTTP_11,
+                    size,
+                    ConnectionType::KeepAlive,
+                    None,
+                )
+                .unwrap();
+                let wire = drain(&mut pages);
+                assert!(wire[..fill].bytes().all(|b| b == b'.'));
+                assert_eq!(
+                    &wire[fill..],
+                    format!("{expected}date: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n")
+                );
+            }
         }
     }
 }

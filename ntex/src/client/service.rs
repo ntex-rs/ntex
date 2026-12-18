@@ -4,10 +4,13 @@ use serde::Serialize;
 
 use crate::http::body::{Body, BodyStream};
 use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use crate::http::{Message, Payload, RequestHead, ResponseHead, error::HttpError};
+use crate::http::{APPLICATION_JSON, Message, Payload, RequestHead, ResponseHead};
 use crate::{Cfg, time::Millis, util::Bytes, util::Stream};
 
 use super::{ClientConfig, error::ClientError};
+
+const APPLICATION_FORM_URLENCODED: HeaderValue =
+    HeaderValue::from_static("application/x-www-form-urlencoded");
 
 #[derive(Debug)]
 /// HTTP response passed through client middleware.
@@ -88,7 +91,7 @@ impl ServiceRequest {
         self.body = crate::http::json::to_bytes(value)
             .map_err(|e| ClientError::Error(Rc::new(e)))?
             .into();
-        self.set_header_if_none(header::CONTENT_TYPE, "application/json")?;
+        self.set_header_if_none(header::CONTENT_TYPE, APPLICATION_JSON);
         Ok(())
     }
 
@@ -96,7 +99,7 @@ impl ServiceRequest {
         self.body = serde_urlencoded::to_string(value)
             .map_err(|e| ClientError::Error(Rc::new(e)))?
             .into();
-        self.set_header_if_none(header::CONTENT_TYPE, "application/x-www-form-urlencoded")?;
+        self.set_header_if_none(header::CONTENT_TYPE, APPLICATION_FORM_URLENCODED);
         Ok(())
     }
 
@@ -108,17 +111,9 @@ impl ServiceRequest {
         self.body = BodyStream::new(stream).into();
     }
 
-    fn set_header_if_none<V>(&mut self, key: HeaderName, value: V) -> Result<(), HttpError>
-    where
-        HeaderValue: TryFrom<V>,
-        <HeaderValue as TryFrom<V>>::Error: Into<HttpError>,
-    {
+    fn set_header_if_none(&mut self, key: HeaderName, value: HeaderValue) {
         if !self.head.headers.contains_key(&key) {
-            self.head
-                .headers
-                .insert(key, HeaderValue::try_from(value).map_err(Into::into)?);
+            self.head.headers.insert(key, value);
         }
-
-        Ok(())
     }
 }

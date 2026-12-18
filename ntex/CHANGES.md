@@ -1,5 +1,22 @@
 # Changes
 
+## [4.13.2] - unreleased
+
+* http: Encode HTTP/1 request and response heads through a single
+  `ntex_bytes::PageWriter`, using `put_separated` for header lines
+
+* http: Write small HTTP/1 response bodies (up to 4 KiB) directly onto the
+  head's `PageWriter` and avoid extra `BytePage` wrapping for small
+  `TransferEncoding` chunks
+
+* http: Decode HTTP/1 headers in batches using
+  `ntex_httparse::parse_headers_with_state` and fast-path `Connection` header
+  parsing (`keep-alive` and `close`)
+
+* http/web: Use `const HeaderValue::from_static` for static content-type and
+  upgrade header values in responses, responders, client form/JSON helpers, and
+  WebSocket handshakes, avoiding runtime validation and heap allocations
+
 ## [4.13.1] - 2026-12-15
 
 * web: `HttpServer::bind_uds` works on Windows 10 1803 or later with the neon

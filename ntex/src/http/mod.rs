@@ -22,6 +22,7 @@ pub mod h2;
 pub mod test;
 
 pub(crate) use self::message::{CurrentIo, IoAccess, Message};
+pub(crate) use self::response::{APPLICATION_JSON, TEXT_PLAIN_UTF8};
 
 pub use self::config::{DateService, HttpServiceConfig, KeepAlive};
 pub use self::error::ResponseError;

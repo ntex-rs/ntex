@@ -2,7 +2,6 @@
 use std::{any::Any, future, io, mem, pin::Pin, rc::Rc, task::Context, task::Poll, task::ready};
 
 use crate::channel::bstream;
-use crate::codec::Encoder;
 use crate::io::{CloseReason, Decoded, Filter, Io, IoStatusUpdate, RecvError};
 use crate::service::pipeline::{Pipeline, PipelineCall};
 use crate::util::{Bytes, clone_io_error};
@@ -15,6 +14,7 @@ use crate::http::{
 };
 
 use super::control::{Control, ControlAck, ControlResult, ServiceDisconnectReason};
+use super::encoder::SMALL_BODY_SIZE;
 use super::payload::{Payload, PayloadSender};
 use super::{Message, ProtocolError, codec::Codec, codec::CodecMessage};
 use super::{timer::Timer, timer::Timers};
@@ -479,7 +479,7 @@ where
         if self.io.is_active() {
             // a small in-memory body is encoded together with the head
             let small = if self.payload.is_none() && self.pending_payload_error.is_none() {
-                take_small_body(&mut body, size)
+                small_body(&mut body, size)
             } else {
                 None
             };
@@ -487,17 +487,16 @@ where
             let result = if let Some(chunk) = small {
                 // the next request read flushes the response under write backpressure
                 let codec = &self.codec;
-                self.io
+                let res = self
+                    .io
                     .with_write_src(|buf| {
-                        codec.encode(Message::Item((msg, size)), buf)?;
-                        // no body bytes are sent, for example to a HEAD request
-                        if codec.is_body_complete() {
-                            Ok(())
-                        } else {
-                            codec.encode(Message::Chunk(Some(chunk)), buf)
-                        }
+                        codec.encode_response(&msg, size, Some(chunk.as_ref()), buf)
                     })
-                    .unwrap_or(Ok(()))
+                    .unwrap_or(Ok(()));
+                if res.is_ok() && !codec.is_body_complete() {
+                    *chunk = Bytes::new();
+                }
+                res
             } else {
                 self.io
                     .encode(Message::Item((msg, size)), &self.codec)
@@ -1240,29 +1239,26 @@ fn write_timeout_error() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Write backpressure timeout")
 }
 
-/// Bodies up to this size are encoded together with the response head.
-const SMALL_BODY_SIZE: u64 = 4096;
-
-/// Takes the bytes of a small in-memory body, leaving the body empty.
-fn take_small_body<B: MessageBody>(body: &mut ResponseBody<B>, size: BodySize) -> Option<Bytes> {
-    if !matches!(size, BodySize::Sized(len) if len > 0 && len <= SMALL_BODY_SIZE) {
+/// Returns the bytes of a small in-memory body so it can be encoded together
+/// with the response head.
+fn small_body<B: MessageBody>(body: &mut ResponseBody<B>, size: BodySize) -> Option<&mut Bytes> {
+    if !matches!(size, BodySize::Sized(len) if len > 0 && len <= SMALL_BODY_SIZE as u64) {
         return None;
     }
-    let bytes = match body {
-        ResponseBody::Other(Body::Bytes(b)) => b,
+    match body {
+        ResponseBody::Other(Body::Bytes(b)) => Some(b),
         ResponseBody::Body(b) => {
             let b: &mut dyn Any = b;
             if b.is::<Bytes>() {
-                b.downcast_mut::<Bytes>()?
+                b.downcast_mut::<Bytes>()
             } else if let Some(Body::Bytes(b)) = b.downcast_mut::<Body>() {
-                b
+                Some(b)
             } else {
-                return None;
+                None
             }
         }
-        ResponseBody::Other(_) => return None,
-    };
-    Some(mem::take(bytes))
+        ResponseBody::Other(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -2677,27 +2673,24 @@ mod tests {
         assert!(client.is_server_dropped());
     }
 
-    /// STATEMENT: Only nonempty in-memory bodies of at most 4 KiB are taken for encoding with the response head.
+    /// STATEMENT: Only nonempty in-memory bodies of at most 4 KiB are borrowed for encoding with the response head.
     ///
     /// HOW:
-    /// - Take bodies stored as `Body::Bytes`, as a concrete `Bytes`, and as a concrete `Body`, and check the bytes and the emptied body.
-    /// - Check that empty, 4,097-byte, and boxed `Body::Message` bodies are left in place.
+    /// - Inspect bodies stored as `Body::Bytes`, as a concrete `Bytes`, and as a concrete `Body`, and check the returned slice.
+    /// - Check that empty, 4,097-byte, and boxed `Body::Message` bodies return `None` and stay untouched.
     #[test]
-    fn test_take_small_body() {
+    fn test_small_body() {
         let mut body = ResponseBody::<Body>::Other(Body::from("ok"));
         let size = body.size();
-        assert_eq!(take_small_body(&mut body, size).unwrap(), "ok");
-        assert_eq!(body.size(), BodySize::Sized(0));
+        assert_eq!(small_body(&mut body, size).unwrap().as_ref(), b"ok");
 
         let mut body = ResponseBody::Body(Bytes::from("x".repeat(4096)));
         let size = body.size();
-        assert_eq!(take_small_body(&mut body, size).unwrap().len(), 4096);
-        assert_eq!(body.size(), BodySize::Sized(0));
+        assert_eq!(small_body(&mut body, size).unwrap().len(), 4096);
 
         let mut body = ResponseBody::Body(Body::from("ok"));
         let size = body.size();
-        assert_eq!(take_small_body(&mut body, size).unwrap(), "ok");
-        assert_eq!(body.size(), BodySize::Sized(0));
+        assert_eq!(small_body(&mut body, size).unwrap().as_ref(), b"ok");
 
         for mut body in [
             ResponseBody::Body(Body::Empty),
@@ -2705,7 +2698,7 @@ mod tests {
             ResponseBody::Body(Body::from_message(Bytes::from("ok"))),
         ] {
             let size = body.size();
-            assert!(take_small_body(&mut body, size).is_none());
+            assert!(small_body(&mut body, size).is_none());
             assert_eq!(body.size(), size);
         }
     }
@@ -2743,6 +2736,76 @@ mod tests {
 
         client.close().await;
         assert!(client.is_server_dropped());
+    }
+
+    /// STATEMENT: Small bodies on `204`/`304` responses are omitted without breaking keep-alive,
+    /// and a small body on `101 Switching Protocols` is emitted exactly once.
+    ///
+    /// HOW:
+    /// - Pipeline `204`, `304`, and `200` requests where all responses attach a small body; check
+    ///   that `204` and `304` omit `content-length` and body bytes while the following `200` keeps
+    ///   its body intact.
+    /// - Send a request returning `101 Switching Protocols` with a small `Bytes` body and check
+    ///   that the body bytes appear exactly once on the wire.
+    #[crate::rt_test]
+    async fn test_small_body_special_statuses() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        spawn_h1(server, async |req: Request| {
+            let res = match req.path() {
+                "/204" => Response::NoContent().body("ignored"),
+                "/304" => Response::NotModified().body("ignored"),
+                _ => Response::Ok().body("ok"),
+            };
+            Ok::<_, io::Error>(res)
+        });
+
+        client.write(
+            "GET /204 HTTP/1.1\r\nhost: localhost\r\n\r\n\
+             GET /304 HTTP/1.1\r\nhost: localhost\r\n\r\n\
+             GET /200 HTTP/1.1\r\nhost: localhost\r\n\r\n",
+        );
+        sleep(Millis(50)).await;
+
+        let data = String::from_utf8(client.read_any().to_vec()).unwrap();
+        let responses: Vec<_> = data.split("HTTP/1.1 ").skip(1).collect();
+        assert_eq!(responses.len(), 3, "{data:?}");
+        assert!(responses[0].starts_with("204 No Content\r\n"), "{data:?}");
+        assert!(!responses[0].contains("content-length"), "{data:?}");
+        assert!(responses[0].ends_with("\r\n\r\n"), "{data:?}");
+        assert!(responses[1].starts_with("304 Not Modified\r\n"), "{data:?}");
+        assert!(!responses[1].contains("content-length"), "{data:?}");
+        assert!(responses[1].ends_with("\r\n\r\n"), "{data:?}");
+        assert!(responses[2].starts_with("200 OK\r\n"), "{data:?}");
+        assert!(responses[2].ends_with("\r\n\r\nok"), "{data:?}");
+        assert!(!data.contains("ignored"), "{data:?}");
+        assert!(!client.is_server_dropped());
+
+        client.close().await;
+        assert!(client.is_server_dropped());
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        spawn_h1(server, async |_| {
+            Ok::<_, io::Error>(
+                Response::builder(StatusCode::SWITCHING_PROTOCOLS)
+                    .body(Bytes::from_static(b"upgrade-tail")),
+            )
+        });
+
+        client.write("GET /up HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        sleep(Millis(50)).await;
+
+        let data = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert!(
+            data.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{data:?}"
+        );
+        assert!(!data.contains("content-length"), "{data:?}");
+        assert_eq!(data.matches("upgrade-tail").count(), 1, "{data:?}");
+        assert!(data.ends_with("\r\n\r\nupgrade-tail"), "{data:?}");
+
+        client.close().await;
     }
 
     /// STATEMENT: Write backpressure stops pipelined dispatch when small bodies are written with their heads.

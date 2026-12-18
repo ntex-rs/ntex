@@ -222,7 +222,7 @@ impl Encoder for ClientCodec {
 
     fn encode(&self, item: Self::Item, dst: &mut BytePages) -> Result<(), Self::Error> {
         match item {
-            Message::Item(mut req) => {
+            Message::Item(req) => {
                 let inner = &self.inner;
                 inner.version.set(req.head.version);
                 let mut flags = inner.flags.get();
@@ -253,16 +253,13 @@ impl Encoder for ClientCodec {
                     req.size
                 };
 
-                let headers = req.headers.take();
-                inner.encoder.encode(
+                inner.encoder.encode_request(
                     dst,
                     &req.head,
-                    false,
-                    false,
                     inner.version.get(),
                     size,
                     inner.ctype.get(),
-                    headers,
+                    req.headers.as_ref(),
                 )?;
             }
             Message::Chunk(Some(bytes)) => {
