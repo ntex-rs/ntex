@@ -405,6 +405,121 @@ mod tests {
         assert!(server.query::<PeerCert>().as_ref().is_none());
     }
 
+    /// STATEMENT: Both ends of a connection keep the temporary keys of their imported
+    /// identities after the configuration and the certificates drop. Each end deletes its key
+    /// when it drops.
+    ///
+    /// HOW:
+    /// - Import a server and a client identity from separate PKCS#12 archives, and connect
+    ///   with a requested client certificate.
+    /// - Drop the server configuration and both certificates. Check that both keys still exist
+    ///   and that data passes in both directions.
+    /// - Drop the client end and check that only the client key is gone. Then drop the server
+    ///   end and check that the server key is gone too.
+    #[ntex::test]
+    async fn test_connection_keeps_key() {
+        use crate::schannel::cert::{key_exists, key_name};
+
+        let (server_cert, client_cert) = (identity(), identity());
+        let (server_key, client_key) = (key_name(&server_cert), key_name(&client_cert));
+        let config = ServerConfig::new(server_cert)
+            .unwrap()
+            .request_client_cert(true);
+        let client_cfg = client_config().set_client_cert(client_cert);
+        let (client, server) = connected(&config, client_cfg, "localhost").await;
+        drop(config);
+        assert!(key_exists(&server_key));
+        assert!(key_exists(&client_key));
+
+        client
+            .send(Bytes::from_static(b"ping"), &BytesCodec)
+            .await
+            .unwrap();
+        assert_eq!(server.recv(&BytesCodec).await.unwrap().unwrap(), "ping");
+        server
+            .send(Bytes::from_static(b"pong"), &BytesCodec)
+            .await
+            .unwrap();
+        assert_eq!(client.recv(&BytesCodec).await.unwrap().unwrap(), "pong");
+
+        drop(client);
+        assert!(!key_exists(&client_key));
+        assert!(key_exists(&server_key));
+        drop(server);
+        assert!(!key_exists(&server_key));
+    }
+
+    /// STATEMENT: Identities loaded from a system store never delete the store's private keys.
+    /// This holds for a server certificate selected by thumbprint or by subject, through
+    /// `Certificate` and `IdentitySource`, and for the Schannel certificate of a store
+    /// `ClientIdentity`.
+    ///
+    /// HOW:
+    /// - Install a server and a client certificate with EC keys in `Cert:\CurrentUser\My`.
+    /// - Load the server certificate with `Certificate::from_store`,
+    ///   `Certificate::from_store_by_subject` and a `subject=` `IdentitySource`. Load the client
+    ///   certificate as a `ClientIdentity` by thumbprint and take its Schannel certificate.
+    /// - With each server certificate, accept a connection requesting the client certificate,
+    ///   and check that each end receives the other's certificate.
+    /// - After all of them drop, check that both keys still exist.
+    #[ntex::test]
+    async fn test_store_identities_keep_keys() {
+        use crate::schannel::CertStoreLocation;
+        use crate::schannel::cert::{key_exists, key_name};
+        use crate::utils::testing::UserCerts;
+        use crate::x509::{ClientIdentity, IdentitySource};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = format!("{}-{nanos}", std::process::id());
+        let server_name = format!("ntex-tls keep server {id}");
+        let client_name = format!("ntex-tls keep client {id}");
+        let san = testgen::San::default();
+        let (server_key, client_key) = (testgen::key(), testgen::key());
+        let server = testgen::cert(&server_name, false, None, &server_key, &san, (-1, 10));
+        let client = testgen::cert(&client_name, false, None, &client_key, &san, (-1, 10));
+        let _installed = UserCerts::install(&[(&server, &server_key), (&client, &client_key)], &[]);
+
+        let location = CertStoreLocation::CurrentUser;
+        let source = |select: String| {
+            format!("cert:CurrentUser\\My\\{select}")
+                .parse::<IdentitySource>()
+                .unwrap()
+        };
+        let client_cert = ClientIdentity::load(&source(hex::encode(client.sha1())))
+            .unwrap()
+            .key()
+            .schannel_cert()
+            .unwrap();
+        let server_certs = [
+            Certificate::from_store(location, "MY", server.sha1()).unwrap(),
+            Certificate::from_store_by_subject(location, "MY", &server_name).unwrap(),
+            source(format!("subject={server_name}"))
+                .load()
+                .unwrap()
+                .schannel()
+                .clone(),
+        ];
+        let keys = [key_name(&server_certs[0]), key_name(&client_cert)];
+        for (i, server_cert) in server_certs.into_iter().enumerate() {
+            let config = ServerConfig::new(server_cert)
+                .unwrap()
+                .request_client_cert(true);
+            let client_cfg = client_config().set_client_cert(client_cert.clone());
+            let (client_io, server_io) = connected(&config, client_cfg, "localhost").await;
+            let peer = client_io.query::<PeerCert>().as_ref().map(|c| c.0.clone());
+            assert_eq!(peer.as_deref(), Some(server.der().as_ref()), "{i}");
+            let peer = server_io.query::<PeerCert>().as_ref().map(|c| c.0.clone());
+            assert_eq!(peer.as_deref(), Some(client.der().as_ref()), "{i}");
+        }
+        drop(client_cert);
+        for key in &keys {
+            assert!(key_exists(key));
+        }
+    }
+
     /// A leaf with its key, issued through its own intermediate and root.
     struct IssuedChain {
         leaf: crate::x509::Certificate,
@@ -538,57 +653,14 @@ mod tests {
     #[ntex::test]
     async fn test_memory_store_two_identities() {
         use crate::schannel::CertStoreLocation;
-
-        /// Certificates installed in the current user's stores, removed with the leaf's key on
-        /// drop.
-        struct Installed {
-            leaf: String,
-            inter: String,
-            dir: std::path::PathBuf,
-        }
-
-        impl Drop for Installed {
-            fn drop(&mut self) {
-                powershell(&format!(
-                    "Remove-Item Cert:\\CurrentUser\\My\\{} -DeleteKey; \
-                     Remove-Item Cert:\\CurrentUser\\CA\\{}",
-                    self.leaf, self.inter
-                ));
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        fn powershell(script: &str) -> bool {
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .env_remove("PSModulePath")
-                .status()
-                .is_ok_and(|status| status.success())
-        }
+        use crate::utils::testing::UserCerts;
 
         let rsa = IssuedChain::new("two identities rsa", testgen::rsa_key);
         let ecdsa = IssuedChain::new("two identities ecdsa", testgen::key);
         let stored = IssuedChain::new("two identities stored", testgen::key);
 
-        let dir =
-            std::env::temp_dir().join(format!("ntex-tls-{}-two-identities", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (pfx, cer) = (dir.join("leaf.pfx"), dir.join("inter.cer"));
-        let _installed = Installed {
-            leaf: hex::encode_upper(stored.leaf.sha1()),
-            inter: hex::encode_upper(stored.inter.sha1()),
-            dir,
-        };
-        std::fs::write(&pfx, testgen::pkcs12(&stored.leaf, &stored.key, &[], "pw")).unwrap();
-        std::fs::write(&cer, stored.inter.der()).unwrap();
-        assert!(powershell(&format!(
-            "Import-PfxCertificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
-             -Password (ConvertTo-SecureString pw -AsPlainText -Force) | Out-Null; \
-             Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\CA \
-             | Out-Null",
-            pfx.display(),
-            cer.display()
-        )));
+        let _installed =
+            UserCerts::install(&[(&stored.leaf, &stored.key)], &[("CA", &stored.inter)]);
         let stored_cert =
             Certificate::from_store(CertStoreLocation::CurrentUser, "MY", stored.leaf.sha1())
                 .unwrap();
