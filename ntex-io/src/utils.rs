@@ -31,8 +31,8 @@ pub struct DecodedItems {
     pub items: usize,
     /// Bytes left in the application-facing read buffer after decoding.
     pub remains: usize,
-    /// Bytes consumed by the last decode attempt when it produced no item,
-    /// for example a partial frame the codec keeps internally, otherwise 0.
+    /// Bytes consumed by the last decode attempt if it produced no item, for
+    /// example a partial frame the codec keeps internally. Otherwise 0.
     pub consumed: usize,
 }
 
@@ -41,9 +41,9 @@ const MAX_SPARE_WAKERS: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct Extensions {
-    // tasks waiting for io events, by tag, allocated on first registration
+    // tasks waiting for I/O events by tag, allocated on first registration
     waiters: Cell<Option<Box<Waiters>>>,
-    // filter callbacks registered for io events
+    // filter callbacks for I/O events
     callbacks: Cell<Option<Rc<dyn IoCallbacks>>>,
 }
 
@@ -51,7 +51,7 @@ impl Extensions {
     /// Runs `f` with the waiters, allocating them if needed.
     ///
     /// The waiters are taken out while `f` runs, so `f` must not run user
-    /// code, wakers are woken and dropped by the caller after `f`.
+    /// code. Callers wake and drop wakers after `f` returns.
     fn with_waiters<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut Waiters) -> R,
@@ -73,7 +73,7 @@ impl Extensions {
         Some(result)
     }
 
-    /// Registers the waker of the waiter, a woken waiter gets a new entry.
+    /// Registers the waker of the waiter. A woken waiter gets a new entry.
     pub(super) fn register_waker(&self, waiter: &WaiterEntry, waker: &Waker) {
         let replaced = self.with_waiters(|waiters| {
             if let Some(id) = waiter.id.get()
@@ -90,7 +90,7 @@ impl Extensions {
 
     /// Registers the waiter, or reports that its registration was woken.
     ///
-    /// A reported wake clears the registration, the next poll registers again.
+    /// A reported wake clears the registration. The next poll registers again.
     pub(super) fn poll_waker(&self, waiter: &WaiterEntry, waker: &Waker) -> Poll<()> {
         let (result, replaced) = self.with_waiters(|waiters| match waiter.id.get() {
             None => {
@@ -130,8 +130,8 @@ impl Extensions {
 
     /// Collects wakers with `f` and wakes them once the waiters are put back.
     ///
-    /// The wakers are collected into a per-thread buffer that is reused
-    /// across wakes, a nested wake allocates its own.
+    /// Wakers are collected into a per-thread buffer reused across wakes. A
+    /// nested wake allocates its own.
     fn wake_with<F>(&self, f: F)
     where
         F: FnOnce(&mut Waiters, &mut Vec<LocalWaker>),
@@ -174,8 +174,8 @@ impl Extensions {
 
     /// Calls `f` with the registered callbacks.
     ///
-    /// The callbacks stay registered while `f` runs, they may be replaced
-    /// or taken by `f` and are dropped once `f` returns.
+    /// The callbacks stay registered while `f` runs, and `f` may replace or
+    /// take them. This call keeps them alive until `f` returns.
     pub(crate) fn with_callbacks<F>(&self, f: F)
     where
         F: FnOnce(&dyn IoCallbacks),
@@ -226,14 +226,14 @@ impl<F: Filter, St: 'static> RequestState<IoBoxed> for State<St, Io<F>> {
     }
 }
 
-/// Deadline for a wait on output, started lazily on the first wait.
+/// Deadline for a wait on output, started on the first poll.
 pub(crate) struct WriteDeadline {
     timeout: Seconds,
     sleep: Option<Sleep>,
 }
 
 impl WriteDeadline {
-    /// Creates a deadline, a zero timeout never expires.
+    /// Creates a deadline. A zero timeout never expires.
     pub(crate) fn new(timeout: Seconds) -> Self {
         Self {
             timeout,

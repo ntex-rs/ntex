@@ -12,25 +12,23 @@ thread_local! {
     static DETACHED: Arc<IoMetrics> = IoMetrics::new();
 }
 
-/// I/O metrics of one thread, one [`IoMetrics`] per opted-in [`IoConfig`].
+/// I/O metrics of a thread, with one [`IoMetrics`] per opted-in [`IoConfig`].
 ///
-/// A connection reports to the metrics of its configuration in the group that
-/// was current on its thread when it was created, see
-/// [`IoMetricsGroup::current`] and [`IoConfig::metrics`]. Connections created
-/// with the same configuration on the thread share the metrics, for example
-/// all connections accepted by one server listener on one worker.
+/// A connection reports to the group that was current on its thread when it
+/// was created, see [`IoMetricsGroup::current`] and [`IoConfig::metrics`].
+/// Connections with the same configuration share metrics, for example all
+/// connections accepted by one server listener on one worker.
 ///
-/// A configuration has its own metrics if it was registered in the group with
-/// [`IoMetricsGroup::register`] or enabled with
-/// [`IoConfig::set_metrics`](crate::IoConfig::set_metrics). Connections of
-/// other configurations report to the group's shared
-/// [`other`](IoMetricsGroup::other) metrics. Metrics are kept for the lifetime
-/// of the group.
+/// A configuration gets its own metrics when it is registered with
+/// [`IoMetricsGroup::register`] or enabled with [`IoConfig::set_metrics`].
+/// Connections of other configurations report to the shared
+/// [`other`](IoMetricsGroup::other) metrics. The group keeps all metrics for
+/// its lifetime.
 #[derive(Debug)]
 pub struct IoMetricsGroup {
     configs: Mutex<HashMap<usize, Entry>>,
     other: Arc<IoMetrics>,
-    /// Incremented by each registration, invalidates the thread caches.
+    /// Bumped by each registration to invalidate the thread caches.
     generation: AtomicU64,
 }
 
@@ -41,10 +39,12 @@ struct Entry {
     metrics: Arc<IoMetrics>,
 }
 
-/// The current thread's group and its configurations with own metrics, the
-/// group's lock is taken when a configuration with metrics enabled is first
-/// used on the thread, and once after each registration in the group.
-/// Configurations without own metrics are not cached, they map to `other`.
+/// The current thread's group and a cache of its configurations with own
+/// metrics.
+///
+/// The group's lock is taken when a configuration with metrics enabled is
+/// first used on the thread, and once after each registration. Configurations
+/// without own metrics are not cached, they map to `other`.
 struct Current {
     group: Arc<IoMetricsGroup>,
     cache: HashMap<usize, Arc<IoMetrics>>,
@@ -110,8 +110,8 @@ impl IoMetricsGroup {
 
     /// Returns the group of the current thread.
     ///
-    /// Each thread has its own group, created on first use, unless another
-    /// group was installed with [`IoMetricsGroup::set_current`].
+    /// Each thread creates its own group on first use, unless another group
+    /// was installed with [`IoMetricsGroup::set_current`].
     pub fn current() -> Arc<Self> {
         CURRENT
             .try_with(|c| {
@@ -146,19 +146,19 @@ impl IoMetricsGroup {
 
     /// Installs `group` as the current thread's group.
     ///
-    /// Connections created afterwards on this thread report to `group`,
-    /// existing connections keep reporting to the previous one.
+    /// Connections created afterwards on this thread report to `group`.
+    /// Existing connections keep reporting to the previous group.
     ///
-    /// The byte and write counters of [`IoMetrics`] are single-writer, install
-    /// a group on one thread at a time.
+    /// Install a group on one thread at a time. Some [`IoMetrics`] counters
+    /// lose updates when written from several threads.
     pub fn set_current(group: Arc<Self>) {
         let _ = CURRENT.try_with(|c| *c.borrow_mut() = Some(Current::new(group)));
     }
 
     /// Gives `cfg` its own metrics in this group.
     ///
-    /// Connections created afterwards with `cfg`, on any thread whose current
-    /// group this is, report to these metrics instead of the shared
+    /// Connections created afterwards with `cfg` on any thread using this
+    /// group report to these metrics instead of the shared
     /// [`other`](Self::other) metrics.
     pub fn register(&self, cfg: &IoConfig) {
         let _ = self.entry(cfg);
@@ -168,7 +168,7 @@ impl IoMetricsGroup {
 
     /// Returns the metrics `cfg` reports to.
     ///
-    /// These are the configuration's own metrics if it is registered or has
+    /// Returns the configuration's own metrics if it is registered or has
     /// metrics enabled, and the shared [`other`](Self::other) metrics
     /// otherwise.
     pub fn get(&self, cfg: &IoConfig) -> Arc<IoMetrics> {
@@ -228,15 +228,14 @@ impl IoMetricsGroup {
 /// I/O load statistics shared by connections.
 ///
 /// Metrics belong to a configuration in an [`IoMetricsGroup`], see
-/// [`IoConfig::metrics`]. Statistics are updated with relaxed atomics, a
-/// snapshot is not a consistent cut across all fields.
+/// [`IoConfig::metrics`]. Statistics use relaxed atomics, so a snapshot is not
+/// a consistent cut across all fields.
 ///
 /// The byte and write counters (`bytes_read`, `bytes_written`, `eager_writes`,
-/// `eager_writes_partial`, `scheduled_writes`) are updated with a plain load
-/// and store, not an atomic read-modify-write, so they must be updated by one
-/// thread at a time. If the same group is installed on several threads with
-/// [`IoMetricsGroup::set_current`], concurrent updates can be lost and these
-/// counters undercount. The other statistics stay exact.
+/// `eager_writes_partial`, `scheduled_writes`) use a plain load and store
+/// instead of an atomic add. If the same group is installed on several threads
+/// with [`IoMetricsGroup::set_current`], these counters can lose concurrent
+/// updates and undercount. The other statistics stay exact.
 #[derive(Debug)]
 pub struct IoMetrics {
     base: Instant,
@@ -257,21 +256,21 @@ pub struct IoMetrics {
 
 const CLOSE_REASONS: usize = 18;
 
-/// Packing of `IoMetrics::read_buffers`, it counts up to 2^24 (16M) held read
-/// buffers with up to 1 TiB of capacity.
+/// Packing of `IoMetrics::read_buffers`: up to 2^24 (16M) held read buffers
+/// with up to 1 TiB of total capacity.
 const HELD_SHIFT: u32 = 40;
 const CAPACITY_MASK: u64 = (1 << HELD_SHIFT) - 1;
 
 /// Reason a connection was closed.
 ///
 /// Protocol dispatchers report it with
-/// [`IoRef::set_close_reason`](crate::IoRef::set_close_reason), the first
-/// reported reason is kept. It is counted in [`IoMetrics`] when the connection
+/// [`IoRef::set_close_reason`](crate::IoRef::set_close_reason). The first
+/// reported reason is kept and counted in [`IoMetrics`] when the connection
 /// state is released.
 ///
 /// Applications can count their own reasons with `Custom1` to `Custom8`. Set
-/// the reason before closing the connection or failing the service, a reason
-/// reported by the dispatcher is not replaced.
+/// the reason before closing the connection or failing the service, because a
+/// later reason does not replace an earlier one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CloseReason {
@@ -374,11 +373,10 @@ pub struct CloseStats {
 /// The connection-time under backpressure is the sum of all ended periods
 /// plus the open ones. Each period adds its start to `starts` and its end to
 /// `ends`, so the total at time `now` is `ends - starts + active * now`,
-/// without any per-connection state. Times are nanoseconds since `base`.
+/// without per-connection state. Times are nanoseconds since `base`.
 ///
-/// The fields are updated under a sequence lock, readers retry until they
-/// read the fields of one version, without blocking writers. Writers to the
-/// same metrics on several threads take turns.
+/// Writers update the fields under a sequence lock and take turns. Readers
+/// never block writers; they retry until they read one consistent version.
 #[derive(Debug, Default)]
 struct Backpressure {
     seq: AtomicU64,
@@ -408,21 +406,20 @@ pub struct IoMetricsSnapshot {
     pub read_buffered: usize,
     /// Connections that keep a read buffer allocated.
     ///
-    /// Read buffers are released once their input is consumed, so a
-    /// connection is counted while it holds unconsumed input, such as the
-    /// start of a frame that has not fully arrived. A snapshot mostly counts
-    /// idle connections waiting for the rest of their input, busy ones are
-    /// only briefly counted. A buffer a transport holds for a pending read,
-    /// as with io-uring, is not counted.
+    /// Read buffers are released once their input is consumed. A connection
+    /// is counted while it holds unconsumed input, such as the start of a
+    /// frame that has not fully arrived, so a snapshot mostly counts idle
+    /// connections. A buffer a transport holds for a pending read, as with
+    /// io-uring, is not counted.
     pub read_buffers_held: usize,
     /// Bytes allocated by the read buffers of
     /// [`read_buffers_held`](Self::read_buffers_held), a whole page for a
     /// pooled buffer.
     ///
-    /// Compared with [`read_buffered`](Self::read_buffered) it shows the
+    /// Compare it with [`read_buffered`](Self::read_buffered) to see the
     /// memory kept for small leftover input. Frames split off a read buffer
-    /// share its allocation and can keep it alive after it is released, that
-    /// memory is not counted.
+    /// share its allocation and can keep it alive after the buffer is
+    /// released; that memory is not counted.
     pub read_buffer_capacity: usize,
     /// Bytes held in write buffers or taken by the transport but not written.
     pub write_buffered: usize,
@@ -431,14 +428,13 @@ pub struct IoMetricsSnapshot {
     /// Bytes written to transports.
     pub bytes_written: u64,
     /// Writes started in place because buffered output reached the write
-    /// buffer threshold, see `IoConfig::set_write_buf_threshold()`.
+    /// buffer threshold, see [`IoConfig::set_write_buf_threshold`].
     pub eager_writes: u64,
-    /// Eager writes that could not write all buffered output, the rest is
-    /// left to the write task.
+    /// Eager writes that left part of the output to the write task.
     pub eager_writes_partial: u64,
-    /// Writes left to the write task, below the write buffer threshold or with
-    /// eager writes disabled. The io-uring transport always uses the write
-    /// task.
+    /// Writes left to the write task because output was below the threshold
+    /// or eager writes are disabled. The io-uring transport always uses the
+    /// write task.
     pub scheduled_writes: u64,
     /// Closed connections by reason.
     pub closed: CloseStats,
@@ -462,7 +458,7 @@ impl IoMetrics {
         })
     }
 
-    /// Metrics not in any group, for placeholder connection states.
+    /// Returns metrics outside any group, for placeholder connection states.
     pub(crate) fn detached() -> Arc<Self> {
         DETACHED
             .try_with(Clone::clone)
@@ -544,8 +540,8 @@ impl IoMetrics {
         self.wr.off(self.now());
     }
 
-    /// Moves a connection's gauges from `self` to `to`, e.g. after the
-    /// connection's configuration was replaced. Counters stay.
+    /// Moves a connection's gauges from `self` to `to`, for example after its
+    /// configuration was replaced. Counters stay where they are.
     pub(crate) fn move_to(
         &self,
         to: &IoMetrics,
@@ -588,8 +584,10 @@ impl IoMetrics {
         inc(&self.scheduled_writes, 1);
     }
 
-    /// Updates the read buffer gauges of a connection, `cap` is the retained
-    /// capacity, a connection with capacity holds a read buffer.
+    /// Updates the read buffer gauges of a connection.
+    ///
+    /// `cap` is the retained capacity. A connection with capacity counts as
+    /// holding a read buffer.
     pub(crate) fn update_read_buffered(&self, prev: u32, cur: u32, prev_cap: u32, cap: u32) {
         update(&self.read_buffered, prev, cur);
 
@@ -645,7 +643,7 @@ impl Backpressure {
         self.active.store(active.wrapping_add(1), Relaxed);
     }
 
-    /// Updates the fields under the write lock, `seq` is odd while locked.
+    /// Runs `f` under the write lock. `seq` is odd while locked.
     fn write(&self, f: impl FnOnce()) {
         let mut seq = self.seq.load(Relaxed);
         loop {
@@ -668,8 +666,8 @@ impl Backpressure {
         self.seq.store(seq.wrapping_add(2), Release);
     }
 
-    /// Returns the count, active periods and total time at the current time,
-    /// read from one version of the fields.
+    /// Returns the count, active periods and total time as of now, read from
+    /// one version of the fields.
     fn read(&self, base: Instant) -> (u64, usize, Duration) {
         loop {
             let seq = self.seq.load(Acquire);

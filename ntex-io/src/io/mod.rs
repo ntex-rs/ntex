@@ -24,49 +24,41 @@ pub use self::stream::{RecvBatch, RecvItem};
 #[cfg(test)]
 mod tests;
 
-/// Read batches in a row small enough for a smaller page before the read page
-/// size shrinks.
+/// Number of small read batches in a row after which the read page size
+/// shrinks, see [`IoState::track_read`].
 const RD_SHRINK_BATCHES: u8 = 4;
 
-/// Buffered, filterable interface to an underlying I/O stream.
+/// A connection with buffered, filterable I/O.
 ///
-/// `Io` is the main handle for a connection. The runtime fills its read buffer
-/// and drains its write buffer, while protocol code uses this handle to decode
-/// requests and encode responses.
+/// `Io` owns the connection. The transport fills its read buffer and drains
+/// its write buffer, while protocol code uses `Io` to decode requests and
+/// encode responses.
 ///
-/// Reads and writes go through buffers rather than directly to the socket.
-/// When the read buffer grows too large, ntex pauses the transport.
-/// [`read_more`](Self::read_more) can resume it, so calling that method asks
-/// for more input; it does more than check whether data is already available.
+/// Reads and writes go through these buffers, not straight to the socket.
+/// When the read buffer grows too large, reads pause.
+/// [`read_more`](Self::read_more) resumes them, so it asks for more input
+/// rather than only checking the buffer.
 ///
-/// If the peer cleanly closes its read side, any buffered input remains
-/// available and responses can still be written. [`shutdown`](Self::shutdown)
-/// closes the connection gracefully and waits for the runtime to finish.
-/// [`terminate`](IoRef::terminate) closes it immediately.
+/// After a clean EOF from the peer, buffered input stays readable and
+/// responses can still be written. [`shutdown`](Self::shutdown) closes the
+/// connection gracefully and waits for the transport to finish.
+/// [`terminate`](IoRef::terminate) aborts it.
 ///
-/// The `F` parameter keeps track of the installed filters. Adding or mapping a
-/// filter changes the type. Use [`seal`](Self::seal) or [`boxed`](Self::boxed)
-/// when the concrete filter type does not need to be exposed.
+/// `F` tracks the installed filters, so adding or mapping a filter changes
+/// the type. Use [`seal`](Self::seal) or [`boxed`](Self::boxed) to hide it.
 ///
-/// Use [`get_ref`](Self::get_ref) to share access to the connection. The
-/// returned [`IoRef`] points to the same buffers and state; it does not create
-/// another connection. Dropping `Io` terminates the connection even if an
-/// `IoRef` is still alive.
+/// [`get_ref`](Self::get_ref) returns an [`IoRef`] to the same connection.
+/// Dropping `Io` closes the connection even while an `IoRef` is alive.
 pub struct Io<F = Base>(UnsafeCell<IoRef>, marker::PhantomData<F>);
 
 /// A cheap, cloneable handle to an [`Io`] connection.
 ///
-/// All clones point to the same connection. Changes to its buffers,
-/// configuration, timers, errors, or shutdown state are visible through every
-/// clone. Cloning `IoRef` never clones the socket.
+/// All clones share the connection's buffers and state. Use it to inspect the
+/// connection, access its buffers, queue output, or close it. `Io`
+/// dereferences to `IoRef`, so these methods are available on `Io` too.
 ///
-/// Use it to inspect the connection, access its buffers, queue output, or start
-/// graceful or immediate shutdown. These methods are also available directly
-/// on `Io`, which dereferences to `IoRef`.
-///
-/// Keeping an `IoRef` alive does not keep the connection open after its `Io`
-/// owner is dropped. Like `Io`, it stays on the local runtime thread and is
-/// neither `Send` nor `Sync`.
+/// An `IoRef` does not keep the connection open after its `Io` is dropped.
+/// Like `Io`, it is neither `Send` nor `Sync`.
 #[derive(Clone)]
 pub struct IoRef(pub(super) Rc<IoState>);
 
@@ -77,20 +69,19 @@ pub(crate) struct IoState {
     pub(super) flags: Flags,
     /// Bytes handed to the transport that have not reached the peer yet.
     ///
-    /// Completion based transports take ownership of write pages and keep them
-    /// until the operation completes, so those bytes are no longer in
-    /// `buffer`. They are still outstanding output and must be accounted for.
+    /// Completion-based transports own their write pages until the operation
+    /// completes, so those bytes are no longer in `buffer`. They still count
+    /// as outstanding output.
     ///
-    /// The count saturates at `u32::MAX`. More than 4 GiB in flight is not
-    /// tracked exactly, see [`Io::poll_flush`].
+    /// The count saturates at `u32::MAX`, see [`Io::poll_flush`].
     pub(super) wr_inflight: Cell<u32>,
     pub(super) filter_kind: Cell<FilterKind>,
     pub(super) buffer: Stack,
     pub(super) read_task: LocalWaker,
     pub(super) write_task: LocalWaker,
     dispatch_task: LocalWaker,
-    // Present only for `Typed` and `Sealed`. Both fields are updated before
-    // user code can observe a change of ownership.
+    // Set only for the `Typed` and `Sealed` kinds. While user code owns the
+    // filter, for example in `replace_filter`, the kind is `Unset`.
     pub(super) filter: Cell<Option<Box<dyn Filter>>>,
     pub(super) id: Cell<Id>,
     /// Replaced only by [`Io::set_config`], read through [`IoState::cfg()`].
@@ -134,7 +125,7 @@ pub(super) enum Close {
 }
 
 impl Io {
-    /// Creates a new `Io` instance.
+    /// Creates a connection over `stream` and starts its I/O tasks.
     pub fn new<I: IoStream, T: Into<SharedCfg>>(stream: I, cfg: T) -> Self {
         let cfg = cfg.into().get::<IoConfig>();
         let size = cfg.write_size();
@@ -173,11 +164,10 @@ impl Io {
         let ioref = IoRef(inner);
         ioref.0.id.set(IoManager::register(&ioref));
 
-        // `Io` owns the state before the stream starts, so that a panic in
-        // `IoStream::start` drops the filter and unregisters the connection
+        // `Io` owns the state before the stream starts, so a panic in
+        // `IoStream::start` still runs its `Drop` and unregisters the connection
         let io = Io(UnsafeCell::new(ioref), marker::PhantomData);
 
-        // start io tasks
         let hnd = stream.start(IoContext::new(io.io_ref().clone()));
         io.st().handle.set(Some(hnd));
         io
@@ -225,24 +215,23 @@ impl IoRef {
 
 impl<F> Io<F> {
     #[inline]
-    /// Returns a cloneable reference to this connection's shared state.
+    /// Returns an [`IoRef`] to this connection.
     pub fn get_ref(&self) -> IoRef {
         self.io_ref().clone()
     }
 
     #[inline]
     #[must_use]
-    /// Transfers the live connection state into a new `Io` object.
+    /// Moves the connection into a new `Io`.
     ///
-    /// This does not clone the connection. `self` is replaced with a stopped
-    /// placeholder and should no longer be used for I/O.
+    /// `self` is left as a stopped placeholder and must not be used for I/O.
     ///
     /// # Safety
     ///
-    /// No reference derived from `self` may be alive across this call, the
-    /// filter returned by [`Io::filter`], the `IoRef` it dereferences to and
-    /// the config returned by [`IoRef::cfg`] all borrow the transferred state,
-    /// which is dropped together with the returned `Io`.
+    /// No reference derived from `self` may be alive across this call. This
+    /// includes the filter from [`Io::filter`], the `IoRef` that `self`
+    /// dereferences to, and the config from [`IoRef::cfg`]. They borrow the
+    /// moved state, which is dropped with the returned `Io`.
     pub unsafe fn take(&self) -> Self {
         Self(UnsafeCell::new(self.take_io_ref()), marker::PhantomData)
     }
@@ -252,21 +241,21 @@ impl<F> Io<F> {
         unsafe { mem::replace(&mut *self.0.get(), IoRef::create_empty()) }
     }
 
-    /// Moves the shared state out of `self` without a placeholder, `Drop`
-    /// does not run for `self`.
+    /// Moves the shared state out of `self` without leaving a placeholder.
+    /// `Drop` does not run for `self`.
     fn into_io_ref(self) -> IoRef {
         let this = mem::ManuallyDrop::new(self);
         // SAFETY: `this` is not used or dropped afterwards
         unsafe { ptr::read(this.0.get()) }
     }
 
-    /// Panics if the filter chain is in use, it cannot be changed then.
+    /// Panics if the filter chain is in use and so cannot be changed.
     #[track_caller]
     fn check_not_borrowed(&self) {
         if self.st().buffer.is_borrowed() {
             let tag = self.tag();
-            // the state is leaked, dropping `self` while unwinding would
-            // drop the filter that is in use
+            // Leak the state: dropping `self` while unwinding would drop the
+            // filter that is in use.
             mem::forget(self.take_io_ref());
             panic!("{tag}: filter chain is changed while it is in use");
         }
@@ -283,25 +272,24 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Replaces this connection's shared I/O configuration.
+    /// Replaces the connection's I/O configuration.
     ///
-    /// The write-buffer page size and eager-write enablement are updated
-    /// immediately, the read page size restarts at the new min read size.
-    /// Existing allocated buffers and an already registered timer are not
-    /// recreated.
+    /// The write page size and eager writes take effect at once, and the read
+    /// page size restarts at the new min read size. Buffers already allocated
+    /// and a registered timer are kept as they are.
     ///
-    /// With the `tracker` feature, the read buffers held by the connection
-    /// are charged to the tracker of the new `BufTracker` mode, a per-connection
-    /// tracker is kept if both configs use one. A read buffer taken by the
-    /// transport for an in-flight read keeps its charge, buffers stay
-    /// charged to the old tracker if the new mode is disabled.
+    /// With the `tracker` feature, read buffers held by the connection are
+    /// charged to the tracker of the new `BufTracker` mode. A per-connection
+    /// tracker is kept if both configs use one. If the new mode is disabled,
+    /// buffers stay charged to the old tracker. A buffer the transport holds
+    /// for an in-flight read keeps its old charge.
     ///
     /// # Safety
     ///
-    /// No reference obtained from [`IoRef::cfg`], `IoRef::buf_tracker`
-    /// or `IoContext::buf_tracker` for this connection may be live when
-    /// this method is called or used afterward. Replacing the configuration
-    /// may release the allocation backing those references.
+    /// No reference obtained from [`IoRef::cfg`], `IoRef::buf_tracker` or
+    /// `IoContext::buf_tracker` for this connection may be live during this
+    /// call or used after it. Replacing the configuration may free the memory
+    /// behind those references.
     pub unsafe fn set_config<T: Into<SharedCfg>>(&self, cfg: T) {
         let cfg = cfg.into().get::<IoConfig>();
         let page_size = cfg.write_size();
@@ -339,7 +327,7 @@ impl<F> Io<F> {
 
 impl<F: FilterLayer, T: Filter> Io<Layer<F, T>> {
     #[inline]
-    /// Returns a reference to a filter.
+    /// Returns the outermost filter layer, the one added last.
     pub fn filter(&self) -> &F {
         &self.st().typed_filter::<Layer<F, T>>().0
     }
@@ -347,12 +335,12 @@ impl<F: FilterLayer, T: Filter> Io<Layer<F, T>> {
 
 impl<F: Filter> Io<F> {
     #[inline]
-    /// Converts the current I/O stream into a sealed version.
+    /// Erases the filter type, returning `Io<Sealed>`.
     ///
     /// # Panics
     ///
-    /// Panics if called while the connection's filters or buffers are in use,
-    /// for example from a closure, codec or filter invoked by this connection.
+    /// Panics if the connection's filters or buffers are in use, for example
+    /// when called from a codec, filter or closure run by this connection.
     pub fn seal(self) -> Io<Sealed> {
         self.check_not_borrowed();
         let state = self.into_io_ref();
@@ -362,18 +350,24 @@ impl<F: Filter> Io<F> {
     }
 
     #[inline]
-    /// Converts the current I/O stream into a boxed version.
+    /// Erases the filter type, returning an [`IoBoxed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics like [`seal`](Self::seal).
     pub fn boxed(self) -> IoBoxed {
         IoBoxed(self.seal())
     }
 
     #[inline]
-    /// Adds a new processing layer to the current filter chain.
+    /// Adds `nf` as the new outermost filter layer.
+    ///
+    /// Input that is already buffered is passed through the new filter.
     ///
     /// # Panics
     ///
-    /// Panics if called while the connection's filters or buffers are in use,
-    /// for example from a closure, codec or filter invoked by this connection.
+    /// Panics if the connection's filters or buffers are in use, for example
+    /// when called from a codec, filter or closure run by this connection.
     pub fn add_filter<U>(self, nf: U) -> Io<Layer<U, F>>
     where
         U: FilterLayer,
@@ -381,28 +375,26 @@ impl<F: Filter> Io<F> {
         self.check_not_borrowed();
         self.with_callbacks(|cb| cb.before_processing(&self));
 
-        // Write buffer processing may be delayed,
-        // call the filter chain to process pending writes
+        // Write processing may be deferred; run the current chain over
+        // pending output before the chain changes
         if let Err(e) = self.st().buffer.process_write_buf_no_cb(&self) {
             self.fail_filters(e);
         }
 
         let state = self.into_io_ref();
 
-        // Add the buffers layer
         state.0.buffer.add_layer(state.0.cfg().write_size());
 
-        // Replace current filter
         state.0.flags.unset_plain_filter();
         state.replace_filter(|inner: F| Layer::new(nf, inner));
 
         let io = Io(UnsafeCell::new(state), marker::PhantomData);
 
-        // push read data into new filter
+        // Input buffered before this call must go through the new filter too
         let wants_write = match io.st().buffer.process_read_buf_no_cb(&io) {
             Ok(updates) => {
-                // The buffered input moved under the new filter, the
-                // read state now describes the filter's output
+                // The buffered input now sits under the new filter, so the
+                // read state must describe the filter's output
                 let st = io.st();
                 let size = st.buffer.read_dst_size();
                 if size == 0 {
@@ -410,8 +402,8 @@ impl<F: Filter> Io<F> {
                 } else {
                     st.report_read_input(size);
                 }
-                // Backpressure enabled for the raw input is decided by the
-                // filter's output now, which may be much smaller
+                // Read backpressure was enabled for the raw input. The
+                // filter's output may be much smaller, so check it again.
                 if st.flags.is_rd_backpressure() && st.should_disable_rd_backpressure(size) {
                     st.unset_read_backpressure();
                     if st.flags.is_read_paused() {
@@ -428,8 +420,8 @@ impl<F: Filter> Io<F> {
         };
         io.with_callbacks(|cb| cb.after_processing(&io));
 
-        // The new filter may answer the buffered input, its output is
-        // delivered like output produced by a transport read
+        // The new filter may reply to the buffered input. Deliver that
+        // output as after a transport read.
         if wants_write
             && let Err(e) = io
                 .st()
@@ -444,12 +436,14 @@ impl<F: Filter> Io<F> {
     }
 
     #[allow(clippy::items_after_statements)]
-    /// Wraps the current layer with a wrapper.
+    /// Replaces the filter chain with `f(filter)`.
+    ///
+    /// If `f` panics, the connection is force-closed.
     ///
     /// # Panics
     ///
-    /// Panics if called while the connection's filters or buffers are in use,
-    /// for example from a closure, codec or filter invoked by this connection.
+    /// Panics if the connection's filters or buffers are in use, for example
+    /// when called from a codec, filter or closure run by this connection.
     pub fn map_filter<U, R>(self, f: U) -> Io<R>
     where
         U: FnOnce(F) -> R,
@@ -458,15 +452,15 @@ impl<F: Filter> Io<F> {
         self.check_not_borrowed();
         self.with_callbacks(|cb| cb.before_processing(&self));
 
-        // Write buffer processing may be delayed,
-        // call the filter chain to process pending writes
+        // Write processing may be deferred; run the current chain over
+        // pending output before the chain changes
         if let Err(e) = self.st().buffer.process_write_buf(&self) {
             self.fail_filters(e);
         }
 
-        // `f` owns the filter, if it unwinds the filter chain is gone and the
-        // connection must be torn down here, `Drop for Io` skips it without
-        // a filter
+        // `f` owns the filter. If it unwinds, the filter chain is gone and the
+        // connection must be torn down here: `Drop for Io` skips teardown
+        // when no filter is set.
         struct Guard<'a>(&'a IoRef);
 
         impl Drop for Guard<'_> {
@@ -534,12 +528,13 @@ impl<F> Drop for Io<F> {
         let st = self.st();
         self.stop_timer();
 
-        // code run by the filter chain dropped the `Io`, the filter is in use
+        // Code run by the filter chain dropped the `Io`, so the filter is
+        // still in use
         let in_use = !st.is_io_dropped() && st.buffer.is_borrowed();
 
         if !st.is_io_dropped() {
             if in_use {
-                // the filter cannot be dropped, it is leaked
+                // the filter cannot be dropped while in use, leak it
                 st.force_close_connection();
                 st.leak_filter();
             } else {
@@ -548,29 +543,27 @@ impl<F> Drop for Io<F> {
                 }
 
                 if st.write_outstanding() == 0 {
-                    // Everything the application wrote has reached the transport,
-                    // so the connection can end with a normal FIN and the peer
-                    // sees a clean end of stream.
+                    // All output has been written, so the connection can close
+                    // gracefully and the peer sees a clean end of stream.
                     st.terminate_connection(None);
                 } else {
-                    // Output is still buffered and the filter chain is about to go
-                    // away, so it can never be delivered. Abort instead, so that
-                    // the peer cannot mistake a truncated stream for a complete
-                    // one.
+                    // Output is still buffered and the filter chain is going
+                    // away, so it can never be delivered. Abort, so the peer
+                    // cannot mistake a truncated stream for a complete one.
                     st.force_close_connection();
                 }
                 st.drop_filter();
             }
 
-            // Nothing can consume buffered input or deliver buffered output
-            // anymore, but the state may outlive the `Io` for a while, held by
-            // the transport while it closes or by other `IoRef` handles.
+            // Nothing can use the buffered data anymore, but the state may
+            // outlive the `Io`, held by the transport while it closes or by
+            // `IoRef` clones. Free the data now.
             st.buffer.release();
             st.sync_read_buffered();
 
-            // Callbacks may hold an `IoRef` to this connection, which would keep
-            // the state alive through a reference cycle. They are dropped outside
-            // the extensions borrow, because their destructor may use the `IoRef`.
+            // Callbacks may hold an `IoRef` to this connection, a reference
+            // cycle that would keep the state alive. Drop them outside the
+            // extensions borrow, because their destructor may use the `IoRef`.
             drop(st.extensions.take_callbacks());
         }
 

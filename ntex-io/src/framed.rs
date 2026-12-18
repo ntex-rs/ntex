@@ -5,16 +5,14 @@ use ntex_util::future::Either;
 
 use crate::IoBoxed;
 
-/// A codec-driven interface to an underlying I/O stream.
-///
-/// Uses the `Encoder` and `Decoder` traits to encode and decode frames.
+/// A connection paired with a codec that encodes and decodes frames.
 pub struct Framed<U> {
     io: IoBoxed,
     codec: U,
 }
 
 impl<U> Framed<U> {
-    /// Wraps an I/O object with a codec.
+    /// Creates a `Framed` from a connection and a codec.
     pub fn new<Io>(io: Io, codec: U) -> Framed<U>
     where
         IoBoxed: From<Io>,
@@ -26,19 +24,19 @@ impl<U> Framed<U> {
     }
 
     #[inline]
-    /// Returns a reference to the underlying I/O stream wrapped by `Framed`.
+    /// Returns the wrapped connection.
     pub fn get_io(&self) -> &IoBoxed {
         &self.io
     }
 
     #[inline]
-    /// Returns a reference to the underlying codec.
+    /// Returns the codec.
     pub fn get_codec(&self) -> &U {
         &self.codec
     }
 
     #[inline]
-    /// Returns the underlying I/O object and codec.
+    /// Splits `Framed` into the connection and the codec.
     pub fn into_inner(self) -> (IoBoxed, U) {
         (self.io, self.codec)
     }
@@ -48,14 +46,16 @@ impl<U> Framed<U>
 where
     U: Decoder + Encoder,
 {
-    /// Flushes encoded data to the transport.
+    /// Flushes buffered output, see [`Io::flush`](crate::Io::flush).
     ///
-    /// If `full` is `true`, waits until all buffered data has been written.
+    /// If `full` is `true`, waits until all buffered output is written.
+    /// Otherwise waits only while write backpressure is active.
     pub async fn flush(&self, full: bool) -> io::Result<()> {
         self.io.flush(full).await
     }
 
-    /// Gracefully shuts down the I/O stream.
+    /// Shuts down the connection gracefully, see
+    /// [`Io::shutdown`](crate::Io::shutdown).
     pub async fn shutdown(&self) -> io::Result<()> {
         self.io.shutdown().await
     }
@@ -66,12 +66,11 @@ where
     U: Decoder,
 {
     #[inline]
-    /// Reads and decodes the next item.
+    /// Reads and decodes the next item, see [`Io::recv`](crate::Io::recv).
     ///
-    /// Returns `Ok(None)` when the connection can no longer produce another
-    /// complete item and no error was recorded. Codec errors are returned in
-    /// `Either::Left`; dispatcher timeouts and connection errors from the
-    /// transport, a filter, or shutdown are returned in `Either::Right`.
+    /// Returns `Ok(None)` when the connection closed without an error. Codec
+    /// errors are returned in `Either::Left`. Connection errors and dispatcher
+    /// timeouts are returned in `Either::Right`.
     pub async fn recv(&self) -> Result<Option<U::Item>, Either<U::Error, io::Error>> {
         self.io.recv(&self.codec).await
     }
@@ -82,11 +81,12 @@ where
     U: Encoder,
 {
     #[inline]
-    /// Encodes an item and fully flushes it to the transport.
+    /// Encodes an item and waits until all buffered output is written.
     ///
-    /// Codec errors are returned in `Either::Left`; connection errors from the
-    /// transport, a filter, or shutdown, including an expired write timeout,
-    /// are returned in `Either::Right`.
+    /// Codec errors are returned in `Either::Left`. Connection errors and an
+    /// expired write timeout are returned in `Either::Right`. On a closing
+    /// connection the item is dropped and `Ok(())` is returned, see
+    /// [`Io::send`](crate::Io::send).
     pub async fn send(
         &self,
         item: <U as Encoder>::Item,

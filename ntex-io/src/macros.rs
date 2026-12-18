@@ -1,5 +1,5 @@
 /// Implements [`Filter::poll_ready`](crate::Filter::poll_ready) by forwarding
-/// the readiness check to a field.
+/// to a field. `std::task::Poll` must be in scope.
 #[macro_export]
 macro_rules! forward_ready {
     ($field:ident) => {

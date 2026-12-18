@@ -20,7 +20,8 @@ thread_local! {
     static MANAGER: RefCell<Option<IoManager>> = const { RefCell::new(None) };
     /// Id of the last spawned write task, unique across managers of the thread.
     static IOPS_TASK: Cell<u64> = const { Cell::new(0) };
-    /// Write scheduling mode of the thread, `DRIVER` and `PENDING` bits.
+    /// Write scheduling mode of the thread, made of the `DRIVER` and
+    /// `PENDING` bits.
     static WRITES: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -34,10 +35,10 @@ const PENDING: u8 = 2;
 #[derive(Debug)]
 /// Lets the driver of the current thread send scheduled writes.
 ///
-/// While the guard is alive, writes that connections schedule are not sent
-/// by a spawned write task: the driver sends them with [`flush`](Self::flush),
-/// which it must call after it runs tasks and before it waits for events.
-/// A scheduled write that is not flushed stalls its connection.
+/// While the guard is alive, the spawned write task does not send scheduled
+/// writes. The driver sends them with [`flush`](Self::flush), which it must
+/// call after it runs tasks and before it waits for events. A scheduled write
+/// that is not flushed stalls its connection.
 ///
 /// Dropping the guard restores the previous mode. Writes still scheduled then
 /// are sent by the write task once another write is scheduled.
@@ -96,8 +97,9 @@ impl DriverWrites {
     #[inline]
     /// Sends the scheduled writes.
     ///
-    /// Sending can wake tasks, a driver that flushes after the runtime became
-    /// idle should mark it awake first, so the wakes do not notify the driver.
+    /// Sending can wake tasks. A driver that flushes after the runtime became
+    /// idle should mark it awake first, so these wakes do not notify the
+    /// driver.
     pub fn flush(&self) {
         if self.is_pending() {
             Self::flush_pending();
@@ -106,8 +108,8 @@ impl DriverWrites {
 
     fn flush_pending() {
         WRITES.set(WRITES.get() & !PENDING);
-        // the manager is dropped when the arbiter shuts down, a new one has
-        // nothing to send
+        // do not create a manager: after the arbiter shuts down there is
+        // none, and a new one has nothing to send
         let _ = MANAGER.try_with(|cell| {
             if let Some(mgr) = cell.borrow_mut().as_mut() {
                 Iops::run_ops(mgr);
@@ -123,21 +125,21 @@ impl Drop for DriverWrites {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-/// Opaque identifier assigned to a registered I/O stream.
+/// Opaque identifier of a registered connection.
 ///
-/// The identifier is meaningful only within the current thread's I/O manager.
+/// It is only meaningful within the I/O manager of the current thread.
 pub struct Id(Option<NonZeroUsize>);
 
 #[derive(Copy, Clone, Default, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-/// Handle to an I/O dispatcher timer.
+/// Handle to a dispatcher timer.
 ///
-/// Handles represent second-granularity deadlines managed by the current
-/// thread's I/O manager, a timer started with a `t` seconds timeout expires
-/// after at least `t` and less than `t + 1` seconds. The timer clock starts
-/// a new second when a timer starts while no other timers are pending, such
-/// a timer expires after `t` seconds. A handle becomes stale
-/// after its timer is stopped or replaced and must not be used as an
-/// independent cancellation token.
+/// The I/O manager of the current thread tracks timers in whole seconds. A
+/// timer started with a timeout of `t` seconds expires after at least `t` and
+/// less than `t + 1` seconds. A timer started while no other timers are
+/// pending expires after `t` seconds.
+///
+/// A handle becomes stale once its timer is stopped or replaced. Do not use it
+/// as an independent cancellation token.
 pub struct TimerHandle(u32);
 
 impl TimerHandle {
@@ -146,27 +148,25 @@ impl TimerHandle {
 
     /// Returns `true` if this handle refers to a timer deadline.
     ///
-    /// This does not guarantee that the timer is still registered or has not
-    /// already elapsed.
+    /// The timer may already be stopped or expired.
     pub fn is_set(&self) -> bool {
         self.0 != 0
     }
 
-    /// Returns the whole seconds remaining until this handle's deadline.
+    /// Returns the seconds left until the deadline, rounded up.
     ///
-    /// Returns zero if the deadline has elapsed. The remaining time is
-    /// measured from the cached [`now()`](ntex_util::time::now), which lags
-    /// the clock, and is rounded up.
+    /// Returns zero once the deadline has passed. The time is measured from
+    /// the cached [`now()`](ntex_util::time::now), which lags the clock.
     pub fn remains(&self) -> Seconds {
         let rem = self.instant().saturating_duration_since(now());
         let secs = rem.as_secs() + u64::from(rem.subsec_nanos() != 0);
         Seconds(secs.min(u64::from(u16::MAX)) as u16)
     }
 
-    /// Returns the instant represented by this handle.
+    /// Returns the deadline of this handle.
     ///
-    /// The instant is based on the current thread's I/O timer clock. For
-    /// [`ZERO`](Self::ZERO), this is the clock's base instant.
+    /// The deadline is based on the timer clock of the current thread. For
+    /// [`ZERO`](Self::ZERO), it is the base instant of that clock.
     pub fn instant(&self) -> Instant {
         IoManager::with(|mgr| mgr.timers.base + Duration::from_secs(u64::from(self.0)))
     }
@@ -208,10 +208,10 @@ struct TimerStorage {
     /// Waker of the timer task.
     waker: Option<LocalWaker>,
     base: Instant,
-    /// Whole seconds elapsed since `base`, the keys up to it have expired.
+    /// Whole seconds elapsed since `base`, the keys up to it are due.
     current: u32,
     /// The last cached [`now()`](ntex_util::time::now) and its time since
-    /// `base`, the cached time is fixed during a runtime turn.
+    /// `base`. The cached time does not change during a runtime turn.
     now: (Instant, Duration),
     cache: VecDeque<HashSet<Id>>,
     notifications: BTreeMap<u32, HashSet<Id>>,
@@ -235,15 +235,16 @@ impl TimerStorage {
         if let Some(items) = self.notifications.get_mut(&hnd.0) {
             items.remove(&io.id());
             if items.is_empty() {
-                // the timer stops once no timers are left
+                // the timer task does not wake for an empty key, and stops
+                // once no timers are left
                 let items = self.notifications.remove(&hnd.0).unwrap();
                 self.recycle(items);
             }
         }
     }
 
-    /// Returns an empty timer set to the cache, a set grown by a burst of
-    /// timers is dropped so its capacity is not retained.
+    /// Puts an empty timer set back into the cache. A set grown by a burst of
+    /// timers is dropped instead, so its capacity is not kept.
     fn recycle(&mut self, items: HashSet<Id>) {
         debug_assert!(items.is_empty());
         if self.cache.len() < CAP && items.capacity() <= MAX_CACHED_SET_CAP {
@@ -251,16 +252,16 @@ impl TimerStorage {
         }
     }
 
-    /// Updates `current` from the clock.
+    /// Updates `current` from the clock and returns it.
     fn update_current(&mut self) -> u32 {
         self.current = self.base.elapsed().as_secs() as u32;
         self.current
     }
 
-    /// Returns the key of a timer started now, it expires after at least
+    /// Returns the key of a timer started now. It expires after at least
     /// `timeout` and less than `timeout + 1` seconds.
     ///
-    /// The start is the cached [`now()`](ntex_util::time::now), a timer
+    /// The start is the cached [`now()`](ntex_util::time::now), so a timer
     /// expires early by the age of the cached time.
     fn deadline(&mut self, timeout: Seconds) -> u32 {
         self.deadline_at(timeout, now())
@@ -270,15 +271,15 @@ impl TimerStorage {
         let elapsed = self.elapsed(now);
         let secs = elapsed.as_secs() as u32;
         if secs < self.current {
-            // the cached time lags the clock, keys up to `current` expired
+            // the cached time lags the clock, keys up to `current` are due
             return self.current + 1 + u32::from(timeout.0);
         }
         self.current = secs;
 
         if self.notifications.is_empty() {
-            // no timers are pending, start the clock second now so a timer
-            // expires after exactly `timeout`. `current` does not change,
-            // stale handles cannot match a new key
+            // no timers are pending, so start the clock second now and the
+            // timer expires after exactly `timeout`. `current` does not
+            // change, so stale handles cannot match a new key
             self.base += Duration::new(0, elapsed.subsec_nanos());
             self.now.1 = Duration::from_secs(elapsed.as_secs());
             self.current + u32::from(timeout.0)
@@ -288,8 +289,8 @@ impl TimerStorage {
         }
     }
 
-    /// Returns the time from `base` to `now`, timers restarted at the same
-    /// cached instant reuse it.
+    /// Returns the time from `base` to `now`. Timers started at the same
+    /// cached instant reuse the last result.
     fn elapsed(&mut self, now: Instant) -> Duration {
         if self.now.0 != now {
             self.now = (now, now.saturating_duration_since(self.base));
@@ -320,7 +321,7 @@ impl TimerStorage {
         TimerHandle(hnd)
     }
 
-    /// Spawns the timer task, it wakes when the first pending timer is due
+    /// Spawns the timer task. It wakes when the first pending timer is due
     /// and stops once no timers are pending.
     fn run_timer(&mut self) {
         self.running = true;
@@ -353,15 +354,14 @@ impl TimerStorage {
         });
     }
 
-    /// Returns the delay until the timer task wakes for the first pending
-    /// key, and the key, or `None` if no timers are pending or the first key
+    /// Returns the first pending key and the delay until the timer task
+    /// wakes for it. Returns `None` if no timers are pending or the first key
     /// is due.
     ///
-    /// The runtime timer of a delay longer than a second elapses up to about
-    /// an eighth of the delay late, so the task sleeps seven eighths of it
-    /// and then the rest. The last sleep is at most a second, a timer expires
-    /// as late as with a wake every second, and a late wake does not delay
-    /// the later ones.
+    /// A runtime timer longer than a second can fire up to about an eighth of
+    /// its delay late. So the task sleeps seven eighths of the delay, then the
+    /// rest. The last sleep is at most a second, so a timer is no later than
+    /// with a wake every second, and a late wake does not delay later ones.
     fn next_wake(&mut self) -> Option<(Millis, u32)> {
         let key = *self.notifications.first_key_value()?.0;
         let at = self.base + Duration::from_secs(u64::from(key));
@@ -378,10 +378,10 @@ impl TimerStorage {
         Some((Millis(delay.as_millis() as u32 + 1), key))
     }
 
-    /// Registers the timer task's waker, returns `true` if a timer that
+    /// Registers the waker of the timer task. Returns `true` if a timer that
     /// expires before the `armed` key was registered since the task slept.
     ///
-    /// The replaced waker is returned, so it is dropped outside of the
+    /// Also returns the replaced waker, so it is dropped outside of the
     /// manager.
     fn rearm(&mut self, armed: u32, cx: &Context<'_>) -> (bool, Option<LocalWaker>) {
         let prev = if self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
@@ -419,7 +419,7 @@ impl Default for IoManager {
 
         IoManager {
             storage,
-            // the clock of `now()`, it may lag `Instant::now()`
+            // the clock of `now()`, which may lag `Instant::now()`
             timers: TimerStorage::new(now()),
             iops: Iops {
                 running: false,
@@ -435,9 +435,9 @@ impl IoManager {
     /// Calls `f` with the current thread's manager.
     ///
     /// The manager is created on first use and dropped when the arbiter shuts
-    /// down, so that its state does not carry over to the next runtime on the
-    /// same thread. If the thread-local storage has already been destroyed
-    /// because the thread is exiting, `f` receives a temporary manager.
+    /// down, so its state does not carry over to the next runtime on the same
+    /// thread. If the thread is exiting and its thread-local storage is gone,
+    /// `f` gets a temporary manager.
     fn with<F, R>(f: F) -> R
     where
         F: FnOnce(&mut IoManager) -> R,
@@ -456,7 +456,7 @@ impl IoManager {
     }
 
     fn reset() {
-        // dropped outside of the borrow, the registered streams it holds may
+        // drop outside of the borrow, the connections it holds may
         // unregister themselves
         let mgr = MANAGER
             .try_with(|cell| cell.borrow_mut().take())
@@ -465,13 +465,13 @@ impl IoManager {
         drop(mgr);
     }
 
-    /// Expires the due timers, returns the delay until the timer task wakes
-    /// for the first pending key, and the key, or `None` once no timers are
+    /// Expires the due timers. Returns the first pending key and the delay
+    /// until the timer task wakes for it, or `None` once no timers are
     /// pending.
     ///
-    /// A key that is due when the task runs, such as one registered in a
-    /// runtime turn that blocked past it, expires now instead of after
-    /// another wheel tick.
+    /// A key that is already due when the task runs expires now instead of
+    /// after another wheel tick, for example one registered in a runtime turn
+    /// that blocked past it.
     fn next_wake(&mut self) -> Option<(Millis, u32)> {
         loop {
             if let Some(wake) = self.timers.next_wake() {
@@ -484,8 +484,8 @@ impl IoManager {
         }
     }
 
-    /// Notifies the streams of the expired timers, returns `true` and stops
-    /// the timer task once no timers are pending.
+    /// Notifies the connections of the expired timers. Returns `true` and
+    /// stops the timer task once no timers are pending.
     fn expire_timers(&mut self) -> bool {
         let current = self.timers.update_current();
 
@@ -531,8 +531,8 @@ impl IoManager {
         if let Some(id) = io.id().0 {
             io.0.id.set(Id(None));
             IoManager::with(|manager| {
-                // the manager may have been reset since the stream registered,
-                // the id can belong to another stream then
+                // the manager may have been reset since the connection
+                // registered, then the id can belong to another connection
                 if let Some(Some(item)) = manager.storage.get(id.get())
                     && Rc::ptr_eq(&item.0, &io.0)
                 {
@@ -547,11 +547,11 @@ pub(crate) struct Iops {
     running: bool,
     /// Waker of the task that runs scheduled writes.
     ///
-    /// The task lives as long as the manager, waking it is cheaper than
+    /// The task stays alive between batches, waking it is cheaper than
     /// spawning a task for every batch.
     waker: Option<LocalWaker>,
-    /// Id of the last spawned task, a dropped task that has been replaced
-    /// must not clear the waker of its successor.
+    /// Id of the last spawned task. A replaced task that is dropped must not
+    /// clear the waker of its successor.
     task: u64,
     pub(crate) ops: Vec<Id>,
 }
@@ -586,8 +586,8 @@ impl Iops {
     }
 
     async fn task(id: u64) {
-        /// Clears the stored waker if the runtime drops the task, the next
-        /// batch then spawns a new one.
+        /// Clears the stored waker if the runtime drops the task, so the next
+        /// batch spawns a new one.
         struct Guard(u64);
 
         impl Drop for Guard {

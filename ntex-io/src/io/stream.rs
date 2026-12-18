@@ -11,26 +11,24 @@ use super::Io;
 use super::IoRef;
 
 impl<F> Io<F> {
-    /// Reads and decodes the next item from the incoming stream.
+    /// Reads and decodes the next item.
     ///
-    /// Returns `Ok(None)` when the connection closed before another item could
-    /// be decoded and nothing was left undecoded, whether the peer
-    /// disconnected or the shutdown was started locally.
+    /// Returns `Ok(None)` when the connection closed, by the peer or by a local
+    /// shutdown, before another item was decoded.
     ///
-    /// If the peer closed its write half while the codec still held a partial
-    /// item, the stream was truncated and this returns
-    /// [`io::ErrorKind::UnexpectedEof`] in [`Either::Right`] rather than
-    /// `Ok(None)`, so that a cut-off frame is not mistaken for a clean end of
-    /// stream. Undecodable bytes left after a locally started shutdown are not
+    /// If the peer sent EOF while undecoded bytes remain in the read buffer,
+    /// the stream was cut off mid-frame. This then returns
+    /// [`io::ErrorKind::UnexpectedEof`] in [`Either::Right`] instead of
+    /// `Ok(None)`. Bytes left after a local shutdown without EOF are not
     /// treated as truncation.
     ///
-    /// Codec errors are returned in [`Either::Left`]. Dispatcher timeouts and
-    /// connection errors are returned in [`Either::Right`]; a connection error
-    /// may originate from the transport, a filter, or shutdown.
+    /// Codec errors are returned in [`Either::Left`]. Connection errors and
+    /// dispatcher timeouts ([`io::ErrorKind::TimedOut`]) are returned in
+    /// [`Either::Right`].
     ///
-    /// If write backpressure prevents further reads, this method first waits
-    /// for the write buffer to fall below its configured threshold. A
-    /// dispatcher timeout that fires during this wait is returned as well.
+    /// Under write backpressure, this first waits until outstanding output
+    /// falls to half the write high watermark. A dispatcher timeout during
+    /// that wait is returned as well.
     pub async fn recv<U>(&self, codec: &U) -> Result<Option<U::Item>, Either<U::Error, io::Error>>
     where
         U: Decoder,
@@ -70,16 +68,13 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Reads and decodes the next item, reporting the end of the stream and
-    /// failures as [`RecvError`].
+    /// Reads and decodes the next item, reporting errors as [`RecvError`].
     ///
-    /// This behaves like [`recv`](Self::recv) with a flatter result. The
-    /// future outputs the item itself, which is cheaper to pass out of the
-    /// future than the nested result of `recv`, so it suits per-item loops.
+    /// Works like [`recv`](Self::recv) but with a flat result, which is
+    /// cheaper to return from the future. Use it in per-item loops.
     ///
     /// - `RecvError::PeerGone(None)`: the connection closed before another
-    ///   item could be decoded and nothing was left undecoded. `recv`
-    ///   returns `Ok(None)` here.
+    ///   item was decoded. `recv` returns `Ok(None)` here.
     /// - `RecvError::PeerGone(Some(err))`: a connection error, a truncated
     ///   stream ([`io::ErrorKind::UnexpectedEof`]), or a flush error while
     ///   waiting out write backpressure.
@@ -96,22 +91,19 @@ impl<F> Io<F> {
         RecvItem { io: self, codec }
     }
 
-    /// Reads and decodes buffered frames into `dst`, at most `max` of them.
+    /// Decodes up to `max` items into `dst` and outputs how many were added.
     ///
-    /// Waits until at least one item is decoded, then decodes the input that
-    /// is already buffered without waiting for more, and outputs the number
-    /// of items appended to `dst`. A `max` of zero is treated as one. Per
-    /// batch the read buffer is accessed once and the dispatcher timer, write
-    /// backpressure and read state are checked once, see
+    /// Waits until at least one item is decoded, then decodes the rest of the
+    /// buffered input without waiting for more. A `max` of zero is treated as
+    /// one. The read buffer and read state are handled once per batch, see
     /// [`IoRef::decode_items`].
     ///
     /// Errors are reported as by [`recv_item`](Self::recv_item), and write
-    /// backpressure is waited out before decoding. Only a codec error can
-    /// follow decoded items: `RecvError::Decoder` leaves the items decoded
-    /// before it in `dst`, so handle `dst` before the error.
+    /// backpressure is waited out first. Only a codec error can follow decoded
+    /// items. Those items stay in `dst`, so handle `dst` before the error.
     ///
-    /// Decoded items no longer count as buffered input, so reads may resume
-    /// while they wait in `dst`; `max` bounds the input held this way.
+    /// Items in `dst` no longer count as buffered input, so reads may resume
+    /// while they wait there. `max` bounds how much input is held this way.
     ///
     /// ```
     /// # use ntex_codec::BytesCodec;
@@ -146,16 +138,14 @@ impl<F> Io<F> {
         }
     }
 
-    /// Reads exactly enough bytes from this I/O stream to fill `dst`.
+    /// Reads exactly `dst.len()` bytes into `dst`, waiting for input as needed.
     ///
-    /// If there is not enough data available, waits for incoming data.
-    /// If clean EOF or an error-free shutdown occurs before `dst` is filled,
-    /// this returns [`io::ErrorKind::UnexpectedEof`]. Transport errors are
-    /// passed through unchanged.
+    /// Returns [`io::ErrorKind::UnexpectedEof`] if the connection reaches EOF
+    /// or closes without an error before `dst` is filled. Connection errors
+    /// are returned unchanged.
     ///
-    /// Each wait goes through [`read_more`](Self::read_more), so this releases
-    /// read backpressure unconditionally rather than waiting for the read
-    /// buffer to drain to half the high watermark.
+    /// Each wait goes through [`read_more`](Self::read_more), so read
+    /// backpressure is released however much input is buffered.
     pub async fn read_exact(&self, dst: &mut [u8]) -> io::Result<()> {
         loop {
             let completed = self.with_read_dst(|buf| {
@@ -177,47 +167,45 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Waits until application-facing data is available and allows the
-    /// transport to read more data.
+    /// Waits for new input and lets the transport read more.
     ///
-    /// If reads are paused or under backpressure, calling this method resumes
-    /// the read task. This is not a passive check of the current buffer, and
-    /// read backpressure is released however much data is still buffered.
+    /// This is not a passive check. It resumes paused reads and releases read
+    /// backpressure, however much input is still buffered.
     ///
-    /// Returns `Ok(Some(()))` when input that has not been reported yet is
-    /// available, `Ok(None)` when no further input will be reported, and `Err`
-    /// if the transport failed. See [`poll_read_more`](Self::poll_read_more)
-    /// for what `None` means after a clean EOF.
+    /// Returns `Ok(Some(()))` when new input is available, `Ok(None)` when no
+    /// more input will arrive, and `Err` with the connection error. See
+    /// [`poll_read_more`](Self::poll_read_more) for what `None` means after a
+    /// clean EOF.
     pub async fn read_more(&self) -> io::Result<Option<()>> {
         poll_fn(|cx| self.poll_read_more(cx)).await
     }
 
     #[inline]
-    /// Waits for the next read from the transport.
+    /// Waits for the next transport read.
     ///
     /// Use this when a filter needs more source bytes. Unlike
-    /// [`read_more`](Self::read_more), data already waiting in the application
-    /// buffer does not complete this wait. If the read task is paused, this
-    /// method wakes it.
+    /// [`read_more`](Self::read_more), input already in the application buffer
+    /// does not complete the wait. Paused reads are resumed.
     ///
-    /// Returns `Some(())` when the transport provides more input. If clean EOF
-    /// leaves final data in the application buffer, it returns `Some(())` once
-    /// and `None` afterward. A transport error is returned unchanged.
+    /// Returns `Some(())` after the next transport read. If a clean EOF leaves
+    /// final data in the application buffer, this returns `Some(())` once and
+    /// `None` afterward. Connection errors are returned unchanged.
     pub async fn read_notify(&self) -> io::Result<Option<()>> {
         poll_fn(|cx| self.poll_read_notify(cx)).await
     }
 
     #[inline]
-    /// Encodes an item and sends it to the peer, fully flushing the write buffer.
+    /// Encodes `item` and waits until all output has reached the peer.
     ///
-    /// The flush is bounded by the
-    /// [write timeout](crate::IoConfig::set_write_timeout), if one is set;
-    /// when it expires this returns [`io::ErrorKind::TimedOut`] in
+    /// The wait is bounded by the
+    /// [write timeout](crate::IoConfig::set_write_timeout), if one is set.
+    /// When it expires, this returns [`io::ErrorKind::TimedOut`] in
     /// [`Either::Right`].
     ///
-    /// The item is encoded with [`IoRef::encode`], so on a connection that is
-    /// already closing or closed it is silently dropped and `Ok(())` is
-    /// returned. See [`IoRef::encode`] for details.
+    /// The item goes through [`IoRef::encode`], which silently drops it once
+    /// the connection is closing. During a graceful shutdown this can still
+    /// return `Ok(())`. Once the peer is gone, the flush returns the connection
+    /// error.
     pub async fn send<U>(&self, item: U::Item, codec: &U) -> Result<(), Either<U::Error, io::Error>>
     where
         U: Encoder,
@@ -233,16 +221,14 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Wakes the write task and requests a flush of queued output.
+    /// Flushes queued output, see [`poll_flush`](Self::poll_flush).
     ///
-    /// This is the asynchronous counterpart to `poll_flush`. A full flush
-    /// completes once all output has reached the peer, including output a
-    /// transport has taken ownership of but not yet written. In-flight output
-    /// is counted up to 4 GiB, see [`Io::poll_flush`].
+    /// With `full`, this waits until all output has reached the peer.
+    /// Otherwise it waits only under write backpressure.
     ///
     /// The wait is bounded by the
-    /// [write timeout](crate::IoConfig::set_write_timeout), if one is set;
-    /// when it expires this returns [`io::ErrorKind::TimedOut`].
+    /// [write timeout](crate::IoConfig::set_write_timeout), if one is set.
+    /// When it expires, this returns [`io::ErrorKind::TimedOut`].
     pub async fn flush(&self, full: bool) -> io::Result<()> {
         self.st()
             .with_write_timeout(|cx| self.poll_flush(cx, full))
@@ -250,19 +236,17 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Gracefully shuts down the I/O stream.
+    /// Gracefully shuts down the connection and waits until the transport
+    /// has closed it.
     ///
-    /// Shutdown runs in two phases, bounded together by a single
+    /// Shutdown runs in two phases, bounded together by one
     /// [`IoConfig::set_shutdown_timeout`]. First the filters shut down while
-    /// both directions stay open, so a filter can emit its closing data and
-    /// read the peer's. Then the transport drains the remaining output, pauses
-    /// the read side, and closes the connection.
+    /// both directions stay open, so a filter can send its closing data and
+    /// read the peer's. Then the transport stops reading, drains the remaining
+    /// output, and closes the connection.
     ///
-    /// This completes once the transport backend has finished its shutdown
-    /// operation, not merely once the output has been drained.
-    ///
-    /// If the shutdown deadline expires in either phase, this returns an
-    /// [`io::ErrorKind::TimedOut`] error once the transport has stopped.
+    /// If the deadline expires in either phase, this returns
+    /// [`io::ErrorKind::TimedOut`] once the transport has stopped.
     ///
     /// [`IoConfig::set_shutdown_timeout`]: crate::IoConfig::set_shutdown_timeout
     pub async fn shutdown(&self) -> io::Result<()> {
@@ -270,35 +254,27 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Polls for application-facing data and allows the transport to read more.
+    /// Polls for new input and lets the transport read more.
     ///
-    /// If reads are paused or under backpressure, this resumes the read task.
-    /// It therefore changes the read state and should not be used as a passive
-    /// buffer check.
-    ///
-    /// The release is unconditional: unlike consumption through
-    /// [`IoRef::decode`], [`IoRef::with_buf`], [`IoRef::with_read_src`] or
-    /// [`IoRef::with_read_dst`], which waits for the read buffer to fall to at
-    /// most half the high watermark, this releases read backpressure however
-    /// much data is still buffered. Asking for more input
-    /// is taken as the dispatcher declaring itself able to accept it. This
-    /// also resumes reads paused because output produced by reading, for
-    /// example replies to peer pings, has not drained yet.
+    /// This changes the read state, so do not use it as a passive buffer
+    /// check. It resumes paused reads and releases read backpressure, however
+    /// much input is still buffered: asking for more input means the caller
+    /// can accept it. [`IoRef::decode`] and the other read buffer accessors
+    /// release backpressure only once the buffer falls to half the high
+    /// watermark. This also resumes reads paused because output produced by
+    /// reading, such as replies to peer pings, has not drained yet.
     ///
     /// # Returns
     ///
-    /// - `Poll::Pending` while waiting for more data.
-    /// - `Poll::Ready(Ok(Some(())))` when input that has not been reported yet
-    ///   is available.
-    /// - `Poll::Ready(Ok(None))` when no further input will be reported: after
-    ///   a clean EOF once the available input has been reported, or when the
-    ///   stream closes without an error. Clean EOF leaves the write half open.
+    /// - `Poll::Pending` while waiting for input.
+    /// - `Poll::Ready(Ok(Some(())))` when new input is available.
+    /// - `Poll::Ready(Ok(None))` when no more input will arrive: after a clean
+    ///   EOF once the remaining input was reported, or when the connection
+    ///   closes without an error. The write side stays open after a clean EOF.
     ///
-    ///   This reports arrivals, not buffer contents. Input that has already
-    ///   been reported stays in the read buffer and remains decodable through
-    ///   [`IoRef::decode`] and [`IoRef::with_read_dst`], so `None` does not
-    ///   imply that the read buffer is empty.
-    /// - `Poll::Ready(Err(e))` if the transport failed.
+    ///   `None` does not mean the read buffer is empty. Input reported earlier
+    ///   stays decodable through [`IoRef::decode`] and [`IoRef::with_read_dst`].
+    /// - `Poll::Ready(Err(e))` with the connection error.
     pub fn poll_read_more(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
         let st = self.st();
 
@@ -315,11 +291,11 @@ impl<F> Io<F> {
                 return Poll::Ready(Ok(None));
             }
 
-            // If the dispatcher requests more data but no read occurs,
-            // restart the read task.
+            // The caller asks for more input, so reads must not stay paused
             if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
-                // Reported input stays undecoded: the caller has not
-                // decoded it yet, and `poll_read_notify` discards the result
+                // Reported input is marked undecoded, not consumed: the
+                // caller has not decoded it, and `poll_read_notify` discards
+                // this result
                 st.restart_read_task();
                 if ready {
                     Poll::Ready(Ok(Some(())))
@@ -337,19 +313,11 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Polls for the next read from the transport.
+    /// Polls for the next transport read, see [`read_notify`](Self::read_notify).
     ///
-    /// This is the polling version of [`read_notify`](Self::read_notify).
-    /// Existing application data does not make it ready. When another transport
-    /// read is needed, this wakes the read task and registers the current waker.
-    ///
-    /// `Some(())` means that more input arrived. Clean EOF may produce one last
-    /// `Some(())` when filters leave final application data; later polls return
-    /// `None`. Transport errors are returned unchanged.
-    ///
-    /// Paused or back-pressured reads are resumed through
-    /// [`poll_read_more`](Self::poll_read_more), which releases read
-    /// backpressure unconditionally.
+    /// Input already in the application buffer does not make it ready. Paused
+    /// reads are resumed through [`poll_read_more`](Self::poll_read_more),
+    /// which also releases read backpressure.
     pub fn poll_read_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
         let st = self.st();
         if st.flags.is_stopping_or_terminating() {
@@ -369,10 +337,9 @@ impl<F> Io<F> {
             Poll::Ready(Ok(Some(())))
         } else {
             st.flags.set_read_notify();
-            // Resumes the read task if reads are paused. The result is
-            // discarded on purpose: buffered application data does not
-            // complete this wait, and the eof and closed cases are handled
-            // by the branches above.
+            // Resume paused reads. The result is ignored: buffered input
+            // does not complete this wait, and EOF and close are handled
+            // above.
             let _ = self.poll_read_more(cx);
             st.dispatch_task.register(cx.waker());
             Poll::Pending
@@ -380,14 +347,14 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Decodes the next item from the incoming byte stream.
+    /// Polls for the next decoded item.
     ///
-    /// Returns `Poll::Pending` when the codec needs more input, after going
-    /// through [`poll_read_more`](Self::poll_read_more), which wakes the read
-    /// task and releases read backpressure unconditionally.
+    /// Returns `Poll::Pending` when the codec needs more input. Before that,
+    /// it calls [`poll_read_more`](Self::poll_read_more), which resumes reads
+    /// and releases read backpressure.
     ///
-    /// An error return does not register the waker. A clean peer EOF that
-    /// leaves undecodable bytes is reported as `RecvError::PeerGone` with an
+    /// Errors do not register the waker. A clean EOF that leaves undecoded
+    /// bytes returns `RecvError::PeerGone` with an
     /// [`io::ErrorKind::UnexpectedEof`] error, see
     /// [`poll_recv_decode`](Self::poll_recv_decode).
     pub fn poll_recv<U>(
@@ -408,31 +375,29 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Attempts to decode an item and reports buffer progress.
+    /// Tries to decode an item and reports buffer progress.
     ///
-    /// `Decoded::consumed` is the number of bytes consumed by this decode
-    /// attempt and `Decoded::remains` is the number left in the
-    /// application-facing read buffer. If the codec needs more input, this
-    /// returns `Ok` with `item` set to `None` after arranging for `cx` to be
-    /// woken when progress is possible.
+    /// `Decoded::consumed` is the number of bytes this attempt consumed and
+    /// `Decoded::remains` the number left in the application read buffer. If
+    /// the codec needs more input, this returns `Ok` with `item` set to `None`
+    /// and arranges for `cx` to be woken when progress is possible.
     ///
-    /// An error return does not register the waker. While the connection is
-    /// open, an expired dispatcher timer and then active write backpressure are
-    /// reported before the read buffer is decoded, so an error never follows a
-    /// decode attempt and `Decoded` is never lost. The caller decides whether
-    /// input received together with a timeout is decoded first, see
-    /// [`IoRef::decode_item`]. Once the connection
-    /// is closing neither is reported, the buffered input is decoded and
-    /// `RecvError::PeerGone` is returned when no item is left.
+    /// Errors do not register the waker. A pending dispatcher timeout, then
+    /// write backpressure, is reported before the read buffer is decoded, so
+    /// an error never drops a decoded item. To decode input that arrived with
+    /// a timeout first, use [`IoRef::decode_item`]. Once transport shutdown
+    /// starts or the connection terminates, neither is reported: the buffered
+    /// input is decoded and `RecvError::PeerGone` is returned when no item is
+    /// left.
     ///
-    /// If the peer closed its write half cleanly while undecodable bytes
-    /// remain in the read buffer, the stream was truncated mid-frame and
-    /// `RecvError::PeerGone` carries an [`io::ErrorKind::UnexpectedEof`] error
-    /// instead of `None`. A recorded connection error takes precedence.
+    /// If the peer sent EOF while undecoded bytes remain in the read buffer,
+    /// the stream was cut off mid-frame. `RecvError::PeerGone` then carries an
+    /// [`io::ErrorKind::UnexpectedEof`] error instead of `None`. A recorded
+    /// connection error takes precedence.
     ///
-    /// When the codec needs more input this goes through
+    /// Waiting for more input goes through
     /// [`poll_read_more`](Self::poll_read_more), which releases read
-    /// backpressure unconditionally.
+    /// backpressure however much input is buffered.
     pub fn poll_recv_decode<U>(
         &self,
         codec: &U,
@@ -443,9 +408,8 @@ impl<F> Io<F> {
     {
         let st = self.st();
         if !st.flags.is_recv_ready() {
-            // `decode_item` clears read readiness too, this only matters
-            // for the early returns. They do not decode, the reported input
-            // stays with the codec
+            // `decode_item` clears read readiness too; this is for the early
+            // returns, which do not decode, so the input is marked undecoded
             st.flags.unset_read_ready_undecoded();
 
             let closed = st.flags.is_stopping() || st.flags.is_terminating();
@@ -486,10 +450,10 @@ impl<F> Io<F> {
     /// progress.
     ///
     /// The batch form of [`poll_recv_decode`](Self::poll_recv_decode), with
-    /// the same checks, errors and waiting: decoding goes through
-    /// [`IoRef::decode_items`], and `Ok` with no items means the codec needs
-    /// more input and `cx` will be woken when progress is possible. Items
-    /// decoded before a codec error stay in `dst`, and the error is returned.
+    /// the same checks, errors and waiting. Decoding goes through
+    /// [`IoRef::decode_items`]. `Ok` with no items means the codec needs more
+    /// input and `cx` will be woken. Items decoded before a codec error stay
+    /// in `dst`.
     pub fn poll_recv_decode_items<U>(
         &self,
         codec: &U,
@@ -530,7 +494,8 @@ impl<F> Io<F> {
         }
     }
 
-    /// Reports a stream the peer closed cleanly in the middle of a frame.
+    /// Returns an `UnexpectedEof` error if the peer sent EOF in the middle of
+    /// a frame.
     fn truncated(&self) -> Option<io::Error> {
         let st = self.st();
         if st.flags.is_read_eof() && st.buffer.read_dst_size() != 0 {
@@ -544,32 +509,28 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Wakes the write task and instructs it to flush data.
+    /// Polls a flush of queued output.
     ///
-    /// A full flush waits until all output has reached the peer.
+    /// With `full`, this waits until all output has reached the peer. Output a
+    /// completion-based transport holds for an in-flight write counts until
+    /// the transport reports it written.
     ///
-    /// Otherwise this returns immediately while the outstanding size is below
-    /// the configured high watermark. Reaching that watermark enables write
-    /// backpressure, and the call then waits until the outstanding size falls
-    /// to half of it.
+    /// Otherwise this returns at once while outstanding output is below the
+    /// write high watermark. Reaching the watermark enables write
+    /// backpressure, and the call then waits until outstanding output falls to
+    /// half of it.
     ///
-    /// Output that a completion based transport has taken ownership of counts
-    /// as outstanding until it reaches the peer, so a full flush does not
-    /// complete while a write is still in flight.
-    ///
-    /// In-flight output is counted up to 4 GiB (`u32::MAX` bytes). If more
-    /// than that is in flight at once, a full flush may complete before all
-    /// of it reaches the peer. Respecting write backpressure keeps the
-    /// outstanding size far below this limit.
+    /// In-flight output is counted up to 4 GiB (`u32::MAX` bytes). With more
+    /// in flight at once, a full flush may complete too early. Respecting
+    /// write backpressure keeps outstanding output far below this limit.
     ///
     /// A filter error while processing queued output fails the filter chain
-    /// and stops the connection, as on any other filter failure; the error is
-    /// returned.
+    /// and ends the connection. The error is returned.
     pub fn poll_flush(&self, cx: &mut Context<'_>, full: bool) -> Poll<io::Result<()>> {
         let st = self.st();
 
-        // flush filter state; a failed chain stops the connection, so the
-        // error is returned by `consolidate_write_state`
+        // A failed chain ends the connection, so `consolidate_write_state`
+        // returns the error
         if let Err(e) = st.buffer.process_write_buf_force(self) {
             self.fail_filters(e);
         }
@@ -603,10 +564,10 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Polls graceful shutdown through transport completion.
+    /// Polls a graceful shutdown, see [`shutdown`](Self::shutdown).
     ///
-    /// `Poll::Ready` is returned only after the transport backend marks the
-    /// connection stopped, not merely when filter shutdown and flushing finish.
+    /// Returns `Poll::Ready` only after the transport has closed the
+    /// connection, not when filter shutdown or flushing finishes.
     pub fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let st = self.st();
 
@@ -620,21 +581,21 @@ impl<F> Io<F> {
             if !st.flags.is_terminating() && !st.flags.is_stopping_filters() {
                 st.start_shutdown();
             }
-            // Reads must keep running during shutdown so that the transport can
-            // observe a peer EOF and filters can complete their shutdown
-            // handshake. `BUF_R_READY` is deliberately left alone: it marks
-            // input the dispatcher has not consumed yet.
+            // Reads keep running during shutdown, so the transport can see a
+            // peer EOF and filters can finish their shutdown handshake.
+            // `BUF_R_READY` stays set: it marks input the dispatcher has not
+            // consumed yet.
             //
             // Only the pause is cleared. Backpressure means the read buffer is
-            // full, which the shutdown must still respect: clearing it on every
-            // poll would let a peer that keeps sending grow the buffer without
-            // bound, and would hide the blocked shutdown detection in
-            // `poll_filters_shutdown`, which tests for exactly that flag.
+            // full, and shutdown must respect it. Clearing it on every poll
+            // would let a peer that keeps sending grow the buffer without
+            // bound. It would also hide the blocked shutdown that
+            // `poll_filters_shutdown` detects through this flag.
             //
-            // The tasks are woken only when this changes their state:
+            // The tasks are woken only when their state changes;
             // `start_shutdown` wakes both. Waking them on every poll would let
-            // a caller that is polled spuriously keep the runtime busy with
-            // wakeups; compio then never polls for I/O completions.
+            // a caller that is polled spuriously keep the runtime busy, and
+            // compio would then never poll for I/O completions.
             if st.flags.is_read_paused() {
                 st.resume_read_task();
             }
@@ -644,19 +605,18 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Pauses the read task and polls for a status update.
+    /// Pauses transport reads and polls for a status update.
     ///
-    /// The transport stops reading until the pause is cancelled. There is no
-    /// explicit resume: the pause is cancelled implicitly by any operation that
-    /// touches the read buffer or asks for more input, namely
+    /// There is no explicit resume. The pause ends when more input is
+    /// requested or the read buffer is consumed:
     /// [`read_more`](Self::read_more), [`poll_read_more`](Self::poll_read_more),
-    /// [`IoRef::decode`], [`IoRef::decode_item`], and [`IoRef::with_read_dst`].
-    /// [`IoRef::with_buf`] and [`IoRef::with_read_src`] cancel it only when
-    /// the application-facing read buffer is smaller after the access; access
-    /// that consumes nothing, such as filter callbacks reading buffer sizes,
-    /// keeps it. Releasing read backpressure cancels it as well. Because those
-    /// methods are available through every [`IoRef`] clone, the pause holds
-    /// only while no other holder touches the read buffer.
+    /// [`IoRef::decode`], [`IoRef::decode_item`] and [`IoRef::with_read_dst`]
+    /// end it. [`IoRef::with_buf`] and [`IoRef::with_read_src`] end it only if
+    /// the application read buffer got smaller. Under read backpressure,
+    /// consuming input ends the pause only once backpressure is released.
+    ///
+    /// Any [`IoRef`] clone can do this, so the pause holds only while no other
+    /// holder touches the read buffer.
     ///
     /// See [`poll_status_update`](Self::poll_status_update) for the reported
     /// updates.
@@ -670,15 +630,15 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Polls for available status updates.
+    /// Polls for a connection status update.
     ///
-    /// `Timeout` consumes the pending dispatcher-timeout notification.
-    /// `WriteBackpressure` is reported while backpressure is active. The poll
-    /// that observes the write buffer falling below its release threshold
-    /// releases backpressure and reports no status update, matching
-    /// [`poll_flush`](Self::poll_flush). `PeerGone` is returned once the
-    /// connection has closed, whether the peer disconnected, the transport
-    /// failed, or the shutdown was started locally.
+    /// - `PeerGone` once the peer is gone: the connection closed, failed, or
+    ///   reached the transport phase of a local shutdown.
+    /// - `Timeout` once per dispatcher timeout.
+    /// - `WriteBackpressure` while write backpressure is active. The poll that
+    ///   sees outstanding output fall to half the high watermark releases
+    ///   backpressure and returns `Pending`, the same threshold as
+    ///   [`poll_flush`](Self::poll_flush).
     pub fn poll_status_update(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
         let st = self.st();
         st.dispatch_task.register(cx.waker());
@@ -687,7 +647,6 @@ impl<F> Io<F> {
         } else if st.flags.check_dispatcher_timeout() {
             Poll::Ready(IoStatusUpdate::Timeout)
         } else if st.flags.is_wr_backpressure() {
-            // write backpressure is enabled and outstanding output is smaller than half
             if st.should_disable_wr_backpressure(st.write_outstanding()) {
                 st.unset_wr_backpressure();
                 Poll::Pending
@@ -700,7 +659,7 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Registers a dispatch task.
+    /// Registers the waker of `cx` as the dispatcher task.
     pub fn register_dispatch(&self, cx: &mut Context<'_>) {
         self.st().dispatch_task.register(cx.waker());
     }
@@ -782,11 +741,11 @@ where
 }
 
 impl<F> Io<F> {
-    /// Waits out write backpressure for [`RecvItem`] and [`RecvBatch`],
-    /// returning a flush error.
+    /// Polls a flush for [`RecvItem`] and [`RecvBatch`] under write
+    /// backpressure, returning the flush error.
     ///
-    /// Nothing is stored between polls. Each poll goes through `poll_recv` or
-    /// `poll_recv_decode_items`, which report an expired dispatcher timer before
+    /// Nothing is kept between polls. Each poll starts again with `poll_recv`
+    /// or `poll_recv_decode_items`, which report a dispatcher timeout before
     /// write backpressure.
     #[cold]
     #[inline(never)]

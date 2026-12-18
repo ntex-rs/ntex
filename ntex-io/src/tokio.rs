@@ -23,7 +23,7 @@ fn poll_read<F>(io: &Io<F>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll
         }
 
         // `Some` reports new input, drain it on the next iteration. Draining
-        // clears the read readiness, so the following poll registers the waker.
+        // clears read readiness, so the following poll registers the waker.
         match ready!(io.poll_read_more(cx)) {
             Ok(Some(())) => {}
             Ok(None) => return Poll::Ready(Ok(())),
@@ -36,19 +36,20 @@ fn poll_write<F>(io: &Io<F>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Resul
     if buf.is_empty() {
         return Poll::Ready(Ok(0));
     }
-    // Wait while write backpressure is active before accepting more output.
+    // A non-full flush waits only while write backpressure is active
     ready!(io.poll_flush(cx, false))?;
     io.encode_slice(buf)?;
     Poll::Ready(Ok(buf.len()))
 }
 
-/// Reads the connection's application data.
+/// Reads application data from the connection.
 ///
-/// A read returns buffered input first and waits for the transport only when
-/// the read buffer is empty. Zero bytes means the peer closed the connection.
+/// Buffered input is returned first. The read waits for the transport only
+/// when the buffer is empty. A zero-byte read means no more input will arrive.
 ///
-/// Reads and writes share one task waker: drive both directions from the same
-/// task, for example do not move halves of [`tokio::io::split`](https://docs.rs/tokio/latest/tokio/io/fn.split.html)
+/// Reads and writes share one task waker, so drive both from the same task.
+/// For example, do not move the halves of
+/// [`tokio::io::split`](https://docs.rs/tokio/latest/tokio/io/fn.split.html)
 /// into separate tasks.
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 impl<F> AsyncRead for Io<F> {
@@ -63,13 +64,12 @@ impl<F> AsyncRead for Io<F> {
 
 /// Writes application data through the connection's filter chain.
 ///
-/// A write waits while write backpressure is active and then buffers the
-/// whole slice. [`poll_flush`](AsyncWrite::poll_flush) waits until the
-/// buffered output reaches the transport, [`poll_shutdown`](AsyncWrite::poll_shutdown)
-/// gracefully closes the whole connection, see [`Io::poll_shutdown`].
+/// A write waits while write backpressure is active, then buffers the whole
+/// slice. [`poll_flush`](AsyncWrite::poll_flush) waits until all buffered
+/// output is written. [`poll_shutdown`](AsyncWrite::poll_shutdown) closes the
+/// whole connection gracefully, see [`Io::poll_shutdown`].
 ///
-/// Reads and writes share one task waker: drive both directions from the same
-/// task.
+/// Reads and writes share one task waker, so drive both from the same task.
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 impl<F> AsyncWrite for Io<F> {
     fn poll_write(

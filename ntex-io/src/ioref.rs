@@ -14,25 +14,25 @@ use crate::{
 
 impl IoRef {
     #[inline]
-    /// Gets the ID.
+    /// Returns the connection ID.
     pub fn id(&self) -> Id {
         self.0.id()
     }
 
     #[inline]
-    /// Gets the I/O tag.
+    /// Returns the connection tag used in log messages.
     pub fn tag(&self) -> &'static str {
         self.0.tag()
     }
 
     #[doc(hidden)]
-    /// Gets the state flags. (for debug purpose only)
+    /// Returns the state flags, for debugging only.
     pub fn flags(&self) -> Flags {
         self.0.flags.clone()
     }
 
     #[inline]
-    /// Gets the configuration.
+    /// Returns the configuration.
     ///
     /// The reference must not be used after
     /// [`Io::set_config`](crate::Io::set_config).
@@ -41,7 +41,7 @@ impl IoRef {
     }
 
     #[inline]
-    /// Gets the shared configuration.
+    /// Returns the shared configuration.
     pub fn shared(&self) -> SharedCfg {
         self.0.cfg().shared()
     }
@@ -51,8 +51,7 @@ impl IoRef {
     /// Returns `None` if [`BufTracker::Disabled`](crate::BufTracker)
     /// is configured. A per-connection tracker is created on first use.
     ///
-    /// Other buffers can be attributed to the connection by charging them
-    /// to the tracker, see
+    /// To charge other buffers to the connection, see
     /// [`BytesMut::with_page_size_in`](ntex_bytes::BytesMut::with_page_size_in)
     /// and [`BytesMut::set_tracker`](ntex_bytes::BytesMut::set_tracker).
     ///
@@ -66,71 +65,66 @@ impl IoRef {
     }
 
     #[inline]
-    /// Checks whether the I/O stream is active.
+    /// Checks whether the connection is active.
     ///
-    /// This becomes `false` as soon as the connection leaves its active
-    /// state, whether it was closed locally, force-terminated, or the
-    /// transport reported the peer as gone. Closing is not instantaneous, so
-    /// buffered output may still be flushing and buffered input stays
-    /// readable after this goes `false`; use
-    /// [`is_closed`](Self::is_closed) to ask whether closing has finished.
+    /// Turns `false` as soon as the connection starts closing: after a local
+    /// close or terminate, or once the transport reports a failure. A clean
+    /// read EOF alone does not change it, see [`is_read_eof`](Self::is_read_eof).
+    /// Closing takes time: buffered output may still be flushing, and buffered
+    /// input stays readable. Use [`is_closed`](Self::is_closed) to check
+    /// whether closing has finished.
     pub fn is_active(&self) -> bool {
         self.0.flags.is_active()
     }
 
     #[inline]
-    /// Checks whether the transport read half reached clean EOF.
+    /// Checks whether the transport read half reached a clean EOF.
     ///
-    /// Buffered input remains available and the write half may still be used.
+    /// Buffered input stays readable and the write half may still be used.
     pub fn is_read_eof(&self) -> bool {
         self.0.flags.is_read_eof()
     }
 
     #[inline]
-    /// Checks whether the I/O stream is closed.
+    /// Checks whether the connection is closed.
     ///
-    /// This becomes `true` once the backend released the underlying socket
-    /// and transport teardown has finished, so nothing further can be read
-    /// from or delivered to the peer. Every way a connection can end reaches
-    /// this state, whether it closed gracefully, was force-terminated or the
-    /// peer disappeared. Use [`is_active`](Self::is_active) to also cover a
-    /// close that is still in progress.
+    /// Turns `true` once the transport released the socket, however the
+    /// connection ended. Nothing more can be read from or sent to the peer.
+    /// Use [`is_active`](Self::is_active) to also cover a close that is still
+    /// in progress.
     ///
-    /// Buffered input that was already received stays readable.
+    /// Input that was already received stays readable.
     pub fn is_closed(&self) -> bool {
         self.0.flags.is_closed()
     }
 
     #[inline]
-    /// Checks whether read back-pressure is enabled.
+    /// Checks whether read backpressure is enabled.
     ///
-    /// This becomes `true` once unread data in the application-facing read
-    /// buffer reaches the configured high watermark, which parks the transport
-    /// read task.
+    /// Turns `true` once unread data in the application-facing read buffer
+    /// reaches the configured high watermark. The read task then stops
+    /// reading from the transport.
     ///
-    /// Two different paths release it. Consuming through
-    /// [`decode`](Self::decode), [`with_buf`](Self::with_buf),
-    /// [`with_read_src`](Self::with_read_src) or
-    /// [`with_read_dst`](Self::with_read_dst) releases it once the buffer has
-    /// fallen to at most half the high watermark. Asking for more input through
-    /// [`Io::poll_read_more`](crate::Io::poll_read_more), and the methods built
-    /// on it, releases it immediately however much data is still buffered.
+    /// Consuming input through [`decode`](Self::decode),
+    /// [`with_buf`](Self::with_buf), [`with_read_src`](Self::with_read_src) or
+    /// [`with_read_dst`](Self::with_read_dst) releases it once the buffer falls
+    /// to half the high watermark. Asking for more input through
+    /// [`Io::poll_read_more`](crate::Io::poll_read_more), or the methods built
+    /// on it, releases it right away.
     pub fn is_rd_backpressure(&self) -> bool {
         self.0.flags.is_rd_backpressure()
     }
 
     #[inline]
-    /// Checks whether write back-pressure is enabled.
+    /// Checks whether write backpressure is enabled.
     ///
-    /// This becomes `true` once outstanding output reaches the configured high
-    /// watermark. Outstanding output includes buffered data and data that the
-    /// transport owns but has not yet written to the peer. It is released once
-    /// the outstanding size falls to half the high watermark.
+    /// Turns `true` once outstanding output reaches the configured high
+    /// watermark. Outstanding output is buffered data plus data the transport
+    /// took but has not written to the peer yet. It is released once the
+    /// outstanding size falls to half the high watermark.
     ///
-    /// Nothing enforces the signal: encoding continues to succeed while it is
-    /// set. Producers that are not driven by a dispatcher should check this
-    /// before encoding more, or the write buffer grows without bound. See
-    /// [`encode`](Self::encode) and [`write_ready`](Self::write_ready).
+    /// Encoding still succeeds while it is set, see [`encode`](Self::encode)
+    /// and [`write_ready`](Self::write_ready).
     pub fn is_wr_backpressure(&self) -> bool {
         self.0.flags.is_wr_backpressure()
     }
@@ -139,8 +133,8 @@ impl IoRef {
     ///
     /// Only the first reported reason is kept. It is counted in
     /// [`IoMetrics`](crate::IoMetrics) when the connection state is released.
-    /// A connection closed without a reason counts as an I/O error if the
-    /// transport failed, and as `other` otherwise.
+    /// A connection closed without a reason counts as an I/O error if it ended
+    /// with an error, and as `other` otherwise.
     pub fn set_close_reason(&self, reason: CloseReason) {
         if let Close::Unset = self.0.close.get() {
             self.0.close.set(Close::Reason(reason));
@@ -160,27 +154,29 @@ impl IoRef {
     /// Checks whether the filter chain is not ready, see
     /// [`Filter::poll_ready`](crate::Filter::poll_ready).
     ///
-    /// Transport reads are paused and output the chain holds does not reach
-    /// the transport during the pause. It is not caused by the peer, so read
-    /// and write timeouts should not run. The dispatcher is notified when the
-    /// pause starts and when it ends.
+    /// Transport reads stop until the chain is ready again, and the chain may
+    /// hold back output meanwhile. The peer did not cause the pause, so read
+    /// and write timeouts should not run during it. The dispatcher is woken
+    /// when the pause starts and when it ends.
     pub fn is_filter_paused(&self) -> bool {
         self.0.flags.is_filter_paused()
     }
 
     /// Waits until the write buffer can accept more output.
     ///
-    /// Completes immediately unless write back-pressure is enabled. While it
-    /// is, waits until the outstanding output falls to the release threshold
-    /// (half of the high watermark), the level at which the dispatcher
-    /// releases back-pressure. Any number of tasks can wait at once, the
-    /// write task wakes them without involving the dispatcher.
+    /// Completes right away unless write backpressure is enabled. Otherwise
+    /// waits until outstanding output falls to half the high watermark, the
+    /// level at which the dispatcher releases backpressure. Any number of
+    /// tasks can wait at once; the write task wakes them without involving the
+    /// dispatcher.
     ///
     /// Producers that are not driven by a dispatcher can await this before
     /// encoding more, so the write buffer does not grow without bound.
     ///
-    /// Fails once the connection is closing or closed, and with
-    /// [`io::ErrorKind::TimedOut`] if the
+    /// # Errors
+    ///
+    /// Fails once the transport is shutting down or the connection was
+    /// terminated or closed. Fails with [`io::ErrorKind::TimedOut`] if the
     /// [write timeout](crate::IoConfig::set_write_timeout) is set and expires
     /// first.
     pub async fn write_ready(&self) -> io::Result<()> {
@@ -189,29 +185,26 @@ impl IoRef {
 
     /// Gracefully closes the connection.
     ///
-    /// Initiates the I/O stream shutdown process.
+    /// Starts the shutdown of the filter chain and then the transport.
     pub fn close(&self) {
         self.0.start_shutdown();
     }
 
     /// Force-closes the connection.
     ///
-    /// The dispatcher does not wait for incomplete responses. The I/O stream is
-    /// terminated without any graceful period, and whatever is still buffered
-    /// is discarded.
+    /// The connection ends without a grace period, and buffered output is
+    /// discarded. A dispatcher does not wait for incomplete responses.
     ///
-    /// The transport aborts the connection instead of closing it gracefully, so
-    /// the peer most likely observes an `RST` rather than a clean end of
-    /// stream, and output that has not been acknowledged yet is lost. That is
-    /// what keeps a truncated response distinguishable from a complete one, but
-    /// it also means this must not be used to end a connection normally. Use
-    /// [`close`](Self::close) for that.
+    /// The transport aborts the connection, so the peer most likely sees an
+    /// `RST` instead of a clean end of stream, and unacknowledged output is
+    /// lost. This lets the peer tell a truncated response from a complete one.
+    /// Do not use it to end a connection normally; use [`close`](Self::close).
     pub fn terminate(&self) {
         log::trace!("{}: Terminate io stream object", self.tag());
         self.0.force_close_connection();
     }
 
-    /// Queries filter-specific data.
+    /// Queries the filter chain for data of type `T`.
     pub fn query<T: 'static>(&self) -> types::QueryItem<T> {
         let _borrow = self.0.buffer.borrow();
         types::QueryItem::new(self.filter().query(any::TypeId::of::<T>()))
@@ -222,31 +215,29 @@ impl IoRef {
     ///
     /// # `Ok` does not mean the item was buffered
     ///
-    /// This method reports codec errors only. Any `io::Error` produced while
-    /// buffering is discarded: if the connection is already closing or closed
-    /// (for example after [`close`](Self::close)), the item is **silently
-    /// dropped** and `Ok(())` is returned. A transport or filter error raised
-    /// by an eager backend write is dropped the same way. Such errors remain
-    /// observable later through [`crate::Io::poll_flush`] or
-    /// [`crate::Io::poll_recv`].
+    /// Only codec errors are returned. If the connection is closing or closed,
+    /// for example after [`close`](Self::close), the item is **silently
+    /// dropped** and `Ok(())` is returned. A transport or filter error from an
+    /// eager write is dropped too, and so is a codec error once the connection
+    /// has failed. These errors show up later through [`crate::Io::poll_flush`]
+    /// or [`crate::Io::poll_recv`].
     ///
     /// When delivery matters, check [`is_active`](Self::is_active) before
-    /// encoding, or encode into a buffer with the codec yourself and write it
-    /// with [`encode_bytes`](Self::encode_bytes) or
-    /// [`encode_slice`](Self::encode_slice), which return these errors at the
-    /// call site.
+    /// encoding. Or encode into your own buffer and write it with
+    /// [`encode_bytes`](Self::encode_bytes) or
+    /// [`encode_slice`](Self::encode_slice), which return these errors.
     ///
-    /// # Back-pressure is advisory
+    /// # Backpressure is advisory
     ///
-    /// Encoding never blocks and never refuses. Once buffered output reaches
-    /// the configured high watermark this arms write back-pressure and wakes
-    /// the dispatch task, but the item is still buffered and `Ok` is still
-    /// returned. A caller that keeps encoding without consulting
-    /// [`is_wr_backpressure`](Self::is_wr_backpressure), or awaiting
+    /// Encoding never blocks or refuses an item. Once outstanding output
+    /// reaches the configured high watermark, this enables write backpressure
+    /// and wakes the dispatcher, but still buffers the item and returns `Ok`.
+    /// A slow peer cannot slow the producer down by itself. A caller that keeps
+    /// encoding without checking [`is_wr_backpressure`](Self::is_wr_backpressure)
+    /// or awaiting [`write_ready`](Self::write_ready),
     /// [`Io::poll_status_update`](crate::Io::poll_status_update) or
-    /// [`Io::poll_flush`](crate::Io::poll_flush), will grow the write buffer
-    /// without bound, because a slow peer cannot slow the producer down on its
-    /// own. Honouring the signal is the caller's responsibility.
+    /// [`Io::poll_flush`](crate::Io::poll_flush) grows the write buffer without
+    /// bound.
     pub fn encode<U>(&self, item: U::Item, codec: &U) -> Result<(), <U as Encoder>::Error>
     where
         U: Encoder,
@@ -269,6 +260,8 @@ impl IoRef {
     }
 
     /// Updates the write state after an encoder error, see [`encode`](Self::encode).
+    ///
+    /// The codec error is dropped if the connection has failed.
     #[cold]
     #[inline(never)]
     fn encode_failed<E>(&self, err: E) -> Result<(), E> {
@@ -279,23 +272,21 @@ impl IoRef {
     }
 
     #[inline]
-    /// Encodes the slice into the write buffer.
+    /// Copies the slice into the write buffer.
     ///
-    /// If this triggers an eager backend write, any transport or filter error
-    /// from that write is returned immediately.
-    ///
-    /// Write back-pressure is advisory here too; see [`encode`](Self::encode).
+    /// Fails if the connection is closing or closed, or if an eager write
+    /// started by this call fails. Write backpressure is advisory, see
+    /// [`encode`](Self::encode).
     pub fn encode_slice(&self, src: &[u8]) -> io::Result<()> {
         self.with_write_src(|buf| buf.extend_from_slice(src))
     }
 
     #[inline]
-    /// Writes bytes to the write buffer.
+    /// Appends bytes to the write buffer.
     ///
-    /// If this triggers an eager backend write, any transport or filter error
-    /// from that write is returned immediately.
-    ///
-    /// Write back-pressure is advisory here too; see [`encode`](Self::encode).
+    /// Fails if the connection is closing or closed, or if an eager write
+    /// started by this call fails. Write backpressure is advisory, see
+    /// [`encode`](Self::encode).
     pub fn encode_bytes<B>(&self, src: B) -> io::Result<()>
     where
         BytePage: From<B>,
@@ -305,14 +296,15 @@ impl IoRef {
 
     /// Attempts to decode a frame from the read buffer.
     ///
-    /// Once the transport reached eof this uses [`Decoder::decode_eof`]
-    /// instead of [`Decoder::decode`]. Before eof the codec is not called
-    /// while the read buffer is empty, the attempt returns `Ok(None)`.
+    /// Uses [`Decoder::decode_eof`] instead of [`Decoder::decode`] once the
+    /// transport reached EOF. Before EOF the codec is not called on an empty
+    /// read buffer, and `Ok(None)` is returned.
     ///
-    /// This mutates the read state: it clears read readiness, and consuming
-    /// enough bytes may release read backpressure. It also cancels a pause
-    /// installed by [`Io::poll_read_pause`](crate::Io::poll_read_pause) and wakes the transport
-    /// read task.
+    /// Each call clears read readiness, and consuming enough bytes may release
+    /// read backpressure. Unless read backpressure stays enabled, it also
+    /// cancels a pause installed by
+    /// [`Io::poll_read_pause`](crate::Io::poll_read_pause) and wakes the read
+    /// task.
     ///
     /// Decoded frames that share the read buffer's allocation keep the whole
     /// buffer alive, see [`IoConfig::set_read_size`](crate::IoConfig::set_read_size).
@@ -334,17 +326,13 @@ impl IoRef {
         res.unwrap_or(Ok(None))
     }
 
-    /// Attempts to decode a frame from the read buffer.
+    /// Attempts to decode a frame from the read buffer, and reports buffer
+    /// progress.
     ///
-    /// `Decoded::consumed` reports the bytes taken by this attempt and
-    /// `Decoded::remains` the bytes left in the application-facing read
-    /// buffer. Once the transport reached eof this uses
-    /// [`Decoder::decode_eof`] instead of [`Decoder::decode`]. Before eof the
-    /// codec is not called while the read buffer is empty.
-    ///
-    /// Like [`decode`](Self::decode), this mutates the read state: it clears
-    /// read readiness, may release read backpressure, and cancels a pause
-    /// installed by [`Io::poll_read_pause`](crate::Io::poll_read_pause).
+    /// `Decoded::consumed` is the number of bytes this attempt took, and
+    /// `Decoded::remains` the number left in the application-facing read
+    /// buffer. Otherwise it works like [`decode`](Self::decode), including the
+    /// read state updates.
     pub fn decode_item<U>(
         &self,
         codec: &U,
@@ -372,21 +360,17 @@ impl IoRef {
         }))
     }
 
-    /// Decodes buffered frames into `dst`, at most `max` of them.
+    /// Decodes up to `max` buffered frames into `dst`.
     ///
     /// Returns the number of items appended to `dst` and the read buffer
     /// progress, see [`DecodedItems`]. Decoding stops when `max` items were
-    /// appended, the codec needs more input or fails, or an item leaves the
-    /// read buffer empty. Items appended before a codec error stay in `dst`.
-    /// A `max` of zero is treated as one. Once the transport reached eof this
-    /// uses [`Decoder::decode_eof`] instead of [`Decoder::decode`]. Before eof
-    /// the codec is not called while the read buffer is empty.
+    /// appended, the codec needs more input or fails, or the read buffer is
+    /// empty. Items appended before a codec error stay in `dst`. A `max` of
+    /// zero is treated as one.
     ///
-    /// The read buffer is accessed once and the read state is updated once
-    /// for all items, which is cheaper than calling [`decode`](Self::decode)
-    /// per item. Like `decode`, this clears read readiness, consuming enough
-    /// bytes may release read backpressure, and it cancels a pause installed
-    /// by [`Io::poll_read_pause`](crate::Io::poll_read_pause).
+    /// The read state is updated once for all items, which is cheaper than
+    /// calling [`decode`](Self::decode) per item. Otherwise it works like
+    /// `decode`, including the EOF handling and read state updates.
     pub fn decode_items<U>(
         &self,
         codec: &U,
@@ -411,8 +395,9 @@ impl IoRef {
                     Ok(Some(item)) => {
                         dst.push(item);
                         items += 1;
-                        // the codec is not called with an empty buffer, at
-                        // eof the next call decodes it
+                        // stop on an empty buffer: before EOF the codec is
+                        // not called with one, at EOF the next call passes
+                        // it to `decode_eof`
                         if items >= max || buf.is_empty() {
                             undecoded = !buf.is_empty();
                             break Ok(DecodedItems {
@@ -442,11 +427,10 @@ impl IoRef {
     /// Calls `f` with the application-facing read buffer for a decode
     /// attempt, then reports the read buffer usage to the metrics.
     ///
-    /// Before eof an attempt on an empty read buffer is skipped: `f` is not
+    /// Before EOF an attempt on an empty read buffer is skipped: `f` is not
     /// called, the read state is updated like an attempt that consumed
-    /// nothing, and `None` is returned. The read buffer and the gauges are
-    /// not touched, an empty application-facing buffer was synced when it
-    /// was emptied.
+    /// nothing, and `None` is returned. The gauges are left alone, they were
+    /// synced when the buffer was emptied.
     #[inline]
     fn with_decode_buf<F, R>(&self, f: F) -> Option<R>
     where
@@ -475,10 +459,17 @@ impl IoRef {
         }
     }
 
-    /// Sends the write buffer to the I/O layer.
+    /// Starts writing buffered output now.
     ///
-    /// Requires the underlying runtime to implement `.write()`;
-    /// otherwise, no action is taken.
+    /// If [`IoConfig::write_buf_threshold`](crate::IoConfig::write_buf_threshold)
+    /// is not zero, the transport writes in place whatever the buffer size.
+    /// Otherwise a write is scheduled. Does nothing while the write task is
+    /// already writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection error once the connection has failed, for
+    /// example because of a failed eager write.
     pub fn send_buf(&self) -> io::Result<()> {
         self.consolidate_write_state(true)
     }
@@ -495,9 +486,8 @@ impl IoRef {
 
         if st.flags.take_wr_send_scheduled() {
             if st.flags.is_write_paused() {
-                // call `Handle::write()`.
-                // if write task is not paused, io write is pending
-                // need to wake write task for io completion
+                // try an in-place write first, wake the write task only for
+                // output the transport left behind
                 if self.call_write() == WakeWriteTask::Yes {
                     st.wake_write_task();
                     st.flags.unset_write_paused();
@@ -510,26 +500,28 @@ impl IoRef {
 
     /// Provides temporary access to the outermost filter buffers.
     ///
-    /// Filter callbacks run before and after `f`, and any produced write data
-    /// is scheduled for delivery after the closure returns. Errors from an
-    /// eager backend write are returned to the caller.
+    /// Filter callbacks run before and after `f`. Output it produces is
+    /// scheduled for delivery once `f` returns.
     ///
-    /// The destination exposed by
+    /// The destination given by
     /// [`FilterBuf::with_read_buffers`](crate::FilterBuf::with_read_buffers) is
-    /// the application-facing read destination, so consuming enough of it
-    /// releases read backpressure, and an installed read pause is cancelled if
-    /// the destination is smaller after the access. Access that leaves it at
-    /// least as large as before, for example a filter callback that only reads
-    /// buffer sizes, keeps the pause.
+    /// the application-facing read destination. Consuming enough of it
+    /// releases read backpressure. An installed read pause is cancelled if the
+    /// destination is smaller after the access; a filter callback that only
+    /// reads buffer sizes keeps it.
     ///
     /// Unlike [`with_read_dst`](Self::with_read_dst) it never clears read
-    /// readiness. Input left in the application-facing destination stays
-    /// reported until it is decoded, so a transport read does not take it
-    /// over.
+    /// readiness. Input left in the destination stays reported until it is
+    /// decoded, so a transport read does not take it over.
     ///
     /// Buffer access is not reentrant. The closure must not use this
     /// connection to access an overlapping read or write buffer, or change the
     /// filter chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection error once the connection has failed, for
+    /// example because of a failed eager write.
     pub fn with_buf<F, R>(&self, f: F) -> io::Result<R>
     where
         F: FnOnce(&mut FilterBuf<'_>) -> R,
@@ -547,23 +539,23 @@ impl IoRef {
 
     /// Provides mutable access to the application-facing read destination.
     ///
-    /// This holds the decoded bytes the application consumes; see
+    /// This holds the input the application reads; see
     /// [`with_read_src`](Self::with_read_src) for the transport-facing source.
     ///
-    /// This mutates the read state whether or not `f` consumes anything. While
-    /// read back-pressure is active nothing is released until the buffer has
-    /// fallen to at most half the high watermark, so until then read readiness
-    /// and any installed read pause are left in place. Once it has, or when
-    /// back-pressure was not active, read readiness is cleared and a pause
-    /// installed by [`Io::poll_read_pause`](crate::Io::poll_read_pause) is
-    /// cancelled, waking the transport read task.
+    /// Each call updates the read state, even if `f` consumes nothing. While
+    /// read backpressure is enabled, nothing changes until the buffer falls to
+    /// half the high watermark; read readiness and any installed read pause
+    /// stay in place. After that, or without backpressure, read readiness is
+    /// cleared, and a pause installed by
+    /// [`Io::poll_read_pause`](crate::Io::poll_read_pause) is cancelled and
+    /// the read task woken.
     ///
     /// Use [`crate::Io::poll_read_more`] rather than this method to check
     /// whether data is available.
     ///
     /// Input `f` leaves in the buffer counts as seen, like a partial frame
-    /// after a decode attempt: a transport read may take the buffer over and
-    /// extend it in place, so the input is not available until that read
+    /// after a decode attempt. A transport read may take the buffer over and
+    /// extend it in place, so the input is unavailable until that read
     /// completes. To inspect input that is decoded later, for example after an
     /// `.await`, use [`with_buf`](Self::with_buf), which keeps read readiness.
     ///
@@ -587,10 +579,9 @@ impl IoRef {
     #[inline]
     /// Returns the size of the application-facing read destination.
     ///
-    /// Unlike [`with_read_dst`](Self::with_read_dst) this does not change the
-    /// read state, read readiness, read back-pressure and an installed read
-    /// pause are left in place, and no buffer is allocated. Returns `0` when
-    /// called from inside [`with_read_dst`](Self::with_read_dst).
+    /// Unlike [`with_read_dst`](Self::with_read_dst) this leaves the read
+    /// state alone and allocates no buffer. Returns `0` when called from
+    /// inside `with_read_dst`.
     pub fn read_dst_size(&self) -> usize {
         self.0.buffer.read_dst_size()
     }
@@ -599,11 +590,12 @@ impl IoRef {
     ///
     /// This holds the bytes the application produces; see
     /// [`with_write_dst`](Self::with_write_dst) for the transport-facing
-    /// destination.
+    /// destination. Data appended by `f` is scheduled for delivery.
     ///
-    /// Returns an error without invoking `f` if the connection is closing or
-    /// closed. Data appended by `f` is scheduled for delivery. If that starts
-    /// an eager backend write, its transport or filter error is returned.
+    /// # Errors
+    ///
+    /// Fails without calling `f` if the connection is closing or closed. Also
+    /// returns the error of an eager write started by this call.
     ///
     /// # Panics
     ///
@@ -629,19 +621,16 @@ impl IoRef {
     #[inline]
     /// Provides mutable access to the transport-facing read source.
     ///
-    /// This is the buffer the transport fills; it is the counterpart of the
-    /// application-facing destination exposed by
-    /// [`with_read_dst`](Self::with_read_dst). Primarily intended for transport
-    /// and filter implementations.
+    /// This is the buffer the transport fills, the counterpart of
+    /// [`with_read_dst`](Self::with_read_dst). Mainly for transport and
+    /// filter implementations.
     ///
-    /// Without a filter installed this is the same buffer as the
-    /// application-facing destination, so consuming enough of it releases read
-    /// backpressure, and an installed read pause is cancelled if the buffer is
-    /// smaller after the access. Access that leaves it at least as large as
-    /// before, for example reading the buffer length, keeps the pause. With a
-    /// filter installed the source is a different buffer and the pause is
-    /// kept. Unlike [`with_read_dst`](Self::with_read_dst) it never clears
-    /// read readiness.
+    /// Without a filter this is the application-facing destination itself.
+    /// Consuming enough of it releases read backpressure, and an installed read
+    /// pause is cancelled if the buffer is smaller after the access. Access
+    /// that only reads the length keeps the pause. With a filter the source is
+    /// a separate buffer and the pause is kept. Unlike `with_read_dst` this
+    /// never clears read readiness.
     ///
     /// The closure must not access this connection's transport-facing read
     /// source again. Nested access is unsupported and may terminate the
@@ -660,10 +649,9 @@ impl IoRef {
     #[inline]
     /// Provides mutable access to the transport-facing write destination.
     ///
-    /// This is the buffer the transport drains; it is the counterpart of the
-    /// application-facing source exposed by
-    /// [`with_write_src`](Self::with_write_src). Primarily intended for
-    /// transport and filter implementations.
+    /// This is the buffer the transport drains, the counterpart of
+    /// [`with_write_src`](Self::with_write_src). Mainly for transport and
+    /// filter implementations.
     ///
     /// # Panics
     ///
@@ -678,14 +666,13 @@ impl IoRef {
 
     /// Ends the connection after the filter chain failed.
     ///
-    /// Output the application queued can not be encoded anymore and is
-    /// discarded. The chain gets one last write pass, so that output it
-    /// produced before the failure, for example a TLS alert, moves toward
-    /// the transport; any error from that pass is the same failure. After
-    /// that the chain is not called again, output it still holds is
-    /// discarded, and the connection skips filter shutdown: the transport
-    /// shutdown phase delivers the transport-facing output, bounded by the
-    /// shutdown deadline.
+    /// Output the application queued cannot be encoded anymore and is
+    /// discarded. The chain gets one last write pass, so output it produced
+    /// before the failure, for example a TLS alert, moves toward the
+    /// transport; an error from that pass is the same failure and is ignored.
+    /// After that the chain is not called again and output it still holds is
+    /// discarded. Filter shutdown is skipped: the transport shutdown phase
+    /// delivers the transport-facing output, bounded by the shutdown deadline.
     pub(crate) fn fail_filters(&self, err: io::Error) {
         let st = &self.0;
         st.set_shutdown_error(err);
@@ -702,24 +689,22 @@ impl IoRef {
         st.filters_stopped();
     }
 
-    /// Schedules buffered output for delivery and updates write state.
+    /// Schedules buffered output for delivery and updates the write state.
     ///
     /// When output is buffered and the write task is paused, this either
-    /// performs an eager in-place write through the transport handle or
-    /// schedules a write operation. An eager write requires direct writes to be
-    /// enabled and, unless `force` is set, at least
+    /// writes in place through the transport handle or schedules a write
+    /// operation. An eager write requires direct writes to be enabled and,
+    /// unless `force` is set, at least
     /// [`IoConfig::write_buf_threshold`](crate::IoConfig::write_buf_threshold)
-    /// bytes to be buffered; `force` makes any non-empty buffer eligible. A
-    /// write operation is scheduled when an eager write leaves data behind, or
-    /// when no eager write was attempted.
+    /// buffered bytes. A write operation is scheduled when an eager write
+    /// leaves data behind, or when no eager write was attempted.
     ///
-    /// Returns the connection error once the connection is stopping or
-    /// terminating with an error set. This is how a failed eager write or
-    /// filter reaches the caller, and it also prevents further eager writes on
-    /// a connection that is already gone.
+    /// Returns the connection error once the connection is no longer active
+    /// and has an error set. This is how a failed eager write or filter
+    /// reaches the caller.
     ///
-    /// Finally enables write back-pressure and wakes the dispatcher if buffered
-    /// output has reached the configured high watermark. The size is re-read
+    /// Finally enables write backpressure and wakes the dispatcher if
+    /// outstanding output reached the high watermark. The size is re-read
     /// first because an eager write may have drained it.
     #[inline]
     pub(crate) fn consolidate_write_state(&self, force: bool) -> io::Result<()> {
@@ -729,8 +714,8 @@ impl IoRef {
     /// Same as [`consolidate_write_state`](Self::consolidate_write_state),
     /// `size` is the current `Stack::write_buf_size()`.
     ///
-    /// Inlined fast path for the per-item case: an active connection whose
-    /// output starts no write and stays below the high watermark only has its
+    /// Inlined fast path for the per-item case: an active connection that
+    /// starts no write and needs no change to write backpressure only has its
     /// write gauge updated. Everything else goes through
     /// [`consolidate_write_state_slow`](Self::consolidate_write_state_slow).
     #[inline]
@@ -775,18 +760,11 @@ impl IoRef {
         log::trace!("{}: write-upd == buf:{size} flags:{:?}", st.tag(), st.flags);
 
         if size > 0 && st.flags.is_write_paused() {
-            // The app encodes data in response to incoming data,
-            // continuing to fill the write buffer until all data
-            // has been processed. Only then can the runtime wake
-            // the write task to send the buffered data.
-            //
-            // By that time, the buffer may have accumulated a large
-            // amount of data, causing it to be sent in large bursts,
-            // which introduces latency. To prevent this behavior and
-            // flatten data delivery to the peer, IoRef can initiate
-            // out-of-order writes based on a configured threshold.
+            // The app keeps encoding while it processes input, and the write
+            // task only runs once it is done. Output sent then goes out in
+            // large bursts, which adds latency. Writing in place once the
+            // buffer reaches the threshold smooths delivery to the peer.
             if self.is_eager_write(size, force) {
-                // Send data in-place
                 wrote = true;
                 let partial = self.call_write() == WakeWriteTask::Yes;
                 st.metrics().eager_write(partial);
@@ -799,7 +777,6 @@ impl IoRef {
                         st.flags
                     );
                     if !st.flags.is_wr_send_scheduled() {
-                        // More data needs to be sent
                         st.flags.set_wr_send_scheduled();
                         Iops::schedule_write(st.id());
                     }
@@ -835,23 +812,22 @@ impl IoRef {
         Ok(())
     }
 
-    /// Updates read state after the application-facing destination was accessed.
+    /// Updates the read state after the application-facing destination was
+    /// accessed.
     ///
     /// `len` is the size of the destination after the access. While read
-    /// back-pressure is active nothing is released until it has fallen to at
-    /// most half the high watermark. Until then read readiness and
-    /// any installed read pause are deliberately left in place, keeping the
-    /// transport read task parked. Once it has, read readiness and
-    /// back-pressure are cleared together; without back-pressure only read
+    /// backpressure is enabled nothing changes until `len` falls to half the
+    /// high watermark: read readiness and any read pause stay in place, which
+    /// keeps the read task parked. After that, read readiness and
+    /// backpressure are cleared together; without backpressure only read
     /// readiness is cleared.
     ///
     /// Whenever something is released, a pause installed by
     /// [`Io::poll_read_pause`](crate::Io::poll_read_pause) is cancelled and the
-    /// transport read task is woken.
+    /// read task is woken.
     ///
-    /// See [`release_read_destination`](Self::release_read_destination) for the
-    /// variant used when the caller may have drained a different buffer of the
-    /// filter chain; it cancels the pause only when the destination shrank.
+    /// For callers that may have drained a different buffer of the filter
+    /// chain, see [`release_read_destination`](Self::release_read_destination).
     #[inline]
     fn update_read_destination(&self, len: usize) {
         let st = &self.0;
@@ -866,14 +842,14 @@ impl IoRef {
         }
     }
 
-    /// Releases read back-pressure and a read pause for
+    /// Releases read backpressure and a read pause for
     /// [`update_read_destination`](Self::update_read_destination).
     #[inline(never)]
     fn update_read_destination_slow(&self, len: usize) {
         let st = &self.0;
 
         if st.flags.is_rd_backpressure() {
-            // Keep reads paused until enough buffered data has been consumed.
+            // keep reads paused until enough buffered input is consumed
             if !st.should_disable_rd_backpressure(len) {
                 return;
             }
@@ -887,11 +863,10 @@ impl IoRef {
         }
     }
 
-    /// Releases read backpressure and cancels an installed read pause after
-    /// the application-facing read destination was consumed.
+    /// Releases read backpressure and cancels a read pause after the
+    /// application-facing read destination may have been consumed.
     ///
-    /// Used by the accessors that can drain the application-facing read
-    /// destination without going through
+    /// Used by accessors that can drain the destination without going through
     /// [`with_read_dst`](Self::with_read_dst). `dst_size` is the destination
     /// size before the access, from
     /// [`paused_read_dst_size`](Self::paused_read_dst_size). Unlike
@@ -913,7 +888,7 @@ impl IoRef {
     }
 
     /// Returns the application-facing read destination size if reads are
-    /// paused, `0` otherwise; a pause installed during the access is kept.
+    /// paused, `0` otherwise, so a pause installed during the access is kept.
     #[inline]
     fn paused_read_dst_size(&self) -> usize {
         if self.0.flags.is_read_paused() {
@@ -942,28 +917,32 @@ impl IoRef {
         }
     }
 
-    /// Wakeup dispatcher
+    /// Wakes the dispatcher.
     pub fn notify_dispatcher(&self) {
         log::trace!("{}: Timer, notify dispatcher", self.tag());
         self.0.wake_dispatch_task();
     }
 
-    /// Wakeup dispatcher and send Timeout error
+    /// Wakes the dispatcher and reports a timeout to it.
+    ///
+    /// [`poll_status_update`](crate::Io::poll_status_update) then reports
+    /// [`IoStatusUpdate::Timeout`](crate::IoStatusUpdate::Timeout). Does
+    /// nothing while a timeout is already pending.
     pub fn notify_timeout(&self) {
         self.0.notify_timeout();
     }
 
-    /// Returns the currently registered dispatcher timer handle.
+    /// Returns the handle of the registered dispatcher timer.
     ///
-    /// [`TimerHandle::ZERO`] is returned when no timer is registered.
+    /// Returns [`TimerHandle::ZERO`] when no timer is registered.
     pub fn timer_handle(&self) -> TimerHandle {
         self.0.timeout.get()
     }
 
-    /// Reports whether the timer registered with [`start_timer`](Self::start_timer)
+    /// Checks whether the timer registered with [`start_timer`](Self::start_timer)
     /// expired.
     ///
-    /// The expiry is kept until the timer is restarted or stopped, so a
+    /// The expiry is kept until the timer is restarted or stopped. A
     /// dispatcher that consumed the timeout notification without acting on it
     /// can still tell that [`timer_handle`](Self::timer_handle) no longer
     /// refers to an armed timer. [`notify_timeout`](Self::notify_timeout)
@@ -975,14 +954,13 @@ impl IoRef {
 
     /// Starts or updates the dispatcher timer.
     ///
-    /// The timer uses second-granularity deadlines. When it expires,
+    /// The timer has one-second granularity. When it expires,
     /// [`poll_status_update`](crate::Io::poll_status_update) reports
     /// [`IoStatusUpdate::Timeout`](crate::IoStatusUpdate::Timeout).
     ///
-    /// A zero timeout cancels the current timer but does not consume a timeout
-    /// notification that has already been delivered. Use
-    /// [`stop_timer`](Self::stop_timer) when leaving a protocol phase to also
-    /// clear such a notification.
+    /// A zero timeout cancels the timer but keeps a timeout notification that
+    /// is already pending. Use [`stop_timer`](Self::stop_timer) when leaving a
+    /// protocol phase to also clear it.
     pub fn start_timer(&self, timeout: Seconds) -> TimerHandle {
         let cur_hnd = self.0.timeout.get();
         self.0.flags.clear_timer_expired();
@@ -1020,18 +998,17 @@ impl IoRef {
         }
     }
 
-    /// Returns a future that resolves when the complete I/O stream disconnects.
+    /// Returns a future that resolves once the connection is closed, see
+    /// [`is_closed`](Self::is_closed).
     ///
-    /// A clean peer read EOF does not resolve this future because the write
-    /// half remains usable. It resolves once the transport backend reports
-    /// that teardown has finished, which happens after local shutdown or
-    /// force termination. [`terminate`](Self::terminate) requests that
-    /// teardown but does not itself resolve the future.
+    /// A clean read EOF from the peer does not resolve it, because the write
+    /// half is still usable. [`terminate`](Self::terminate) starts the
+    /// teardown but does not resolve it by itself.
     pub fn on_disconnect(&self) -> Waiter<'static> {
         Waiter::new_static(self.clone(), TAG_DISCONNECT)
     }
 
-    /// Wakes all [`Waiter`] waiters of the tag.
+    /// Wakes all [`Waiter`]s of the tag.
     ///
     /// Tags reserved for internal use are ignored.
     pub fn wake(&self, tag: usize) {
@@ -1046,19 +1023,18 @@ impl IoRef {
     ///
     /// # Panics
     ///
-    /// Panics in debug builds if the tag is reserved for internal use,
-    /// `usize::MAX - 1` and `usize::MAX - 2` are reserved.
+    /// Panics in debug builds if the tag is reserved for internal use. Tags
+    /// from `usize::MAX - 2` up to `usize::MAX` are reserved.
     pub fn waiter(&self, tag: usize) -> Waiter<'_> {
         Waiter::new(self, tag)
     }
 
     #[doc(hidden)]
-    /// Register filter callbacks
+    /// Registers filter callbacks.
     ///
-    /// The callbacks are discarded once the connection is closed or its `Io`
-    /// has been dropped. They are released together with the `Io`, so storing
-    /// them afterwards could keep the connection state alive through an
-    /// `IoRef` they hold.
+    /// Does nothing once the connection is closed or its `Io` was dropped.
+    /// Callbacks are released with the `Io`, so storing them later could keep
+    /// the connection state alive through an `IoRef` they hold.
     pub fn register_filter_callbacks<F: crate::IoCallbacks + 'static>(&self, f: F) {
         if !self.0.flags.is_closed() && !self.0.is_io_dropped() {
             self.0.flags.unset_plain_filter();
@@ -1072,7 +1048,10 @@ impl IoRef {
         self.0.flags.is_in_callbacks()
     }
 
-    /// Call handle write method, returns true if `write-paused` is still set
+    /// Calls the transport handle's `write()`.
+    ///
+    /// Returns `WakeWriteTask::Yes` if the write task is no longer paused
+    /// afterwards, that is the transport left output for it.
     fn call_write(&self) -> WakeWriteTask {
         if let Some(hnd) = self.0.handle.take() {
             self.0.flags.unset_write_paused();
@@ -1093,15 +1072,14 @@ impl IoRef {
         }
     }
 
-    /// Reinstalls the transport handle after a reentrant transport callback.
+    /// Reinstalls the transport handle after a transport callback.
     ///
     /// The handle is taken for the duration of the call so that a nested
-    /// `call_write()` or query cannot reenter the transport. If the
-    /// callback terminated the connection, `terminate_connection()` and
+    /// `call_write()` or query cannot reenter the transport. If the callback
+    /// terminated the connection, `terminate_connection()` and
     /// `stop_connection()` found the slot empty and could not release the
-    /// transport, so the handle is dropped here instead of being reinstalled.
-    /// A graceful shutdown keeps it: the write task still needs the transport
-    /// to shut it down.
+    /// transport, so the handle is dropped here instead. A graceful shutdown
+    /// keeps it: the write task still needs the transport to shut it down.
     pub(crate) fn restore_handle(&self, hnd: Box<dyn Handle>) {
         if self.0.flags.is_terminating() || self.0.flags.is_closed() {
             drop(hnd);
