@@ -145,32 +145,77 @@ impl BytePages {
     /// copying: the filled part of the current page is split off in front of
     /// it, and the spare capacity of the current page stays available for
     /// later writes.
+    #[inline]
     pub fn append<T>(&mut self, buf: T)
     where
         BytePage: From<T>,
     {
-        let p = BytePage::from(buf);
-        if !p.is_empty() {
-            if self.current_len() == 0 {
-                match p.into_storage() {
-                    Ok(st) => {
-                        self.current = Some(st);
-                    }
-                    Err(page) => {
-                        // add buffer to the page list
-                        self.push_back(page);
-                    }
-                }
-            } else if p.len() <= APPEND_COPY_LIMIT {
-                self.put_slice(p.as_ref());
-            } else {
-                // the spare capacity of the current page is kept
-                if let Some(st) = self.current.as_mut() {
-                    let head = st.split_to(st.len());
-                    self.push_back(<BytePage as From<Bytes>>::from(Bytes { storage: head }));
-                }
-                self.push_back(p);
+        // Destructure immediately so `From<T>` + variant dispatch fold away on
+        // the small-copy path instead of building a tagged `BytePage` first.
+        match BytePage::from(buf).inner {
+            StorageType::Bytes(b) => self.append_copy_or_page(b, Bytes::as_ref, |b| BytePage {
+                inner: StorageType::Bytes(b),
+            }),
+            StorageType::Storage(st) => {
+                self.append_copy_or_page(st, StorageVec::as_ref, |st| BytePage {
+                    inner: StorageType::Storage(st),
+                });
             }
+            StorageType::Vec(v) => self.append_copy_or_page(v, Vec::as_slice, |v| BytePage {
+                inner: StorageType::Vec(v),
+            }),
+        }
+    }
+
+    #[inline]
+    fn append_copy_or_page<T>(
+        &mut self,
+        buf: T,
+        as_slice: impl FnOnce(&T) -> &[u8],
+        to_page: impl FnOnce(T) -> BytePage,
+    ) {
+        if let Some(st) = self.current.as_mut()
+            && st.len() != 0
+        {
+            let slice = as_slice(&buf);
+            let len = slice.len();
+            if len == 0 {
+                return;
+            }
+            if len <= APPEND_COPY_LIMIT {
+                if st.remaining() > len {
+                    // SAFETY: `len < st.remaining()`.
+                    unsafe { st.put_slice_unchecked(slice) };
+                } else {
+                    self.put_slice_pages(slice);
+                }
+                return;
+            }
+        }
+        self.append_page(to_page(buf));
+    }
+
+    // Slow path for `append`: empty current page or payload > `APPEND_COPY_LIMIT`.
+    #[inline(never)]
+    fn append_page(&mut self, p: BytePage) {
+        if self.current_len() == 0 {
+            if p.is_empty() {
+                return;
+            }
+            match p.into_storage() {
+                Ok(st) => {
+                    self.current = Some(st);
+                }
+                Err(page) => {
+                    // add buffer to the page list
+                    self.push_back(page);
+                }
+            }
+        } else {
+            debug_assert!(p.len() > APPEND_COPY_LIMIT);
+            // the spare capacity of the current page is kept
+            self.split_current();
+            self.push_back(p);
         }
     }
 
@@ -220,7 +265,8 @@ impl BytePages {
         if let Some(st) = self.current.as_mut()
             && st.remaining() > len
         {
-            st.put_slices(src);
+            // SAFETY: `len == slices_len(src)` and `len < st.remaining()`.
+            unsafe { st.put_slices_unchecked(src, len) };
         } else {
             self.put_slices_pages(src, len);
         }
@@ -234,7 +280,8 @@ impl BytePages {
         if self.current.is_none() && len != 0 {
             let mut st = self.take_writable();
             if st.remaining() > len {
-                st.put_slices(src);
+                // SAFETY: `len == slices_len(src)` and `len < st.remaining()`.
+                unsafe { st.put_slices_unchecked(src, len) };
                 self.current = Some(st);
                 return;
             }
@@ -690,7 +737,8 @@ impl BufMut for BytePages {
         if let Some(st) = self.current.as_mut()
             && st.remaining() > src.len()
         {
-            st.put_slice_partial(src);
+            // SAFETY: `src.len() < st.remaining()`.
+            unsafe { st.put_slice_unchecked(src) };
         } else {
             self.put_slice_pages(src);
         }
@@ -698,8 +746,15 @@ impl BufMut for BytePages {
 
     #[inline]
     fn put_u8(&mut self, n: u8) {
-        // SAFETY: `with_current` passes a page that has spare capacity.
-        self.with_current(|st| unsafe { st.put_u8(n) });
+        // a byte that leaves the current page non-full is written in place
+        if let Some(st) = self.current.as_mut()
+            && st.remaining() > 1
+        {
+            // SAFETY: `st.remaining() > 1`, so there is spare capacity and the page stays non-full.
+            unsafe { st.put_u8(n) };
+        } else {
+            self.put_u8_cold(n);
+        }
     }
 
     #[inline]
@@ -709,6 +764,13 @@ impl BufMut for BytePages {
 }
 
 impl BytePages {
+    #[cold]
+    #[inline(never)]
+    fn put_u8_cold(&mut self, n: u8) {
+        // SAFETY: `with_current` passes a page that has spare capacity.
+        self.with_current(|st| unsafe { st.put_u8(n) });
+    }
+
     fn put_slice_pages(&mut self, mut src: &[u8]) {
         while !src.is_empty() {
             let amount = self.with_current(|st| st.put_slice_partial(src));
@@ -961,6 +1023,7 @@ impl Borrow<[u8]> for BytePage {
 }
 
 impl From<Bytes> for BytePage {
+    #[inline]
     fn from(buf: Bytes) -> Self {
         BytePage {
             inner: StorageType::Bytes(buf),
@@ -969,6 +1032,7 @@ impl From<Bytes> for BytePage {
 }
 
 impl<'a> From<&'a Bytes> for BytePage {
+    #[inline]
     fn from(buf: &'a Bytes) -> Self {
         BytePage {
             inner: StorageType::Bytes(buf.clone()),
@@ -977,6 +1041,7 @@ impl<'a> From<&'a Bytes> for BytePage {
 }
 
 impl From<BytesMut> for BytePage {
+    #[inline]
     fn from(buf: BytesMut) -> Self {
         BytePage {
             inner: StorageType::Storage(buf.storage),
@@ -985,18 +1050,21 @@ impl From<BytesMut> for BytePage {
 }
 
 impl From<ByteString> for BytePage {
+    #[inline]
     fn from(s: ByteString) -> Self {
         s.into_bytes().into()
     }
 }
 
 impl<'a> From<&'a ByteString> for BytePage {
+    #[inline]
     fn from(s: &'a ByteString) -> Self {
         s.clone().into_bytes().into()
     }
 }
 
 impl From<StorageVec> for BytePage {
+    #[inline]
     fn from(buf: StorageVec) -> Self {
         BytePage {
             inner: StorageType::Storage(buf),
@@ -1005,6 +1073,7 @@ impl From<StorageVec> for BytePage {
 }
 
 impl From<Vec<u8>> for BytePage {
+    #[inline]
     fn from(buf: Vec<u8>) -> Self {
         BytePage {
             inner: StorageType::Vec(buf),
@@ -1013,18 +1082,21 @@ impl From<Vec<u8>> for BytePage {
 }
 
 impl From<&'static str> for BytePage {
+    #[inline]
     fn from(buf: &'static str) -> Self {
         Bytes::from_static(buf.as_bytes()).into()
     }
 }
 
 impl From<&'static [u8]> for BytePage {
+    #[inline]
     fn from(buf: &'static [u8]) -> Self {
         Bytes::from_static(buf).into()
     }
 }
 
 impl<const N: usize> From<&'static [u8; N]> for BytePage {
+    #[inline]
     fn from(buf: &'static [u8; N]) -> Self {
         Bytes::from_static(buf).into()
     }
@@ -1201,6 +1273,93 @@ mod tests {
         assert!(pages.take().is_none());
         assert_eq!(pages.num_pages(), 0);
         assert_eq!(pages.spare(), cap - 1);
+    }
+
+    /// STATEMENT: `append` ignores empty inputs, copies small payloads of every input type into the current page (spilling to a new page when spare capacity runs out), and keeps empty-current page-adoption rules intact.
+    ///
+    /// HOW:
+    /// - Append empty `Bytes`, `BytesMut`, `Vec<u8>`, `&'static [u8]`, and `BytePage` inputs to both an empty `BytePages` and one with data in `current`, confirming lengths and page counts do not change.
+    /// - Append small payloads of each supported input type after a header so they copy in place into `current`, then append a small payload exceeding remaining spare capacity to confirm it spills cleanly into a new page.
+    /// - Append a non-empty `Vec<u8>` and a unique `BytesMut` with spare capacity into fresh empty `BytePages`, checking that `Vec<u8>` is queued while `BytesMut` becomes `current`.
+    #[test]
+    fn append_variants_empty_and_page_spill() {
+        // empty inputs on an empty collection do nothing
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        pages.append(Bytes::new());
+        pages.append(BytesMut::new());
+        pages.append(Vec::<u8>::new());
+        pages.append(&b""[..]);
+        pages.append("");
+        pages.append(BytePage::from(Bytes::new()));
+        assert!(pages.is_empty());
+        assert_eq!(pages.num_pages(), 0);
+        assert!(pages.current.is_none());
+
+        // empty inputs on a non-empty current page do nothing
+        pages.extend_from_slice(b"H:");
+        let spare_before = pages.spare();
+        pages.append(Bytes::new());
+        pages.append(BytesMut::new());
+        pages.append(Vec::<u8>::new());
+        pages.append(&b""[..]);
+        pages.append("");
+        pages.append(BytePage::from(Vec::<u8>::new()));
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages.spare(), spare_before);
+        assert_eq!(pages.pages().len(), 0);
+
+        // small inputs of every storage variant copy into the current page
+        let owned_b = Bytes::copy_from_slice(b"[b]");
+        let ref_b = Bytes::copy_from_slice(&[b'R'; 40]);
+        let bs = ByteString::from_static("[bs]");
+        let ref_bs = ByteString::from_static("[rbs]");
+        let mut bm = BytesMut::with_capacity(32);
+        bm.extend_from_slice(b"[bm]");
+        pages.append(owned_b);
+        pages.append(&ref_b);
+        pages.append(bs);
+        pages.append(&ref_bs);
+        pages.append(bm);
+        pages.append(b"[v]".to_vec());
+        pages.append(&b"[s]"[..]);
+        pages.append("[str]");
+        pages.append(b"[arr]");
+        pages.append(BytePage::from(b"[p]".to_vec()));
+        assert_eq!(pages.pages().len(), 0);
+        assert_eq!(pages.num_pages(), 1);
+
+        let mut expected = b"H:[b]".to_vec();
+        expected.extend_from_slice(&[b'R'; 40]);
+        expected.extend_from_slice(b"[bs][rbs][bm][v][s][str][arr][p]");
+        assert_eq!(pages.current_len(), expected.len());
+
+        // small payload (<= APPEND_COPY_LIMIT) larger than remaining spare spills across pages
+        let rem = pages.spare();
+        assert!(rem > 4 && rem < APPEND_COPY_LIMIT);
+        let spill = vec![b'S'; rem + 5];
+        assert!(spill.len() <= APPEND_COPY_LIMIT);
+        pages.append(Bytes::copy_from_slice(&spill));
+        expected.extend_from_slice(&spill);
+        assert_eq!(pages.pages().len(), 1);
+        assert_eq!(pages.current_len(), 5);
+        assert_eq!(pages.freeze(), expected[..]);
+
+        // empty current page: Vec is pushed as a page; unique BytesMut with spare becomes current
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        pages.append(b"vec".to_vec());
+        assert_eq!(pages.pages().len(), 1);
+        assert!(pages.current.is_none());
+        assert_eq!(pages.freeze(), b"vec"[..]);
+
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        let mut bm = BytesMut::with_capacity(64);
+        bm.extend_from_slice(b"mut");
+        let ptr = bm.as_ptr();
+        pages.append(bm);
+        assert_eq!(pages.pages().len(), 0);
+        assert_eq!(pages.current_len(), 3);
+        assert_eq!(pages.current.as_ref().unwrap().as_ref().as_ptr(), ptr);
+        assert_eq!(pages.freeze(), b"mut"[..]);
     }
 
     /// STATEMENT: Pages track lengths, page boundaries, conversions, and debug output as data is added and removed.
@@ -1595,6 +1754,46 @@ mod tests {
         let mut expected = vec![1; n];
         expected.extend_from_slice(&[2; APPEND_COPY_LIMIT + 1]);
         expected.push(3);
+        assert_eq!(&pages.freeze()[..], &expected[..]);
+    }
+
+    /// STATEMENT: `put_u8` writes in place while spare capacity remains and flushes a full page on its final byte.
+    ///
+    /// HOW:
+    /// - Write the first byte to an empty `Size8` `BytePages`, then write up to `remaining == 1`, verifying the page stays current.
+    /// - Write the final spare byte with `put_u8` and verify the full page moves into `pages` with `current` empty, then write one more byte onto a new page and compare the frozen bytes.
+    #[test]
+    fn put_u8_page_boundary() {
+        let mut pages = BytePages::new(BytePageSize::Size8);
+        assert!(pages.current.is_none());
+
+        // empty buffer takes the cold path to allocate a page
+        pages.put_u8(0x11);
+        let cap = pages.current.as_ref().unwrap().capacity();
+        assert_eq!(pages.pages().len(), 0);
+        assert_eq!(pages.current_len(), 1);
+
+        // in-page fast path leaves the current page active until one byte remains
+        pages.extend_from_slice(&vec![0x22; cap - 3]);
+        assert_eq!(pages.spare(), 2);
+        pages.put_u8(0x33);
+        assert_eq!(pages.pages().len(), 0);
+        assert_eq!(pages.spare(), 1);
+
+        // writing the last byte flushes the full page into `pages`
+        pages.put_u8(0x44);
+        assert_eq!(pages.pages().len(), 1);
+        assert_eq!(pages.pages()[0].len(), cap);
+        assert!(pages.current.is_none());
+
+        // subsequent byte allocates a fresh current page
+        pages.put_u8(0x55);
+        assert_eq!(pages.pages().len(), 1);
+        assert_eq!(pages.current_len(), 1);
+
+        let mut expected = vec![0x11];
+        expected.extend_from_slice(&vec![0x22; cap - 3]);
+        expected.extend_from_slice(&[0x33, 0x44, 0x55]);
         assert_eq!(&pages.freeze()[..], &expected[..]);
     }
 
