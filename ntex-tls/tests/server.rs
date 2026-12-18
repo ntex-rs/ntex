@@ -48,9 +48,6 @@ fn localhost() -> San<'static> {
 }
 
 /// Self-signed `localhost` server certificate and an identity without a chain.
-///
-/// On Windows, an identity with a chain publishes the intermediates to the CA store,
-/// so the suite serves leaf-only identities there.
 fn identity_cert() -> (Identity, Certificate) {
     init();
     self_signed(&testgen::key())

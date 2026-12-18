@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt, io, mem, ptr, ptr::NonNull};
 
 use windows_sys::Win32::Foundation::{
-    CERT_E_CN_NO_MATCH, CERT_E_EXPIRED, CRYPT_E_EXISTS, FILETIME, SEC_E_CERT_EXPIRED,
-    SEC_E_UNTRUSTED_ROOT, SEC_E_WRONG_PRINCIPAL,
+    CERT_E_CN_NO_MATCH, CERT_E_EXPIRED, FILETIME, SEC_E_CERT_EXPIRED, SEC_E_UNTRUSTED_ROOT,
+    SEC_E_WRONG_PRINCIPAL,
 };
 use windows_sys::Win32::Security::Cryptography::{
     AUTHTYPE_SERVER, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
@@ -15,9 +15,9 @@ use windows_sys::Win32::Security::Cryptography::{
     CERT_CHAIN_PARA, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
     CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_FIND_SUBJECT_STR_W, CERT_INFO,
     CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_STORE_ADD_ALWAYS, CERT_STORE_ADD_NEW,
-    CERT_STORE_CREATE_NEW_FLAG, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY,
-    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT,
+    CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_STORE_ADD_ALWAYS, CERT_STORE_CREATE_NEW_FLAG,
+    CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W,
+    CERT_STORE_READONLY_FLAG, CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT,
     CERT_TRUST_HAS_NOT_DEFINED_NAME_CONSTRAINT, CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT,
     CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT, CERT_TRUST_HAS_NOT_SUPPORTED_NAME_CONSTRAINT,
     CERT_TRUST_HAS_WEAK_SIGNATURE, CERT_TRUST_INVALID_BASIC_CONSTRAINTS,
@@ -384,13 +384,6 @@ impl CertStore {
         Self::system(location | CERT_STORE_READONLY_FLAG, name)
     }
 
-    /// Opens an existing system store for writing, without creating a missing store.
-    ///
-    /// Fails if the caller has no write access. See [`Self::open_system`].
-    pub(crate) fn open_system_writable(location: u32, name: &str) -> io::Result<Self> {
-        Self::system(location, name)
-    }
-
     fn system(flags: u32, name: &str) -> io::Result<Self> {
         let name = wide(name, "certificate store name")?;
         // SAFETY: the system provider takes a NUL terminated wide store name.
@@ -453,15 +446,6 @@ impl CertStore {
     /// Adds a DER certificate.
     pub(crate) fn add_encoded_only(&self, der: &[u8]) -> io::Result<()> {
         self.add(der, CERT_STORE_ADD_ALWAYS, ptr::null_mut())
-    }
-
-    /// Adds a DER certificate unless the store has it, and returns whether it was added.
-    pub(crate) fn add_encoded_new(&self, der: &[u8]) -> io::Result<bool> {
-        match self.add(der, CERT_STORE_ADD_NEW, ptr::null_mut()) {
-            Ok(()) => Ok(true),
-            Err(e) if e.raw_os_error() == Some(CRYPT_E_EXISTS) => Ok(false),
-            Err(e) => Err(e),
-        }
     }
 
     /// Finds a certificate by its SHA-1 thumbprint.
@@ -593,22 +577,6 @@ impl ChainContext {
     /// `CERT_TRUST_STATUS::dwErrorStatus` of the whole chain.
     pub(crate) fn error_status(&self) -> u32 {
         self.context().TrustStatus.dwErrorStatus
-    }
-
-    /// `CERT_TRUST_STATUS::dwErrorStatus` of each certificate of the first simple chain, leaf
-    /// first.
-    pub(crate) fn element_errors(&self) -> Vec<u32> {
-        let ctx = self.context();
-        // SAFETY: `rgpChain` has `cChain` valid entries, each with `cElement` valid elements.
-        unsafe {
-            let Some(&simple) = slice(ctx.rgpChain.cast_const(), ctx.cChain).first() else {
-                return Vec::new();
-            };
-            slice((*simple).rgpElement.cast_const(), (*simple).cElement)
-                .iter()
-                .map(|&el| (*el).TrustStatus.dwErrorStatus)
-                .collect()
-        }
     }
 
     /// Certificates of the first simple chain, leaf first.

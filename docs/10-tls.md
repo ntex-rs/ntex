@@ -1563,31 +1563,18 @@ dropped, then normally deletes it. An abnormal process exit can leave the key
 behind. `ClientIdentity` imports use ephemeral native keys instead, which is
 useful when only a client needs the identity.
 
-On Windows, Schannel sends the certificate chain it builds from the system
-stores, not the chain in the archive. When those stores can't complete the
-chain of an imported `Identity`, ntex adds the archive's certificates on that
-chain to an intermediate CA store the first time a Schannel configuration uses
-the identity, as .NET does. It uses the local machine's store, or the current
-user's store if the process isn't elevated, and doesn't remove them later.
-Nothing is added if the chain fails to verify for a reason other than a missing
-or untrusted root.
-
-If you import archives from untrusted sources, such as customer uploads, call
-`ntex::tls::schannel::set_chain_publishing(ChainPublishing::MemoryStore)`
-before creating a Schannel `ServerConfig` or calling `set_client_cert`. Each
-configuration keeps the setting it read then. With `MemoryStore`, no store is
-changed. Schannel also searches the certificates imported with each identity,
-and sends the chain it builds from them, for servers and client certificates
-alike. This relies on the `SCH_CRED_MEMORY_STORE_CERT` credential flag, which
-Microsoft does not document. The system stores still take part in building the
-chain, so an issuer they hold, such as the self-signed version of a
-cross-signed root in the archive, can change the chain sent. An identity loaded
-from a Windows store, or imported without intermediates, sends what the system
-stores complete.
-
-Alternatively, select `ChainPublishing::UserOnly` and run the service under its
-own account, or select `ChainPublishing::Off`. With `Off`, Schannel may send the
-leaf alone, so install the intermediates yourself.
+On Windows, Schannel builds the certificate chain it sends; it doesn't send the
+chain in the archive as is. For an imported identity, Schannel searches the
+certificates imported with it alongside the system stores, for servers and
+client certificates alike. No store is changed, so archives from untrusted
+sources, such as customer uploads, don't affect other identities. This relies
+on the `SCH_CRED_MEMORY_STORE_CERT` credential flag, which Microsoft does not
+document. The system stores still take part in building the chain, so an
+issuer they hold, such as the self-signed version of a cross-signed root in the
+archive, can change the chain sent. When ntex acquires the Schannel
+credentials, Schannel doesn't download missing issuers for the chain. An
+identity loaded from a Windows store, or imported without intermediates, sends
+what the system stores complete.
 
 ### Using an identity with each backend
 

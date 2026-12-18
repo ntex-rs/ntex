@@ -2,16 +2,18 @@
 
 ## [4.12.6] - 2026-12-16
 
-* schannel: new `ChainPublishing::MemoryStore` sends the chain of imported
-  identities from their own archive certificates, without adding them to a
-  system store, by acquiring credentials with the undocumented
+* schannel: imported identities send their chain from the certificates
+  imported with them, by acquiring credentials with the undocumented
   `SCH_CRED_MEMORY_STORE_CERT` flag; imported identities keep their import
-  store open for this
+  store open for this. No system store is changed: before, the missing
+  certificates of the chain were added to an intermediate CA store
 
-* schannel: a `ClientConfig` keeps the `set_chain_publishing` setting read in
-  `set_client_cert`; before, a client certificate set while publishing was off
-  was still published when the credentials were acquired on the first
-  connection, if the setting had changed by then
+* schannel: breaking: `ChainPublishing` and `set_chain_publishing` are removed
+
+* schannel: credentials are acquired with
+  `SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE`, so Schannel doesn't download
+  missing issuers of the identity's chain while acquiring them; for clients
+  this happens on the first connection, on a runtime thread
 
 ## [4.12.5] - 2026-12-15
 

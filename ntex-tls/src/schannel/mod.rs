@@ -14,9 +14,8 @@
 //! leaves its trust validation to the application.
 //!
 //! Certificate identities come from a PFX archive or an existing Windows
-//! certificate store. [`set_chain_publishing`] selects where imported identities
-//! add their chain so that Schannel can send it, or lets Schannel find the chain
-//! among the imported certificates without changing a store.
+//! certificate store. Schannel sends the chain of an imported identity from the
+//! system stores and the certificates imported with it, without changing a store.
 //!
 //! Protocol versions and cipher suites follow system policy and OS support.
 //! Both configurations offer `h2` and `http/1.1` by default.
@@ -39,14 +38,14 @@ use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Foundation::SEC_E_OK;
 use windows_sys::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, FreeCredentialsHandle, SCH_CRED_AUTO_CRED_VALIDATION,
-    SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_MEMORY_STORE_CERT, SCH_CRED_NO_DEFAULT_CREDS,
-    SCH_CRED_NO_SERVERNAME_CHECK, SCH_CRED_NO_SYSTEM_MAPPER, SCH_CREDENTIALS,
-    SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO, SCHANNEL_CRED, SCHANNEL_CRED_VERSION,
-    SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND, SP_PROT_SSL2_CLIENT, SP_PROT_SSL2_SERVER,
-    SP_PROT_SSL3_CLIENT, SP_PROT_SSL3_SERVER, SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_0_SERVER,
-    SP_PROT_TLS1_1_CLIENT, SP_PROT_TLS1_1_SERVER, SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER,
-    SP_PROT_TLS1_3_CLIENT, SP_PROT_TLS1_3_SERVER, SecApplicationProtocolNegotiationExt_ALPN,
-    TLS_PARAMETERS, UNISP_NAME_W,
+    SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE, SCH_CRED_MANUAL_CRED_VALIDATION,
+    SCH_CRED_MEMORY_STORE_CERT, SCH_CRED_NO_DEFAULT_CREDS, SCH_CRED_NO_SERVERNAME_CHECK,
+    SCH_CRED_NO_SYSTEM_MAPPER, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCH_USE_STRONG_CRYPTO,
+    SCHANNEL_CRED, SCHANNEL_CRED_VERSION, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND,
+    SP_PROT_SSL2_CLIENT, SP_PROT_SSL2_SERVER, SP_PROT_SSL3_CLIENT, SP_PROT_SSL3_SERVER,
+    SP_PROT_TLS1_0_CLIENT, SP_PROT_TLS1_0_SERVER, SP_PROT_TLS1_1_CLIENT, SP_PROT_TLS1_1_SERVER,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_2_SERVER, SP_PROT_TLS1_3_CLIENT, SP_PROT_TLS1_3_SERVER,
+    SecApplicationProtocolNegotiationExt_ALPN, TLS_PARAMETERS, UNISP_NAME_W,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -56,13 +55,12 @@ mod cert;
 mod connect;
 mod context;
 
-use self::cert::chain_publishing;
 use self::context::{Context, Decrypted, HandshakeState};
 use crate::win::ServerVerifier;
 use crate::{Engine, PeerCertChainDer, PeerCertDer, Servername, TlsCipher, TlsVersion};
 
 pub use self::accept::TlsAcceptor;
-pub use self::cert::{CertStoreLocation, Certificate, ChainPublishing, set_chain_publishing};
+pub use self::cert::{CertStoreLocation, Certificate};
 pub use self::connect::TlsConnector;
 
 /// Windows Schannel client configuration.
@@ -92,8 +90,6 @@ pub struct ClientConfig {
     alpn: Option<Arc<[u8]>>,
     /// Optional client identity, retained for as long as its credentials are in use.
     cert: Option<Certificate>,
-    /// Setting of [`set_chain_publishing`] when `cert` was set, which its credentials follow.
-    chain_publishing: ChainPublishing,
     /// Lazily acquired credentials. Schannel caches sessions per credentials handle.
     cred: Arc<Mutex<Option<Arc<Credentials>>>>,
     /// Lazily built verifier for `roots`, shared between clones like the credentials.
@@ -121,7 +117,6 @@ impl ClientConfig {
             max_version: None,
             alpn: alpn_buffer(DEFAULT_ALPN),
             cert: None,
-            chain_publishing: ChainPublishing::Off,
             cred: Arc::default(),
             verifier: Arc::default(),
         }
@@ -203,18 +198,10 @@ impl ClientConfig {
     /// are retained by the configuration and acquired credentials. This creates
     /// a fresh credential cache without changing other clones.
     ///
-    /// For a certificate imported with [`Certificate::from_pkcs12`], this call
-    /// adds archive certificates to an intermediate CA store, once per
-    /// certificate, as selected by [`set_chain_publishing`]. These are the
-    /// certificates that the system stores need to complete its chain. With
-    /// [`ChainPublishing::MemoryStore`] nothing is added, and Schannel searches
-    /// the certificates imported with it alongside the system stores. The
-    /// configuration keeps the setting read here.
+    /// For a certificate imported with [`Certificate::from_pkcs12`], Schannel
+    /// searches the certificates imported with it alongside the system stores.
     #[must_use]
     pub fn set_client_cert(mut self, cert: Certificate) -> Self {
-        // publish before the first connection, not under the credentials lock
-        self.chain_publishing = chain_publishing();
-        cert.publish_chain_as(self.chain_publishing);
         self.cert = Some(cert);
         // credentials carry the certificate
         self.cred = Arc::default();
@@ -234,7 +221,6 @@ impl ClientConfig {
         let new = Arc::new(Credentials::outbound(
             self.verify && self.roots.is_none(),
             self.cert.clone(),
-            self.chain_publishing,
             self.min_version,
             self.max_version,
         )?);
@@ -400,7 +386,6 @@ impl Credentials {
     fn outbound(
         auto_validation: bool,
         cert: Option<Certificate>,
-        publishing: ChainPublishing,
         min_version: TlsVersion,
         max_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
@@ -415,56 +400,40 @@ impl Credentials {
             SECPKG_CRED_OUTBOUND,
             flags,
             cert.into_iter().collect(),
-            publishing,
             Some(min_version),
             max_version,
         )
     }
 
-    /// Acquires server credentials with the current setting of [`set_chain_publishing`].
+    /// Acquires server credentials.
     fn inbound(certs: Vec<Certificate>, min_version: Option<TlsVersion>) -> io::Result<Self> {
         // do not map client certificates to Windows accounts
         let flags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
-        Self::acquire(
-            SECPKG_CRED_INBOUND,
-            flags,
-            certs,
-            chain_publishing(),
-            min_version,
-            None,
-        )
+        Self::acquire(SECPKG_CRED_INBOUND, flags, certs, min_version, None)
     }
 
     /// Acquires inbound or outbound credentials with the configuration structure
     /// the OS supports.
     ///
-    /// The certificates publish their chain as `publishing` selects, and are retained
-    /// alongside the handle. Failures are reported directly: an error with `SCH_CREDENTIALS`
-    /// does not trigger a retry with the legacy `SCHANNEL_CRED`. Without either version bound,
-    /// the system default protocols apply.
+    /// The certificates are retained alongside the handle. If one was imported with other
+    /// certificates, Schannel searches them for its chain. Validating the certificates never
+    /// downloads missing issuers. Failures are reported directly: an error with
+    /// `SCH_CREDENTIALS` does not trigger a retry with the legacy `SCHANNEL_CRED`. Without
+    /// either version bound, the system default protocols apply.
     fn acquire(
         direction: u32,
         flags: u32,
         certs: Vec<Certificate>,
-        publishing: ChainPublishing,
         min_version: Option<TlsVersion>,
         max_version: Option<TlsVersion>,
     ) -> io::Result<Self> {
-        for cert in &certs {
-            cert.publish_chain_as(publishing);
-        }
+        // acquisition runs on the caller's thread, which a download would block, and the chain
+        // sent must not include issuers from the network
+        let mut flags = flags | SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE;
         // only imported certificates have a store with other certificates to search
-        let flags = match publishing {
-            ChainPublishing::MemoryStore
-                if certs.iter().any(|c| c.imported_chain().next().is_some()) =>
-            {
-                flags | SCH_CRED_MEMORY_STORE_CERT
-            }
-            ChainPublishing::MachineThenUser
-            | ChainPublishing::UserOnly
-            | ChainPublishing::Off
-            | ChainPublishing::MemoryStore => flags,
-        };
+        if certs.iter().any(|c| c.imported_chain().next().is_some()) {
+            flags |= SCH_CRED_MEMORY_STORE_CERT;
+        }
         // Schannel keeps its own references to the certificates
         let mut contexts: Vec<_> = certs.iter().map(|c| c.as_ptr().cast_mut()).collect();
         let num_certs = u32::try_from(contexts.len()).map_err(|_| {
@@ -1246,14 +1215,7 @@ mod tests {
         drop(store);
         let cert = Certificate::from_context(cert);
 
-        let err = Credentials::outbound(
-            false,
-            Some(cert),
-            ChainPublishing::Off,
-            TlsVersion::Tls12,
-            None,
-        )
-        .unwrap_err();
+        let err = Credentials::outbound(false, Some(cert), TlsVersion::Tls12, None).unwrap_err();
         let err = err.get_ref().unwrap().downcast_ref::<SspiError>().unwrap();
         assert_eq!(
             err.status(),

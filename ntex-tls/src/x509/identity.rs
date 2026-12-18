@@ -34,19 +34,11 @@
 //! abnormally, the temporary key may be left behind. [`ClientIdentity`] imports use ephemeral
 //! keys instead.
 //!
-//! Schannel doesn't send the imported chain. It builds its own from the Windows certificate
-//! stores. If the stores can't complete the chain, the certificates of an [`Identity`] import
-//! that are on its chain are added to an intermediate CA store, as .NET does. This happens the
-//! first time a Schannel client or server configuration uses the identity. The local
-//! machine's store is used, or the current user's if access to it is denied, and the
-//! certificates stay there. Nothing is added when the chain fails to verify, unless the only
-//! problems are a missing or untrusted root or the leaf's validity period.
-//!
-//! On Windows, use `schannel::set_chain_publishing` to choose the store or turn this off, or
-//! select `ChainPublishing::MemoryStore` to let Schannel find the chain among the imported
-//! certificates without changing a store. For archives from untrusted sources, use
-//! `MemoryStore`, turn publishing off, or use the current user's store under a dedicated
-//! account.
+//! Schannel doesn't send the imported chain as is. It builds its own from the Windows
+//! certificate stores and the certificates imported with the identity, without adding them to
+//! a store. An issuer that the system stores hold, such as the self-signed version of a
+//! cross-signed root in the archive, can change the chain sent. Schannel doesn't download
+//! missing issuers for it when ntex acquires the credentials.
 //!
 //! Key material is never logged, and `Debug` redacts the key.
 //!
