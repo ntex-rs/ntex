@@ -1,11 +1,11 @@
 //! Binary-stream adaptation for WebSocket connections.
 use std::{cell::Cell, io, task::Poll};
 
-use crate::codec::{Decoder, Encoder};
+use crate::codec::Encoder;
 use crate::io::{Filter, FilterBuf, FilterLayer, Io, Layer};
 use crate::service::{Ctx, Service};
 
-use super::{CloseCode, CloseReason, Codec, Frame, Item, Message};
+use super::{CloseCode, CloseReason, Codec, Frame, Item, Message, codec::Decoded};
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -99,13 +99,16 @@ impl FilterLayer for WsTransport {
         buf.with_read_buffers(|r_src, dst| {
             if let Some(src) = r_src {
                 loop {
-                    let Some(frame) = self.codec.decode(src).map_err(|e| {
+                    let Some(decoded) = self.codec.decode_binary(src, dst).map_err(|e| {
                         log::trace!("Failed to decode ws codec frames: {e:?}");
                         let err = io::Error::new(io::ErrorKind::InvalidData, e);
                         self.fail(buf, CloseCode::Protocol, err)
                     })?
                     else {
                         break;
+                    };
+                    let Decoded::Frame(frame) = decoded else {
+                        continue;
                     };
 
                     match frame {
@@ -196,6 +199,7 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+    use crate::codec::Decoder;
     use crate::io::testing::IoTest;
     use crate::time::{Millis, sleep};
     use crate::util::{BytePages, Bytes, BytesMut};
@@ -440,6 +444,65 @@ mod tests {
         let mut data = BytesMut::from(&client.read_any()[..]);
         assert_eq!(
             Codec::new().set_client_mode().decode(&mut data).unwrap(),
+            Some(Frame::Binary(Bytes::from_static(b"out")))
+        );
+    }
+
+    /// STATEMENT: With the deflate extension, the WebSocket byte transport forwards decompressed
+    /// binary messages and compresses outbound bytes.
+    ///
+    /// HOW:
+    /// - Send a compressed 10,000-byte message, a compressed fragmented message split by a ping,
+    ///   and the first message again from a client codec with deflate, then compare the
+    ///   assembled byte stream.
+    /// - Send outbound bytes, then decode the automatic pong and the compressed binary frame
+    ///   the peer receives.
+    #[cfg(feature = "compress")]
+    #[crate::rt_test]
+    async fn compressed_binary_frames_are_forwarded() {
+        use crate::ws::DeflateConfig;
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let io = WsTransport::create(
+            Io::from(server),
+            Codec::new().set_deflate(DeflateConfig::new()),
+        );
+
+        let large = Bytes::from(b"0123456789".repeat(1000));
+        let peer = Codec::new()
+            .set_client_mode()
+            .set_deflate(DeflateConfig::new());
+        let mut frames = BytePages::default();
+        for msg in [
+            Message::Binary(large.clone()),
+            Message::Continuation(Item::FirstBinary(Bytes::from_static(b"-two"))),
+            Message::Ping(Bytes::from_static(b"ping")),
+            Message::Continuation(Item::Last(Bytes::from_static(b"-three-"))),
+            Message::Binary(large.clone()),
+        ] {
+            peer.encode(msg, &mut frames).unwrap();
+        }
+        client.write(Bytes::from(frames));
+
+        let expected = [&large[..], b"-two-three-", &large].concat();
+        let mut data = BytesMut::new();
+        while data.len() < expected.len() {
+            data.extend_from_slice(&io.recv(&crate::codec::BytesCodec).await.unwrap().unwrap());
+        }
+        assert_eq!(data, expected[..]);
+
+        io.send(Bytes::from_static(b"out"), &crate::codec::BytesCodec)
+            .await
+            .unwrap();
+        sleep(Millis(50)).await;
+        let mut data = BytesMut::from(&client.read_any()[..]);
+        assert_eq!(
+            peer.decode(&mut data).unwrap(),
+            Some(Frame::Pong(Bytes::from_static(b"ping")))
+        );
+        assert_eq!(
+            peer.decode(&mut data).unwrap(),
             Some(Frame::Binary(Bytes::from_static(b"out")))
         );
     }

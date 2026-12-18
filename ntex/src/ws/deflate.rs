@@ -4,7 +4,7 @@ use std::{cell::Cell, cell::RefCell, fmt, fmt::Write};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 use crate::http::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
-use crate::util::{BufMut, BytesMut};
+use crate::util::{BufMut, BytePageSize, BytesMut};
 
 use super::error::{ProtocolError, WsClientError};
 
@@ -477,7 +477,7 @@ impl Deflate {
             Compress::new_with_window_bits(level, false, bits.max(MIN_WINDOW_BITS + 1))
         });
 
-        let mut out = BytesMut::with_capacity(data.len() / 2 + 64);
+        let mut out = buffer(data.len() / 2 + 64);
         let mut data = data;
         loop {
             let (total_in, total_out) = (compress.total_in(), compress.total_out());
@@ -517,15 +517,18 @@ impl Deflate {
         out
     }
 
-    /// Decompresses a fragment of an incoming message, the output is limited
-    /// to `max_size` bytes.
-    pub(super) fn decompress(
+    /// Decompresses a fragment of an incoming message and appends it to
+    /// `out`, at most `max_size` bytes are appended.
+    ///
+    /// On error, `out` can hold part of the output.
+    pub(super) fn decompress_into(
         &self,
         data: &[u8],
         fin: bool,
         server: bool,
         max_size: usize,
-    ) -> Result<BytesMut, ProtocolError> {
+        out: &mut BytesMut,
+    ) -> Result<(), ProtocolError> {
         let mut decompress = self.decompress.borrow_mut();
         // a smaller window of the peer fits the maximum window
         let decompress = decompress.get_or_insert_with(|| Decompress::new(false));
@@ -536,11 +539,11 @@ impl Deflate {
         let has_data = self.has_data.get() || !data.is_empty();
         self.has_data.set(has_data && !fin);
 
-        let mut out =
-            BytesMut::with_capacity((data.len() * 2 + 64).min(max_size.saturating_add(1)));
-        let result = inflate(decompress, data, &mut out, max_size).and_then(|()| {
+        let start = out.len();
+        reserve(out, output_size(data.len(), max_size));
+        let result = inflate(decompress, data, out, start, max_size).and_then(|()| {
             if fin && has_data {
-                inflate(decompress, &TAIL, &mut out, max_size)
+                inflate(decompress, &TAIL, out, start, max_size)
             } else {
                 Ok(())
             }
@@ -548,13 +551,13 @@ impl Deflate {
         if result.is_err() {
             self.has_data.set(false);
             decompress.reset(false);
-            return result.map(|()| out);
+            return result;
         }
 
         if fin && self.no_context_takeover(!server) {
             decompress.reset(false);
         }
-        Ok(out)
+        Ok(())
     }
 
     fn no_context_takeover(&self, server: bool) -> bool {
@@ -566,43 +569,74 @@ impl Deflate {
     }
 }
 
+/// Creates a buffer for at least `cap` bytes, a page from the page cache if
+/// `cap` fits one.
+///
+/// The page cache can return a smaller page, writers reserve as they go.
+pub(super) fn buffer(cap: usize) -> BytesMut {
+    match BytePageSize::for_capacity(cap) {
+        BytePageSize::Unset => BytesMut::with_capacity(cap),
+        size => BytesMut::with_page_size(size),
+    }
+}
+
+/// Starting output size for `len` compressed bytes, limited to `max_size`
+/// and one byte to detect an overflow.
+///
+/// Text usually compresses 4 to 10 times, larger output grows the buffer.
+pub(super) fn output_size(len: usize, max_size: usize) -> usize {
+    len.saturating_mul(4)
+        .saturating_add(64)
+        .min(max_size.saturating_add(1))
+}
+
+/// Reserves space for `additional` more bytes.
+///
+/// A buffer that fits a page grows into a larger page, an exact reservation
+/// would move it out of the page cache. Larger buffers grow exactly, to keep
+/// the allocation within the size limit.
+fn reserve(out: &mut BytesMut, additional: usize) {
+    if BytePageSize::for_capacity(out.len().saturating_add(additional)) == BytePageSize::Unset {
+        out.reserve_exact(additional);
+    } else {
+        out.reserve(additional);
+    }
+}
+
+/// Decompresses `data` and appends the output to `out`, the output after
+/// `start` is limited to `max_size` bytes.
 fn inflate(
     decompress: &mut Decompress,
     mut data: &[u8],
     out: &mut BytesMut,
+    start: usize,
     max_size: usize,
 ) -> Result<(), ProtocolError> {
+    let limit = max_size.saturating_add(1);
     loop {
+        // at most one byte over the limit is written, it detects an overflow
+        let room = limit - (out.len() - start);
         if out.remaining_mut() == 0 {
-            if out.len() > max_size {
-                return Err(ProtocolError::Overflow);
-            }
-            out.reserve_exact(
-                out.capacity()
-                    .max(64)
-                    .min(max_size.saturating_add(1) - out.len()),
-            );
+            reserve(out, out.len().max(64).min(room));
         }
 
         let (total_in, total_out) = (decompress.total_in(), decompress.total_out());
         // SAFETY: the decompressor only writes to the slice, and
         // `advance_mut` covers just the bytes it has written
-        let status = unsafe {
+        let (status, spare) = unsafe {
+            let buf = out.chunk_mut().as_uninit_slice_mut();
+            let spare = buf.len().min(room);
             let status = decompress
-                .decompress_uninit(
-                    data,
-                    out.chunk_mut().as_uninit_slice_mut(),
-                    FlushDecompress::Sync,
-                )
+                .decompress_uninit(data, &mut buf[..spare], FlushDecompress::Sync)
                 .map_err(|_| ProtocolError::InvalidCompressedData)?;
             out.advance_mut(usize::try_from(decompress.total_out() - total_out).unwrap());
-            status
+            (status, spare)
         };
         let read = usize::try_from(decompress.total_in() - total_in).unwrap();
-        let written = decompress.total_out() - total_out;
+        let written = usize::try_from(decompress.total_out() - total_out).unwrap();
         data = &data[read..];
 
-        if out.len() > max_size {
+        if out.len() - start > max_size {
             return Err(ProtocolError::Overflow);
         }
         if status == Status::StreamEnd {
@@ -612,7 +646,7 @@ fn inflate(
             if data.is_empty() {
                 return Ok(());
             }
-        } else if out.remaining_mut() > 0 {
+        } else if written < spare {
             // all output is written once it leaves space in the buffer
             if data.is_empty() {
                 return Ok(());
@@ -626,6 +660,20 @@ fn inflate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Deflate {
+        fn decompress(
+            &self,
+            data: &[u8],
+            fin: bool,
+            server: bool,
+            max_size: usize,
+        ) -> Result<BytesMut, ProtocolError> {
+            let mut out = BytesMut::new();
+            self.decompress_into(data, fin, server, max_size, &mut out)
+                .map(|()| out)
+        }
+    }
 
     fn response(values: &[&'static str]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -1096,6 +1144,80 @@ mod tests {
                 .unwrap(),
             data
         );
+    }
+
+    /// STATEMENT: Decompression appends to existing output, and its size limit counts only the
+    /// appended bytes.
+    ///
+    /// HOW:
+    /// - Decompress a 1000-byte message after a 100-byte prefix with limits of 1000 and 999 bytes.
+    /// - Compare the output with the prefix and the message, and expect `Overflow` for the lower
+    ///   limit.
+    #[test]
+    fn decompress_appends() {
+        let server = Deflate::new(DeflateConfig::new());
+        let client = Deflate::new(DeflateConfig::new());
+        let msg = b"0123456789".repeat(100);
+        let prefix = [b'p'; 100];
+
+        let compressed = server.compress(&msg, true, true);
+        let mut out = BytesMut::copy_from_slice(prefix);
+        client
+            .decompress_into(&compressed, true, false, 1000, &mut out)
+            .unwrap();
+        assert_eq!(&out[..100], prefix);
+        assert_eq!(&out[100..], msg);
+
+        let compressed = server.compress(&msg, true, true);
+        let mut out = BytesMut::copy_from_slice(prefix);
+        assert!(matches!(
+            client.decompress_into(&compressed, true, false, 999, &mut out),
+            Err(ProtocolError::Overflow)
+        ));
+    }
+
+    /// STATEMENT: Decompression past the size limit writes at most one byte over it, even
+    /// when the output buffer has more space.
+    ///
+    /// HOW:
+    /// - Compress 100,000 zero bytes and decompress them with a 10-byte limit into a buffer
+    ///   with 64 KiB of space after a 5-byte prefix.
+    /// - Expect `Overflow` and at most 16 bytes in the buffer.
+    #[test]
+    fn decompress_overflow_is_bounded() {
+        let server = Deflate::new(DeflateConfig::new());
+        let client = Deflate::new(DeflateConfig::new());
+        let compressed = server.compress(&vec![0u8; 100_000], true, true);
+
+        let mut out = BytesMut::with_capacity(65536);
+        out.extend_from_slice(b"hello");
+        assert!(matches!(
+            client.decompress_into(&compressed, true, false, 10, &mut out),
+            Err(ProtocolError::Overflow)
+        ));
+        assert!(out.len() <= 16, "{}", out.len());
+    }
+
+    /// STATEMENT: Compressed and decompressed messages up to 256 KiB use pages from the page
+    /// cache.
+    ///
+    /// HOW:
+    /// - Compress a short message and decompress it into a buffer from `buffer`.
+    /// - Check that both buffers have a page size.
+    #[test]
+    fn output_uses_pages() {
+        let server = Deflate::new(DeflateConfig::new());
+        let client = Deflate::new(DeflateConfig::new());
+
+        let compressed = server.compress(b"Hello, Hello", true, true);
+        assert_ne!(compressed.page_size(), BytePageSize::Unset);
+
+        let mut out = buffer(output_size(compressed.len(), 1024));
+        client
+            .decompress_into(&compressed, true, false, 1024, &mut out)
+            .unwrap();
+        assert_eq!(out, b"Hello, Hello"[..]);
+        assert_ne!(out.page_size(), BytePageSize::Unset);
     }
 
     /// STATEMENT: Fragment compression retains intermediate flush trailers and supports empty intermediate or final fragments.
