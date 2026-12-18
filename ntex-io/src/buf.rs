@@ -151,11 +151,69 @@ impl Stack {
         self.borrow().transport().with_read(io, f)
     }
 
+    /// Same as [`with_read_src`](Self::with_read_src), also returns
+    /// [`read_dst_size`](Self::read_dst_size) before `f`, and, without filter
+    /// layers, [`read_buf_usage`](Self::read_buf_usage) as of `f` returning,
+    /// read under the same borrow.
+    pub(crate) fn with_read_src_sizes<F, R>(
+        &self,
+        io: &IoRef,
+        f: F,
+    ) -> (R, usize, Option<(usize, usize)>)
+    where
+        F: FnOnce(&mut BytesMut) -> R,
+    {
+        let layers = self.borrow();
+        if let Some(wire) = layers.wire() {
+            let orig = layers.app.read_len();
+            (wire.with_read(io, f), orig, None)
+        } else {
+            let rb = layers.app.read.take();
+            let orig = rb.as_ref().map_or(0, BytesMut::len);
+            let rb = rb.unwrap_or_else(|| io.0.get_read_buf());
+            let (result, usage) = layers.app.with_taken_read(io, rb, f);
+            (result, orig, Some(usage))
+        }
+    }
+
     pub(crate) fn with_read_dst<F, R>(&self, io: &IoRef, f: F) -> R
     where
         F: FnOnce(&mut BytesMut) -> R,
     {
         self.borrow().app.with_read(io, f)
+    }
+
+    /// Same as [`with_read_dst`](Self::with_read_dst), also returns
+    /// [`read_buf_usage`](Self::read_buf_usage) as of `f` returning, read
+    /// under the same borrow.
+    ///
+    /// With `skip_empty` an empty buffer is left alone, `f` is not called
+    /// and `None` is returned.
+    pub(crate) fn with_read_dst_usage<F, R>(
+        &self,
+        io: &IoRef,
+        skip_empty: bool,
+        f: F,
+    ) -> Option<(R, (usize, usize))>
+    where
+        F: FnOnce(&mut BytesMut) -> R,
+    {
+        let layers = self.borrow();
+        let rb = match layers.app.read.take() {
+            Some(rb) if !(skip_empty && rb.is_empty()) => rb,
+            None if !skip_empty => io.0.get_read_buf(),
+            rb => {
+                layers.app.read.set(rb);
+                return None;
+            }
+        };
+        let (result, (len, cap)) = layers.app.with_taken_read(io, rb, f);
+        if let Some(wire) = layers.wire() {
+            let (wire_len, wire_cap) = wire.read_usage();
+            Some((result, (len + wire_len, cap + wire_cap)))
+        } else {
+            Some((result, (len, cap)))
+        }
     }
 
     #[inline]
@@ -239,13 +297,11 @@ impl Stack {
     {
         let layers = self.borrow();
         if let Some(wire) = layers.wire() {
-            let before = layers.app.write_len() + wire.write_len();
-            let (result, len) = wire.with_write_len_of(io, f);
-            (result, before, layers.app.write_len() + len)
+            let app = layers.app.write_len();
+            let (result, before, after) = wire.with_write_sizes_of(io, f);
+            (result, app + before, layers.app.write_len() + after)
         } else {
-            let before = layers.app.write_len();
-            let (result, after) = layers.app.with_write_len_of(io, f);
-            (result, before, after)
+            layers.app.with_write_sizes_of(io, f)
         }
     }
 
@@ -313,16 +369,22 @@ impl Stack {
     }
 
     pub(crate) fn set_read_buf(&self, buf: BytesMut) {
+        self.borrow().transport().set_read(buf);
+    }
+
+    /// Same as [`set_read_buf`](Self::set_read_buf), also returns
+    /// [`read_dst_size`](Self::read_dst_size) before, and, without filter
+    /// layers, [`read_buf_usage`](Self::read_buf_usage) after, read under the
+    /// same borrow.
+    pub(crate) fn set_read_buf_sizes(&self, buf: BytesMut) -> (usize, Option<(usize, usize)>) {
         let layers = self.borrow();
-        let buffer = layers.transport();
-        if let Some(mut first_buf) = buffer.read.take() {
-            // read slots hold only non-empty buffers, so the released bytes
-            // must follow the stored ones
-            debug_assert!(!first_buf.is_empty(), "read slot holds an empty buffer");
-            first_buf.extend_from_slice(&buf);
-            buffer.read.set(Some(first_buf));
-        } else if !buf.is_empty() {
-            buffer.read.set(Some(buf));
+        if let Some(wire) = layers.wire() {
+            let orig = layers.app.read_len();
+            wire.set_read(buf);
+            (orig, None)
+        } else {
+            let (orig, usage) = layers.app.set_read(buf);
+            (orig, Some(usage))
         }
     }
 
@@ -510,11 +572,7 @@ impl Buffer {
     /// keeps, a whole page for a pooled buffer.
     fn read_usage(&self) -> (usize, usize) {
         if let Some(rb) = self.read.take() {
-            let cap = match rb.page_size() {
-                BytePageSize::Unset => rb.capacity(),
-                size => size.capacity(),
-            };
-            let usage = (rb.len(), cap);
+            let usage = read_usage_of(&rb);
             self.read.set(Some(rb));
             usage
         } else {
@@ -531,7 +589,22 @@ impl Buffer {
     where
         F: FnOnce(&mut BytesMut) -> R,
     {
-        let mut rb = self.read.take().unwrap_or_else(|| io.0.get_read_buf());
+        let rb = self.read.take().unwrap_or_else(|| io.0.get_read_buf());
+        self.with_taken_read(io, rb, f).0
+    }
+
+    /// Calls `f` with `rb`, the read buffer taken from this buffer, and puts
+    /// it back. Also returns the [`read_usage`](Self::read_usage) as of `f`
+    /// returning.
+    // As a call it passes `rb` and the result through memory, which costs the
+    // read paths more than the borrow it saves.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    fn with_taken_read<F, R>(&self, io: &IoRef, mut rb: BytesMut, f: F) -> (R, (usize, usize))
+    where
+        F: FnOnce(&mut BytesMut) -> R,
+    {
         let result = f(&mut rb);
 
         #[cfg(debug_assertions)]
@@ -541,10 +614,36 @@ impl Buffer {
             io.terminate();
         }
 
-        if !rb.is_empty() {
+        if rb.is_empty() {
+            (result, (0, 0))
+        } else {
+            let usage = read_usage_of(&rb);
             self.read.set(Some(rb));
+            (result, usage)
         }
-        result
+    }
+
+    /// Appends `buf` to the read buffer.
+    ///
+    /// Returns the size of the read buffer before, and the
+    /// [`read_usage`](Self::read_usage) after.
+    fn set_read(&self, buf: BytesMut) -> (usize, (usize, usize)) {
+        if let Some(mut first_buf) = self.read.take() {
+            // read slots hold only non-empty buffers, so the released bytes
+            // must follow the stored ones
+            debug_assert!(!first_buf.is_empty(), "read slot holds an empty buffer");
+            let orig = first_buf.len();
+            first_buf.extend_from_slice(&buf);
+            let usage = read_usage_of(&first_buf);
+            self.read.set(Some(first_buf));
+            (orig, usage)
+        } else if !buf.is_empty() {
+            let usage = read_usage_of(&buf);
+            self.read.set(Some(buf));
+            (0, usage)
+        } else {
+            (0, (0, 0))
+        }
     }
 
     fn with_write<F, R>(&self, f: F) -> R
@@ -583,6 +682,22 @@ impl Buffer {
         (result, len)
     }
 
+    /// Same as [`with_write_len_of`](Self::with_write_len_of), also returns
+    /// the size of the write buffer before `f`.
+    fn with_write_sizes_of<F, R>(&self, io: &IoRef, f: F) -> (R, usize, usize)
+    where
+        F: FnOnce(&mut BytePages) -> R,
+    {
+        let mut wb = self.write.borrow_mut();
+        let before = wb.len();
+        let result = f(&mut wb);
+        if io.0.is_output_discarded() {
+            wb.clear();
+        }
+        let after = wb.len();
+        (result, before, after)
+    }
+
     /// Same as [`with_write_len_of`](Self::with_write_len_of), encodes `item`
     /// with `codec` instead of calling a closure.
     fn encode_len_of<U>(&self, io: &IoRef, item: U::Item, codec: &U) -> Result<usize, U::Error>
@@ -596,6 +711,16 @@ impl Buffer {
         }
         result.map(|()| wb.len())
     }
+}
+
+/// Returns the size of `rb` and the size of the allocation it keeps, a whole
+/// page for a pooled buffer.
+fn read_usage_of(rb: &BytesMut) -> (usize, usize) {
+    let cap = match rb.page_size() {
+        BytePageSize::Unset => rb.capacity(),
+        size => size.capacity(),
+    };
+    (rb.len(), cap)
 }
 
 #[derive(Copy, Clone, Debug)]

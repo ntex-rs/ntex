@@ -144,6 +144,11 @@ impl IoContext {
             return res;
         }
 
+        // The base filter is always ready, so it never pauses reads
+        if st.is_base_filter() {
+            return res;
+        }
+
         let ready = {
             let _borrow = st.buffer.borrow();
             self.0.filter().poll_ready(cx)
@@ -183,11 +188,11 @@ impl IoContext {
     fn resume_filters(&self) {
         let st = self.st();
         let orig = st.buffer.read_dst_size();
-        let result = self.process_read_input(orig).and_then(|()| {
+        let result = self.process_read_input(orig, None).and_then(|()| {
             st.buffer.process_write_buf_force(&self.0)?;
             self.0.consolidate_write_state(false)
         });
-        let _ = self.read_task_status(result);
+        let _ = self.read_task_status(result, None);
     }
 
     #[inline]
@@ -320,12 +325,12 @@ impl IoContext {
     /// immediately, pause until notified, or stop.
     pub fn release_read_buf(&self, buf: BytesMut, status: Poll<io::Result<usize>>) -> IoTaskStatus {
         let st = self.st();
-        let orig = st.buffer.read_dst_size();
 
         #[cfg(feature = "trace")]
         log::trace!(
-            "{}: read-status == {status:?} orig:{orig:?} flags:{:?}",
+            "{}: read-status == {status:?} orig:{:?} flags:{:?}",
             st.tag(),
+            st.buffer.read_dst_size(),
             st.flags
         );
 
@@ -346,9 +351,9 @@ impl IoContext {
                 buf.clear();
             }
             // release read buffer
-            st.buffer.set_read_buf(buf);
+            let (orig, usage) = st.buffer.set_read_buf_sizes(buf);
 
-            self.process_read_status(orig, status)
+            self.process_read_status(orig, usage, status)
         }
     }
 
@@ -374,11 +379,10 @@ impl IoContext {
         F: FnOnce(&mut BytesMut) -> Poll<io::Result<usize>>,
     {
         let st = self.st();
-        let orig = st.buffer.read_dst_size();
         let stopping = st.flags.is_stopping();
         let discard = stopping || st.is_io_dropped();
 
-        let status = st.buffer.with_read_src(&self.0, |buf| {
+        let (status, orig, usage) = st.buffer.with_read_src_sizes(&self.0, |buf| {
             buf.reserve_more();
             let status = f(buf);
             if !stopping {
@@ -402,15 +406,25 @@ impl IoContext {
         if stopping {
             stopping_read_status(st, &status)
         } else {
-            self.process_read_status(orig, status)
+            self.process_read_status(orig, usage, status)
         }
     }
 
     /// Processes input that reached the transport-facing read buffer.
     ///
     /// `orig` is the size of the destination read buffer before the read.
-    fn process_read_status(&self, orig: usize, status: Poll<io::Result<usize>>) -> IoTaskStatus {
+    /// `usage` is the read buffer usage after the read, see
+    /// `Stack::read_buf_usage`, when the stack has no filter layers.
+    fn process_read_status(
+        &self,
+        orig: usize,
+        usage: Option<(usize, usize)>,
+        status: Poll<io::Result<usize>>,
+    ) -> IoTaskStatus {
         let st = self.st();
+        // Filter callbacks may access the buffers, the usage is only kept
+        // for a plain filter chain, which does not change them.
+        let usage = usage.filter(|_| st.flags.is_plain_filter());
 
         // process read buf
         let result = match status {
@@ -426,11 +440,11 @@ impl IoContext {
                         st.flags.set_read_eof();
                         st.wake_dispatch_task();
                     }
-                    self.process_read_input(orig)
+                    self.process_read_input(orig, usage.map(|(size, _)| size))
                 }
             }
         };
-        self.read_task_status(result)
+        self.read_task_status(result, usage)
     }
 
     /// Handles a transport read failure, returns the read task status.
@@ -458,10 +472,13 @@ impl IoContext {
     }
 
     /// Runs the read filter chain over buffered transport input.
-    fn process_read_input(&self, orig: usize) -> io::Result<()> {
+    ///
+    /// `plain_size` is the size of the destination read buffer after the
+    /// read, for a plain filter chain.
+    fn process_read_input(&self, orig: usize, plain_size: Option<usize>) -> io::Result<()> {
         let st = self.st();
         st.buffer.process_read_buf(&self.0).and_then(|status| {
-            let size = st.buffer.read_dst_size();
+            let size = plain_size.unwrap_or_else(|| st.buffer.read_dst_size());
 
             // The destination read buffer has new data, wake up the dispatcher
             if size > orig {
@@ -492,10 +509,14 @@ impl IoContext {
                     log::trace!("{}: Write buf is full, pause reading", st.tag());
                     st.flags.set_read_wr_backpressure();
                 }
-            } else if st.flags.is_write_paused() && st.buffer.is_write_held() {
+            } else if plain_size.is_none()
+                && st.flags.is_write_paused()
+                && st.buffer.is_write_held()
+            {
                 // A filter holds output back, the input may be what it
                 // waits for. The write task paused on that output, so
-                // it is scheduled to let the filter retry.
+                // it is scheduled to let the filter retry. A plain chain
+                // holds nothing back.
                 self.0.consolidate_write_state(false)?;
             }
 
@@ -514,9 +535,18 @@ impl IoContext {
     /// Completes read processing, returns the read task status.
     ///
     /// An error comes from the filter chain, see `IoRef::fail_filters`.
-    fn read_task_status(&self, result: io::Result<()>) -> IoTaskStatus {
+    /// `usage` is the current read buffer usage, if it is known.
+    fn read_task_status(
+        &self,
+        result: io::Result<()>,
+        usage: Option<(usize, usize)>,
+    ) -> IoTaskStatus {
         let st = self.st();
-        st.sync_read_buffered();
+        if let Some((size, cap)) = usage {
+            st.sync_read_buffered_for(size, cap);
+        } else {
+            st.sync_read_buffered();
+        }
 
         if let Err(err) = result {
             self.0.fail_filters(err);

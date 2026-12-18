@@ -23,6 +23,12 @@ impl IoRef {
 }
 
 impl IoState {
+    /// Checks whether the filter chain is the base filter, sealed or not.
+    #[inline]
+    pub(crate) fn is_base_filter(&self) -> bool {
+        self.filter_kind.get() == FilterKind::Base
+    }
+
     fn boxed_filter(&self) -> &dyn Filter {
         // SAFETY: the owner or the stack borrow keeps the filter alive throughout
         // the call. A reentrant drop overwrites the slot without dropping the box.
