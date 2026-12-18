@@ -78,13 +78,10 @@ pub struct Rustls;
 ///   identity from a certificate store or with the
 ///   [`Identity`](crate::x509::Identity) loaders instead, which persist the key.
 ///
-/// Schannel sends the identity's chain as it builds it from the system stores.
-/// When the connector is built, imported identities add the missing
-/// certificates of their chain to an intermediate CA store (see
+/// Schannel sends the identity's chain as it builds it from the system stores
+/// and, for an imported identity, the certificates imported with it (see
 /// [`Certificate::from_pkcs12`](crate::schannel::Certificate::from_pkcs12)).
-/// [`set_chain_publishing`](crate::schannel::set_chain_publishing) selects the
-/// store, turns this off, or lets Schannel find the chain among the imported
-/// certificates without changing a store.
+/// No store is changed.
 ///
 /// With custom trust roots, Schannel's own validation is disabled. The server
 /// certificate is checked when the server sends it, before the client sends

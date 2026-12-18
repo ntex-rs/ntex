@@ -1582,7 +1582,7 @@ mod schannel {
     use std::io;
 
     use ntex_tls::client::TlsClientConfig;
-    use ntex_tls::x509::{ClientIdentity, Identity, digest::Algorithm};
+    use ntex_tls::x509::{ClientIdentity, Identity};
     use ntex_tls::{PeerCertDer, TlsVersion};
 
     use super::{
@@ -1734,7 +1734,6 @@ mod schannel {
         let pki = pki();
         let other = self::pki();
         let client_pki = client_pki();
-        let _unpublish = Unpublish(client_pki.inter.thumbprint(Algorithm::Sha1));
         let ClientPki {
             root: client_root,
             inter,
@@ -1875,13 +1874,11 @@ mod schannel {
     /// HOW:
     /// - Load the leaf and intermediate with `Identity::from_der`, which persists the key.
     /// - Check that the server, which trusts only the client root, accepts the client and
-    ///   sees the leaf. This shows the intermediate, published to the CA store for
-    ///   Schannel, is sent.
+    ///   sees the leaf. This shows the intermediate imported with the identity is sent.
     #[ntex::test]
     async fn persisted_identity() {
         let pki = pki();
         let client_pki = client_pki();
-        let _unpublish = Unpublish(client_pki.inter.thumbprint(Algorithm::Sha1));
         let server = client_auth_server(&pki, &client_pki);
         let ClientPki {
             inter,
@@ -1900,19 +1897,5 @@ mod schannel {
         let cert = srv.query::<PeerCertDer>().into_inner().unwrap();
         assert_eq!(&cert.0, leaf.der());
         round_trip(&client, &srv).await;
-    }
-
-    /// Removes a test certificate from the intermediate CA stores on drop.
-    struct Unpublish(String);
-
-    impl Drop for Unpublish {
-        fn drop(&mut self) {
-            for args in [&["-delstore"][..], &["-user", "-delstore"]] {
-                let _ = std::process::Command::new("certutil")
-                    .args(args)
-                    .args(["CA", &self.0])
-                    .output();
-            }
-        }
     }
 }

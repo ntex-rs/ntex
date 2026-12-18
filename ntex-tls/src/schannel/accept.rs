@@ -453,47 +453,16 @@ mod tests {
         }
     }
 
-    /// Reruns `test` alone in a child process and checks that it passes. Returns `false` in
-    /// the child, which runs the test.
-    ///
-    /// The chain publishing tests change the process-wide setting, which must not affect tests
-    /// running in parallel.
-    fn rerun_in_child(test: &str) -> bool {
-        const CHILD: &str = "NTEX_TLS_MEMORY_STORE_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            return false;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(stdout.contains("1 passed"), "{stdout}");
-        true
-    }
-
-    /// STATEMENT: With `ChainPublishing::MemoryStore`, servers and clients send the intermediate
-    /// imported with their identity without adding it to a store. This holds on TLS 1.3, where
-    /// Windows supports it, and TLS 1.2, for PKCS#12 and PKCS#8 imports. With `Off`, a server
-    /// sends the leaf alone.
+    /// STATEMENT: Servers and clients send the intermediate imported with their identity
+    /// without adding it to a store. This holds on TLS 1.3, where Windows supports it, and
+    /// TLS 1.2, for PKCS#12 and PKCS#8 imports.
     ///
     /// HOW:
-    /// - Rerun this test in a child process, so that the process-wide setting does not affect
-    ///   tests running in parallel.
-    /// - In the child, issue three leaves, each through its own intermediate and root. No
-    ///   store holds the roots or intermediates.
-    /// - With `Off`, accept a connection with the first leaf, imported with its intermediate
-    ///   from a PKCS#12 archive. Check that the client receives the leaf alone.
-    /// - With `MemoryStore`, import the second leaf for the server and the third for the
-    ///   client, each with its intermediate. Import them from PKCS#12 archives, and as an
-    ///   `Identity` from PEM with a PKCS#8 key, through `ClientIdentity::from_identity` for
-    ///   the client.
+    /// - Issue two leaves, each through its own intermediate and root. No store holds the
+    ///   roots or intermediates.
+    /// - Import the first leaf for the server and the second for the client, each with its
+    ///   intermediate. Import them from PKCS#12 archives, and as an `Identity` from PEM with a
+    ///   PKCS#8 key, through `ClientIdentity::from_identity` for the client.
     /// - For each import, accept a connection requesting a client certificate, once without a
     ///   maximum version and once with the client limited to TLS 1.2. Check that the limited
     ///   connection negotiates TLS 1.2, and the other TLS 1.3 exactly when Windows supports it.
@@ -501,23 +470,11 @@ mod tests {
     /// - Check that neither intermediate is in an intermediate CA store.
     #[ntex::test]
     async fn test_memory_store_chain() {
-        use crate::schannel::{ChainPublishing, set_chain_publishing};
         use crate::x509::{ClientIdentity, digest::sha1};
 
-        if rerun_in_child("schannel::accept::tests::test_memory_store_chain") {
-            return;
-        }
-        let off = IssuedChain::new("memory store off", testgen::key);
         let server = IssuedChain::new("memory store server", testgen::key);
         let client = IssuedChain::new("memory store client", testgen::key);
 
-        set_chain_publishing(ChainPublishing::Off);
-        let config = ServerConfig::new(off.pkcs12()).unwrap();
-        let (client_io, _server_io) = connected(&config, client_config(), "localhost").await;
-        let chain = client_io.query::<PeerCertChainDer>().into_inner().unwrap();
-        assert_eq!(chain.0, off.der()[..1]);
-
-        set_chain_publishing(ChainPublishing::MemoryStore);
         let client_identity = ClientIdentity::from_identity(client.identity()).unwrap();
         let imports = [
             ("PKCS#12", server.pkcs12(), client.pkcs12()),
@@ -564,26 +521,23 @@ mod tests {
         }
     }
 
-    /// STATEMENT: With `ChainPublishing::MemoryStore`, a server with an RSA and an ECDSA
-    /// identity sends each with its own intermediate, on TLS 1.3 and TLS 1.2. This holds when
-    /// both are imported, and when the ECDSA one is loaded from a system store, whose chain the
-    /// system stores complete.
+    /// STATEMENT: A server with an RSA and an ECDSA identity sends each with its own
+    /// intermediate, on TLS 1.3 and TLS 1.2. This holds when both are imported, and when the
+    /// ECDSA one is loaded from a system store, whose chain the system stores complete.
     ///
     /// HOW:
-    /// - Rerun this test in a child process, so that the process-wide setting does not affect
-    ///   tests running in parallel.
     /// - Issue an RSA and two ECDSA leaves, each through its own intermediate and root. Import
     ///   the RSA leaf and the first ECDSA leaf with their intermediates from PKCS#12 archives.
     /// - Install the second ECDSA leaf with its key in `Cert:\CurrentUser\My` and its
     ///   intermediate in `Cert:\CurrentUser\CA`, and load it with `Certificate::from_store`.
     /// - Build servers with either ECDSA identity followed by the RSA identity, so that the
-    ///   imported identity that enables the flag isn't always first. Connect rustls clients
-    ///   that offer only RSA or only ECDSA signatures, limited to TLS 1.3 or TLS 1.2. Check
-    ///   that each receives the leaf with that key type and its intermediate.
+    ///   imported identity that enables the memory store isn't always first. Connect rustls
+    ///   clients that offer only RSA or only ECDSA signatures, limited to TLS 1.3 or TLS 1.2.
+    ///   Check that each receives the leaf with that key type and its intermediate.
     /// - Remove the installed certificates and key.
     #[ntex::test]
     async fn test_memory_store_two_identities() {
-        use crate::schannel::{CertStoreLocation, ChainPublishing, set_chain_publishing};
+        use crate::schannel::CertStoreLocation;
 
         /// Certificates installed in the current user's stores, removed with the leaf's key on
         /// drop.
@@ -612,10 +566,6 @@ mod tests {
                 .is_ok_and(|status| status.success())
         }
 
-        if rerun_in_child("schannel::accept::tests::test_memory_store_two_identities") {
-            return;
-        }
-        set_chain_publishing(ChainPublishing::MemoryStore);
         let rsa = IssuedChain::new("two identities rsa", testgen::rsa_key);
         let ecdsa = IssuedChain::new("two identities ecdsa", testgen::key);
         let stored = IssuedChain::new("two identities stored", testgen::key);
@@ -679,6 +629,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// STATEMENT: Acquiring credentials never downloads a missing issuer, so servers and
+    /// clients send only the certificates they have, even when the leaf names a URL for its
+    /// issuer.
+    ///
+    /// HOW:
+    /// - Issue a leaf through an intermediate and a root. The leaf's Authority Information
+    ///   Access extension points at a local HTTP listener that serves the intermediate and
+    ///   counts requests.
+    /// - Import the leaf alone from a PKCS#12 archive, for both the server and the client.
+    /// - Accept a connection requesting a client certificate. Check that each side receives
+    ///   only the leaf and that the listener got no request.
+    #[cfg(feature = "openssl")]
+    #[ntex::test]
+    async fn test_credentials_skip_issuer_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{net::TcpListener, time::SystemTime, time::UNIX_EPOCH};
+        use tls_openssl::x509::{X509, X509Builder, X509Extension, X509NameBuilder};
+        use tls_openssl::{asn1::Asn1Time, bn::BigNum, ec, hash::MessageDigest, nid::Nid};
+        use tls_openssl::{pkcs12::Pkcs12, pkey::PKey, pkey::Private};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // unique, so nothing cached by an earlier run matches
+        let url = format!("http://{}/{nonce}.cer", listener.local_addr().unwrap());
+
+        let issue = |cn: &str, serial, issuer: Option<&(X509, PKey<Private>)>, ext: (Nid, &str)| {
+            let group = ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(ec::EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", &format!("{cn} {nonce}"))
+                .unwrap();
+            let name = name.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            let serial = BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap();
+            builder.set_serial_number(&serial).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_pubkey(&key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            let ext = X509Extension::new_nid(None, None, ext.0, ext.1).unwrap();
+            builder.append_extension(ext).unwrap();
+            let (issuer, signer) = issuer.map_or((&*name, &key), |(c, k)| (c.subject_name(), k));
+            builder.set_issuer_name(issuer).unwrap();
+            builder.sign(signer, MessageDigest::sha256()).unwrap();
+            (builder.build(), key)
+        };
+        let ca = (Nid::BASIC_CONSTRAINTS, "critical,CA:TRUE");
+        let root = issue("aia root", 1, None, ca);
+        let inter = issue("aia inter", 2, Some(&root), ca);
+        let aia = format!("caIssuers;URI:{url}");
+        let (leaf, key) = issue("aia leaf", 3, Some(&inter), (Nid::INFO_ACCESS, &aia));
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let body = inter.0.to_der().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-cert\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let pfx = Pkcs12::builder()
+            .pkey(&key)
+            .cert(&leaf)
+            .build2("pw")
+            .unwrap();
+        let cert = Certificate::from_pkcs12(&pfx.to_der().unwrap(), "pw").unwrap();
+        let config = ServerConfig::new(cert.clone())
+            .unwrap()
+            .request_client_cert(true);
+        let client_cfg = client_config().set_client_cert(cert);
+        let (client_io, server_io) = connected(&config, client_cfg, "localhost").await;
+
+        let leaf = vec![Bytes::from(leaf.to_der().unwrap())];
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let chain = client_io.query::<PeerCertChainDer>().into_inner().unwrap();
+        assert_eq!(chain.0, leaf);
+        let chain = server_io.query::<PeerCertChainDer>().into_inner().unwrap();
+        assert_eq!(chain.0, leaf);
     }
 
     /// STATEMENT: Peer certificate chains start with the leaf and order available issuers after it.
