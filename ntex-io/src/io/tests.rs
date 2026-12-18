@@ -3900,6 +3900,7 @@ fn wake_read_task_inline<F>(
 /// HOW:
 /// - Install synchronous wake hooks before source/destination access and filter-shutdown resumption.
 /// - Check each hook sees reads unpaused, and a final hook sees transport shutdown already published.
+/// - Install a hook before `poll_read_pause` and check it sees reads already paused.
 #[ntex::test]
 async fn read_task_is_woken_after_state_is_published() {
     let not_paused = |io: &IoRef| !io.0.flags.is_read_paused();
@@ -3929,6 +3930,153 @@ async fn read_task_is_woken_after_state_is_published() {
     let seen = wake_read_task_inline(&io, |io| io.0.flags.is_stopping());
     io.st().filters_stopped();
     assert_eq!(seen.get(), Some(true), "transport shutdown");
+
+    let (_client, server) = IoTest::create();
+    let io = Io::new(server, SharedCfg::new("SRV"));
+    let seen = wake_read_task_inline(&io, |io| io.0.flags.is_read_paused());
+    let _ = io.poll_read_pause(&mut cx);
+    assert_eq!(seen.get(), Some(true), "read pause");
+}
+
+/// Registers an inline read-task waker that delivers `data`, like a read
+/// task polled from `wake()`.
+fn deliver_on_read_wake<F>(io: &Io<F>, data: &'static [u8]) {
+    let ctx = IoContext::new(io.get_ref());
+    WAKE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            ctx.release_read_buf(BytesMut::copy_from_slice(data), Poll::Ready(Ok(data.len())));
+        }));
+    });
+    io.st()
+        .read_task
+        .register(&Waker::from(std::sync::Arc::new(InlineWake)));
+}
+
+/// Returns an `Io` whose read buffer is full, so reads are paused by
+/// read backpressure.
+fn io_with_read_backpressure() -> Io {
+    let io = Io::new(
+        IoTest::create().1,
+        SharedCfg::new("SRV").add(
+            IoConfig::default()
+                .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+                .set_read_backpressure(BytePageSize::Size4.capacity()),
+        ),
+    );
+    let high = BytePageSize::Size4.capacity();
+    IoContext::new(io.get_ref()).release_read_buf(
+        BytesMut::copy_from_slice(vec![b'x'; high]),
+        Poll::Ready(Ok(high)),
+    );
+    assert!(io.st().flags.is_rd_backpressure());
+    io
+}
+
+/// STATEMENT: `poll_recv` and `poll_recv_decode_items` wake their caller when
+/// the decode resumes reads and a read task polled inline delivers the
+/// missing input.
+///
+/// HOW:
+/// - Pause reads with an empty read buffer and register an inline read-task
+///   waker that delivers a full frame.
+/// - Call `poll_recv` with a counting waker: the decode resumes reads, and the
+///   input arrives after the decode.
+/// - Check `Pending` woke the caller, and the next poll returns the frame.
+/// - Repeat with `poll_recv_decode_items`: no items, the caller woken, then
+///   the frame.
+#[ntex::test]
+async fn poll_recv_wakes_after_inline_read_on_decode() {
+    let io = Io::new(IoTest::create().1, SharedCfg::new("SRV"));
+    io.st().flags.set_read_paused();
+    deliver_on_read_wake(&io, b"ab");
+
+    let counter = std::sync::Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(io.poll_recv(&FixedSize(2), &mut cx).is_pending());
+    assert_eq!(counter.count(), 1);
+
+    let res = io.poll_recv(&FixedSize(2), &mut cx);
+    assert!(matches!(res, Poll::Ready(Ok(item)) if item == "ab"));
+
+    let io = Io::new(IoTest::create().1, SharedCfg::new("SRV"));
+    io.st().flags.set_read_paused();
+    deliver_on_read_wake(&io, b"ab");
+    let counter = std::sync::Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut items = Vec::new();
+    let res = io.poll_recv_decode_items(&FixedSize(2), &mut items, 4, &mut cx);
+    assert!(matches!(res, Ok(crate::DecodedItems { items: 0, .. })));
+    assert_eq!(counter.count(), 1);
+    let res = io.poll_recv_decode_items(&FixedSize(2), &mut items, 4, &mut cx);
+    assert!(matches!(res, Ok(crate::DecodedItems { items: 1, .. })));
+    assert_eq!(items, ["ab"]);
+}
+
+/// STATEMENT: Polls that restart reads paused by backpressure register the
+/// waker before the read task is woken, so input from a read task polled
+/// inline wakes the caller.
+///
+/// HOW:
+/// - Fill the read buffer to enable read backpressure, and register an inline
+///   read-task waker that delivers more input and re-enables backpressure.
+/// - `poll_recv` needs that input: check `Pending` woke the caller and the
+///   next poll returns the frame.
+/// - Repeat with `poll_read_notify`: check `Pending` woke the caller and the
+///   next poll reports the read.
+#[ntex::test]
+async fn read_restart_registers_waker_before_waking_read_task() {
+    let high = BytePageSize::Size4.capacity();
+
+    let io = io_with_read_backpressure();
+    deliver_on_read_wake(&io, b"ab");
+    let counter = std::sync::Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(io.poll_recv(&FixedSize(high + 2), &mut cx).is_pending());
+    assert_eq!(counter.count(), 1);
+    assert!(io.st().flags.is_read_paused());
+    let res = io.poll_recv(&FixedSize(high + 2), &mut cx);
+    assert!(matches!(res, Poll::Ready(Ok(item)) if item.len() == high + 2));
+
+    let io = io_with_read_backpressure();
+    deliver_on_read_wake(&io, b"ab");
+    let counter = std::sync::Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(io.poll_read_notify(&mut cx).is_pending());
+    assert_eq!(counter.count(), 1);
+    assert!(matches!(
+        io.poll_read_notify(&mut cx),
+        Poll::Ready(Ok(Some(())))
+    ));
+}
+
+/// STATEMENT: `poll_shutdown` registers the waker before it wakes the
+/// transport, so a transport polled inline that closes the connection wakes
+/// the caller.
+///
+/// HOW:
+/// - Register an inline read-task waker that reports the transport stopped.
+/// - Call `poll_shutdown` with a counting waker: starting the shutdown wakes
+///   the read task, which closes the connection.
+/// - Check `Pending` woke the caller, and the next poll completes.
+#[ntex::test]
+async fn poll_shutdown_registers_waker_before_waking_transport() {
+    let io = Io::new(IoTest::create().1, SharedCfg::new("SRV"));
+    let ctx = IoContext::new(io.get_ref());
+    WAKE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move || ctx.stopped(None))));
+    io.st()
+        .read_task
+        .register(&Waker::from(std::sync::Arc::new(InlineWake)));
+
+    let counter = std::sync::Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(io.poll_shutdown(&mut cx).is_pending());
+    assert_eq!(counter.count(), 1);
+    assert!(matches!(io.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
 }
 
 /// STATEMENT: Pending filter shutdown does not allow unbounded input buffering.
