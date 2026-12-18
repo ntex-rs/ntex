@@ -1,8 +1,8 @@
-use std::{cell::Cell, fmt, task::Poll};
+use std::{cell::Cell, fmt, mem::MaybeUninit, task::Poll};
 
 use ntex_http::header::{HeaderName, HeaderValue};
 use ntex_http::{Method, StatusCode, Version, header};
-use ntex_httparse::{self as httparse, HeaderParsed, Status};
+use ntex_httparse::{self as httparse, HeadersStatus, Status};
 use urly::Url;
 
 use super::encoder::is_bodyless;
@@ -100,82 +100,96 @@ impl<T: MessageType> Clone for MessageDecoder<T> {
     }
 }
 
+/// Number of headers decoded per `parse_headers_with_state` call.
+///
+/// 32 `httparse::Header` entries occupy 1 KiB on 64-bit targets, fitting most
+/// HTTP/1 messages in a single pass while staying below the 4 KiB stack probe
+/// threshold.
+const HEADER_BATCH_SIZE: usize = 32;
+
 impl<T: MessageType> MessageDecoder<T> {
+    // Keep the 1 KiB batch buffer out of `decode_message` / `Codec::decode` so the
+    // outer decode loop stays compact without inflating stack frames or spilling
+    // registers across platforms.
+    #[inline(never)]
     fn decode_headers(src: &mut BytesMut, inner: &mut Inner<T>) -> Poll<Result<(), DecodeError>> {
+        let mut out = [MaybeUninit::<httparse::Header>::uninit(); HEADER_BATCH_SIZE];
+        let val = inner.val.as_mut().unwrap();
+
         loop {
-            let result = match inner.hdr.parse_with_state(src, &mut inner.hdr_st)? {
-                Status::Complete(result) => result,
-                Status::Partial => return Poll::Pending,
-            };
-            match result {
-                HeaderParsed::Header(len) => {
-                    // repeated header names count separately
-                    if inner.headers >= inner.cfg.max_headers {
-                        return Poll::Ready(Err(DecodeError::MaxHeaders));
-                    }
-                    inner.headers += 1;
-                    let (n, v) = (inner.hdr.name, inner.hdr.value);
-                    let raw = &src[n.start..n.end];
-                    let name = match (T::REQUEST, raw.first()) {
-                        (true, Some(b'H')) if raw == b"Host" => header::HOST,
-                        (true, Some(b'C')) if raw == b"Content-Length" => header::CONTENT_LENGTH,
-                        (true, Some(b'T')) if raw == b"Transfer-Encoding" => {
-                            header::TRANSFER_ENCODING
-                        }
-                        // The parser validates name characters, but not the length.
-                        _ => HeaderName::from_bytes(raw).map_err(|_| DecodeError::Header)?,
-                    };
+            let remaining = usize::from(inner.cfg.max_headers - inner.headers);
+            let cap = remaining.saturating_add(1).min(HEADER_BATCH_SIZE);
+            let parsed = httparse::parse_headers_with_state(
+                src,
+                &mut out[..cap],
+                &mut inner.hdr,
+                &mut inner.hdr_st,
+            )?;
 
-                    // `pos` tracks any prefix already removed from the header line.
-                    let mut pos = 0;
-                    let origin = if inner.cfg.headers_vec {
-                        src.advance_to(n.start);
-                        pos = n.end;
-                        Some(src.split_to(n.end - n.start))
-                    } else {
-                        None
-                    };
-                    let value = if v.start == v.end {
-                        Bytes::new()
-                    } else if origin.is_none() && v.end - v.start < size_of::<Bytes>() {
-                        // Inline `Bytes` reserves one byte for metadata. Copy the
-                        // value without advancing the cursor until the end of the line.
-                        Bytes::copy_from_slice(&src[v.start..v.end])
-                    } else {
-                        src.advance_to(v.start - pos);
-                        pos = v.end;
-                        src.split_to(v.end - v.start)
-                    };
-                    src.advance_to(len - pos);
-
-                    // SAFETY: ntex-httparse checks header value for validity
-                    let value = unsafe { HeaderValue::from_shared_unchecked(value) };
-
-                    if let Some(origin) = origin {
-                        // SAFETY: ntex-httparse checks header name validity
-                        let origin = unsafe { ByteString::from_bytes_unchecked(origin) };
-                        inner.val.as_mut().unwrap().set_headers_item(HeaderItem {
-                            origin,
-                            name: name.clone(),
-                            value: value.clone(),
-                        });
-                    }
-
-                    inner.hdr_st = httparse::State::default();
-                    inner
-                        .val
-                        .as_mut()
-                        .unwrap()
-                        .set_header(&mut inner.st, name, value)?;
+            // `pos` tracks bytes already removed from the front of `src` within this batch.
+            let mut pos = 0;
+            for h in parsed.headers {
+                // repeated header names count separately
+                if inner.headers >= inner.cfg.max_headers {
+                    return Poll::Ready(Err(DecodeError::MaxHeaders));
                 }
-                HeaderParsed::Eof(len) => {
-                    src.advance_to(len);
-                    inner.hdr_st = httparse::State::default();
-                    break;
+                inner.headers += 1;
+                let (n, v) = (h.name, h.value);
+                let raw = &src[n.start - pos..n.end - pos];
+                let name = match raw.first() {
+                    Some(b'H') if T::REQUEST && raw == b"Host" => header::HOST,
+                    Some(b'C') if raw == b"Connection" => header::CONNECTION,
+                    Some(b'C') if raw == b"Content-Length" => header::CONTENT_LENGTH,
+                    Some(b'T') if raw == b"Transfer-Encoding" => header::TRANSFER_ENCODING,
+                    // The parser validates name characters, but not the length.
+                    _ => HeaderName::from_bytes(raw).map_err(|_| DecodeError::Header)?,
+                };
+
+                let origin = if inner.cfg.headers_vec {
+                    src.advance_to(n.start - pos);
+                    pos = n.end;
+                    Some(src.split_to(n.end - n.start))
+                } else {
+                    None
+                };
+                let value = if v.start == v.end {
+                    Bytes::new()
+                } else if v.end - v.start < size_of::<Bytes>() {
+                    // Inline `Bytes` reserves one byte for metadata. Copy the
+                    // value without advancing `src` until a shared slice or batch end.
+                    Bytes::copy_from_slice(&src[v.start - pos..v.end - pos])
+                } else {
+                    src.advance_to(v.start - pos);
+                    pos = v.end;
+                    src.split_to(v.end - v.start)
+                };
+
+                // SAFETY: ntex-httparse checks header value for validity
+                let value = unsafe { HeaderValue::from_shared_unchecked(value) };
+
+                if let Some(origin) = origin {
+                    // SAFETY: ntex-httparse checks header name validity
+                    let origin = unsafe { ByteString::from_bytes_unchecked(origin) };
+                    val.set_headers_item(HeaderItem {
+                        origin,
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
                 }
+
+                val.set_header(&mut inner.st, name, value)?;
+            }
+
+            if parsed.consumed > pos {
+                src.advance_to(parsed.consumed - pos);
+            }
+
+            match parsed.status {
+                HeadersStatus::Complete => return Poll::Ready(Ok(())),
+                HeadersStatus::Partial => return Poll::Pending,
+                HeadersStatus::Full => {}
             }
         }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -816,7 +830,19 @@ fn is_host_bytes(val: &[u8]) -> bool {
     val.iter().all(|&b| HOST_BYTES[usize::from(b)])
 }
 
+#[inline]
 fn connection_flags(val: &[u8]) -> Flags {
+    if val.eq_ignore_ascii_case(b"keep-alive") {
+        Flags::CONN_KA
+    } else if val.eq_ignore_ascii_case(b"close") {
+        Flags::CONN_CLOSE
+    } else {
+        connection_flags_slow(val)
+    }
+}
+
+#[cold]
+fn connection_flags_slow(val: &[u8]) -> Flags {
     let mut flags = Flags::empty();
     for token in val.split(|&b| b == b',') {
         let token = token.trim_ascii();
@@ -2022,13 +2048,22 @@ mod tests {
     /// - Compare exact close, upgrade, keepalive, and combined flags.
     #[test]
     fn test_connection_flags() {
-        for s in ["Close", "close,", "close ", " close", "\tclose"] {
+        for s in [
+            "close", "Close", "CLOSE", "close,", "close ", " close", "\tclose",
+        ] {
             assert_eq!(connection_flags(s.as_bytes()), Flags::CONN_CLOSE);
         }
         for s in ["upgrade", "upGrade", "upgrade,", "upgrade "] {
             assert_eq!(connection_flags(s.as_bytes()), Flags::CONN_UPGRADE);
         }
-        for s in ["keep-alive", "keep-Alive", "keep-alive,", "Keep-alive "] {
+        for s in [
+            "keep-alive",
+            "Keep-Alive",
+            "KEEP-ALIVE",
+            "keep-Alive",
+            "keep-alive,",
+            "Keep-alive ",
+        ] {
             assert_eq!(connection_flags(s.as_bytes()), Flags::CONN_KA);
         }
         for s in [
@@ -2109,17 +2144,19 @@ mod tests {
         assert_eq!(req.path(), "/test");
     }
 
-    /// STATEMENT: Near matches for `Host`, `Content-Length`, and `Transfer-Encoding` stay custom headers.
+    /// STATEMENT: Near matches for `Host`, `Connection`, `Content-Length`, and `Transfer-Encoding` stay custom headers for both requests and responses.
     ///
     /// HOW:
-    /// - Send a POST with an equal-length near match for each name and a mixed-case `Content-Length`.
-    /// - Check the three custom values, the fixed-length framing, and the unconsumed body.
+    /// - Decode a POST request and a 200 response with equal-length near matches for each fast-path name, canonical `Connection`, and framing headers.
+    /// - Check the custom values, the connection type, the framing, and the unconsumed body.
     #[test]
     fn request_header_name_near_matches() {
         let mut buf = BytesMut::from(
             "POST / HTTP/1.1\r\n\
              Host: localhost\r\n\
              Hosx: a\r\n\
+             Connectiox: d\r\n\
+             Connection: close\r\n\
              Content-Lengtx: b\r\n\
              Transfer-Encodinx: c\r\n\
              ConTent-Length: 4\r\n\r\nbody",
@@ -2129,10 +2166,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(req.headers().get("hosx").unwrap(), "a");
+        assert_eq!(req.headers().get("connectiox").unwrap(), "d");
         assert_eq!(req.headers().get("content-lengtx").unwrap(), "b");
         assert_eq!(req.headers().get("transfer-encodinx").unwrap(), "c");
+        assert_eq!(req.head().connection_type(), ConnectionType::Close);
         assert_eq!(payload, PayloadType::Payload(PayloadDecoder::length(4)));
         assert_eq!(&buf[..], b"body");
+
+        let mut buf = BytesMut::from(
+            "HTTP/1.1 200 OK\r\n\
+             Host: ignored\r\n\
+             Connectiox: d\r\n\
+             Connection: keep-alive\r\n\
+             Content-Lengtx: b\r\n\
+             Transfer-Encodinx: c\r\n\
+             Content-Length: 4\r\n\r\nbody",
+        );
+        let (res, payload) = MessageDecoder::<ResponseHead>::default()
+            .decode(&mut buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.headers.get("host").unwrap(), "ignored");
+        assert_eq!(res.headers.get("connectiox").unwrap(), "d");
+        assert_eq!(res.headers.get("content-lengtx").unwrap(), "b");
+        assert_eq!(res.headers.get("transfer-encodinx").unwrap(), "c");
+        assert_eq!(res.connection_type(), ConnectionType::KeepAlive);
+        assert_eq!(payload, PayloadType::Payload(PayloadDecoder::length(4)));
+        assert_eq!(&buf[..], b"body");
+
+        let mut buf = BytesMut::from(
+            "HTTP/1.1 200 OK\r\n\
+             Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        let (res, payload) = MessageDecoder::<ResponseHead>::default()
+            .decode(&mut buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            res.headers.get(header::TRANSFER_ENCODING).unwrap(),
+            "chunked"
+        );
+        assert_eq!(payload, PayloadType::Payload(PayloadDecoder::chunked()));
+        assert_eq!(&buf[..], b"0\r\n\r\n");
     }
 
     /// STATEMENT: Optional header vectors retain original casing and repeated values for requests and responses.
@@ -4437,5 +4512,212 @@ mod tests {
         let reader = MessageDecoder::<Request>::new(cfg.get());
         let mut buf = BytesMut::from(TEXT);
         assert!(reader.decode(&mut buf).unwrap().is_some());
+    }
+
+    /// STATEMENT: Batched header decoding spans multiple `HEADER_BATCH_SIZE` passes across whole and fragmented reads without corrupting slices or framing.
+    ///
+    /// HOW:
+    /// - Build a request and a response with `HEADER_BATCH_SIZE * 2 + 5` headers mixing empty, short inline, max-inline (`size_of::<Bytes>() - 1`), min-shared (`size_of::<Bytes>()`), and longer shared values plus a trailing payload.
+    /// - Decode whole, mid-header chunked, and bytewise with `headers_vec` disabled and enabled, checking every header, inline vs. zero-copy shared pointer identity, and the unconsumed body.
+    #[test]
+    fn test_batched_headers_across_full_batches() {
+        let count = HEADER_BATCH_SIZE * 2 + 5;
+        let max_inline = size_of::<Bytes>() - 1;
+        let expected: Vec<(String, String)> = (0..count)
+            .map(|i| {
+                let name = format!("X-Batch-{i:03}");
+                let val = match i % 5 {
+                    0 => String::new(),
+                    1 => format!("inline-{i:03}"),
+                    2 => {
+                        let prefix = format!("max-{i:03}-");
+                        format!("{prefix}{}", "i".repeat(max_inline - prefix.len()))
+                    }
+                    3 => {
+                        let prefix = format!("min-{i:03}-");
+                        format!("{prefix}{}", "s".repeat(size_of::<Bytes>() - prefix.len()))
+                    }
+                    _ => format!("shared-value-{i:03}-{}", "v".repeat(size_of::<Bytes>())),
+                };
+                (name, val)
+            })
+            .collect();
+
+        let mut req_text = String::from("POST /batch HTTP/1.1\r\nHost: example.com\r\n");
+        let mut resp_text = String::from("HTTP/1.1 200 OK\r\n");
+        for (name, val) in &expected {
+            let line = format!("{name}: {val}\r\n");
+            req_text.push_str(&line);
+            resp_text.push_str(&line);
+        }
+        req_text.push_str("Content-Length: 4\r\n\r\nbody");
+        resp_text.push_str("Content-Length: 4\r\n\r\nbody");
+
+        for headers_vec in [false, true] {
+            let cfg: SharedCfg = SharedCfg::new("batch")
+                .add(
+                    HttpServiceConfig::new()
+                        .set_max_headers((count + 4) as u16)
+                        .set_max_buf_size(64 * 1024)
+                        .set_headers_vec(headers_vec),
+                )
+                .into();
+
+            // whole request buffer: verify shared values across every batch stay zero-copy
+            let reader = MessageDecoder::<Request>::new(cfg.get());
+            let mut buf = BytesMut::from(req_text.as_str());
+            let base = buf.as_ptr() as usize;
+            let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
+            assert_eq!(&buf[..], b"body");
+            assert_eq!(req.headers().len(), count + 2);
+            if headers_vec {
+                assert_eq!(req.head().headers_vec().len(), count + 2);
+                assert_eq!(req.head().headers_vec()[0].origin, "Host");
+            }
+            for (idx, (name, val)) in expected.iter().enumerate() {
+                let got = req.headers().get(name.as_str()).unwrap().as_shared();
+                assert_eq!(&got[..], val.as_bytes(), "req whole {idx}");
+                if val.len() >= size_of::<Bytes>() {
+                    assert!(!got.is_inline());
+                    let off = req_text.find(val.as_str()).unwrap();
+                    assert_eq!(got.as_ptr() as usize, base + off, "zero-copy batch {idx}");
+                } else {
+                    assert!(got.is_inline());
+                }
+                if headers_vec {
+                    let item = &req.head().headers_vec()[idx + 1];
+                    assert_eq!(item.origin, name.as_str());
+                    assert_eq!(item.value.as_bytes(), val.as_bytes());
+                }
+            }
+
+            // chunked and bytewise request decoding (resumes mid-header across batch boundaries)
+            for chunk in [17, 1] {
+                let reader = MessageDecoder::<Request>::new(cfg.get());
+                let mut buf = BytesMut::new();
+                let mut decoded = None;
+                let mut fed = 0;
+                for part in req_text.as_bytes().chunks(chunk) {
+                    buf.extend_from_slice(part);
+                    fed += part.len();
+                    if let Some((r, _)) = reader.decode(&mut buf).unwrap() {
+                        decoded = Some(r);
+                        break;
+                    }
+                }
+                buf.extend_from_slice(&req_text.as_bytes()[fed..]);
+                let req = decoded.unwrap();
+                assert_eq!(&buf[..], b"body");
+                for (idx, (name, val)) in expected.iter().enumerate() {
+                    assert_eq!(
+                        req.headers().get(name.as_str()).unwrap().as_bytes(),
+                        val.as_bytes(),
+                        "req chunk={chunk} headers_vec={headers_vec} idx={idx}"
+                    );
+                }
+            }
+
+            // response decoding across batches (whole and split)
+            for chunk in [resp_text.len(), 23] {
+                let reader = MessageDecoder::<ResponseHead>::new(cfg.get());
+                let mut buf = BytesMut::new();
+                let mut decoded = None;
+                let mut fed = 0;
+                for part in resp_text.as_bytes().chunks(chunk) {
+                    buf.extend_from_slice(part);
+                    fed += part.len();
+                    if let Some((r, _)) = reader.decode(&mut buf).unwrap() {
+                        decoded = Some(r);
+                        break;
+                    }
+                }
+                buf.extend_from_slice(&resp_text.as_bytes()[fed..]);
+                let resp = decoded.unwrap();
+                assert_eq!(&buf[..], b"body");
+                assert_eq!(resp.headers.len(), count + 1);
+                if headers_vec {
+                    assert_eq!(resp.headers_vec().len(), count + 1);
+                }
+                for (idx, (name, val)) in expected.iter().enumerate() {
+                    assert_eq!(
+                        resp.headers.get(name.as_str()).unwrap().as_bytes(),
+                        val.as_bytes(),
+                        "resp chunk={chunk} headers_vec={headers_vec} idx={idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// STATEMENT: `max_headers` enforcement matches exact header counts and error ordering at zero and batch boundaries.
+    ///
+    /// HOW:
+    /// - Test `max_headers` at 0, `HEADER_BATCH_SIZE`, `HEADER_BATCH_SIZE + 1`, and `HEADER_BATCH_SIZE * 2 + 3`.
+    /// - Check exact-limit acceptance (whole and split before `\r\n`), `Pending` then syntax error on an invalid `(limit + 1)`-th header, and `MaxHeaders` when a valid `(limit + 1)`-th header precedes invalid trailing bytes.
+    #[test]
+    fn test_batched_max_headers_boundaries() {
+        let make_headers = |n: usize| -> String {
+            use std::fmt::Write as _;
+
+            let mut s = String::from("GET / HTTP/1.0\r\n");
+            for i in 0..n {
+                let _ = write!(s, "X-{i}: {i}\r\n");
+            }
+            s
+        };
+
+        // max_headers = 0
+        let cfg0: SharedCfg = SharedCfg::new("max0")
+            .add(HttpServiceConfig::new().set_max_headers(0))
+            .into();
+        let reader = MessageDecoder::<Request>::new(cfg0.get());
+        let mut buf = BytesMut::from("GET / HTTP/1.0\r\n\r\n");
+        let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
+        assert!(req.headers().is_empty());
+
+        let mut buf = BytesMut::from("GET / HTTP/1.0\r\nX: 1\r\n\r\n");
+        assert_eq!(reader.decode(&mut buf).err(), Some(DecodeError::MaxHeaders));
+
+        let mut buf = BytesMut::from("GET / HTTP/1.0\r\nBad Name\r\n\r\n");
+        assert_eq!(reader.decode(&mut buf).err(), Some(DecodeError::Header));
+
+        for limit in [
+            HEADER_BATCH_SIZE,
+            HEADER_BATCH_SIZE + 1,
+            HEADER_BATCH_SIZE * 2 + 3,
+        ] {
+            let cfg: SharedCfg = SharedCfg::new("max_batch")
+                .add(
+                    HttpServiceConfig::new()
+                        .set_max_headers(limit as u16)
+                        .set_max_buf_size(64 * 1024)
+                        .set_host_validation(false),
+                )
+                .into();
+            let reader = MessageDecoder::<Request>::new(cfg.get());
+
+            // exact limit (whole)
+            let base = make_headers(limit);
+            let mut buf = BytesMut::from(format!("{base}\r\n").as_str());
+            let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
+            assert_eq!(req.headers().len(), limit);
+
+            // exact limit (split before final CRLF)
+            let mut buf = BytesMut::from(base.as_str());
+            assert!(reader.decode(&mut buf).unwrap().is_none());
+            buf.extend_from_slice(b"\r\n");
+            let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
+            assert_eq!(req.headers().len(), limit);
+
+            // limit + incomplete (limit + 1)-th header stays Pending, then invalid syntax -> Header
+            let mut buf = BytesMut::from(format!("{base}Bad").as_str());
+            assert!(reader.decode(&mut buf).unwrap().is_none());
+            buf.extend_from_slice(b" Name\r\n\r\n");
+            assert_eq!(reader.decode(&mut buf).err(), Some(DecodeError::Header));
+
+            // limit + 1 valid header followed by invalid (limit + 2)-th line -> MaxHeaders
+            let mut buf = BytesMut::from(format!("{base}X-Over: 1\r\nBad Name\r\n\r\n").as_str());
+            assert_eq!(reader.decode(&mut buf).err(), Some(DecodeError::MaxHeaders));
+        }
     }
 }

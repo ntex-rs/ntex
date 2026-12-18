@@ -25,10 +25,8 @@ pub trait ResponseError: error::Error {
         let mut resp = Response::new(StatusCode::INTERNAL_SERVER_ERROR);
         let mut buf = BytesMut::new();
         let _ = write!(&mut buf, "{self}");
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, crate::http::TEXT_PLAIN_UTF8);
         resp.set_body(Body::from(buf))
     }
 }

@@ -89,11 +89,13 @@ pub(super) fn header_contains_token(
 /// exceeds the length accepted by [`hash_key`](crate::ws::hash_key). Use
 /// [`handshake`] when the request has not already been validated.
 pub fn handshake_response(req: &RequestHead) -> ResponseBuilder {
+    const WEBSOCKET: header::HeaderValue = header::HeaderValue::from_static("websocket");
+
     let key = req.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
     let accept = accept_field(key.as_ref()).expect("validated Sec-WebSocket-Key");
 
     Response::builder(StatusCode::SWITCHING_PROTOCOLS)
-        .upgrade("websocket")
+        .upgrade(WEBSOCKET)
         .header(header::SEC_WEBSOCKET_ACCEPT, &accept[..])
         .take()
 }

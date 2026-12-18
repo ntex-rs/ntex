@@ -323,37 +323,51 @@ impl Decoder for Codec {
     }
 }
 
+impl Codec {
+    #[inline]
+    pub(super) fn encode_response(
+        &self,
+        res: &Response<()>,
+        length: BodySize,
+        body: Option<&[u8]>,
+        dst: &mut BytePages,
+    ) -> Result<(), EncodeError> {
+        // connection status, http/1 cannot continue after 101
+        let ctype = if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+            ConnectionType::Upgrade
+        } else if let Some(ct) = res.head().ctype()
+            && ct != ConnectionType::KeepAlive
+        {
+            ct
+        } else {
+            self.ctype.get()
+        };
+
+        // encode message
+        let flags = self.flags.get();
+        let ctype = self.encoder.encode_response(
+            dst,
+            res,
+            flags.contains(Flags::HEAD),
+            flags.contains(Flags::STREAM),
+            self.version.get(),
+            length,
+            ctype,
+            body,
+        )?;
+        self.ctype.set(ctype);
+        Ok(())
+    }
+}
+
 impl Encoder for Codec {
     type Item = Message<(Response<()>, BodySize)>;
     type Error = EncodeError;
 
     fn encode(&self, item: Self::Item, dst: &mut BytePages) -> Result<(), Self::Error> {
         match item {
-            Message::Item((mut res, length)) => {
-                // set response version
-                res.head_mut().version = self.version.get();
-
-                // connection status, http/1 cannot continue after 101
-                if res.status() == StatusCode::SWITCHING_PROTOCOLS {
-                    self.ctype.set(ConnectionType::Upgrade);
-                } else if let Some(ct) = res.head().ctype()
-                    && ct != ConnectionType::KeepAlive
-                {
-                    self.ctype.set(ct);
-                }
-
-                // encode message
-                let ctype = self.encoder.encode(
-                    dst,
-                    &res,
-                    self.flags.get().contains(Flags::HEAD),
-                    self.flags.get().contains(Flags::STREAM),
-                    self.version.get(),
-                    length,
-                    self.ctype.get(),
-                    None,
-                )?;
-                self.ctype.set(ctype);
+            Message::Item((res, length)) => {
+                self.encode_response(&res, length, None, dst)?;
             }
             Message::Chunk(Some(bytes)) => {
                 self.encoder.encode_chunk(bytes, dst);

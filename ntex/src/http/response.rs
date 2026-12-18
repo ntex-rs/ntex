@@ -13,6 +13,12 @@ use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use crate::http::message::{ConnectionType, Message, ResponseHead};
 use crate::util::{Bytes, BytesMut, Extensions, Stream};
 
+pub(crate) const TEXT_PLAIN_UTF8: HeaderValue =
+    HeaderValue::from_static("text/plain; charset=utf-8");
+pub(crate) const APPLICATION_OCTET_STREAM: HeaderValue =
+    HeaderValue::from_static("application/octet-stream");
+pub(crate) const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
+
 /// An HTTP response.
 pub struct Response<B = Body> {
     body: ResponseBody<B>,
@@ -50,10 +56,8 @@ impl Response<Body> {
         let mut resp = Response::new(status);
         let mut buf = BytesMut::new();
         let _ = write!(&mut buf, "{body}");
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, TEXT_PLAIN_UTF8);
         resp.set_body(Body::from(buf))
     }
 
@@ -674,13 +678,10 @@ impl ResponseBuilder {
     pub fn json<T: Serialize>(&mut self, value: &T) -> Response {
         match super::json::to_bytes(value) {
             Ok(body) => {
-                let contains = if let Some(parts) = parts(&mut self.head, self.err) {
-                    parts.headers.contains_key(header::CONTENT_TYPE)
-                } else {
-                    true
-                };
-                if !contains {
-                    self.header(header::CONTENT_TYPE, "application/json");
+                if let Some(parts) = parts(&mut self.head, self.err)
+                    && !parts.headers.contains_key(header::CONTENT_TYPE)
+                {
+                    parts.headers.append(header::CONTENT_TYPE, APPLICATION_JSON);
                 }
 
                 self.body(Body::from(body))
@@ -813,51 +814,53 @@ impl From<ResponseBuilder> for Response {
     }
 }
 
+#[inline]
+fn ok_with_content_type(content_type: HeaderValue, body: impl Into<Body>) -> Response {
+    let mut resp = Response::with_body(StatusCode::OK, body.into());
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    resp
+}
+
 impl From<&'static str> for Response {
+    #[inline]
     fn from(val: &'static str) -> Self {
-        Response::Ok()
-            .content_type("text/plain; charset=utf-8")
-            .body(val)
+        ok_with_content_type(TEXT_PLAIN_UTF8, val)
     }
 }
 
 impl From<&'static [u8]> for Response {
+    #[inline]
     fn from(val: &'static [u8]) -> Self {
-        Response::Ok()
-            .content_type("application/octet-stream")
-            .body(val)
+        ok_with_content_type(APPLICATION_OCTET_STREAM, val)
     }
 }
 
 impl From<String> for Response {
+    #[inline]
     fn from(val: String) -> Self {
-        Response::Ok()
-            .content_type("text/plain; charset=utf-8")
-            .body(val)
+        ok_with_content_type(TEXT_PLAIN_UTF8, val)
     }
 }
 
 impl<'a> From<&'a String> for Response {
+    #[inline]
     fn from(val: &'a String) -> Self {
-        Response::Ok()
-            .content_type("text/plain; charset=utf-8")
-            .body(val)
+        ok_with_content_type(TEXT_PLAIN_UTF8, val)
     }
 }
 
 impl From<Bytes> for Response {
+    #[inline]
     fn from(val: Bytes) -> Self {
-        Response::Ok()
-            .content_type("application/octet-stream")
-            .body(val)
+        ok_with_content_type(APPLICATION_OCTET_STREAM, val)
     }
 }
 
 impl From<BytesMut> for Response {
+    #[inline]
     fn from(val: BytesMut) -> Self {
-        Response::Ok()
-            .content_type("application/octet-stream")
-            .body(val)
+        ok_with_content_type(APPLICATION_OCTET_STREAM, val)
     }
 }
 

@@ -747,6 +747,14 @@ impl DateService {
             dst.extend_from_slice(&date.current_date.get());
         });
     }
+
+    #[inline]
+    pub(crate) fn write_date_header(dst: &mut ntex_bytes::PageWriter<'_>) {
+        DATE.with(|date| {
+            date.update();
+            dst.extend_from_slice(&date.current_date.get());
+        });
+    }
 }
 
 #[cfg(test)]
