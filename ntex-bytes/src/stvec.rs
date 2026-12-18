@@ -188,6 +188,7 @@ impl StorageVec {
     }
 
     /// Return a slice for the handle's view into the shared buffer
+    #[inline]
     pub(crate) fn as_ref(&self) -> &[u8] {
         // SAFETY: The handle keeps the allocation alive and its view contains `len` initialized
         // bytes.
@@ -195,12 +196,14 @@ impl StorageVec {
     }
 
     /// Return a mutable slice for the handle's view into the shared buffer
+    #[inline]
     pub(crate) fn as_mut(&mut self) -> &mut [u8] {
         // SAFETY: This mutable handle exclusively owns the initialized bytes in its view.
         unsafe { slice::from_raw_parts_mut(self.as_ptr(), self.len()) }
     }
 
     /// Return a raw pointer to data
+    #[inline]
     pub(crate) unsafe fn as_ptr(&self) -> *mut u8 {
         (self.0.as_ptr().cast::<u8>()).add((*self.0.as_ptr()).offset as usize)
     }
@@ -209,6 +212,7 @@ impl StorageVec {
     ///
     /// A `&mut Header` must not be created, other handles access
     /// `ref_count` and `capacity` concurrently.
+    #[inline]
     fn as_inner(&mut self) -> *mut Header {
         self.0.as_ptr()
     }
@@ -218,12 +222,12 @@ impl StorageVec {
     /// # Safety
     ///
     /// The view must have at least one spare byte.
+    #[inline]
     pub(crate) unsafe fn put_u8(&mut self, n: u8) {
         debug_assert!(!self.is_full(), "put_u8 on a full buffer");
         let len = self.len();
-        let inner = self.as_inner();
-        (*inner).len += 1;
         *self.as_ptr().add(len) = n;
+        (*self.as_inner()).len = (len + 1) as u32;
     }
 
     /// Returns the spare capacity after the data.
@@ -236,14 +240,54 @@ impl StorageVec {
     /// Appends as much of `src` as fits, returns the number of bytes copied.
     #[inline]
     pub(crate) fn put_slice_partial(&mut self, src: &[u8]) -> usize {
+        let len = self.len();
         let cnt = cmp::min(src.len(), self.remaining());
         // SAFETY: `cnt` bytes fit into the spare capacity, and the spare capacity cannot
         // overlap `src`.
-        unsafe { copy_small(self.spare_mut().as_mut_ptr(), &src[..cnt]) };
+        unsafe { copy_small(self.as_ptr().add(len), &src[..cnt]) };
         // SAFETY: The `cnt` appended bytes were initialized by the copy above and fit in spare
-        // capacity.
-        unsafe { self.set_len(self.len() + cnt) };
+        // capacity; storing `len + cnt` avoids re-reading the header after the copy.
+        unsafe { (*self.as_inner()).len = (len + cnt) as u32 };
         cnt
+    }
+
+    /// Appends `src` into the spare capacity.
+    ///
+    /// # Safety
+    ///
+    /// `src.len() <= self.remaining()`.
+    #[inline]
+    pub(crate) unsafe fn put_slice_unchecked(&mut self, src: &[u8]) {
+        debug_assert!(src.len() <= self.remaining());
+        let len = self.len();
+        // SAFETY: Caller guarantees `src.len() <= self.remaining()`, so the write stays within
+        // owned spare capacity and cannot overlap `src` or the header.
+        unsafe {
+            copy_small(self.as_ptr().add(len), src);
+            (*self.as_inner()).len = (len + src.len()) as u32;
+        }
+    }
+
+    /// Appends the given slices in order without checking capacity.
+    ///
+    /// # Safety
+    ///
+    /// `len` must equal `slices_len(src)` and be `<= self.remaining()`.
+    #[inline]
+    pub(crate) unsafe fn put_slices_unchecked(&mut self, src: &[&[u8]], len: usize) {
+        debug_assert_eq!(len, slices_len(src));
+        debug_assert!(len <= self.remaining());
+        let start = self.len();
+        // SAFETY: All slices fit into the spare capacity, which cannot overlap them; `dst`
+        // advances past each copied slice and the length is stored without re-reading the header.
+        unsafe {
+            let mut dst = self.as_ptr().add(start);
+            for s in src {
+                copy_small(dst, s);
+                dst = dst.add(s.len());
+            }
+            (*self.as_inner()).len = (start + len) as u32;
+        }
     }
 
     /// Appends the given slices in order.
@@ -251,24 +295,13 @@ impl StorageVec {
     /// # Panics
     ///
     /// Panics if the slices do not fit into the spare capacity.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn put_slices(&mut self, src: &[&[u8]]) {
-        let start = self.len();
         let len = slices_len(src);
         assert!(len <= self.remaining());
-
-        let mut dst = self.spare_mut().as_mut_ptr();
-        for s in src {
-            // SAFETY: All slices fit into the spare capacity, checked above, which cannot overlap
-            // them; `dst` advances past each copied slice.
-            unsafe {
-                copy_small(dst, s);
-                dst = dst.add(s.len());
-            }
-        }
-        // SAFETY: The copies above initialized `len` bytes after `start`, within spare capacity,
-        // and the length is stored without re-reading the header the copies may alias.
-        unsafe { (*self.as_inner()).len = (start + len) as u32 };
+        // SAFETY: `len == slices_len(src)` and `len <= self.remaining()` was checked above.
+        unsafe { self.put_slices_unchecked(src, len) };
     }
 
     #[inline]
@@ -278,6 +311,7 @@ impl StorageVec {
         unsafe { (*self.0.as_ptr()).len as usize }
     }
 
+    #[inline]
     pub(crate) fn capacity(&self) -> usize {
         // SAFETY: The handle keeps the header alive, and reading its fields cannot overlap mutable
         // access to this view.
@@ -297,6 +331,7 @@ impl StorageVec {
         }
     }
 
+    #[inline]
     pub(crate) fn is_full(&self) -> bool {
         self.remaining() == 0
     }
