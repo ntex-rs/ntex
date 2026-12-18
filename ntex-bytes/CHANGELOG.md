@@ -1,5 +1,11 @@
 # Changes
 
+## [1.18.1] - unreleased
+
+* `io::Write::write_vectored` for `BytePages`, `PageWriter`, `BytesMut` and
+  `SpareWriter` writes all slices; before, it wrote only the first non-empty
+  slice, so callers needed a call per slice
+
 ## [1.18.0] - 2026-12-19
 
 * Add `BytePages::writer()` and `PageWriter` for amortized writes into the

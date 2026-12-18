@@ -1017,6 +1017,10 @@ impl io::Write for BytesMut {
         Ok(src.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> Result<usize, io::Error> {
+        io::Write::write_vectored(&mut self.spare_writer(0), bufs)
+    }
+
     fn flush(&mut self) -> Result<(), io::Error> {
         Ok(())
     }

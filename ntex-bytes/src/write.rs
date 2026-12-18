@@ -180,6 +180,15 @@ impl io::Write for SpareWriter<'_> {
         Ok(src.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> Result<usize, io::Error> {
+        let len = bufs.iter().map(|buf| buf.len()).sum();
+        self.reserve(len);
+        for buf in bufs {
+            self.extend_from_slice(buf);
+        }
+        Ok(len)
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<(), io::Error> {
         Ok(())
@@ -400,6 +409,15 @@ impl io::Write for PageWriter<'_> {
         Ok(src.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> Result<usize, io::Error> {
+        let mut len = 0;
+        for buf in bufs {
+            self.extend_from_slice(buf);
+            len += buf.len();
+        }
+        Ok(len)
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<(), io::Error> {
         Ok(())
@@ -501,6 +519,47 @@ mod tests {
         let mut expected = b"abcd".to_vec();
         expected.extend((0..need).map(|i| (i % 251) as u8));
         expected.push(b'z');
+        assert_eq!(&buf[..], &expected[..]);
+    }
+
+    /// STATEMENT: `write_vectored` on `PageWriter`, `SpareWriter` and `BytesMut` appends every
+    /// slice in order after the existing bytes and returns the total length.
+    ///
+    /// HOW:
+    /// - Write the same slices, one empty, through each writer, enough to span three `Size4`
+    ///   pages and to grow a `BytesMut` several times.
+    /// - Check the returned length and the resulting bytes.
+    #[test]
+    fn writers_write_vectored() {
+        let parts = [
+            vec![1; 3000],
+            Vec::new(),
+            vec![2; 3000],
+            vec![3; 5],
+            vec![4; 6000],
+        ];
+        let bufs: Vec<_> = parts.iter().map(|p| io::IoSlice::new(p)).collect();
+        let total = 12_005;
+        let mut expected = b"head".to_vec();
+        expected.extend(parts.concat());
+
+        let mut pages = BytePages::new(BytePageSize::Size4);
+        pages.extend_from_slice(b"head");
+        let mut w = pages.writer();
+        assert_eq!(io::Write::write_vectored(&mut w, &bufs).unwrap(), total);
+        drop(w);
+        assert!(pages.num_pages() > 2);
+        assert_eq!(collect(&pages), expected);
+
+        let mut buf = BytesMut::copy_from_slice(b"head");
+        let mut w = buf.spare_writer(0);
+        assert_eq!(io::Write::write_vectored(&mut w, &bufs).unwrap(), total);
+        assert_eq!(w.len(), total);
+        drop(w);
+        assert_eq!(&buf[..], &expected[..]);
+
+        let mut buf = BytesMut::copy_from_slice(b"head");
+        assert_eq!(io::Write::write_vectored(&mut buf, &bufs).unwrap(), total);
         assert_eq!(&buf[..], &expected[..]);
     }
 

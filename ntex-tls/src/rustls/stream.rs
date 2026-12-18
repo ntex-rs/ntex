@@ -169,7 +169,7 @@ where
     fn write_tls_records(&mut self, buf: &FilterBuf<'_>) -> io::Result<()> {
         buf.with_write_buffers(|_, w_dst| {
             while self.session.wants_write() {
-                self.session.write_tls(&mut Records(w_dst))?;
+                self.session.write_tls(w_dst)?;
             }
             Ok(())
         })
@@ -222,7 +222,7 @@ pub(super) fn write_buf<SD: SideData>(
         // The session's buffer limit includes pending TLS records. Move them to
         // the output buffer first so that a write can fill a record.
         while session.wants_write() {
-            match session.write_tls(&mut Records(w_dst)) {
+            match session.write_tls(w_dst) {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -269,34 +269,6 @@ fn write_pages<SD: SideData>(
 
     src.advance_to(n);
     Ok(n)
-}
-
-/// Output pages for [`write_tls`](ConnectionCommon::write_tls).
-///
-/// rustls passes all queued records, up to 64, to one vectored write.
-/// `BytePages` takes only the first slice of a vectored write, so every record
-/// would cost a `write_tls` call.
-pub(super) struct Records<'a>(pub(super) &'a mut BytePages);
-
-impl Write for Records<'_> {
-    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(src);
-        Ok(src.len())
-    }
-
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let mut out = self.0.writer();
-        let mut len = 0;
-        for buf in bufs {
-            out.extend_from_slice(buf);
-            len += buf.len();
-        }
-        Ok(len)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Returns the IANA name, normalizing rustls's `TLS13_` names to `TLS_`.

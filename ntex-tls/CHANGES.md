@@ -18,6 +18,10 @@
 * rustls: one `write_tls` call moves all queued TLS records, up to 64, to the
   write buffer; before, each record took a separate call
 
+* schannel: a handshake message fragmented over several records is repacked
+  in the read buffer, without allocating; before, the records were rebuilt in
+  a new buffer and copied back
+
 ## [4.12.5] - 2026-12-15
 
 * schannel: `SspiError` is public; failed SSPI calls in handshakes, record
