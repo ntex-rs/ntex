@@ -15,6 +15,9 @@
   missing issuers of the identity's chain while acquiring them; for clients
   this happens on the first connection, on a runtime thread
 
+* rustls: one `write_tls` call moves all queued TLS records, up to 64, to the
+  write buffer; before, each record took a separate call
+
 ## [4.12.5] - 2026-12-15
 
 * schannel: `SspiError` is public; failed SSPI calls in handshakes, record

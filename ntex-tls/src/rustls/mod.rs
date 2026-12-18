@@ -1108,4 +1108,65 @@ mod tests {
             assert_eq!(plain, expected_plain, "{sizes:?}");
         }
     }
+
+    /// STATEMENT: One `write_tls` call moves every queued TLS record into the output pages.
+    ///
+    /// HOW:
+    /// - Complete a handshake, then queue three application data records in the client.
+    /// - Call `write_tls` once with `Records` and check that no record stays queued.
+    /// - Decrypt the output and compare it with the written plaintext.
+    #[test]
+    fn write_tls_takes_all_records() {
+        use std::io::{Read, Write};
+
+        use ntex_bytes::{BytePageSize, BytePages};
+        use tls_rustls::{ClientConnection, ConnectionCommon, ServerConnection, SideData};
+
+        fn transfer<A: SideData, B: SideData>(
+            from: &mut ConnectionCommon<A>,
+            to: &mut ConnectionCommon<B>,
+        ) -> Vec<u8> {
+            let mut data = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut data).unwrap();
+            }
+            let mut plain = Vec::new();
+            let mut src = &data[..];
+            while !src.is_empty() {
+                to.read_tls(&mut src).unwrap();
+                to.process_new_packets().unwrap();
+                let _ = to.reader().read_to_end(&mut plain);
+            }
+            plain
+        }
+
+        let mut client = ClientConnection::new(
+            client_config(false),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_config(false)).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+        }
+        assert!(!client.wants_write());
+
+        let data = vec![7; 40_000];
+        client.writer().write_all(&data).unwrap();
+        let mut dst = BytePages::new(BytePageSize::Size16);
+        let n = client.write_tls(&mut stream::Records(&mut dst)).unwrap();
+        assert!(!client.wants_write());
+        assert_eq!(n, dst.len());
+
+        let mut plain = Vec::new();
+        let wire = dst.freeze();
+        let mut rd = &wire[..];
+        while !rd.is_empty() {
+            server.read_tls(&mut rd).unwrap();
+            server.process_new_packets().unwrap();
+            let _ = server.reader().read_to_end(&mut plain);
+        }
+        assert_eq!(plain, data);
+    }
 }
