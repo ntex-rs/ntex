@@ -274,8 +274,8 @@ impl IoTest {
         if !ch.buf.is_empty() {
             let size = std::cmp::min(ch.buf.len(), buf.remaining_mut());
             assert!(size > 0, "Supplied buffer is zero sized");
-            let b = ch.buf.split_to(size);
-            buf.put_slice(&b);
+            buf.put_slice(&ch.buf[..size]);
+            ch.buf.advance_to(size);
             return Poll::Ready(Ok(size));
         }
 
