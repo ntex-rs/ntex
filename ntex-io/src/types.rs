@@ -25,7 +25,7 @@ impl fmt::Debug for PeerAddr {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-/// HTTP protocol selected for an I/O stream.
+/// HTTP protocol negotiated for a connection, for example through TLS ALPN.
 pub enum HttpProtocol {
     /// HTTP/1.x.
     Http1,
@@ -35,10 +35,9 @@ pub enum HttpProtocol {
     Unknown,
 }
 
-/// Typed result of an [`IoRef::query`](crate::IoRef::query).
+/// Typed result of [`IoRef::query`](crate::IoRef::query).
 ///
-/// Query providers store values as `dyn Any`; this wrapper performs the
-/// requested downcast without exposing the erased representation.
+/// Downcasts the value a filter or transport returned to `T`.
 pub struct QueryItem<T> {
     item: Option<Box<dyn any::Any>>,
     _t: PhantomData<T>,
@@ -52,9 +51,7 @@ impl<T: any::Any> QueryItem<T> {
         }
     }
 
-    /// Copies the queried value out of this item.
-    ///
-    /// Returns `None` if no provider returned a value of type `T`.
+    /// Returns a copy of the value, or `None` if no provider returned a `T`.
     pub fn get(&self) -> Option<T>
     where
         T: Copy,
@@ -62,16 +59,13 @@ impl<T: any::Any> QueryItem<T> {
         self.item.as_ref().and_then(|v| v.downcast_ref().copied())
     }
 
-    /// Moves the queried value out of this item.
-    ///
-    /// Returns `None` if no provider returned a value of type `T`.
+    /// Returns the value, or `None` if no provider returned a `T`.
     pub fn into_inner(self) -> Option<T> {
         self.item.and_then(|v| v.downcast().ok()).map(|v| *v)
     }
 
-    /// Borrows the queried value.
-    ///
-    /// Returns `None` if no provider returned a value of type `T`.
+    /// Returns a reference to the value, or `None` if no provider returned a
+    /// `T`.
     pub fn as_ref(&self) -> Option<&T> {
         if let Some(ref item) = self.item {
             item.downcast_ref()

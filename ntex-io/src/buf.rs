@@ -9,16 +9,15 @@ use crate::IoRef;
 /// transport.
 ///
 /// Without a filter layer the application and the transport share `app`.
-/// Each added layer becomes the outermost one: it gets a new `app` buffer, and
-/// the previous `app` buffer, with any data buffered in it, moves one position
-/// toward the transport. The first one becomes `wire`, further ones go to
-/// `mid`. The layer at position `i` uses the buffers at positions `i` and
-/// `i + 1`, the innermost layer writes to and reads from `wire`.
+/// A new layer becomes the outermost one and gets a new `app` buffer. The old
+/// `app` buffer keeps its data and moves one position toward the transport:
+/// the first one becomes `wire`, later ones go to the front of `mid`. The
+/// layer at position `i` uses the buffers at `i` and `i + 1`, so the innermost
+/// layer reads from and writes to `wire`.
 ///
-/// Adding a layer moves buffers, so it needs exclusive access to the layers.
-/// Everything that holds references into them, including while it runs code
-/// it does not control such as closures, codecs or filters, holds a shared
-/// borrow.
+/// Adding a layer moves buffers and needs exclusive access. Code that holds
+/// references into the buffers holds a shared borrow, also while it runs
+/// closures, codecs or filters.
 pub(crate) struct Stack(RefCell<Layers>);
 
 // Keep the plain transport's buffer next to the hot fields of `IoState`.
@@ -106,14 +105,13 @@ impl Stack {
         }))
     }
 
-    /// Borrows the layers, the stack cannot change until the borrow is
-    /// dropped.
+    /// Borrows the layers. No layer can be added until the borrow is dropped.
     #[inline]
     pub(crate) fn borrow(&self) -> Ref<'_, Layers> {
         self.0.borrow()
     }
 
-    /// Whether references into the stack may be held by running code.
+    /// Checks whether running code may hold references into the stack.
     pub(crate) fn is_borrowed(&self) -> bool {
         self.0.try_borrow_mut().is_err()
     }
@@ -151,10 +149,10 @@ impl Stack {
         self.borrow().transport().with_read(io, f)
     }
 
-    /// Same as [`with_read_src`](Self::with_read_src), also returns
-    /// [`read_dst_size`](Self::read_dst_size) before `f`, and, without filter
-    /// layers, [`read_buf_usage`](Self::read_buf_usage) as of `f` returning,
-    /// read under the same borrow.
+    /// Same as [`with_read_src`](Self::with_read_src), and also returns
+    /// [`read_dst_size`](Self::read_dst_size) before `f`. Without filter
+    /// layers it also returns [`read_buf_usage`](Self::read_buf_usage) after
+    /// `f`. Both are read under the same borrow.
     pub(crate) fn with_read_src_sizes<F, R>(
         &self,
         io: &IoRef,
@@ -183,11 +181,11 @@ impl Stack {
         self.borrow().app.with_read(io, f)
     }
 
-    /// Same as [`with_read_dst`](Self::with_read_dst), also returns
-    /// [`read_buf_usage`](Self::read_buf_usage) as of `f` returning, read
-    /// under the same borrow.
+    /// Same as [`with_read_dst`](Self::with_read_dst), and also returns
+    /// [`read_buf_usage`](Self::read_buf_usage) after `f`, read under the
+    /// same borrow.
     ///
-    /// With `skip_empty` an empty buffer is left alone, `f` is not called
+    /// With `skip_empty`, an empty buffer is left alone: `f` is not called
     /// and `None` is returned.
     pub(crate) fn with_read_dst_usage<F, R>(
         &self,
@@ -218,7 +216,8 @@ impl Stack {
 
     #[inline]
     pub(crate) fn write_buf_size(&self) -> usize {
-        // check size for first level because delayed filter processing
+        // `app` holds output that waits for deferred filter processing, so it
+        // counts. Output in `mid` is not counted.
         let layers = self.borrow();
         if let Some(wire) = layers.wire() {
             layers.app.write_len() + wire.write_len()
@@ -232,8 +231,7 @@ impl Stack {
         self.borrow().write_dst_size()
     }
 
-    /// Returns `true` if a filter layer holds output back from the
-    /// transport-facing buffer.
+    /// Returns `true` if application output waits for filter processing.
     ///
     /// Same as `write_buf_size() != write_dst_size()`, but reads one buffer.
     pub(crate) fn is_write_held(&self) -> bool {
@@ -241,10 +239,10 @@ impl Stack {
         layers.inner.is_some() && layers.app.write_len() != 0
     }
 
-    /// Accesses the application-facing write buffer.
+    /// Calls `f` with the application-facing write buffer.
     ///
     /// Returns the result of `f` and [`write_buf_size`](Self::write_buf_size)
-    /// as of `f` returning, read under the same borrows.
+    /// after `f`, read under the same borrows.
     pub(crate) fn with_write_src<F, R>(&self, io: &IoRef, f: F) -> (R, usize)
     where
         F: FnOnce(&mut BytePages) -> R,
@@ -258,16 +256,14 @@ impl Stack {
         }
     }
 
-    /// Same as [`with_write_src`](Self::with_write_src), encodes `item` with
-    /// `codec` instead of calling a closure.
+    /// Same as [`with_write_src`](Self::with_write_src), but encodes `item`
+    /// with `codec` instead of calling a closure.
     ///
-    /// A closure would take `item` by value, as a capture or an argument, and
-    /// that copies it on every call.
+    /// A closure would take `item` by value and copy it on every call.
     ///
-    /// Returns the buffered output size, like
-    /// [`write_buf_size`](Self::write_buf_size). On an encoder error the
-    /// caller reads the size separately; returning it with the error would
-    /// copy the error through the stack on the common path.
+    /// Returns [`write_buf_size`](Self::write_buf_size) after encoding. On an
+    /// encoder error the caller reads the size separately. Returning it with
+    /// the error would copy the error through the stack on the common path.
     pub(crate) fn encode<U>(&self, io: &IoRef, item: U::Item, codec: &U) -> Result<usize, U::Error>
     where
         U: Encoder,
@@ -288,7 +284,7 @@ impl Stack {
         self.borrow().transport().with_write_of(io, f)
     }
 
-    /// Same as [`with_write_dst`](Self::with_write_dst), also returns
+    /// Same as [`with_write_dst`](Self::with_write_dst), and also returns
     /// [`write_buf_size`](Self::write_buf_size) before and after `f`, read
     /// under the same borrow.
     pub(crate) fn with_write_dst_sizes<F, R>(&self, io: &IoRef, f: F) -> (R, usize, usize)
@@ -326,8 +322,8 @@ impl Stack {
         self.borrow().transport().read_len()
     }
 
-    /// Returns the size and the retained capacity of the application and
-    /// transport read buffers.
+    /// Returns the combined size and retained capacity of the application
+    /// and transport read buffers.
     pub(crate) fn read_buf_usage(&self) -> (usize, usize) {
         let layers = self.borrow();
         let (len, cap) = layers.app.read_usage();
@@ -372,10 +368,10 @@ impl Stack {
         self.borrow().transport().set_read(buf);
     }
 
-    /// Same as [`set_read_buf`](Self::set_read_buf), also returns
-    /// [`read_dst_size`](Self::read_dst_size) before, and, without filter
-    /// layers, [`read_buf_usage`](Self::read_buf_usage) after, read under the
-    /// same borrow.
+    /// Same as [`set_read_buf`](Self::set_read_buf), and also returns
+    /// [`read_dst_size`](Self::read_dst_size) before. Without filter layers it
+    /// also returns [`read_buf_usage`](Self::read_buf_usage) after. Both are
+    /// read under the same borrow.
     pub(crate) fn set_read_buf_sizes(&self, buf: BytesMut) -> (usize, Option<(usize, usize)>) {
         let layers = self.borrow();
         if let Some(wire) = layers.wire() {
@@ -490,10 +486,10 @@ impl Stack {
         res
     }
 
-    /// Releases the data of every buffer once nothing can consume it anymore.
+    /// Drops the buffered input and output of every layer, for use once
+    /// nothing can consume them.
     ///
-    /// Read buffers go back to the cache and write pages are freed, the
-    /// buffers themselves stay usable.
+    /// A write buffer in use is skipped. The buffers stay usable.
     pub(crate) fn release(&self) {
         for b in self.borrow().buffers() {
             drop(b.read.take());
@@ -501,9 +497,10 @@ impl Stack {
         }
     }
 
-    /// Frees output the application queued for the filter chain. Without a
-    /// filter layer the application writes to the transport directly, and
-    /// nothing is freed. A write buffer that is in use is left alone.
+    /// Frees output the application queued for the filter chain.
+    ///
+    /// Without a filter layer the application writes to the transport
+    /// directly, and nothing is freed. A write buffer in use is left alone.
     pub(crate) fn discard_app_output(&self) {
         let layers = self.borrow();
         if layers.inner.is_some() {
@@ -511,8 +508,8 @@ impl Stack {
         }
     }
 
-    /// Frees output the filter layers hold, the transport-facing write buffer
-    /// is kept. A write buffer that is in use is left alone.
+    /// Frees output the filter layers hold, but keeps the transport-facing
+    /// write buffer. A write buffer in use is left alone.
     pub(crate) fn discard_filter_output(&self) {
         let layers = self.borrow();
         if let Some(inner) = &layers.inner {
@@ -522,9 +519,9 @@ impl Stack {
         }
     }
 
-    /// Frees buffered output, input is kept.
+    /// Frees all buffered output and keeps the input.
     ///
-    /// Returns `false` if a write buffer is in use, its user clears it once
+    /// Returns `false` if a write buffer is in use. Its user clears it when
     /// done, see `IoState::is_output_discarded`.
     pub(crate) fn discard_write(&self) -> bool {
         let mut cleared = true;
@@ -568,8 +565,7 @@ impl Buffer {
         }
     }
 
-    /// Returns the size of the read buffer and the size of the allocation it
-    /// keeps, a whole page for a pooled buffer.
+    /// Returns the size of the read buffer and of the allocation it keeps.
     fn read_usage(&self) -> (usize, usize) {
         if let Some(rb) = self.read.take() {
             let usage = read_usage_of(&rb);
@@ -594,10 +590,10 @@ impl Buffer {
     }
 
     /// Calls `f` with `rb`, the read buffer taken from this buffer, and puts
-    /// it back. Also returns the [`read_usage`](Self::read_usage) as of `f`
-    /// returning.
-    // As a call it passes `rb` and the result through memory, which costs the
-    // read paths more than the borrow it saves.
+    /// it back unless it is empty. Also returns the
+    /// [`read_usage`](Self::read_usage) after `f`.
+    // Not inlined, the call passes `rb` and the result through memory, which
+    // costs the read paths more than the borrow this helper saves.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
@@ -608,7 +604,7 @@ impl Buffer {
         let result = f(&mut rb);
 
         #[cfg(debug_assertions)]
-        // check nested updates
+        // `f` stored a read buffer through a nested access while `rb` was out
         if self.read.take().is_some() {
             log::error!("Nested read io operation is detected");
             io.terminate();
@@ -626,11 +622,11 @@ impl Buffer {
     /// Appends `buf` to the read buffer.
     ///
     /// Returns the size of the read buffer before, and the
-    /// [`read_usage`](Self::read_usage) after.
+    /// [`read_usage`](Self::read_usage) after. An empty `buf` is dropped.
     fn set_read(&self, buf: BytesMut) -> (usize, (usize, usize)) {
         if let Some(mut first_buf) = self.read.take() {
-            // read slots hold only non-empty buffers, so the released bytes
-            // must follow the stored ones
+            // read slots hold only non-empty buffers, the new input goes
+            // after the stored input
             debug_assert!(!first_buf.is_empty(), "read slot holds an empty buffer");
             let orig = first_buf.len();
             first_buf.extend_from_slice(&buf);
@@ -653,8 +649,10 @@ impl Buffer {
         f(&mut self.write.borrow_mut())
     }
 
-    /// Accesses the write buffer of `io`, output added after the connection
-    /// stopped or was aborted is dropped.
+    /// Calls `f` with the write buffer of `io`.
+    ///
+    /// Once the connection is closed or force-closed, the buffer is cleared
+    /// after `f`, so output added then is dropped.
     fn with_write_of<F, R>(&self, io: &IoRef, f: F) -> R
     where
         F: FnOnce(&mut BytePages) -> R,
@@ -667,8 +665,8 @@ impl Buffer {
         result
     }
 
-    /// Same as [`with_write_of`](Self::with_write_of), also returns the size
-    /// of the write buffer afterwards.
+    /// Same as [`with_write_of`](Self::with_write_of), and also returns the
+    /// size of the write buffer after `f`.
     fn with_write_len_of<F, R>(&self, io: &IoRef, f: F) -> (R, usize)
     where
         F: FnOnce(&mut BytePages) -> R,
@@ -682,8 +680,8 @@ impl Buffer {
         (result, len)
     }
 
-    /// Same as [`with_write_len_of`](Self::with_write_len_of), also returns
-    /// the size of the write buffer before `f`.
+    /// Same as [`with_write_len_of`](Self::with_write_len_of), and also
+    /// returns the size of the write buffer before `f`.
     fn with_write_sizes_of<F, R>(&self, io: &IoRef, f: F) -> (R, usize, usize)
     where
         F: FnOnce(&mut BytePages) -> R,
@@ -698,8 +696,8 @@ impl Buffer {
         (result, before, after)
     }
 
-    /// Same as [`with_write_len_of`](Self::with_write_len_of), encodes `item`
-    /// with `codec` instead of calling a closure.
+    /// Same as [`with_write_len_of`](Self::with_write_len_of), but encodes
+    /// `item` with `codec` instead of calling a closure.
     fn encode_len_of<U>(&self, io: &IoRef, item: U::Item, codec: &U) -> Result<usize, U::Error>
     where
         U: Encoder,
@@ -714,7 +712,7 @@ impl Buffer {
 }
 
 /// Returns the size of `rb` and the size of the allocation it keeps, a whole
-/// page for a pooled buffer.
+/// page for a page-sized buffer.
 fn read_usage_of(rb: &BytesMut) -> (usize, usize) {
     let cap = match rb.page_size() {
         BytePageSize::Unset => rb.capacity(),
@@ -729,12 +727,11 @@ pub(crate) struct FilterUpdates {
 }
 
 #[derive(Debug)]
-/// Context used while traversing a complete filter chain.
+/// Position in the filter chain, passed to [`Filter`](crate::Filter) methods.
 ///
-/// A context tracks the current layer and the write activity accumulated while
-/// traversing it. [`with_next`](Self::with_next) advances to the inner layer,
-/// while [`with_buffer`](Self::with_buffer) exposes the buffers adjacent to the
-/// current layer.
+/// [`with_buffer`](Self::with_buffer) gives access to the buffers of the
+/// current layer, and [`with_next`](Self::with_next) moves to the next inner
+/// layer.
 pub struct FilterCtx<'a> {
     io: &'a IoRef,
     idx: usize,
@@ -744,21 +741,21 @@ pub struct FilterCtx<'a> {
 
 impl FilterCtx<'_> {
     #[inline]
-    /// Gets a reference to the I/O object.
+    /// Returns the connection.
     pub fn io(&self) -> &IoRef {
         self.io
     }
 
     #[inline]
-    /// Gets the I/O tag.
+    /// Returns the connection tag used in log messages.
     pub fn tag(&self) -> &'static str {
         self.io.tag()
     }
 
     #[inline]
-    /// Invokes `f` with the context advanced to the next inner filter.
+    /// Calls `f` with the context moved to the next inner layer.
     ///
-    /// The previous layer is restored after `f` returns.
+    /// The context moves back after `f` returns.
     pub fn with_next<F, R>(&mut self, f: F) -> R
     where
         F: FnOnce(&mut Self) -> R,
@@ -770,7 +767,7 @@ impl FilterCtx<'_> {
     }
 
     #[inline]
-    /// Invokes `f` with the buffers adjacent to the current filter.
+    /// Calls `f` with the buffers of the current layer.
     pub fn with_buffer<F, R>(&mut self, f: F) -> R
     where
         F: FnOnce(&mut FilterBuf<'_>) -> R,
@@ -789,18 +786,21 @@ impl FilterCtx<'_> {
     }
 
     #[inline]
-    /// Returns the size of the application-facing read buffer.
+    /// Returns the size of the application's read buffer, at the outer end of
+    /// the chain.
     pub fn read_dst_size(&self) -> usize {
         self.layers.app.read_len()
     }
 
     #[inline]
-    /// Returns the size of the transport-facing write buffer.
+    /// Returns the size of the transport's write buffer, at the inner end of
+    /// the chain.
     pub fn write_dst_size(&mut self) -> usize {
         self.layers.write_dst_size()
     }
 
-    /// Clears the current layer's write source and returns the discarded length.
+    /// Clears the current layer's write source, returns the number of bytes
+    /// dropped.
     pub(crate) fn clear_write_buf(&mut self) -> usize {
         self.buffer().with_write(|buf| {
             let len = buf.len();
@@ -817,18 +817,17 @@ impl FilterCtx<'_> {
 }
 
 #[derive(Debug)]
-/// Buffers and connection state adjacent to one [`FilterLayer`](crate::FilterLayer).
+/// Buffers of one [`FilterLayer`](crate::FilterLayer).
 ///
-/// For reads, the source is transport-facing and the destination is
-/// application-facing. For writes, the source is application-facing and the
-/// destination is transport-facing. Buffers are returned to the chain after
-/// each closure completes; empty read buffers may be returned to the
-/// configured cache.
+/// Reads go from the transport-facing source to the application-facing
+/// destination. Writes go from the application-facing source to the
+/// transport-facing destination. Buffers go back to the chain when each
+/// closure returns, and empty read buffers are released.
 ///
-/// Buffer access is not reentrant. A closure must not access an overlapping
-/// buffer again through this object or its [`IoRef`]. Nested write access
-/// panics; nested read access is unsupported and may terminate the connection
-/// or lose nested buffer changes.
+/// Buffer access is not reentrant. A closure must not access the same buffer
+/// again through this object or its [`IoRef`]. Nested write access panics.
+/// Nested read access is not supported: it can terminate the connection or
+/// lose the nested changes.
 pub struct FilterBuf<'a> {
     io: &'a IoRef,
     curr: &'a Buffer,
@@ -839,22 +838,21 @@ pub struct FilterBuf<'a> {
 
 impl FilterBuf<'_> {
     #[inline]
-    /// Gets a reference to the I/O object.
+    /// Returns the connection.
     pub fn io(&self) -> &IoRef {
         self.io
     }
 
     #[inline]
-    /// Gets the I/O tag.
+    /// Returns the connection tag used in log messages.
     pub fn tag(&self) -> &'static str {
         self.io.tag()
     }
 
-    /// Provides mutable access to the transport-facing read source.
+    /// Calls `f` with the transport-facing read source.
     ///
-    /// The source is optional because no bytes may currently be allocated for
-    /// this edge of the filter chain. Leaving an empty buffer in the option
-    /// returns it to the configured cache.
+    /// The source is `None` when no input is buffered. An empty buffer left
+    /// in the option is released.
     ///
     /// The closure must not access this read source again.
     pub fn with_read_src<F, R>(&self, f: F) -> R
@@ -867,12 +865,11 @@ impl FilterBuf<'_> {
         result
     }
 
-    /// Provides the transport-facing read source and application-facing
-    /// destination.
+    /// Calls `f` with the transport-facing read source and the
+    /// application-facing read destination.
     ///
-    /// Implementations normally consume bytes from `src` and append decoded or
-    /// transformed bytes to `dst`. Unconsumed source bytes are retained for the
-    /// next invocation.
+    /// A filter usually consumes bytes from `src` and appends the decoded
+    /// bytes to `dst`. Bytes left in `src` are kept for the next call.
     ///
     /// The closure must not access either read buffer again.
     pub fn with_read_buffers<F, R>(&self, f: F) -> R
@@ -900,9 +897,9 @@ impl FilterBuf<'_> {
         if let Some(b) = src
             && !b.is_empty()
         {
-            // Without a filter layer there is no transport-facing read
-            // source, the transport reads into the application-facing
-            // buffer. Input stored here is never read.
+            // Below the innermost layer there is no read source, the
+            // transport reads into `curr` directly. Input stored here is
+            // never read.
             debug_assert!(
                 self.next.is_some(),
                 "{}: input stored in the read source of the innermost filter buffer is never read",
@@ -915,12 +912,12 @@ impl FilterBuf<'_> {
     }
 
     #[inline]
-    /// Provides the application-facing write source and transport-facing
-    /// destination.
+    /// Calls `f` with the application-facing write source and the
+    /// transport-facing write destination.
     ///
-    /// Implementations normally consume bytes from `src` and append encoded or
-    /// transformed bytes to `dst`. Appending destination bytes marks the write
-    /// chain as needing transport progress.
+    /// A filter usually consumes bytes from `src` and appends the encoded
+    /// bytes to `dst`. Output added to `dst` while processing reads, such as
+    /// a handshake reply, is sent once read processing is done.
     ///
     /// # Panics
     ///
@@ -935,9 +932,9 @@ impl FilterBuf<'_> {
         let write_next = if let Some(next) = next.as_deref_mut() {
             next
         } else {
-            // Without a filter layer there is no transport-facing write
-            // buffer, the transport writes from the application-facing one.
-            // Output written here is never delivered.
+            // Below the innermost layer there is no write destination, the
+            // transport writes from `curr` directly. Output written here is
+            // never sent.
             on_demand = BytePages::new(write_curr.page_size());
             &mut on_demand
         };

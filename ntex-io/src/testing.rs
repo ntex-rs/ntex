@@ -130,24 +130,29 @@ impl IoTest {
         self.state.lock().unwrap().borrow().server_dropped
     }
 
-    /// Returns `true` after the peer has closed its write side.
+    /// Returns `true` after the peer endpoint, started as an `Io`, has shut
+    /// down.
     pub fn is_closed(&self) -> bool {
         self.remote.lock().unwrap().borrow().is_closed()
     }
 
-    /// Sets the socket address returned by transport queries.
+    /// Sets the address returned for [`types::PeerAddr`] queries.
     #[must_use]
     pub fn set_peer_addr(mut self, addr: net::SocketAddr) -> Self {
         self.peer_addr = Some(addr);
         self
     }
 
-    /// Forces subsequent reads from the peer endpoint to remain pending.
+    /// Resets the peer endpoint's read state, so its reads wait for data.
+    ///
+    /// This clears a simulated close or error that was not read yet. Buffered
+    /// data is still returned.
     pub fn read_pending(&self) {
         self.remote.lock().unwrap().borrow_mut().read = IoTestState::Pending;
     }
 
-    /// Makes the peer endpoint's next read fail with `err`.
+    /// Makes the peer endpoint's next read fail with `err` once its buffered
+    /// data is consumed.
     pub fn read_error(&self, err: io::Error) {
         let channel = self.remote.lock().unwrap();
         channel.borrow_mut().read = IoTestState::Err(err);
@@ -188,8 +193,8 @@ impl IoTest {
 
     /// Simulates this endpoint closing its write side.
     ///
-    /// This wakes the peer endpoint's pending reader and waits briefly so the
-    /// close can be observed by asynchronous test code.
+    /// The peer reads EOF after its buffered data. Waits briefly so
+    /// asynchronous test code can observe the close.
     pub async fn close(&self) {
         {
             let guard = self.remote.lock().unwrap();
@@ -209,13 +214,12 @@ impl IoTest {
         write.waker.wake();
     }
 
-    /// Sets how many bytes the peer may write before becoming blocked.
+    /// Sets how many more bytes the peer may write before it blocks, and
+    /// wakes the peer's pending writer.
     ///
-    /// Increasing the capacity wakes the peer's pending writer.
+    /// The default is zero, so the peer cannot write until this is called.
     pub fn remote_buffer_cap(&self, cap: usize) {
-        // change cap
         self.local.lock().unwrap().borrow_mut().buf_cap = cap;
-        // wake remote
         self.remote.lock().unwrap().borrow().waker.wake();
     }
 
@@ -256,8 +260,8 @@ impl IoTest {
 
     /// Polls a transport read into `buf`.
     ///
-    /// Returns the number of bytes copied, zero on simulated peer closure, or
-    /// `Pending` when no input is available.
+    /// Returns the number of bytes copied, zero after a simulated peer close,
+    /// or `Pending` when no input is available.
     ///
     /// # Panics
     ///
@@ -291,7 +295,7 @@ impl IoTest {
 
     /// Polls a transport write from `buf`.
     ///
-    /// The write is limited by the capacity configured with
+    /// The write is limited by the capacity the peer endpoint set with
     /// [`remote_buffer_cap`](Self::remote_buffer_cap).
     pub fn poll_write_buf(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let guard = self.remote.lock().unwrap();
@@ -399,7 +403,7 @@ async fn run(io: Rc<IoTest>, ctx: IoContext) {
 
     log::debug!("{}: Shutting down io", ctx.tag());
 
-    // shutdown WRITE side
+    // the peer's `is_closed()` reports this
     io.local
         .lock()
         .unwrap()
@@ -462,7 +466,7 @@ fn read(io: &IoTest, ctx: &IoContext, cx: &mut Context<'_>) -> Poll<()> {
     }
 }
 
-/// Flush write buffer to underlying I/O stream.
+/// Writes buffered pages to the endpoint until it blocks.
 pub(super) fn write_io(
     io: &IoTest,
     buf: &mut BytePages,

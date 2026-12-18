@@ -26,95 +26,91 @@ You only need to work below this interface when integrating a transport. If
 you use an existing backend, you can move on to
 [configuration and timeouts](#configuration-and-timeouts).
 
-To integrate a socket type, implement [`IoStream`]. Its `start()` method
-receives an [`IoContext`] and starts the transport-specific tasks. It returns
-a [`Handle`] for controlling or querying the transport.
+To integrate a socket type, implement [`IoStream`]. `Io::new()` calls its
+`start()` method once with an [`IoContext`]. `start()` starts the transport
+tasks and returns a [`Handle`] for controlling or querying the transport.
 
 The work on an active connection falls into these roles:
 
 1. A protocol or dispatcher task consumes decoded input and queues encoded
-   output through `Io` or [`IoRef`]. It typically runs the protocol service
-   and, indirectly, application code.
+   output through `Io` or [`IoRef`]. It runs the protocol service and,
+   through it, application code.
 2. A transport read task waits for read readiness, reads bytes from the
-   socket, and submits them to the I/O subsystem.
-3. A transport write task takes queued bytes from the I/O subsystem and
-   writes them to the socket.
+   socket, and hands them to `IoContext`.
+3. A transport write task takes queued bytes from `IoContext` and writes
+   them to the socket.
 
-The runtime adapter decides how to schedule this work. Built-in adapters
-usually use cooperating read and write tasks. That scheduling is an
-implementation detail, not a requirement of `IoStream`.
+The adapter decides how to schedule this work. Built-in adapters usually run
+separate read and write tasks, but `IoStream` does not require it.
 
 The read task first waits for [`IoContext::poll_read_ready`] to permit more
-input. This keeps socket reads in step with ntex backpressure.
+input. This keeps socket reads in step with ntex backpressure. Poll it again
+after every wake-up, also while reads are paused, or the task misses the end
+of a pause.
 
 Use [`IoContext::take_read_buf`] to obtain the buffer for a read. After the
-read, pass the buffer and result to [`IoContext::release_read_buf`]. ntex then
-processes filters, wakes the dispatcher, and pauses further reads when the
-configured high-water mark is reached.
-
-For synchronous reads that do not hold the buffer across an await, use
-[`IoContext::with_read_buf`] instead. It combines taking and releasing the
-buffer into one call. It borrows the buffer in place, without detaching it and
-appending it back.
+read, pass the buffer and result to [`IoContext::release_read_buf`], also
+when the read fails. ntex then runs the filters, wakes the dispatcher, and
+pauses further reads once the read high-water mark is reached. A transport
+whose read completes without awaiting can use [`IoContext::with_read_buf`]
+instead, which reads into the buffer in place.
 
 The write task waits for [`IoContext::poll_write_ready`] before working on
-output. Use [`IoContext::with_write_dst`] to access the queued data. Then
-report how many bytes reached the peer through
+output. Use [`IoContext::with_write_dst`] to access the queued data, then
+report how many bytes were written through
 [`IoContext::update_write_status`]. ntex uses that report to manage write
-backpressure, resume waiting services, and coordinate graceful shutdown.
+backpressure, wake waiting producers, and finish graceful shutdown.
 
-A transport can also report bytes it has taken before it writes them.
-Completion-based backends take ownership of whole pages until an operation
-completes. Those bytes have left the write buffer, but they still count as
-outstanding output. They remain outstanding until the transport reports them
-as written or returns them to the buffer. Flush completion, write
-backpressure, and the shutdown drain all include those bytes.
+A transport can also take pages out of the write buffer and write them
+later, as completion-based backends do. ntex counts those bytes as
+outstanding output until the transport reports them written or puts them
+back. Flush completion, write backpressure, and the shutdown drain all
+include them.
 
 ### Readiness and transport teardown
 
 An adapter must distinguish queued work from a socket that is ready to do it.
-The buffer-release and write-status methods return an [`IoTaskStatus`]. Its
-`Io` status means work remains, not that the transport is ready. Re-arm
-transport readiness before the next operation.
+`release_read_buf`, `with_read_buf`, and `update_write_status` return an
+[`IoTaskStatus`]. `Io` means work remains, not that the socket is ready, so
+re-arm socket readiness before the next operation. `Pause` means wait until
+the context wakes the task. `Stop` means the connection has ended.
 
-On writes, the status is `Io` whenever output remains buffered, even if the
-last attempt made no progress. Output already owned by the transport does not
-keep the task running. Its completion wakes the task again.
+On writes, the status is `Io` while the transport has output to write, even
+if the last attempt made no progress. Pages the transport already holds do
+not keep the task running; their completion wakes it again.
 
-The two `IoContext` readiness methods instead return a [`Readiness`] value.
+The two readiness methods return a [`Readiness`] value instead.
 `Readiness::Ready` lets the task perform its next operation; the other values
 tell it how to tear down the connection.
 
 `Readiness::Close` tells the task to close both directions and release the
 socket, cancelling any operations still in flight. It covers graceful
-shutdown, I/O or filter failure, and an expired shutdown deadline. On the
-graceful path, ntex reports it only after draining buffered output, so nothing
-remains to flush.
+shutdown, transport or filter failure, and an expired shutdown deadline. Do
+not flush again: after a graceful shutdown the output is already drained,
+and after a failure it is discarded.
 
 For a socket, closing means `shutdown(SHUT_RDWR)` followed by `close()`.
 Discard any data left in the receive queue first. Closing with unread input
 aborts the connection with an RST and loses the output that was just drained.
 
-`Readiness::Terminate` occurs only after an explicit force close through
-[`IoRef::terminate`]. It deliberately discards buffered data. The task must
-abort the connection rather than close gracefully, without draining the
-receive queue or calling `shutdown(SHUT_RDWR)`.
+`Readiness::Terminate` follows a force close through [`IoRef::terminate`],
+or dropping `Io` while output is still outstanding. Buffered output is
+discarded. Abort the connection: do not drain the receive queue or call
+`shutdown(SHUT_RDWR)`. For a socket, set `SO_LINGER` to zero before
+`close()`. The peer then sees an RST and cannot mistake a truncated stream
+for a complete one.
 
-For a socket, set `SO_LINGER` to zero before `close()`. The peer then sees an
-RST and cannot mistake a truncated stream for a complete one.
+To end the connection from the transport side, for example after an error,
+call [`IoContext::stop`]. Buffered output is not written, and the tasks then
+see `Readiness::Close`.
 
-If a transport fails or decides to abort, call [`IoContext::stop`] with the
-error. This terminates the connection without draining pending work.
-
-Once transport teardown finishes, call [`IoContext::stopped`], regardless of
-which side initiated it. That report completes [`Io::shutdown`]. Finishing
-filter shutdown and flushing alone does not complete it; the backend must
-report that the connection has stopped.
+Once transport teardown finishes, call [`IoContext::stopped`], whichever side
+started it. Only that call completes [`Io::shutdown`]; filter shutdown and
+flushing alone do not.
 
 The following example sketches a Tokio-style adapter. Real adapters use their
 runtime's native readiness and buffer APIs. Only the adapter accesses the
-socket; application and protocol code use `Io` and `IoRef`. Buffer limits and
-read/write backpressure apply consistently across supported runtimes.
+socket; application and protocol code use `Io` and `IoRef`.
 
 ```rust,ignore
 impl IoStream for TcpStream {
@@ -160,11 +156,11 @@ async fn write_task(socket: Rc<TcpStream>, ctx: IoContext) {
             write_to_socket(&socket, buf)
         });
 
-        // `result` carries the number of bytes that reached the peer
+        // `result` carries the number of bytes written to the socket
         match ctx.update_write_status(result) {
-            IoTaskStatus::Io => {}
+            // after `Stop`, the readiness check reports how to close
+            IoTaskStatus::Io | IoTaskStatus::Stop => {}
             IoTaskStatus::Pause => wait_for_queued_output(&ctx).await,
-            IoTaskStatus::Stop => break false,
         }
     };
 
@@ -203,13 +199,13 @@ async fn write_task(socket: Rc<TcpStream>, ctx: IoContext) {
 ### Transport handles and metadata
 
 You may need transport information even though `Io` hides the socket. The
-[`Handle`] returned by `IoStream::start()` exposes metadata through typed
-queries. It can also resume transport writes on request.
+[`Handle`] returned by `IoStream::start()` answers typed metadata queries. It
+can also start or resume transport writes on request.
 
 Each backend chooses which query types to support. The built-in network
 backends expose the remote socket address as [`PeerAddr`]. Use
-[`IoRef::query`] to request it; you can also call this method on `Io` through
-dereferencing. The returned [`QueryItem`] provides the value through `get()`:
+[`IoRef::query`] to request it; `Io` dereferences to `IoRef`, so you can call
+it on `Io` too. The returned [`QueryItem`] provides the value through `get()`:
 
 ```rust
 use ntex::io::{Io, types::PeerAddr};
@@ -222,7 +218,7 @@ fn log_peer_addr(io: &Io) {
 ```
 
 A query passes through the filter stack before it reaches the transport
-handle. Filters can expose their own typed metadata along the way.
+handle. Filters can answer with their own typed metadata along the way.
 
 [`IoRef::query`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.query
 [`PeerAddr`]: https://docs.ntex.rs/api/ntex/io/types/struct.PeerAddr.html
@@ -264,12 +260,13 @@ let cfg = SharedCfg::new("my-protocol")
 
 ### Timeouts
 
-Timeouts protect different stages of a connection. The `ntex-net` crate uses
-the connection timeout while resolving and opening an outgoing connection.
+Timeouts protect different stages of a connection. The `ntex-net` connector
+applies the connect timeout to address resolution and the connect together.
 Once connected, protocol dispatchers handle the keep-alive timeout and frame
-read-rate limits. A read-rate limit protects a decoder from peers that send
-an incomplete frame too slowly. It also covers the first frame, so a peer
-that connects and stays silent is closed when the limit expires.
+read-rate limits. Keep-alive bounds idle time between frames. A read-rate
+limit protects a decoder from peers that send an incomplete frame too
+slowly. It also covers the first frame, so a peer that connects and stays
+silent is closed when the limit expires.
 
 An I/O dispatcher can change these two limits for one connection without
 touching its configuration. [`Dispatcher::keepalive_timeout`] replaces the
@@ -280,17 +277,16 @@ protocols where the server speaks first or the peer may stay idle, as
 `web::ws` does for WebSocket connections.
 
 A peer can also stop reading your output. The write timeout bounds how long
-write backpressure can remain enabled before the dispatcher stops with a
-write timeout. Its timer runs from the moment backpressure is enabled until
-it is disabled; keep-alive and read-rate timers do not run during that time.
-After backpressure is disabled, only keep-alive bounds any remaining output
-in the dispatcher. Set a write timeout especially for untrusted peers:
-without one, a peer that stops reading can keep a backpressured connection
-and its output alive indefinitely.
+write backpressure can stay enabled before the dispatcher stops with a write
+timeout. Each backpressure period gets a fresh timeout, and keep-alive and
+read-rate timers do not run during it. After backpressure is disabled, only
+keep-alive bounds any remaining output. Set a write timeout for untrusted
+peers: without one, a peer that stops reading can hold a backpressured
+connection and its output forever.
 
 When you use `Io` directly, the write timeout also bounds each wait in
-`send()`, `flush()`, and `write_ready()`. If it expires, the wait fails and
-leaves the connection open for you to close.
+`send()`, `flush()`, and `write_ready()`. If it expires, the wait fails with
+`TimedOut` and leaves the connection open for you to close.
 
 The HTTP/1 dispatcher has its own keep-alive, read-rate, and write timeout
 settings. Configure those through [`HttpServiceConfig`], including its own
@@ -299,34 +295,34 @@ Unlike `IoConfig`, `HttpServiceConfig` enables a ten-second write timeout
 by default.
 
 Finally, the graceful-shutdown timeout covers filter shutdown and the
-transport drain of pending output together. You cannot disable it: a zero
-value is rejected. It defaults to one second. Connection, keep-alive, and
-write timeouts and frame read-rate limits are all disabled by default.
+transport drain of pending output together. It defaults to one second and
+cannot be disabled: `set_shutdown_timeout()` panics on zero. Connect,
+keep-alive, and write timeouts and frame read-rate limits are all disabled
+by default.
 
 ### Buffer limits
 
-Buffering has two separate controls: page sizes govern allocation, while
-high-water marks tell producers or transports when to pause. A watermark is
+Buffering has two separate controls. Page sizes govern allocation.
+High-water marks tell producers and transports when to pause. A watermark is
 not a hard memory limit, because one socket read or encoded item can cross
-it. The default read and write high-water marks are about 32 KiB and 256 KiB,
-respectively.
+it. By default the read mark is the capacity of a 32 KiB page and the write
+mark that of a 256 KiB page; a page's capacity is its size minus a small
+buffer header. Use [`IoConfig::set_read_backpressure`] and
+`set_write_backpressure()` to change them.
 
-Write backpressure ends when outstanding output falls to half its high-water
-mark. This count includes both buffered output and bytes owned by the
-transport but not yet written to the peer.
+Backpressure ends when buffered input, or outstanding output, falls to half
+its high-water mark. Outstanding output includes bytes the transport has
+taken but not yet written to the peer.
 
 The minimum and maximum read page sizes bound the adaptive size of new read
 buffers. They control allocation and read-call frequency, not how much unread
 data a connection can queue. Increase the maximum for sustained large frames
-or bodies; keep the minimum small for many mostly idle connections. Before
-another socket read, a buffer grows when less than [`BytePageSize::low`] of
-its page remains free.
+or bodies; keep the minimum small for many mostly idle connections.
 
-On the write side, the page size controls newly allocated [`BytePages`], which
-hold output; write backpressure takes only a high-water mark. The write
-threshold tells supported transports when to attempt an early direct write.
-It is a latency hint for starting transport work earlier, not a flush or a
-replacement for write backpressure.
+On the write side, new write pages use the write page size, 16 KiB by
+default. The write threshold, about 8 KiB by default, tells supported
+transports when to start an early direct write. It is a latency hint, not a
+flush or a replacement for write backpressure.
 
 ### Reconfiguring a connection
 
@@ -336,9 +332,9 @@ set them on the dispatcher instead, as described in [Timeouts](#timeouts).
 Otherwise use [`Io::set_config`] to switch an established connection to
 another shared configuration.
 
-The method is `unsafe`. Replacing the configuration may release the
-allocation behind references returned by [`IoRef::cfg`]. No such reference
-may remain live across the call or be used afterwards.
+The method is `unsafe`. Replacing the configuration may free the memory
+behind references returned by [`IoRef::cfg`]. No such reference may be live
+during the call or used after it.
 
 [`Dispatcher::keepalive_timeout`]: https://docs.ntex.rs/api/ntex/io/struct.Dispatcher.html#method.keepalive_timeout
 [`Dispatcher::skip_first_frame_timeout`]: https://docs.ntex.rs/api/ntex/io/struct.Dispatcher.html#method.skip_first_frame_timeout
@@ -361,8 +357,9 @@ inner layer. [`FilterLayer::process_write_buf`] transforms application output
 before passing it toward the transport.
 
 You can compose filters with [`Io::add_filter`]. It adds a layer and allocates
-the intermediate read and write buffers between adjacent layers. For
-example, an MQTT service can use either of these stacks:
+the intermediate read and write buffers between adjacent layers. Input that
+is already buffered passes through the new layer. For example, an MQTT
+service can use either of these stacks:
 
 ```text
 socket <-> TLS <-> MQTT
@@ -382,12 +379,12 @@ configuration and peer certificate authentication.
 
 Filters can keep protocol state and expose typed metadata through `query()`.
 A TLS filter, for example, can expose the negotiated protocol or peer
-certificate. Filters also participate in graceful shutdown; a WebSocket
-filter can generate a close frame then.
+certificate. Filters also take part in graceful shutdown; a WebSocket filter
+can send its close frame then.
 
-A filter can emit output while processing input. ntex pushes that output
-toward the transport as soon as read processing finishes, without waiting for
-the application to write.
+A filter can emit output while processing input, such as a TLS handshake
+record. ntex pushes that output toward the transport as soon as read
+processing finishes, without waiting for the application to write.
 
 [`FilterLayer`]: https://docs.ntex.rs/api/ntex/io/trait.FilterLayer.html
 [`FilterLayer::process_read_buf`]: https://docs.ntex.rs/api/ntex/io/trait.FilterLayer.html#tymethod.process_read_buf
@@ -398,14 +395,14 @@ Most byte transformations need only `FilterLayer`. To observe or control the
 whole chain, wrap it with a lower-level [`Filter`] through
 [`Io::map_filter`].
 
-`Filter` handles buffer processing, queries, and shutdown. It also takes part
-in read and write readiness decisions. A wrapper can delay readiness to
-throttle traffic, then wake the I/O tasks when work can resume. It can also
+`Filter` handles buffer processing, queries, and shutdown. Its `poll_ready()`
+can also pause transport reads, for example to throttle input, until the
+filter wakes the read task. A pause does not stop writes. A wrapper can also
 observe buffer processing for metrics or accounting without changing bytes.
 
 A custom `Filter` normally stores the filter it wraps. Delegate each operation
-you do not intend to override. ntex provides forwarding macros for readiness,
-queries, and shutdown to make this less error-prone.
+you do not intend to override. The `forward_ready!`, `forward_query!`, and
+`forward_shutdown!` macros generate the delegating methods.
 
 [`Filter`]: https://docs.ntex.rs/api/ntex/io/trait.Filter.html
 [`Io::map_filter`]: https://docs.ntex.rs/api/ntex/io/struct.Io.html#method.map_filter
@@ -474,12 +471,13 @@ Choose the highest-level read API that fits your protocol:
 - Use `read_exact()` for a fixed-size header or field.
 - For a custom parser, inspect or consume the buffer through `IoRef`. Call
   [`Io::read_more`] only when you have decided that you need more bytes.
-  It actively resumes transport reads and releases read backpressure, even
-  if the buffer is still large. Use [`IoRef::read_dst_size`] for a passive
-  size check. Input that [`IoRef::with_read_dst`] leaves in the buffer counts
-  as seen: a transport read may take the buffer over until more input
-  arrives. To look at input that you decode later, for example after an
-  `.await`, use [`IoRef::with_buf`], which keeps it reported.
+  It resumes transport reads and releases read backpressure, even if the
+  buffer is still large. Use [`IoRef::read_dst_size`] for a passive size
+  check. Input that [`IoRef::with_read_dst`] leaves in the buffer counts as
+  seen: a transport read may take the buffer over, and the input is
+  unavailable until that read completes. To look at input that you decode
+  later, for example after an `.await`, use [`IoRef::with_buf`], which keeps
+  it reported.
 
 Read backpressure depends on the size of the application-facing buffer.
 When it reaches the configured high-water mark, ntex pauses the transport
@@ -492,8 +490,8 @@ buffer falls to half that mark:
 - [`IoRef::with_read_src`]
 - [`IoRef::with_read_dst`]
 
-[`Io::recv`], [`Io::recv_batch`] and [`Io::read_exact`] wait for more input. They release
-backpressure regardless of how much input remains buffered.
+[`Io::recv`], [`Io::recv_batch`] and [`Io::read_exact`] wait for more input.
+They release backpressure however much input remains buffered.
 
 `BytesMut` is contiguous and growable. A decoder can split immutable [`Bytes`]
 values from it without copying larger payloads. Short values are copied into
@@ -501,8 +499,8 @@ the `Bytes` handle itself. A decoded message can therefore retain part of the
 input while the decoder continues with later data.
 
 The remaining read-buffer details matter when tuning allocation. Read
-buffers use `ntex-bytes` pages, with each connection choosing new buffers'
-page size between the minimum and maximum set by [`IoConfig::set_read_size`].
+buffers use `ntex-bytes` pages. Each connection picks the page size of new
+buffers between the minimum and maximum set by [`IoConfig::set_read_size`].
 The defaults are `Size4` and `Size64`. A connection starts at the minimum, so
 idle and light connections pin small pages.
 
@@ -513,22 +511,18 @@ grows to fit it, up to the maximum.
 Once traffic becomes lighter, the page size shrinks by one step after four
 consecutive batches fit in half of the next smaller page. It never shrinks
 below the minimum. [`Io::set_config`] restarts it at the minimum. If you want
-a fixed page size instead, set equal minimum and maximum sizes.
-
-Page size does not affect read backpressure. The default read high-water mark
-is the `Size32` capacity, 32,752 bytes. Use
-[`IoConfig::set_read_backpressure`] to change it.
+a fixed page size instead, set equal minimum and maximum sizes. Page size
+does not affect read backpressure.
 
 An empty buffer returns to the per-thread page cache for its size. Write
 pages and other pooled `BytesMut` buffers share that cache; configure it with
 [`set_page_cache_size`]. A frame split from the read buffer keeps the page
 alive. The page returns to the cache when the last frame is dropped.
 
-Before another socket read, the adapter obtains a buffer from `IoContext`.
-ntex calls [`BytesMut::reserve_more`] when less than [`BytePageSize::low`] of
-the page remains free. It compacts data within the page if the data still fits.
-
-If larger input must be buffered, the buffer moves to bigger page sizes.
+Before each socket read, ntex calls [`BytesMut::reserve_more`] on the read
+buffer. It grows the buffer only when less than [`BytePageSize::low`] of the
+page remains free. If the page can hold the data plus half a page more, the
+data is compacted in place; otherwise the buffer moves to the next page size.
 Beyond the largest page size, it uses a plain allocation. That allocation is
 freed rather than cached.
 
@@ -539,8 +533,10 @@ bytes available to the transport write task; they do not wait for every byte
 to reach the socket.
 
 Use [`IoRef::encode`] to queue codec-encoded output. [`IoRef::encode_slice`]
-and [`IoRef::encode_bytes`] also queue output. Queueing schedules the
-transport write task when it needs to resume.
+and [`IoRef::encode_bytes`] queue raw bytes. Queueing schedules the transport
+write task when it needs to resume. `encode` returns only codec errors: once
+the connection is closing, it drops the item and returns `Ok`. The other two
+return an error instead.
 
 On transports that support direct writes, the write threshold can trigger a
 write while your application is still producing output. This can reduce
@@ -581,9 +577,9 @@ not split a large chunk or make the watermark a strict per-connection memory
 cap.
 
 These APIs all queue output in [`BytePages`], a growable collection of byte
-pages. Newly allocated pages use the size configured by [`IoConfig`]. Owned
-buffers passed to `IoRef::encode_bytes` can become pages directly when their
-storage can be retained, avoiding a copy.
+pages. Newly allocated pages use the size configured by [`IoConfig`].
+`IoRef::encode_bytes` adds its data without a copy when it is over 4 KiB or
+no output is buffered yet; otherwise it copies the data after that output.
 
 Write filters consume the pages in order. They transform the contents and
 place the result in the next buffer toward the transport.
@@ -629,22 +625,23 @@ reports an [`IoStatusUpdate`] value:
 - `Timeout` means the dispatcher timer expired, such as the keep-alive timer.
 - `WriteBackpressure` means outstanding output reached the write high-water
   mark. Stop producing output and flush.
-- `PeerGone` means the connection closed, whether the peer disconnected,
-  the transport failed, or shutdown started locally. It carries the
-  transport error if one occurred, or `None` after a clean close.
+- `PeerGone` means the connection no longer exchanges data: it failed, was
+  terminated, or a local shutdown reached its transport phase. It carries
+  the connection error, or `None` after a clean close. A clean peer EOF
+  alone does not report it.
 
 Use [`Io::poll_read_pause`] if you also want to stop accepting transport input
-while waiting. The pause is cooperative. Decoding, accessing the application
-read buffer through [`IoRef::with_read_dst`], consuming buffered input through
-[`IoRef::with_buf`] or [`IoRef::with_read_src`], or explicitly requesting more
-input resumes reads. Access that consumes nothing, such as reading buffer
-sizes, keeps the pause. Use it while a dispatcher waits on readiness, not to
-disable the read half permanently.
+while waiting. The pause is cooperative. Decoding, accessing the read buffer
+through [`IoRef::with_read_dst`], consuming input through [`IoRef::with_buf`]
+or [`IoRef::with_read_src`], or requesting more input resumes reads. Access
+that consumes nothing, such as reading buffer sizes, keeps the pause. Use it
+while a dispatcher waits on readiness, not to disable the read half
+permanently.
 
 A codec-driven service receives the same conditions as [`RecvError`] from
-[`Io::poll_recv`]. It also receives decoder failures. Unlike the status
-update, `RecvError::PeerGone` reports a stream truncated mid-frame. If clean
-peer EOF leaves undecodable bytes, it carries an
+[`Io::poll_recv`], plus decoder failures. Unlike the status update,
+`RecvError::PeerGone` also follows a clean peer EOF, once every complete
+frame is decoded. If the EOF leaves undecodable bytes, it carries an
 `io::ErrorKind::UnexpectedEof` error rather than `None`.
 
 If you only need to wake when the connection goes away, await the [`Waiter`]
@@ -663,32 +660,28 @@ to finish, in two phases.
 
 During the first phase, both directions stay open. Each filter can emit
 closing data through [`FilterLayer::shutdown`], such as TLS `close_notify` or
-a WebSocket close frame. Reads continue normally, so the peer's closing data
-still reaches the filters. A read failure does not abort shutdown, but it
-means the filter handshake cannot finish.
+a WebSocket close frame. Reads continue, so the peer's closing data still
+reaches the filters. The phase ends early if the peer sends EOF, if a read
+fails, or if unconsumed input keeps reads paused.
 
 During the second phase, the transport drains remaining output into the
-connection, then closes both directions. The read side pauses because the
-filters have finished and cannot use more input. The transport discards any
-data left in the receive queue just before closing. The application receives
-no more input in this phase.
+connection, then closes both directions. The filters are done, so reads
+pause and any input that still arrives is discarded. The application
+receives no more input in this phase.
 
 One deadline covers both phases. If the filters finish early, the transport
-gets the remaining time to drain output.
+gets the remaining time to drain output. If the deadline expires in either
+phase, output that has not been written is discarded, and `Io::shutdown`
+returns a `TimedOut` error after transport teardown.
 
-If the deadline expires while filters are pending, ntex ends the filter phase
-and starts transport shutdown with the already-expired deadline. When the
-transport observes it, it discards undrained output. `Io::shutdown` reports
-the timeout error after transport teardown.
+[`IoRef::terminate`] skips graceful shutdown and aborts the connection
+without flushing pending output.
 
-[`IoRef::terminate`] skips graceful shutdown and drops the connection without
-flushing pending output.
-
-Dropping the owning `Io` does not replace awaiting shutdown. If no output
-would be lost, dropping it starts a normal close. If dropping the filter stack
-prevents buffered output from being delivered, ntex aborts the transport.
-The peer then cannot mistake a truncated stream for a complete one. Call
-`shutdown().await` when delivery and a clean close matter.
+Dropping the owning `Io` does not replace awaiting shutdown. It skips filter
+shutdown, so a TLS peer gets no `close_notify`. If no output is outstanding,
+the transport closes normally. Otherwise ntex aborts it, so the peer cannot
+mistake a truncated stream for a complete one. Call `shutdown().await` when
+delivery and a clean close matter.
 
 [`FilterLayer::shutdown`]: https://docs.ntex.rs/api/ntex/io/trait.FilterLayer.html#method.shutdown
 [`Io::poll_recv`]: https://docs.ntex.rs/api/ntex/io/struct.Io.html#method.poll_recv
@@ -740,6 +733,6 @@ async fn protocol_io() {
 
 You can also force pending reads or inject read and write errors. Close either
 side, or constrain write capacity to exercise backpressure. For
-transport-query tests, attach a `PeerAddr` value.
+transport-query tests, set a peer address with `set_peer_addr()`.
 
 [`IoTest`]: https://docs.ntex.rs/api/ntex/io/testing/struct.IoTest.html

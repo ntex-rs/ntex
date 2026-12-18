@@ -2,29 +2,27 @@ use std::{cell::Cell, fmt};
 
 /// What the connection is currently doing.
 ///
-/// A connection only ever moves forward through these states.
-///
-/// Later states are not necessarily passed *through*: the transport can report
-/// the connection as gone at any point, taking it straight from
-/// [`Phase::Active`] to [`Phase::Stopped`].
+/// A connection only moves forward through these states, but it can skip
+/// some. The transport can report the connection as gone at any point, which
+/// takes it straight from [`Phase::Active`] to [`Phase::Stopped`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 enum Phase {
-    /// Io is in active state.
+    /// The connection is open and no close has started.
     Active,
     /// The filter chain is shutting down.
     FiltersStopping(Manner),
-    /// The filters are done and the transport is draining buffered output.
+    /// The filter chain is done and the transport is shutting down.
     TransportShutdown(Manner),
-    /// The backend released the socket, transport teardown is complete.
+    /// The backend released the socket and transport teardown is complete.
     ///
-    /// Keeps how the connection ended, so it can still be told apart once
-    /// the connection is gone. A connection the transport reported as gone
-    /// without a close having been started ended `Graceful`.
+    /// Keeps how the connection ended. A connection the transport reported as
+    /// gone before any close started ended `Graceful`.
     Stopped(Manner),
 }
 
 impl Phase {
-    /// Position in the progression, ignoring how the connection ends.
+    /// Returns the position in the progression, ignoring how the connection
+    /// ends.
     fn stage(self) -> u8 {
         match self {
             Phase::Active => 0,
@@ -39,7 +37,8 @@ impl Phase {
         self.stage() >= other.stage()
     }
 
-    /// How the connection is ending or ended, `Graceful` while it is active.
+    /// Returns how the connection is ending or ended, `Graceful` while it is
+    /// active.
     fn manner(self) -> Manner {
         match self {
             Phase::FiltersStopping(m) | Phase::TransportShutdown(m) | Phase::Stopped(m) => m,
@@ -50,14 +49,17 @@ impl Phase {
 
 /// How the connection is being ended.
 ///
-///  Ordered by severity, so raising it can never downgrade an abort that is already in progress.
+/// Ordered by severity, so raising it never downgrades an abort in progress.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Manner {
     /// Ending normally, buffered output is still delivered.
     Graceful,
-    /// A failure or an expired deadline is tearing the connection down.
+    /// The connection is terminated without filter shutdown, for example
+    /// after a failure or an expired shutdown deadline. The transport still
+    /// closes it gracefully.
     Terminating,
-    /// The application asked for a force close through `IoRef::terminate()`.
+    /// The connection is aborted, for example by `IoRef::terminate()` or by
+    /// dropping an `Io` with undelivered output. Buffered output is dropped.
     ForceClosed,
 }
 
@@ -71,11 +73,11 @@ bitflags::bitflags! {
     pub struct FlagsKind: u32 {
         /// filter callbacks are running
         const IN_CALLBACKS        = 1 << 0;
-        /// pause io read
+        /// reads are paused
         const RD_PAUSED           = 1 << 1;
         /// read backpressure
         const RD_BACKPRESSURE     = 1 << 2;
-        /// transport read side reached clean EOF
+        /// transport reads reached EOF, or failed during transport shutdown
         const RD_EOF              = 1 << 3;
 
         /// a `read_notify()` waiter wants to hear about the next transport read
@@ -87,27 +89,27 @@ bitflags::bitflags! {
         const RD_WR_BACKPRESSURE  = 1 << 6;
         /// read paused, the filter chain is not ready for more input
         const FILTER_PAUSED       = 1 << 7;
-        /// the filter chain failed, it is not called again
+        /// the filter chain failed, its processing is skipped
         const FILTER_FAILED       = 1 << 12;
 
-        /// new data is available in read buffer
+        /// new input is available in the read buffer
         const BUF_R_READY         = 1 << 8;
         /// the read buffer holds input the decoder was not called on, left
         /// behind a decoded item or not decoded at all
         const BUF_R_UNDECODED     = 1 << 18;
 
-        /// flush write buf
+        /// the dispatcher waits until buffered output is written
         const WR_FLUSH            = 1 << 9;
-        /// write task paused
+        /// the write task is paused
         const WR_PAUSED           = 1 << 10;
-        /// write op is scheduled
+        /// a write op is scheduled
         const WR_SEND_OP          = 1 << 11;
 
-        /// timeout occurred
+        /// a dispatcher timeout is pending
         const DSP_TIMEOUT         = 1 << 13;
-        /// write buffer is full
+        /// write backpressure, the write buffer is full
         const DSP_W_BACKPRESSURE  = 1 << 14;
-        /// is direct-write enabled
+        /// direct writes are enabled
         const DIRECT_WR_SUP       = 1 << 15;
 
         /// the filter chain is the base filter and no filter callbacks are
@@ -177,11 +179,12 @@ impl Flags {
         self.phase.get().manner() >= manner
     }
 
-    /// Checks whether the connection stopped exchanging data with the peer.
+    /// Checks whether the application can no longer exchange data with the
+    /// peer.
     ///
-    /// Unlike [`is_active`](Self::is_active) this excludes the filter
-    /// shutdown phase, during which the filter chain may still produce output
-    /// that has to reach the peer.
+    /// Unlike [`is_active`](Self::is_active), this is false during graceful
+    /// filter shutdown, when the filter chain may still produce output for
+    /// the peer.
     pub(crate) fn is_peer_gone(&self) -> bool {
         self.is_closed()
             || self.reached(Phase::TransportShutdown(Manner::Graceful))
@@ -193,40 +196,38 @@ impl Flags {
         matches!(self.phase.get(), Phase::Stopped(_))
     }
 
-    /// Checks whether the connection is aborting or already gone.
+    /// Checks whether the connection is terminating or already closed.
     ///
-    /// Unlike [`is_peer_gone`](Self::is_peer_gone) this does not cover the graceful
-    /// transport shutdown phase, during which buffered output is still written
-    /// out.
+    /// Unlike [`is_peer_gone`](Self::is_peer_gone), this is false during
+    /// graceful transport shutdown, when buffered output is still written.
     pub(crate) fn is_aborted(&self) -> bool {
         self.is_closed() || self.is_terminating()
     }
 
     /// Checks whether the connection reached transport shutdown.
     ///
-    /// This stays set once backend teardown completes, including for a
-    /// connection the transport reported as gone without a shutdown having
-    /// been started.
+    /// Stays true once teardown completes, also for a connection the transport
+    /// reported as gone before any shutdown started.
     pub(crate) fn is_stopping(&self) -> bool {
         self.reached(Phase::TransportShutdown(Manner::Graceful))
     }
 
-    /// Checks whether the connection is ending, or ended, through the
-    /// force-termination path.
+    /// Checks whether the connection is being, or was, terminated or aborted
+    /// rather than shut down gracefully.
     ///
-    /// This stays set once backend teardown completes.
+    /// Stays true once teardown completes.
     pub(crate) fn is_terminating(&self) -> bool {
         self.ending_at_least(Manner::Terminating)
     }
 
-    /// Checks whether the application asked for a force close.
+    /// Checks whether the connection is being, or was, aborted.
     ///
-    /// Only [`IoRef::terminate`](crate::IoRef::terminate) sets this. A
-    /// transport failure or an expired shutdown deadline terminate the
-    /// connection as well, but they close it gracefully rather than aborting
-    /// it.
+    /// [`IoRef::terminate`](crate::IoRef::terminate) aborts the connection,
+    /// and so does dropping an `Io` with undelivered output. A transport
+    /// failure or an expired shutdown deadline terminate the connection, but
+    /// close it gracefully.
     ///
-    /// This stays set once backend teardown completes.
+    /// Stays true once teardown completes.
     pub(crate) fn is_force_closing(&self) -> bool {
         self.ending_at_least(Manner::ForceClosed)
     }
@@ -235,10 +236,10 @@ impl Flags {
         self.is_stopping() || self.is_terminating()
     }
 
-    /// Checks whether the connection is still in its active state.
+    /// Checks whether the connection is still active.
     ///
-    /// False from the moment any kind of close starts, and for a connection
-    /// the transport reported as gone without a shutdown having been started.
+    /// False once any close starts, and once the transport reports the
+    /// connection as gone.
     pub(crate) fn is_active(&self) -> bool {
         self.phase.get() == Phase::Active
     }
@@ -247,7 +248,7 @@ impl Flags {
     ///
     /// True while the connection is active and neither a dispatcher timeout
     /// nor write backpressure is pending, so a receiver has nothing to report
-    /// before decoding.
+    /// first.
     #[inline]
     pub(crate) fn is_recv_ready(&self) -> bool {
         self.is_active() && !self.intersects(FlagsKind::DSP_TIMEOUT | FlagsKind::DSP_W_BACKPRESSURE)
@@ -261,11 +262,11 @@ impl Flags {
         self.intersects(FlagsKind::WR_FLUSH)
     }
 
-    /// Checks whether the filter chain is the stage currently shutting down.
+    /// Checks whether the filter chain is shutting down gracefully right now.
     ///
-    /// Unlike [`is_stopping_filters`](Self::is_stopping_filters) this is only
-    /// true while that stage is the current one, so it goes false once the
-    /// transport shutdown starts or the connection ends.
+    /// Unlike [`is_stopping_filters`](Self::is_stopping_filters), this is
+    /// false once transport shutdown starts or the connection terminates or
+    /// ends.
     pub(crate) fn is_shutting_down_filters(&self) -> bool {
         self.phase.get() == Phase::FiltersStopping(Manner::Graceful)
     }
@@ -358,8 +359,8 @@ impl Flags {
         self.insert(FlagsKind::FILTER_FAILED);
     }
 
-    /// Checks whether filter processing is skipped, the filter chain is
-    /// plain or has failed.
+    /// Checks whether filter processing is skipped because the filter chain
+    /// is plain or has failed.
     #[inline]
     pub(crate) fn is_filter_skipped(&self) -> bool {
         self.intersects(FlagsKind::PLAIN_FILTER | FlagsKind::FILTER_FAILED)
@@ -372,8 +373,8 @@ impl Flags {
         self.contains(FlagsKind::PLAIN_FILTER)
     }
 
-    /// Records that a filter or filter callbacks were installed, it is never
-    /// set again.
+    /// Records that a filter or filter callbacks were installed. The flag is
+    /// never set again.
     pub(crate) fn unset_plain_filter(&self) {
         self.remove(FlagsKind::PLAIN_FILTER);
     }
@@ -407,7 +408,8 @@ impl Flags {
         self.insert(FlagsKind::WR_SEND_OP);
     }
 
-    /// Returns whether write backpressure was not enabled before.
+    /// Enables write backpressure, returns `true` if it was not enabled
+    /// before.
     pub(crate) fn set_wr_backpressure(&self) -> bool {
         let enabled = !self.contains(FlagsKind::DSP_W_BACKPRESSURE);
         self.insert(FlagsKind::DSP_W_BACKPRESSURE);
@@ -423,15 +425,12 @@ impl Flags {
 
     /// Moves the connection onto the termination path.
     ///
-    /// `force` marks an abort requested through
-    /// [`IoRef::terminate`](crate::IoRef::terminate), which the transport turns
-    /// into a reset rather than a graceful close.
+    /// With `force` the connection is aborted, see
+    /// [`is_force_closing`](Self::is_force_closing).
     ///
-    /// Returns whether this call started the termination, so that the caller
-    /// runs the one-off teardown work exactly once. An already terminating
-    /// connection still has its manner escalated, so a force close is honoured
-    /// even when a graceful termination got there first; a connection the
-    /// transport already reported as gone is left alone.
+    /// Returns `true` if this call started the termination, so the caller runs
+    /// the teardown work once. A terminating connection can still move from a
+    /// graceful termination to an abort. A closed connection is left alone.
     pub(crate) fn begin_terminate(&self, force: bool) -> bool {
         let manner = if force {
             Manner::ForceClosed
@@ -474,7 +473,8 @@ impl Flags {
         self.insert(FlagsKind::BUF_R_READY);
     }
 
-    /// Returns whether read backpressure was not enabled before.
+    /// Marks input as ready, pauses reads and enables read backpressure.
+    /// Returns `true` if read backpressure was not enabled before.
     pub(crate) fn set_read_ready_and_backpressure(&self) -> bool {
         let enabled = !self.contains(FlagsKind::RD_BACKPRESSURE);
         self.insert(FlagsKind::RD_PAUSED | FlagsKind::BUF_R_READY | FlagsKind::RD_BACKPRESSURE);
@@ -502,7 +502,7 @@ impl Flags {
         self.remove(FlagsKind::WR_SEND_OP);
     }
 
-    /// Returns whether a write op was scheduled, and clears it.
+    /// Clears the scheduled write op, returns `true` if one was scheduled.
     pub(crate) fn take_wr_send_scheduled(&self) -> bool {
         if self.contains(FlagsKind::WR_SEND_OP) {
             self.remove(FlagsKind::WR_SEND_OP);
@@ -512,25 +512,26 @@ impl Flags {
         }
     }
 
-    /// Returns whether write backpressure was enabled.
+    /// Disables write backpressure, returns `true` if it was enabled.
     pub(crate) fn unset_wr_backpressure(&self) -> bool {
         let disabled = self.contains(FlagsKind::DSP_W_BACKPRESSURE);
         self.remove(FlagsKind::DSP_W_BACKPRESSURE);
         disabled
     }
 
-    /// Returns whether write backpressure was enabled.
+    /// Disables write backpressure and clears `WR_FLUSH`, returns `true` if
+    /// write backpressure was enabled.
     pub(crate) fn unset_wr_backpressure_and_flush(&self) -> bool {
         let disabled = self.contains(FlagsKind::DSP_W_BACKPRESSURE);
         self.remove(FlagsKind::DSP_W_BACKPRESSURE | FlagsKind::WR_FLUSH);
         disabled
     }
 
-    /// `RD_PAUSED` is deliberately left set, even though
-    /// `set_read_ready_and_backpressure()` installs it. Callers rely on the
-    /// pause surviving so that they can detect it and wake the read task.
+    /// Clears read readiness and read backpressure, returns `true` if read
+    /// backpressure was enabled.
     ///
-    /// Returns whether read backpressure was enabled.
+    /// `RD_PAUSED` stays set, even though `set_read_ready_and_backpressure()`
+    /// sets it. Callers detect the pause and wake the read task.
     pub(crate) fn unset_read_ready_and_backpressure(&self) -> bool {
         let disabled = self.contains(FlagsKind::RD_BACKPRESSURE);
         self.remove(FlagsKind::BUF_R_READY | FlagsKind::RD_BACKPRESSURE);
@@ -538,8 +539,7 @@ impl Flags {
     }
 
     /// Like `unset_read_ready_and_backpressure()`, but keeps read readiness.
-    ///
-    /// Returns whether read backpressure was enabled.
+    /// Returns `true` if read backpressure was enabled.
     pub(crate) fn unset_read_backpressure(&self) -> bool {
         let disabled = self.contains(FlagsKind::RD_BACKPRESSURE);
         self.remove(FlagsKind::RD_BACKPRESSURE);
@@ -551,7 +551,7 @@ impl Flags {
         self.remove(FlagsKind::BUF_R_READY);
     }
 
-    /// Clears read readiness after a decode attempt, `undecoded` reports
+    /// Clears read readiness after a decode attempt. `undecoded` tells
     /// whether the attempt left input the decoder was not called on.
     #[inline]
     pub(crate) fn set_read_decoded(&self, undecoded: bool) {
@@ -561,7 +561,7 @@ impl Flags {
         self.bits.set(flags);
     }
 
-    /// Clears read readiness without decoding, the reported input stays
+    /// Clears read readiness without decoding, so the reported input stays
     /// undecoded.
     pub(crate) fn unset_read_ready_undecoded(&self) {
         let mut flags = self.bits.get();
@@ -573,10 +573,10 @@ impl Flags {
     }
 
     /// Clears read readiness without decoding, like
-    /// `unset_read_ready_undecoded()`, and releases read backpressure and
-    /// every read pause.
+    /// `unset_read_ready_undecoded()`. Also clears read backpressure,
+    /// `RD_PAUSED` and `RD_WR_BACKPRESSURE`, but not `FILTER_PAUSED`.
     ///
-    /// Returns whether read backpressure was enabled.
+    /// Returns `true` if read backpressure was enabled.
     pub(crate) fn restart_read(&self) -> bool {
         let mut flags = self.bits.get();
         let disabled = flags.contains(FlagsKind::RD_BACKPRESSURE);
@@ -611,8 +611,8 @@ impl Flags {
         self.remove(FlagsKind::RD_PAUSED);
     }
 
-    /// Reports whether a transport read completed for the `read_notify()`
-    /// waiter, and ends that wait by clearing both `RD_NOTIFY` and
+    /// Returns `true` if a transport read completed for the `read_notify()`
+    /// waiter, and then ends the wait by clearing `RD_NOTIFY` and
     /// `RD_NOTIFIED`.
     pub(crate) fn take_read_notified(&self) -> bool {
         if self.contains(FlagsKind::RD_NOTIFIED) {
@@ -623,7 +623,7 @@ impl Flags {
         }
     }
 
-    /// Checks `DSP_TIMEOUT` and unsets
+    /// Clears a pending dispatcher timeout, returns `true` if one was pending.
     pub(crate) fn check_dispatcher_timeout(&self) -> bool {
         if self.contains(FlagsKind::DSP_TIMEOUT) {
             self.remove(FlagsKind::DSP_TIMEOUT);
@@ -633,7 +633,7 @@ impl Flags {
         }
     }
 
-    /// Checks `DSP_TIMEOUT` and sets
+    /// Sets a pending dispatcher timeout, returns `true` if none was pending.
     pub(crate) fn check_dispatcher_timeout_unset(&self) -> bool {
         if self.contains(FlagsKind::DSP_TIMEOUT) {
             false

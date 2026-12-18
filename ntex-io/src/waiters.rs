@@ -1,6 +1,6 @@
-//! Owner-thread tagged waker lists stored in a slab.
+//! Per-connection waker lists grouped by tag, stored in a slab.
 //!
-//! Registration accepts standard wakers and retains owned local wake handles.
+//! Registered wakers are kept as [`LocalWaker`] handles.
 use std::{borrow::Cow, cell::Cell, pin::Pin, task::Context, task::Poll, task::Waker};
 
 use ntex_rt::LocalWaker;
@@ -12,18 +12,18 @@ const NONE: u16 = u16::MAX;
 
 /// Waker tag of the connection disconnect waiters.
 pub(crate) const TAG_DISCONNECT: usize = usize::MAX - 1;
-/// Waker tag of the write back-pressure waiters.
+/// Waker tag of the write backpressure waiters.
 pub(crate) const TAG_WRITE: usize = usize::MAX - 2;
 
-/// Panics in debug builds if the tag is reserved for internal use.
+/// Panics in debug builds if the tag is reserved, that is `TAG_WRITE` or above.
 pub(crate) fn check_public_tag(tag: usize) {
     debug_assert!(tag < TAG_WRITE, "waker tag {tag} is reserved");
 }
 
 /// Identifier of a registered waker.
 ///
-/// The identifier becomes stale once the entry is woken or removed, the slot
-/// generation guards a reused slot against stale identifiers.
+/// The identifier becomes stale once the entry is woken or removed. The slot
+/// generation keeps a stale identifier from matching a reused slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WaiterId {
     idx: u16,
@@ -32,7 +32,7 @@ pub(crate) struct WaiterId {
 
 /// Waker registration of a single waiter.
 ///
-/// Holds the id of the registered entry, the entry is released on wake.
+/// Holds the id of the registered entry. A wake releases the entry.
 #[derive(Debug)]
 pub(crate) struct WaiterEntry {
     pub(crate) tag: usize,
@@ -67,10 +67,11 @@ const _: () = assert!(std::mem::size_of::<Entry>() == 24);
 
 /// Wakers grouped by tag.
 ///
-/// Each tag has a doubly linked list of wakers, the entries are stored
-/// in a slab like vector with a free list, released slots are reused.
-/// Only tags with registered wakers are kept in the map. It holds up to
-/// `u16::MAX` wakers, registration panics above that.
+/// Each tag has a doubly linked list of wakers. Entries live in a slab-like
+/// vector with a free list that reuses released slots. Only tags with
+/// registered wakers are kept in the map.
+///
+/// Holds up to `u16::MAX` wakers; registration panics above that.
 pub(crate) struct Waiters {
     free: u16,
     entries: Vec<Entry>,
@@ -142,11 +143,10 @@ impl Waiters {
         }
     }
 
-    /// Removes a registered entry and returns its waker, a woken or removed
-    /// entry is ignored.
+    /// Removes a registered entry and returns its waker.
     ///
-    /// The tag must be the one the entry is registered with, otherwise
-    /// the tag lists are corrupted.
+    /// Returns `None` for a woken or removed entry. `tag` must be the tag the
+    /// entry was registered with, or the tag lists are corrupted.
     pub(crate) fn remove(&mut self, id: WaiterId, tag: usize) -> Option<LocalWaker> {
         let entry = self.get(id)?;
         let (prev, next) = (entry.prev, entry.next);
@@ -215,7 +215,7 @@ impl Waiters {
             .filter(|e| e.generation == id.generation && e.waker.is_some())
     }
 
-    /// Moves the slot to the free list, the caller unlinks it from the tag list.
+    /// Moves the slot to the free list. The caller unlinks it from its tag list.
     fn release(&mut self, idx: u16) -> Option<LocalWaker> {
         let entry = &mut self.entries[idx as usize];
         entry.generation = entry.generation.wrapping_add(1);
@@ -226,7 +226,7 @@ impl Waiters {
     }
 }
 
-/// Removes the registered waker on drop.
+/// Write backpressure waiter that removes its registration on drop.
 pub(crate) struct WriteGuard<'a> {
     ext: &'a Extensions,
     slot: WaiterEntry,
@@ -251,14 +251,14 @@ impl Drop for WriteGuard<'_> {
     }
 }
 
-/// A waiter registered for a tag of the I/O stream.
+/// A future that waits for a wake of one tag on a connection.
 ///
-/// The waiter and [`poll_ready`](Self::poll_ready) complete once
-/// [`IoRef::wake`] is called for the tag, all waiters of the tag are woken
-/// together. They also complete once the I/O stream is closed. The first poll
-/// registers the waiter, a wake is reported to a registered waiter even if it
-/// happens between polls, once reported the next poll registers again. A
-/// waiter that is not registered misses the wake. Dropping the waiter releases
+/// It completes when [`IoRef::wake`] is called for the tag, which wakes all
+/// waiters of the tag, or when the connection is closed.
+///
+/// The first poll registers the waiter. A registered waiter sees a wake even
+/// if it happens between polls; after completing, the next poll registers
+/// again. A wake before the first poll is missed. Dropping the waiter removes
 /// its registration.
 #[derive(Debug)]
 #[must_use = "a waiter does nothing unless polled"]
@@ -272,8 +272,8 @@ impl<'a> Waiter<'a> {
     ///
     /// # Panics
     ///
-    /// Panics in debug builds if the tag is reserved for internal use,
-    /// `usize::MAX - 1` and `usize::MAX - 2` are reserved.
+    /// Panics in debug builds if the tag is reserved for internal use. Tags
+    /// from `usize::MAX - 2` up to `usize::MAX` are reserved.
     pub fn new(io: &'a IoRef, tag: usize) -> Self {
         check_public_tag(tag);
         Self {
@@ -289,9 +289,7 @@ impl<'a> Waiter<'a> {
         }
     }
 
-    /// Polls until the tag is woken.
-    ///
-    /// Completes once the I/O stream is closed.
+    /// Polls until the tag is woken or the connection is closed.
     pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
         let st = &self.io.0;
         if st.flags.is_closed() {
@@ -301,9 +299,8 @@ impl<'a> Waiter<'a> {
         }
     }
 
-    /// Converts the waiter into one that owns its [`IoRef`].
-    ///
-    /// The registration of the waiter is kept.
+    /// Converts the waiter into one that owns its [`IoRef`] and keeps its
+    /// registration.
     pub fn into_static(self) -> Waiter<'static> {
         let io = Cow::Owned(IoRef::clone(&self.io));
 

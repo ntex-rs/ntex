@@ -37,7 +37,7 @@ impl IoState {
             .expect("Filter is not set")
     }
 
-    /// Borrows the typed outer layer of an `Io<Layer<..>>`.
+    /// Borrows the typed filter chain of an `Io<Layer<..>>`.
     pub(crate) fn typed_filter<F: Filter>(&self) -> &F {
         match self.filter_kind.get() {
             FilterKind::Typed => {
@@ -57,7 +57,10 @@ impl IoState {
         }
     }
 
-    /// The filter is neither read nor moved: a callback may still be using it.
+    /// Unsets the filter chain and leaks it.
+    ///
+    /// The filter is neither read nor dropped, because running code may still
+    /// use it.
     pub(crate) fn leak_filter(&self) {
         self.filter_kind.set(FilterKind::Unset);
         // SAFETY: overwrite the slot without reading or dropping the borrowed box.
@@ -79,7 +82,7 @@ impl IoRef {
                 .expect("Unexpected filter type")
         }
 
-        // Expose an unset chain while user code owns the old one, including on unwind.
+        // Keep the chain unset while user code owns the old one, also on unwind.
         let st = &self.0;
         let old = match st.filter_kind.replace(FilterKind::Unset) {
             FilterKind::Base if any::TypeId::of::<F>() == any::TypeId::of::<Base>() => {

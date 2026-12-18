@@ -35,7 +35,8 @@ impl IoState {
         self.cfg().tag()
     }
 
-    /// Checks whether the `Io` that owned the filter chain has been dropped.
+    /// Checks whether the filter chain is gone, usually because the `Io` was
+    /// dropped.
     pub(crate) fn is_io_dropped(&self) -> bool {
         self.filter_kind.get() == super::FilterKind::Unset
     }
@@ -47,18 +48,20 @@ impl IoState {
         }
     }
 
-    /// Notifies the dispatcher about the expiry of its registered timer.
+    /// Records that the dispatcher timer expired and notifies the dispatcher.
     pub(crate) fn notify_timer_expired(&self) {
         self.flags.set_timer_expired();
         self.notify_timeout();
     }
 
-    /// Wakes the disconnect waiters and all public waker slots.
+    /// Wakes all registered waiters, including disconnect waiters.
     pub(crate) fn notify_disconnect(&self) {
         self.extensions.wake_all();
     }
 
-    /// Get the current I/O error.
+    /// Returns the recorded I/O error.
+    ///
+    /// A copy stays recorded, so later calls return it too.
     pub(crate) fn error(&self) -> Option<io::Error> {
         if let Some(err) = self.error.take() {
             let cloned = if let Some(code) = err.raw_os_error() {
@@ -73,15 +76,16 @@ impl IoState {
         }
     }
 
-    /// Returns the current I/O error, or creates a `NotConnected` error.
+    /// Returns the recorded I/O error, or a `NotConnected` error if there is
+    /// none.
     pub(crate) fn error_or_disconnected(&self) -> io::Error {
         self.error()
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Disconnected"))
     }
 
     pub(crate) fn filters_stopped(&self) {
-        // the shutdown deadline carries over into the transport shutdown
-        // phase, so that a single `shutdown_timeout` bounds both phases
+        // The shutdown deadline is not reset, so one `shutdown_timeout`
+        // bounds both shutdown phases.
         self.flags.enter_transport_shutdown();
         self.wake_read_task();
         self.wake_write_task();
@@ -103,13 +107,12 @@ impl IoState {
         self.set_error(Some(err));
     }
 
-    /// Force-closes the connection, aborting it instead of closing gracefully.
+    /// Aborts the connection instead of closing it gracefully.
     ///
-    /// This is the only path that makes the transport report
-    /// [`Readiness::Terminate`](crate::Readiness::Terminate). Terminations that
-    /// come from a failure rather than from an explicit request go through
-    /// [`terminate_connection`](Self::terminate_connection) and let the
-    /// transport close the connection gracefully.
+    /// This is the only way to make the transport see
+    /// [`Readiness::Terminate`](crate::Readiness::Terminate). Failures go
+    /// through [`terminate_connection`](Self::terminate_connection), which lets
+    /// the transport close the connection gracefully.
     pub(crate) fn force_close_connection(&self) {
         self.begin_terminate(None, true);
     }
@@ -118,8 +121,9 @@ impl IoState {
         self.begin_terminate(err, false);
     }
 
-    /// Moves the connection onto the termination path and runs the teardown
-    /// work, which only the first call to get here performs.
+    /// Moves the connection onto the termination path.
+    ///
+    /// Only the first call runs the teardown work.
     fn begin_terminate(&self, err: Option<io::Error>, force: bool) {
         self.set_error(err);
         if self.flags.begin_terminate(force) {
@@ -155,7 +159,7 @@ impl IoState {
         }
     }
 
-    /// Frees output that can not be delivered anymore, see
+    /// Frees output that can no longer be delivered, see
     /// [`is_output_discarded`](Self::is_output_discarded).
     fn discard_output(&self) {
         self.wr_inflight.set(0);
@@ -165,13 +169,16 @@ impl IoState {
         }
     }
 
-    /// Whether the transport is gone or aborts the connection, so that output
-    /// can not be delivered anymore.
+    /// Checks whether output can no longer be delivered, because the
+    /// transport is gone or aborts the connection.
     pub(crate) fn is_output_discarded(&self) -> bool {
         self.flags.is_closed() || self.flags.is_force_closing()
     }
 
-    /// Gracefully shuts down the read and write I/O tasks.
+    /// Starts a graceful shutdown with the filter chain and wakes the read
+    /// and write tasks.
+    ///
+    /// Does nothing unless the connection is active.
     pub(crate) fn start_shutdown(&self) {
         if self.flags.is_active() {
             log::trace!(
@@ -185,8 +192,8 @@ impl IoState {
         }
     }
 
-    /// Acquires an empty read buffer of the connection's read page size from
-    /// the thread-local page cache.
+    /// Returns an empty read buffer of the current read page size, taken from
+    /// the page cache.
     pub(crate) fn get_read_buf(&self) -> BytesMut {
         #[cfg(feature = "tracker")]
         if let Some(t) = self.buf_tracker() {
@@ -219,10 +226,11 @@ impl IoState {
         }
     }
 
-    /// Switches the read buffer tracker to the mode of `cfg`, before it
+    /// Switches the read buffer tracker to the mode of `cfg`, before `cfg`
     /// replaces the current config.
     ///
-    /// The read buffers held by the stack are charged to the new tracker.
+    /// The read buffers held by the stack are charged to the new tracker,
+    /// unless the new mode is disabled.
     #[cfg(feature = "tracker")]
     pub(super) fn update_buf_tracker(&self, cfg: &IoConfig) {
         // SAFETY: `set_config` requires that no reference obtained from
@@ -258,12 +266,13 @@ impl IoState {
 
     /// Adapts the read page size to a transport read of `nbytes`.
     ///
-    /// Reads that fill their buffer most likely leave more input behind, so
-    /// they and the read that follows them form one batch. A batch larger
-    /// than the page capacity grows the page size to fit it, up to the
-    /// configured max. After [`RD_SHRINK_BATCHES`] batches in a row that fit
-    /// in half of the next smaller page, the page size shrinks by one step,
-    /// down to the configured min.
+    /// A read that fills its buffer likely leaves more input behind, so it
+    /// forms one batch with the reads that follow, up to and including the
+    /// first one that does not fill its buffer. A batch larger than the page
+    /// grows the page size to fit it, up to the configured max. After
+    /// [`RD_SHRINK_BATCHES`] batches in a row that fit in half of the next
+    /// smaller page, the page size shrinks by one step, down to the configured
+    /// min.
     pub(crate) fn track_read(&self, nbytes: usize, full: bool) {
         let batch = self.rd_batch.get().saturating_add(as_u32(nbytes));
         let size = self.rd_size.get();
@@ -331,26 +340,26 @@ impl IoState {
         size <= self.cfg().write_half()
     }
 
-    /// Total output that has not reached the peer yet.
+    /// Returns the output that has not reached the peer yet.
     ///
-    /// This is the buffered output plus whatever the transport has taken
-    /// ownership of but not written out. Flush completion, write
-    /// back-pressure and the shutdown drain are all decided on this value,
-    /// because until it reaches zero the peer has not seen everything.
+    /// This is the buffered output plus output the transport holds but has
+    /// not written. Flush completion, write backpressure and the shutdown
+    /// drain use this value: until it is zero, the peer has not seen
+    /// everything.
     pub(crate) fn write_outstanding(&self) -> usize {
         self.buffer.write_buf_size() + self.wr_inflight.get() as usize
     }
 
-    /// Output that has reached the transport-facing buffer but not the peer.
+    /// Returns the output in the transport-facing buffer or in flight.
     ///
     /// Output a filter holds back, for example application data during a TLS
-    /// renegotiation, is excluded. It can not drain until more input is read,
+    /// renegotiation, is excluded. It cannot drain until more input is read,
     /// so it must not keep reads paused.
     pub(crate) fn transport_outstanding(&self) -> usize {
         self.buffer.write_dst_size() + self.wr_inflight.get() as usize
     }
 
-    /// Records bytes taken by, or returned from, the transport.
+    /// Returns the connection's metrics.
     #[inline]
     pub(crate) fn metrics(&self) -> &IoMetrics {
         // SAFETY: replaced only by `Io::set_config()`, which requires that no
@@ -358,6 +367,8 @@ impl IoState {
         unsafe { &*self.metrics.get() }
     }
 
+    /// Records output the transport took from the write buffer, or returned
+    /// to it. `before` and `after` are the write buffer sizes.
     pub(crate) fn track_wr_inflight(&self, before: usize, after: usize) {
         let inflight = self.wr_inflight.get();
         if after < before {
@@ -382,13 +393,10 @@ impl IoState {
         }
     }
 
-    /// Enables write back-pressure once `outstanding`, the current
-    /// [`IoState::write_outstanding`], reaches the high watermark.
+    /// Enables write backpressure if `outstanding`, the current
+    /// [`IoState::write_outstanding`], has reached the high watermark.
     ///
-    /// Besides application writes, this is checked after deferred filter
-    /// processing, which can grow the output, for example a filter that
-    /// expands its input. Only the flag is set, no write is started.
-    ///
+    /// Only the flag is set and the dispatcher is woken; no write is started.
     /// Returns `true` if the dispatcher was woken. Its waker may poll inline
     /// and queue more output, so values derived from the write buffer must be
     /// read again.
@@ -426,7 +434,7 @@ impl IoState {
         }
     }
 
-    /// Releases read backpressure, read readiness is left in place.
+    /// Releases read backpressure and keeps read readiness.
     pub(crate) fn unset_read_backpressure(&self) {
         if self.flags.unset_read_backpressure() {
             self.metrics().rd_backpressure_off();
@@ -459,8 +467,8 @@ impl IoState {
         self.sync_read_buffered_for(size, cap);
     }
 
-    /// Reports `size` and `cap`, the current read buffer usage, see
-    /// `Stack::read_buf_usage`, to the metrics.
+    /// Reports `size` and `cap` as the read buffer usage to the metrics, see
+    /// `Stack::read_buf_usage`.
     #[inline]
     pub(crate) fn sync_read_buffered_for(&self, size: usize, cap: usize) {
         let size = u32::try_from(size).unwrap_or(u32::MAX);
@@ -471,13 +479,14 @@ impl IoState {
             .update_read_buffered(prev, size, prev_cap, cap);
     }
 
-    /// Reports the current write buffer size to the metrics.
+    /// Reports the outstanding output, see [`IoState::write_outstanding`], to
+    /// the metrics.
     pub(crate) fn sync_write_buffered(&self) {
         self.sync_write_buffered_for(self.write_outstanding());
     }
 
-    /// Reports `outstanding`, the current [`IoState::write_outstanding`], as
-    /// the write buffer size to the metrics.
+    /// Reports `outstanding`, the current [`IoState::write_outstanding`], to
+    /// the metrics.
     #[inline]
     pub(crate) fn sync_write_buffered_for(&self, outstanding: usize) {
         let size = u32::try_from(outstanding).unwrap_or(u32::MAX);
@@ -491,7 +500,7 @@ impl IoState {
 
     /// Clears the read pause and wakes the read task.
     ///
-    /// The flag is cleared first: a waker may poll the read task inline, and
+    /// The flag is cleared first. A waker may poll the read task inline, and
     /// would otherwise see the stale pause and park without another wakeup.
     pub(crate) fn resume_read_task(&self) {
         self.flags.unset_read_paused();
@@ -499,7 +508,8 @@ impl IoState {
     }
 
     /// Clears read readiness without decoding, releases read backpressure
-    /// and every read pause, and wakes the read task.
+    /// and the dispatcher and write backpressure read pauses, and wakes the
+    /// read task. A filter pause is kept.
     ///
     /// The flags are cleared first, see `resume_read_task()`.
     pub(crate) fn restart_read_task(&self) {
@@ -523,7 +533,7 @@ impl IoState {
         self.extensions.wake(TAG_WRITE);
     }
 
-    /// Returns `Some` once more output can be written or the connection is gone.
+    /// Returns `Some` once more output can be written or the peer is gone.
     pub(crate) fn check_write_ready(&self) -> Option<io::Result<()>> {
         if self.flags.is_peer_gone() {
             Some(Err(self.error_or_disconnected()))
@@ -574,7 +584,7 @@ impl IoState {
 
 impl Drop for IoState {
     fn drop(&mut self) {
-        // a connection can go away under backpressure
+        // the connection may go away under backpressure
         if self.flags.is_rd_backpressure() {
             self.metrics().rd_backpressure_off();
         }
@@ -630,7 +640,7 @@ impl fmt::Debug for IoState {
     }
 }
 
-/// Saturating conversion used for the in-flight write counter.
+/// Converts `v` to `u32`, saturating at `u32::MAX`.
 fn as_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }

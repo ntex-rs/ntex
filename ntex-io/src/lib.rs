@@ -1,11 +1,11 @@
-//! Asynchronous I/O abstractions for the ntex ecosystem.
+//! Asynchronous I/O for the ntex ecosystem.
 //!
-//! [`Io`] wraps an underlying [`IoStream`] and coordinates buffered reads,
-//! writes, backpressure, timeouts, and shutdown. Protocol transforms can be
-//! composed through [`Filter`] layers, while [`Framed`] combines an I/O stream
-//! with an `ntex-codec` encoder and decoder.
+//! [`Io`] drives a transport ([`IoStream`]) and manages buffering,
+//! backpressure, timeouts and shutdown for the connection. Filters, such as
+//! TLS, transform data between the transport and the application, see
+//! [`FilterLayer`]. [`Framed`] pairs a connection with an `ntex-codec` codec.
 //!
-//! Use [`IoConfig`] to configure buffer thresholds and connection timeouts.
+//! [`IoConfig`] sets buffer thresholds and connection timeouts.
 #![deny(clippy::pedantic)]
 #![allow(
     clippy::missing_fields_in_debug,
@@ -61,44 +61,39 @@ pub use self::flags::Flags;
 #[doc(hidden)]
 pub use self::ops::DriverWrites;
 
-/// Filter readiness state.
+/// Readiness reported to transport read and write tasks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Readiness {
-    /// The I/O task may proceed with I/O operations.
+    /// The task can perform I/O.
     Ready,
-    /// The transport must be closed gracefully.
+    /// The task must close the transport gracefully.
     ///
-    /// The I/O task must close both directions of the connection and then
-    /// release it. For a socket this is `shutdown(SHUT_RDWR)` followed by
-    /// `close()`. Any operation still in flight should be canceled.
+    /// Close both directions, then release the transport. For a socket this is
+    /// `shutdown(SHUT_RDWR)` followed by `close()`. Cancel any operation still
+    /// in flight.
     ///
-    /// During a graceful shutdown buffered output is drained before this is
-    /// reported. If the connection ended because of a failure or an expired
-    /// shutdown deadline, output may instead be undeliverable and discarded.
-    /// In every case the I/O task must not attempt another flush.
+    /// The task must not flush again. After a graceful shutdown buffered output
+    /// is already drained. After a failure or an expired shutdown deadline it
+    /// is discarded.
     Close,
-    /// The transport must be released immediately.
+    /// The task must release the transport at once, without a graceful close.
     ///
-    /// This is reported only for an explicit force close through
-    /// [`IoRef::terminate`](crate::IoRef::terminate), so whatever is still
-    /// buffered is discarded on purpose. The I/O task must not perform a
-    /// graceful close: no receive queue drain and no `shutdown(SHUT_RDWR)`,
-    /// just release the connection. That keeps an aborted stream
-    /// distinguishable from one that ended normally, instead of terminating a
-    /// truncated response with a clean `FIN`.
+    /// Reported after [`IoRef::terminate`](crate::IoRef::terminate), and when
+    /// [`Io`] is dropped before the transport wrote all of its output. Buffered
+    /// output is discarded. Do not drain the receive queue or call
+    /// `shutdown(SHUT_RDWR)`: the peer must be able to tell an aborted stream
+    /// from a complete one, which a clean `FIN` would hide.
     ///
-    /// A connection that ends because of an I/O failure, a filter failure or an
-    /// expired shutdown deadline reports [`Close`](Self::Close) instead: the
-    /// transport is gone or unusable, so there is nothing to gain from
-    /// aborting it.
+    /// I/O failures, filter failures and an expired shutdown deadline report
+    /// [`Close`](Self::Close) instead.
     Terminate,
 }
 
 impl Readiness {
-    /// Merges two readiness states without regard to argument order.
+    /// Merges two readiness results. Argument order does not matter.
     ///
-    /// `Terminate` overrides every other state, `Close` overrides `Pending` and
-    /// `Ready`, and `Pending` overrides `Ready`.
+    /// `Terminate` wins over every other state, then `Close`, then `Pending`,
+    /// then `Ready`.
     pub fn merge(val1: Poll<Readiness>, val2: Poll<Readiness>) -> Poll<Readiness> {
         match (val1, val2) {
             (Poll::Ready(Readiness::Terminate), _) | (_, Poll::Ready(Readiness::Terminate)) => {
@@ -115,75 +110,70 @@ impl Readiness {
     }
 }
 
-/// A processing layer that transforms an I/O stream's read and write buffers.
+/// A layer that transforms a connection's read and write data.
 ///
-/// Read processing runs from the transport toward the application. Write and
-/// shutdown processing run from the application toward the transport. Each
-/// callback receives the buffers immediately before and after this layer.
+/// Reads flow from the transport toward the application. Writes and shutdown
+/// flow the other way. Each callback gets the buffers on both sides of this
+/// layer.
 ///
 /// Implementations must move or transform all bytes they consume. Bytes left
-/// in a source buffer remain available to the layer on a later callback.
+/// in a source buffer stay there for a later callback.
 #[allow(unused_variables)]
 pub trait FilterLayer: fmt::Debug + 'static {
-    /// Returns type-indexed information exposed by this layer.
+    /// Returns a value of the type identified by `id`, if this layer has one.
     ///
-    /// Returning `None` allows the query to continue through the remaining
-    /// filter chain.
+    /// `None` passes the query on to the inner layers and the transport.
     fn query(&self, id: TypeId) -> Option<Box<dyn Any>> {
         None
     }
 
-    /// Processes incoming data from the transport-facing source buffer into
-    /// the application-facing destination buffer.
+    /// Moves incoming data from the transport-side source buffer to the
+    /// application-side destination buffer.
     ///
-    /// This is also called once after clean transport read EOF, with
-    /// [`IoRef::is_read_eof`] returning `true`.
+    /// Also called once after a clean read EOF, with [`IoRef::is_read_eof`]
+    /// returning `true`.
     fn process_read_buf(&self, buf: &FilterBuf<'_>) -> IoResult<()>;
 
-    /// Processes outgoing data from the application-facing source buffer into
-    /// the transport-facing destination buffer.
+    /// Moves outgoing data from the application-side source buffer to the
+    /// transport-side destination buffer.
     ///
-    /// A filter may leave source data in place, for example while a TLS
-    /// handshake is in progress. The transport write task then pauses, and
-    /// this is called again once new output is queued or new input has been
-    /// processed. A filter that waits for anything else wakes the read task
-    /// through [`Filter::poll_ready`], its output is processed again once the
-    /// chain is ready.
+    /// A layer may leave source data in place, for example during a TLS
+    /// handshake. The write task then pauses, and this is called again when
+    /// new output is queued or new input has been processed. Output held back
+    /// for another reason is processed again when the chain becomes ready
+    /// after a [`Filter::poll_ready`] pause.
     fn process_write_buf(&self, buf: &FilterBuf<'_>) -> IoResult<()>;
 
-    /// Performs graceful filter shutdown.
+    /// Shuts the layer down gracefully.
     ///
-    /// Returning `Poll::Pending` keeps the filter active and causes shutdown to
-    /// be polled again after the I/O task is notified. A ready result allows
-    /// shutdown to continue toward the transport.
+    /// Return `Poll::Pending` to keep the layer active. The read task polls
+    /// shutdown again after it is woken. A ready result lets shutdown continue
+    /// toward the transport.
     ///
-    /// A filter that waits for input from the peer must check
-    /// [`IoRef::is_read_eof`] and return a ready result once it is set: after a
-    /// clean read EOF no further input can arrive, so pending forever would
-    /// only stall the close until the shutdown timeout expires. The runtime
-    /// also ends the shutdown phase itself in that case, but it cannot know
-    /// whether the filter considers the shutdown complete.
+    /// A layer that waits for peer input should check [`IoRef::is_read_eof`]
+    /// and return a ready result once it is set, because no more input can
+    /// arrive. If the layer stays pending, the connection ends filter shutdown
+    /// without it.
     ///
-    /// Once this returns a ready result, [`process_write_buf`](Self::process_write_buf)
-    /// runs one final time and the layer is finished. Output still left in
-    /// the layer's write source after that pass is discarded and shutdown
-    /// fails with an error reporting the lost byte count. The default
-    /// implementation is ready immediately, so a filter that retains output
-    /// (for example until a handshake completes) must override this method
-    /// and return `Poll::Pending` until that output has been processed.
+    /// After a ready result, [`process_write_buf`](Self::process_write_buf)
+    /// runs one last time. Output still left in the layer's write source is
+    /// then discarded, and shutdown fails with an error that reports the lost
+    /// byte count. The default implementation is ready at once, so a layer
+    /// that holds output back, for example until a handshake completes, must
+    /// override it and return `Poll::Pending` until that output is processed.
     fn shutdown(&self, buf: &FilterBuf<'_>) -> IoResult<Poll<()>> {
         Ok(Poll::Ready(()))
     }
 }
 
-/// An underlying transport that can be managed by [`Io`].
+/// A transport that [`Io`] can drive.
 ///
-/// [`start`](IoStream::start) is called exactly once when the transport is
-/// wrapped in [`Io`]. The implementation must start its read and write tasks,
-/// use the supplied [`IoContext`] to exchange buffers and readiness state, and
-/// return a handle that remains valid for the connection's lifetime.
+/// [`Io::new`] calls [`start`](IoStream::start) once. The implementation
+/// starts its read and write tasks, which exchange buffers and readiness with
+/// the connection through the given [`IoContext`], and returns a [`Handle`] to
+/// them.
 pub trait IoStream {
-    /// Starts transport-specific I/O tasks and returns their control handle.
+    /// Starts the transport read and write tasks and returns their handle.
     fn start(self, _: IoContext) -> Box<dyn Handle>;
 }
 
@@ -197,31 +187,31 @@ pub trait IoCallbacks {
     fn after_processing(&self, io: &IoRef);
 }
 
-/// Control handle for transport-specific I/O tasks.
+/// Handle the connection uses to reach the transport tasks.
 ///
-/// The handle is called synchronously by the connection state and must not
-/// block.
+/// Its methods are called synchronously and must not block. The connection
+/// drops the handle when it terminates or stops.
 pub trait Handle {
-    /// Returns type-indexed transport information.
+    /// Returns transport information of the type identified by the `TypeId`,
+    /// such as [`types::PeerAddr`].
     fn query(&self, _: TypeId) -> Option<Box<dyn Any>> {
         None
     }
 
     #[inline]
-    /// Requests that the transport start or resume a write operation.
+    /// Asks the transport to start or resume writing.
     fn write(&self, _: &IoContext) {}
 }
 
-/// Current status of the I/O state.
+/// Tells a transport task what to do next.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IoTaskStatus {
-    /// Work remains, the task should perform another I/O operation.
+    /// Perform another I/O operation.
     ///
-    /// This reports that the connection still has work to do, not that the
-    /// transport can accept or supply bytes right now. A task must re-arm
-    /// transport readiness before the next operation. On the write side it is
-    /// returned whenever output is still buffered, including after an attempt
-    /// that made no progress.
+    /// The connection still has work to do, but the transport may not be
+    /// ready. Re-arm transport readiness before the next operation. The write
+    /// side returns this while the transport has output to write, also after
+    /// an attempt that made no progress.
     Io,
     /// Pause the task until the context wakes it.
     Pause,
@@ -229,28 +219,25 @@ pub enum IoTaskStatus {
     Stop,
 }
 
-/// I/O status update events.
+/// Status update returned by [`Io::poll_status_update`].
 #[derive(Debug)]
 pub enum IoStatusUpdate {
     /// The dispatcher timer has expired.
     Timeout,
     /// Write backpressure is currently active.
     WriteBackpressure,
-    /// The connection is no longer usable.
+    /// The connection stopped exchanging data with the peer.
     ///
-    /// Reported once the connection can no longer dispatch frames, whether
-    /// because transport shutdown has begun, the peer disconnected, an error
-    /// occurred, or shutdown was started locally with
-    /// [`IoRef::close`](crate::IoRef::close) or
-    /// [`IoRef::terminate`](crate::IoRef::terminate). The transport backend
+    /// Reported once transport shutdown starts, for example after
+    /// [`IoRef::close`](crate::IoRef::close), or once the connection fails or
+    /// is terminated. A clean read EOF alone does not report it. The transport
     /// may still be finishing teardown.
     ///
-    /// Carries the connection error, which may originate from the transport,
-    /// a filter, or shutdown. `None` means no error was recorded.
+    /// Carries the connection error, if one was recorded.
     PeerGone(Option<IoError>),
 }
 
-/// Errors that can occur while receiving data.
+/// Error returned while receiving frames, see [`Io::poll_recv`].
 pub enum RecvError<U: Decoder> {
     /// The dispatcher timer has expired.
     Timeout,
@@ -258,21 +245,13 @@ pub enum RecvError<U: Decoder> {
     WriteBackpressure,
     /// Failed to decode an incoming frame.
     Decoder(U::Error),
-    /// The connection is no longer usable.
+    /// The connection can no longer produce frames.
     ///
-    /// Reported once the connection can no longer dispatch frames, whether
-    /// because transport shutdown has begun, the peer disconnected, an error
-    /// occurred, or shutdown was started locally with
-    /// [`IoRef::close`](crate::IoRef::close) or
-    /// [`IoRef::terminate`](crate::IoRef::terminate). The transport backend
-    /// may still be finishing teardown.
-    ///
-    /// Carries the connection error, which may originate from the transport,
-    /// a filter, or shutdown. A clean peer EOF that leaves undecodable bytes
-    /// in the read buffer is reported as an
-    /// [`io::ErrorKind::UnexpectedEof`](std::io::ErrorKind::UnexpectedEof)
-    /// error. `None` means the connection closed without an error and without
-    /// a truncated frame.
+    /// Reported in the cases listed for [`IoStatusUpdate::PeerGone`], and also
+    /// after a clean read EOF once every complete frame is decoded. If the EOF
+    /// leaves undecodable bytes in the read buffer, the error is
+    /// [`io::ErrorKind::UnexpectedEof`](std::io::ErrorKind::UnexpectedEof).
+    /// `None` means the connection closed without an error.
     PeerGone(Option<IoError>),
 }
 

@@ -6,44 +6,37 @@ use ntex_util::time::{Seconds, sleep};
 use crate::filter::{read_readiness, write_readiness};
 use crate::{Flags, Id, IoRef, IoTaskStatus, Readiness, io::IoState};
 
-/// Connection context shared with transport read and write tasks.
+/// Connection context for the transport read and write tasks.
 ///
-/// Transport implementations obtain buffers from this context, perform
-/// nonblocking I/O, and return completion through
-/// [`release_read_buf`](Self::release_read_buf) and
-/// [`update_write_status`](Self::update_write_status). Their return value tells
-/// the task whether to continue, pause until notified, or stop.
+/// A transport takes buffers from this context, performs nonblocking I/O, and
+/// reports the results through [`release_read_buf`](Self::release_read_buf)
+/// (or [`with_read_buf`](Self::with_read_buf)) and
+/// [`update_write_status`](Self::update_write_status). The returned
+/// [`IoTaskStatus`] tells the task to continue, pause until woken, or stop.
 ///
 /// # Shutdown
 ///
 /// A transport task runs until [`poll_read_ready`](Self::poll_read_ready) or
 /// [`poll_write_ready`](Self::poll_write_ready) reports [`Readiness::Close`] or
 /// [`Readiness::Terminate`], or until a status update returns
-/// [`IoTaskStatus::Stop`]. All of those imply that the connection is already
-/// closing or closed.
+/// [`IoTaskStatus::Stop`]. By then the connection is already closing or closed.
 ///
-/// Graceful shutdown runs in two phases. In the first the filters shut down
-/// while both directions stay open. In the second, buffered output is drained
-/// into the transport while the read side is paused;
-/// [`Readiness::Close`] is reported only once nothing is left to write. A
-/// single shutdown timeout bounds both phases. If it elapses during filter
-/// shutdown, that phase is skipped and transport shutdown begins. If it
-/// elapses during transport shutdown, the connection closes and any remaining
-/// output is discarded.
+/// Graceful shutdown has two phases. First the filters shut down while both
+/// directions stay open. Then buffered output drains into the transport while
+/// reads are paused, and [`Readiness::Close`] is reported once nothing is left
+/// to write. One shutdown timeout bounds both phases. If it elapses during
+/// filter shutdown, transport shutdown starts. If it elapses during transport
+/// shutdown, the connection closes and the remaining output is discarded.
 ///
-/// So by the time the loop exits there is nothing left to drain, whether the
-/// connection was shut down gracefully or terminated. A task must never attempt
-/// a final flush on the way out; it should release the transport immediately
-/// and report the outcome through [`stopped`](Self::stopped). The two variants
-/// differ only in how the transport is released: [`Readiness::Close`] closes
-/// both directions gracefully, while [`Readiness::Terminate`] skips the
-/// graceful close so that an aborted connection stays distinguishable from one
-/// that ended normally. `Terminate` is reported for an explicit
-/// [`IoRef::terminate`](crate::IoRef::terminate), and when [`Io`](crate::Io) is
-/// dropped while output it accepted has not reached the transport, because the
-/// filter chain goes away with it and that output can never be delivered. Every
-/// other way a connection can end, an expired shutdown timeout included,
-/// reports `Close`.
+/// So nothing is left to drain when the task loop exits. A task must not
+/// flush on the way out. It should release the transport right away and then
+/// call [`stopped`](Self::stopped). `Close` and `Terminate` differ only in how
+/// the transport is released. `Close` closes both directions gracefully.
+/// `Terminate` aborts the connection, so the peer can tell it from a normal
+/// end. `Terminate` is reported after [`IoRef::terminate`](crate::IoRef::terminate),
+/// and when [`Io`](crate::Io) is dropped before the transport wrote all of its
+/// output: that output can never be delivered. Other endings, such as a
+/// transport error or an expired shutdown timeout, report `Close`.
 // `repr(transparent)` is required by `IoContext::from_ref`.
 #[repr(transparent)]
 pub struct IoContext(IoRef);
@@ -64,21 +57,21 @@ impl IoContext {
     }
 
     #[inline]
-    /// Gets the ID.
+    /// Returns the connection ID.
     pub fn id(&self) -> Id {
         self.0.id()
     }
 
     #[inline]
-    /// Gets the I/O tag.
+    /// Returns the connection tag used in log messages.
     pub fn tag(&self) -> &'static str {
         self.0.tag()
     }
 
     /// Returns the tracker charged with the read buffers of the connection.
     ///
-    /// Read buffers a transport allocates itself should be charged to it
-    /// with [`BytesMut::set_tracker`]. Returns `None` if
+    /// Charge read buffers the transport allocates itself to it with
+    /// [`BytesMut::set_tracker`]. Returns `None` if
     /// [`BufTracker::Disabled`](crate::BufTracker) is configured.
     #[cfg(feature = "tracker")]
     #[cfg_attr(docsrs, doc(cfg(feature = "tracker")))]
@@ -88,35 +81,33 @@ impl IoContext {
     }
 
     #[doc(hidden)]
-    /// Gets the state flags. (for debug purpose only)
+    /// Returns the state flags, for debugging only.
     pub fn flags(&self) -> Flags {
         self.0.flags()
     }
 
     #[inline]
-    /// Gets the configured shutdown timeout.
+    /// Returns the configured shutdown timeout.
     ///
-    /// A backend whose own teardown can stall, such as one waiting for
-    /// cancelled operations to complete, can bound it with this, as the
-    /// graceful shutdown before it is bounded.
+    /// A transport can use it to bound its own teardown, for example while it
+    /// waits for cancelled operations to complete.
     pub fn shutdown_timeout(&self) -> Seconds {
         self.0.cfg().shutdown_timeout()
     }
 
     #[inline]
-    /// Checks readiness for read operations.
+    /// Checks whether the read task can read from the transport.
     ///
-    /// Resolves to [`Readiness::Ready`], [`Readiness::Close`] or
-    /// [`Readiness::Terminate`], or stays `Pending`. Reads continue through the
-    /// filter shutdown phase so that filters can complete theirs, and are
-    /// paused for the transport shutdown phase, so `Close` is resolved here
-    /// only once the connection is terminated.
+    /// Reads continue during filter shutdown, so filters can read what they
+    /// need to finish. They pause during transport shutdown, so this reports
+    /// `Close` or `Terminate` only once the connection has ended.
     ///
-    /// The read task drives the filter chain readiness, see
+    /// This also drives filter shutdown and the filter chain readiness, see
     /// [`Filter::poll_ready`](crate::Filter::poll_ready). A chain that is not
-    /// ready pauses reads, see [`IoRef::is_filter_paused`]. The task must keep
-    /// polling this until it reports `Close` or `Terminate`, also while reads
-    /// are paused, so that the end of a pause is observed.
+    /// ready pauses reads, see [`IoRef::is_filter_paused`]. The read task must
+    /// poll this again after every wake-up until it reports `Close` or
+    /// `Terminate`, also while reads are paused. Otherwise it misses the end
+    /// of a pause.
     pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<Readiness> {
         let st = self.st();
         if st.flags.is_force_closing() {
@@ -179,12 +170,12 @@ impl IoContext {
         }
     }
 
-    /// Processes input and output the filter chain holds, once it is ready
+    /// Processes input and output the filter chain holds once it is ready
     /// again after a pause.
     ///
-    /// The chain may hold either in any layer, including intermediate ones
-    /// whose buffers are not visible here, so both directions are processed
-    /// once without waiting for new transport input.
+    /// Any layer may hold data, including intermediate ones whose buffers are
+    /// not visible here. So both directions run once, without waiting for new
+    /// transport input.
     fn resume_filters(&self) {
         let st = self.st();
         let orig = st.buffer.read_dst_size();
@@ -196,15 +187,15 @@ impl IoContext {
     }
 
     #[inline]
-    /// Checks readiness for write operations.
+    /// Checks whether the write task can write to the transport.
     ///
-    /// Resolves to [`Readiness::Ready`], [`Readiness::Close`] or
-    /// [`Readiness::Terminate`], or stays `Pending`. Unlike the read path this
-    /// reports `Close` at the end of a graceful shutdown as well, once buffered
-    /// output has been drained, so the task must not flush again.
+    /// Unlike [`poll_read_ready`](Self::poll_read_ready), this also reports
+    /// `Close` at the end of a graceful shutdown, once buffered output has
+    /// drained. The task must not flush again then. This also enforces the
+    /// shutdown timeout while output drains.
     ///
-    /// Writes do not depend on the filter chain readiness, output that reached
-    /// the transport is always delivered.
+    /// Writes do not wait for the filter chain to be ready. Output that
+    /// reached the transport is written even while reads are paused.
     pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<Readiness> {
         let st = self.st();
         if st.flags.is_force_closing() {
@@ -224,36 +215,33 @@ impl IoContext {
         res
     }
 
-    /// Stops I/O processing without graceful filter shutdown.
+    /// Terminates the connection, for example after a transport error.
     ///
-    /// Pending application work is not drained. Unlike
-    /// [`IoRef::terminate`](crate::IoRef::terminate), this does not request an
-    /// aborted transport release: the transport observes
-    /// [`Readiness::Close`] and closes both directions gracefully. Call
-    /// [`stopped`](Self::stopped) afterwards, once transport teardown has
-    /// actually finished.
+    /// Filter shutdown is skipped and buffered output is not written. Unlike
+    /// [`IoRef::terminate`](crate::IoRef::terminate), this does not abort the
+    /// connection: the transport sees [`Readiness::Close`] and closes it
+    /// gracefully. Call [`stopped`](Self::stopped) once transport teardown has
+    /// finished.
     pub fn stop(&self, e: Option<io::Error>) {
         self.st().terminate_connection(e);
     }
 
-    /// Marks backend transport teardown as complete.
+    /// Reports that transport teardown has finished.
     ///
-    /// Output that did not reach the transport is discarded, buffered input
+    /// Output that did not reach the transport is discarded. Buffered input
     /// stays readable.
     pub fn stopped(&self, e: Option<io::Error>) {
         self.st().stop_connection(e);
     }
 
-    /// Returns the size of the input that the buffer from
-    /// [`take_read_buf`](Self::take_read_buf) already holds.
+    /// Returns the size of the input already in the buffer that
+    /// [`take_read_buf`](Self::take_read_buf) hands out.
     ///
-    /// This is unconsumed transport input that waits for more data, such as
-    /// a partial frame. A read into that buffer extends it in place. Any other
-    /// buffer released through [`release_read_buf`](Self::release_read_buf)
-    /// is appended to this input. Zero if there is no such input or the
-    /// dispatcher still has input to consume: input it was not notified
-    /// about yet, or input the decoder was not called on, such as frames
-    /// behind a decoded item. `take_read_buf` hands out a buffer of its own
+    /// This is transport input that waits for more data, such as a partial
+    /// frame. A read into that buffer extends it in place. Any other buffer
+    /// passed to [`release_read_buf`](Self::release_read_buf) is appended to
+    /// it. Returns zero if there is no such input, or while the dispatcher
+    /// still has input to consume; `take_read_buf` hands out a fresh buffer
     /// then.
     pub fn read_buf_size(&self) -> usize {
         let st = self.st();
@@ -264,13 +252,12 @@ impl IoContext {
         }
     }
 
-    /// Returns the size of input the read buffer takes before read
-    /// backpressure is enabled.
+    /// Returns how much more input fits before read backpressure starts.
     ///
-    /// This is the read backpressure watermark less the input buffered for
-    /// the dispatcher, zero once the watermark is reached. A transport that
-    /// keeps reading without being asked for each read, such as a multishot
-    /// receive, can stop after this much input, so the buffer grows past the
+    /// This is the read backpressure watermark minus the input buffered for
+    /// the dispatcher, or zero once the watermark is reached. A transport that
+    /// keeps reading without a request for each read, such as a multishot
+    /// receive, can stop after this much input. The buffer then grows past the
     /// watermark by at most one read.
     pub fn read_budget(&self) -> usize {
         let st = self.st();
@@ -281,16 +268,16 @@ impl IoContext {
 
     /// Takes a buffer for the next transport read.
     ///
-    /// The returned buffer must be released exactly once through
-    /// [`release_read_buf`](Self::release_read_buf), even when the read
-    /// fails or would otherwise stop the task.
+    /// Return the buffer exactly once through
+    /// [`release_read_buf`](Self::release_read_buf), also when the read fails
+    /// or the task stops.
     ///
-    /// This hands out a buffer of its own while the dispatcher still has input
-    /// to consume, because the read buffer is moved out of the io state until
-    /// it is released and the dispatcher would not find it. That is input the
+    /// While the dispatcher still has input to consume, this hands out a fresh
+    /// buffer. Taking the read buffer would hide that input from the
+    /// dispatcher until the buffer is released. Such input is input the
     /// dispatcher was not notified about yet, or input the decoder was not
-    /// called on, such as frames behind a decoded item. A transport whose
-    /// read completes without suspending can avoid that with
+    /// called on, such as frames behind a decoded item. A transport whose read
+    /// completes without suspending can avoid the extra buffer with
     /// [`with_read_buf`](Self::with_read_buf).
     pub fn take_read_buf(&self) -> BytesMut {
         let st = self.st();
@@ -307,22 +294,23 @@ impl IoContext {
         }
     }
 
-    /// Releases a transport read buffer and reports the read result.
+    /// Returns a buffer from [`take_read_buf`](Self::take_read_buf) and
+    /// reports the read result.
     ///
-    /// This is the counterpart of [`take_read_buf`](Self::take_read_buf); every
-    /// buffer it hands out must come back here exactly once.
+    /// Every buffer `take_read_buf` hands out must come back here exactly once.
     ///
-    /// `Poll::Ready(Ok(n))` reports that `n` bytes were appended to `buf`.
-    /// Zero marks the transport read side as closed and invokes the read filter
-    /// chain once with no new bytes. This lets filters emit final buffered data
-    /// or report truncated input. Further transport reads are parked, but
-    /// buffered input remains decodable and the write side remains usable until
-    /// graceful shutdown. `Poll::Ready(Err(_))` terminates the connection.
-    /// `Poll::Pending` returns the buffer after a nonblocking operation made no
-    /// progress or a submitted operation was canceled for reissue.
+    /// - `Poll::Ready(Ok(n))`: `n` bytes were appended to `buf`. Zero means
+    ///   EOF. The read filter chain then runs once more with no new bytes, so
+    ///   filters can emit final data or report truncated input. Transport
+    ///   reads stop, but buffered input can still be decoded and the write
+    ///   side stays usable.
+    /// - `Poll::Ready(Err(_))`: terminates the connection. During graceful
+    ///   shutdown it only ends reading, and buffered output still drains.
+    /// - `Poll::Pending`: no progress, for example a nonblocking read would
+    ///   block or a submitted operation was cancelled to be reissued.
     ///
-    /// The returned [`IoTaskStatus`] instructs the read task to continue
-    /// immediately, pause until notified, or stop.
+    /// The returned [`IoTaskStatus`] tells the read task to continue, pause
+    /// until woken, or stop.
     pub fn release_read_buf(&self, buf: BytesMut, status: Poll<io::Result<usize>>) -> IoTaskStatus {
         let st = self.st();
 
@@ -334,10 +322,10 @@ impl IoContext {
             st.flags
         );
 
-        // Transport shutdown phase, the filters are shut down and the
-        // connection is about to be closed. The read task is paused, but a read
-        // issued before the transition can still complete here; its input is
-        // discarded because nothing can consume it anymore.
+        // Transport shutdown phase: the filters are done and the connection is
+        // about to close. The read task is paused, but a read issued earlier
+        // can still complete here. Its input is discarded, nothing can consume
+        // it anymore.
         if st.flags.is_stopping() {
             let mut buf = buf;
             buf.clear();
@@ -350,7 +338,6 @@ impl IoContext {
                 // the `Io` is gone, nothing can consume this input anymore
                 buf.clear();
             }
-            // release read buffer
             let (orig, usage) = st.buffer.set_read_buf_sizes(buf);
 
             self.process_read_status(orig, usage, status)
@@ -359,21 +346,19 @@ impl IoContext {
 
     /// Reads into the read buffer in place and reports the read result.
     ///
-    /// This is the counterpart of [`take_read_buf`](Self::take_read_buf) and
-    /// [`release_read_buf`](Self::release_read_buf) for a transport whose
-    /// read completes without suspending. `f` reads into the buffer it is
-    /// given and reports the same status `release_read_buf` takes, with the
-    /// same meaning.
+    /// This replaces [`take_read_buf`](Self::take_read_buf) and
+    /// [`release_read_buf`](Self::release_read_buf) for a transport whose read
+    /// completes without suspending. `f` reads into the buffer and returns the
+    /// status `release_read_buf` takes.
     ///
-    /// The buffer is not moved out of the io state for the duration of the
-    /// call, so no temporary buffer is taken from the pool and no append is
-    /// needed to put the result back. A transport that keeps the buffer across
-    /// a suspension point cannot use this: the buffer would be missing while
-    /// the dispatcher looks for input, so it must take one of its own through
-    /// `take_read_buf` instead.
+    /// No extra buffer is taken from the pool and nothing has to be appended
+    /// afterwards. A transport that holds the buffer across a suspension point
+    /// must use `take_read_buf` instead, because the dispatcher would not find
+    /// its input in the meantime.
     ///
-    /// `f` must not read from this io again. Nested read access is unsupported
-    /// and may terminate the connection or lose nested buffer changes.
+    /// `f` must not read from this connection again. Nested reads are not
+    /// supported; they may terminate the connection or lose the nested
+    /// changes.
     pub fn with_read_buf<F>(&self, f: F) -> IoTaskStatus
     where
         F: FnOnce(&mut BytesMut) -> Poll<io::Result<usize>>,
@@ -413,8 +398,8 @@ impl IoContext {
     /// Processes input that reached the transport-facing read buffer.
     ///
     /// `orig` is the size of the destination read buffer before the read.
-    /// `usage` is the read buffer usage after the read, see
-    /// `Stack::read_buf_usage`, when the stack has no filter layers.
+    /// Without filter layers, `usage` is the read buffer usage after the read,
+    /// see `Stack::read_buf_usage`.
     fn process_read_status(
         &self,
         orig: usize,
@@ -422,18 +407,17 @@ impl IoContext {
         status: Poll<io::Result<usize>>,
     ) -> IoTaskStatus {
         let st = self.st();
-        // Filter callbacks may access the buffers, the usage is only kept
-        // for a plain filter chain, which does not change them.
+        // Filter callbacks may change the buffers, so the usage is only kept
+        // for a plain filter chain.
         let usage = usage.filter(|_| st.flags.is_plain_filter());
 
-        // process read buf
         let result = match status {
             Poll::Pending => Ok(()),
             Poll::Ready(Err(err)) => return self.read_failed(err),
             Poll::Ready(Ok(nbytes)) => {
                 if nbytes == 0 && st.flags.is_read_eof() {
-                    // A clean eof is reported to the filter chain exactly
-                    // once, no matter how often the transport reports it.
+                    // The filter chain sees a clean EOF only once, however
+                    // often the transport reports it.
                     Ok(())
                 } else {
                     if nbytes == 0 {
@@ -447,19 +431,18 @@ impl IoContext {
         self.read_task_status(result, usage)
     }
 
-    /// Handles a transport read failure, returns the read task status.
+    /// Handles a transport read failure and returns the read task status.
     fn read_failed(&self, err: io::Error) -> IoTaskStatus {
         let st = self.st();
         st.sync_read_buffered();
 
-        // A read failure while the filters are shutting down does not
-        // terminate the connection: the filter handshake cannot complete,
-        // but buffered output is still drained by the transport shutdown
-        // phase.
+        // A read failure during filter shutdown does not terminate the
+        // connection. The filters cannot finish, but the transport shutdown
+        // phase still drains buffered output.
         if st.flags.is_stopping_filters() {
-            // Output the filters produced before the failure, for example
-            // a close notification, may sit in an intermediate buffer that
-            // the transport shutdown phase does not drain.
+            // Output the filters produced before the failure, such as a close
+            // notification, may sit in an intermediate buffer that the
+            // transport shutdown phase does not drain.
             if let Err(e) = st.buffer.process_write_buf_force(&self.0) {
                 self.0.fail_filters(e);
             }
@@ -473,30 +456,28 @@ impl IoContext {
 
     /// Runs the read filter chain over buffered transport input.
     ///
-    /// `plain_size` is the size of the destination read buffer after the
-    /// read, for a plain filter chain.
+    /// For a plain filter chain, `plain_size` is the size of the destination
+    /// read buffer after the read.
     fn process_read_input(&self, orig: usize, plain_size: Option<usize>) -> io::Result<()> {
         let st = self.st();
         st.buffer.process_read_buf(&self.0).and_then(|status| {
             let size = plain_size.unwrap_or_else(|| st.buffer.read_dst_size());
 
-            // The destination read buffer has new data, wake up the dispatcher
             if size > orig {
                 st.report_read_input(size);
             }
 
             if st.flags.is_read_notify() {
-                // If the "notify" flag is set, we must wake the
-                // dispatcher task whenever data is read from the source.
+                // A `read_notify` waiter is woken by any transport input,
+                // even input the filters did not pass on.
                 st.wake_dispatch_task();
                 st.flags.set_read_notified();
             }
 
-            // A filter may write data while processing reads, for
-            // example a TLS handshake record. Such output can land in
-            // an intermediate buffer that `write_buf_size()` does not
-            // account for, so the write chain is forced from the
-            // outermost layer to move it to the transport.
+            // A filter may write while processing reads, for example a
+            // TLS handshake record. That output can land in an
+            // intermediate buffer that `write_buf_size()` does not count,
+            // so the whole write chain runs to move it to the transport.
             if status.wants_write {
                 st.buffer.process_write_buf_force(&self.0)?;
                 self.0.consolidate_write_state(false)?;
@@ -513,16 +494,16 @@ impl IoContext {
                 && st.flags.is_write_paused()
                 && st.buffer.is_write_held()
             {
-                // A filter holds output back, the input may be what it
-                // waits for. The write task paused on that output, so
-                // it is scheduled to let the filter retry. A plain chain
-                // holds nothing back.
+                // A filter holds output back, and this input may be what it
+                // waits for. The write task paused on that output, so it is
+                // scheduled to let the filter retry. A plain chain holds
+                // nothing back.
                 self.0.consolidate_write_state(false)?;
             }
 
-            // The input may be what a filter waits for to complete its
-            // shutdown, e.g. the peer's TLS close_notify, which is
-            // polled by the read task. Only actual input wakes it, a
+            // The input may be what a filter needs to finish its shutdown,
+            // such as the peer's TLS close_notify. The read task polls
+            // filter shutdown, so wake it. Only actual input does this; a
             // pending read would make the read task spin until the
             // shutdown deadline.
             if st.flags.is_shutting_down_filters() {
@@ -532,10 +513,11 @@ impl IoContext {
         })
     }
 
-    /// Completes read processing, returns the read task status.
+    /// Completes read processing and returns the read task status.
     ///
-    /// An error comes from the filter chain, see `IoRef::fail_filters`.
-    /// `usage` is the current read buffer usage, if it is known.
+    /// An error in `result` comes from the filter chain, see
+    /// `IoRef::fail_filters`. `usage` is the current read buffer usage, if
+    /// known.
     fn read_task_status(
         &self,
         result: io::Result<()>,
@@ -565,19 +547,17 @@ impl IoContext {
         }
     }
 
-    /// Provides mutable access to the transport-facing write destination.
+    /// Calls `f` with the transport-facing write buffer.
     ///
-    /// This holds the encoded bytes that are ready to be written out.
-    ///
-    /// Pending filter output is processed before `f` is invoked. The transport
-    /// may write bytes out directly, or take ownership of pages and write them
-    /// later; any page it removes is counted as in-flight output until it is
-    /// either returned to this buffer or reported as written through
+    /// The buffer holds output ready to be written out. Pending filter output
+    /// is processed first. The transport can write bytes out directly, or take
+    /// pages and write them later. A page it takes counts as in-flight output
+    /// until it is put back or reported through
     /// [`update_write_status`](Self::update_write_status).
     ///
     /// # Panics
     ///
-    /// Panics if the closure accesses the transport-facing write buffer again.
+    /// Panics if `f` accesses the transport-facing write buffer again.
     pub fn with_write_dst<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut BytePages) -> R,
@@ -602,15 +582,13 @@ impl IoContext {
         result
     }
 
-    /// Updates the write status.
+    /// Reports the result of a write attempt.
     ///
-    /// `Ok(n)` reports that the write attempt completed without error and that
-    /// `n` bytes reached the peer; `n` is zero when the attempt moved nothing.
-    /// Any page the transport is still holding stays counted as outstanding
-    /// output, so it must either be returned to the write buffer or reported
-    /// here. An error terminates the connection. The returned
-    /// [`IoTaskStatus`] instructs the write task to continue, pause until
-    /// notified, or stop.
+    /// `Ok(n)` means `n` bytes were written out, zero if the attempt wrote
+    /// nothing. A page the transport still holds stays counted as outstanding
+    /// output until it is put back in the write buffer or reported here. An
+    /// error terminates the connection. The returned [`IoTaskStatus`] tells
+    /// the write task to continue, pause until woken, or stop.
     pub fn update_write_status(&self, status: io::Result<usize>) -> IoTaskStatus {
         let st = &self.st();
 
@@ -629,9 +607,8 @@ impl IoContext {
                 st.metrics().written(written);
 
                 // Output queued while the transport was writing has not been
-                // through the filter chain yet. It is processed here, so that
-                // only output a filter holds back stays out of the
-                // transport-facing buffer.
+                // through the filter chain yet. Process it now, so only output
+                // a filter holds back stays out of the transport-facing buffer.
                 if !st.flags.is_filter_skipped()
                     && st.buffer.write_dst_size() == 0
                     && let Err(e) = st.buffer.process_write_buf(&self.0)
@@ -639,8 +616,8 @@ impl IoContext {
                     self.0.fail_filters(e);
                 }
                 // Filter processing, here or in `with_write_dst`, may have
-                // grown the output. It is checked once the write attempt is
-                // accounted for, an eager write may have drained it already.
+                // grown the output. Check it only after the write is accounted
+                // for, because an eager write may have drained it already.
                 let (mut len, mut dst) = st.buffer.write_sizes();
                 let mut outstanding = len + st.wr_inflight.get() as usize;
                 if st.enable_wr_backpressure_for(outstanding) {
@@ -649,10 +626,10 @@ impl IoContext {
                 }
                 st.sync_write_buffered_for(outstanding);
 
-                // A full flush completes once all output, including in-flight
-                // pages, reaches the peer. Write backpressure is released once
-                // outstanding output is below the threshold. Both are checked,
-                // the flush flag stays set if a full flush is cancelled
+                // A full flush completes once all output, in-flight pages
+                // included, is written. Write backpressure is released once
+                // outstanding output is below the threshold. Check both,
+                // because the flush flag stays set if a full flush is cancelled.
                 if (st.flags.is_write_flush() && outstanding == 0)
                     || (st.flags.is_wr_backpressure()
                         && st.should_disable_wr_backpressure(outstanding))
@@ -660,9 +637,9 @@ impl IoContext {
                     st.wake_dispatch_task();
                 }
 
-                // Producers waiting for the write back-pressure release, the
-                // flag itself is released by the dispatcher. Repeated calls
-                // until then are cheap, a notified waiter's waker is consumed.
+                // Wake producers waiting for write backpressure to end. The
+                // dispatcher clears the flag itself. Repeated calls until then
+                // are cheap, because waking consumes a waiter's waker.
                 if st.flags.is_wr_backpressure() && st.should_disable_wr_backpressure(outstanding) {
                     st.wake_write_waiters();
                 }
@@ -678,20 +655,18 @@ impl IoContext {
                 if st.flags.is_aborted() {
                     IoTaskStatus::Stop
                 } else if len == 0 {
-                    // Nothing left to submit, pause the write task. In-flight
-                    // pages are not actionable here, their completion wakes
-                    // the task again.
+                    // Nothing left to submit, so pause the write task.
+                    // Completion of in-flight pages wakes it again.
                     st.flags.set_write_paused();
                     if st.flags.is_stopping_filters() {
                         st.wake_read_task();
                     }
                     if st.flags.is_stopping() && outstanding == 0 {
-                        // The transport shutdown phase ends once buffered
-                        // output is drained, but only `poll_write_ready`
-                        // reports that, so the write task has to run once more
-                        // to observe it. A backend that drives both directions
-                        // from a single task is covered by the read wake above,
-                        // one that splits them is not.
+                        // The transport shutdown phase ends once output has
+                        // drained, but only `poll_write_ready` reports that,
+                        // so the write task must run once more. The read wake
+                        // above covers a backend that drives both directions
+                        // from one task, but not one that splits them.
                         st.wake_write_task();
                     }
                     IoTaskStatus::Pause
@@ -699,9 +674,9 @@ impl IoContext {
                     // A filter holds the output back, for example application
                     // data during a TLS handshake, so the transport has
                     // nothing to write. The write task pauses until new output
-                    // is queued or input lets the filter make progress, see
-                    // `process_read_status`. A cached non-zero `dst` stays
-                    // valid, only the write task drains that buffer.
+                    // is queued or input lets the filter progress, see
+                    // `process_read_input`. A cached non-zero `dst` stays
+                    // valid, because only the write task drains that buffer.
                     st.flags.set_write_paused();
                     IoTaskStatus::Pause
                 } else {
@@ -716,33 +691,29 @@ impl IoContext {
         }
     }
 
-    /// Drives the filter shutdown phase.
+    /// Drives the filter shutdown phase, if it is active.
     ///
-    /// This is polled from [`poll_read_ready`](Self::poll_read_ready), so the
-    /// read task advances the phase, and does nothing unless it is active.
-    /// Both directions stay open here: a filter may emit its closing data and
-    /// still read the peer's.
+    /// The read task advances this phase through
+    /// [`poll_read_ready`](Self::poll_read_ready). Both directions stay open,
+    /// so a filter can send its closing data and still read the peer's.
     ///
-    /// The phase ends once every filter reports ready and its output has
-    /// reached the transport, and the transport shutdown phase begins. It is
-    /// also ended early when the filters cannot finish: after a clean read EOF,
-    /// because no further input can arrive, which is a normal close rather than
-    /// an error; when reads are paused or back-pressured, which is reported as
-    /// a blocked shutdown; and when the shutdown timeout elapses. A filter
-    /// error skips the remaining filter shutdown, output that reached the
-    /// transport is still delivered.
+    /// The phase ends, and transport shutdown starts, once every filter is
+    /// done and its output has reached the transport. It ends early when the
+    /// filters cannot finish: after a clean read EOF (a normal close, not an
+    /// error), while reads are paused or under backpressure (reported as a
+    /// blocked shutdown), or when the shutdown timeout elapses. A filter error
+    /// skips the rest of filter shutdown; output that reached the transport is
+    /// still delivered.
     ///
-    /// The deadline is kept once it has expired so that
-    /// [`poll_shutdown_deadline`](Self::poll_shutdown_deadline) sees it
-    /// expired, which is what makes one `shutdown_timeout` bound both
-    /// phases.
+    /// An expired deadline is kept, so
+    /// [`poll_shutdown_deadline`](Self::poll_shutdown_deadline) sees it expired
+    /// and one `shutdown_timeout` bounds both phases.
     fn poll_filters_shutdown(&self, cx: &mut Context<'_>) {
         let st = &self.st();
         if !st.flags.is_shutting_down_filters() {
             return;
         }
 
-        // process filter shutdown
         let ready = match st.buffer.process_shutdown(&self.0) {
             Ok(Poll::Ready(())) => true,
             Ok(Poll::Pending) => false,
@@ -766,28 +737,25 @@ impl IoContext {
             st.flags,
         );
 
-        // filters are shutdown and write task is paused
         if ready && flushed {
             st.filters_stopped();
             return;
         }
 
-        // After a clean read EOF no further input can arrive, so a filter that
-        // is waiting for the peer can never finish. The peer closing first is
-        // a normal close, so this is not reported as an error.
+        // After a clean read EOF no input can arrive, so a filter waiting for
+        // the peer can never finish. The peer closing first is a normal close,
+        // not an error.
         let eof = !ready && st.flags.is_read_eof();
 
-        // If the read buffer is not consumed it is unlikely that the filter
-        // will ever complete its shutdown. Back-pressure counts on its own,
-        // even once the dispatcher has taken the buffered input: reads pause
-        // under it, so the transport would neither read the input the filter
-        // waits for nor arm read interest for it.
+        // If the read buffer is not consumed, the filter is unlikely to ever
+        // finish. Backpressure counts on its own, even once the dispatcher has
+        // taken the buffered input: reads pause under it, so the transport
+        // would never read the input the filter waits for.
         let blocked =
             !ready && !eof && (st.flags.is_read_paused() || st.flags.is_rd_backpressure());
 
-        // The filter shutdown cannot complete. Move on to the transport
-        // shutdown phase, which drains whatever output has been produced so far
-        // and then closes the connection.
+        // Filter shutdown cannot complete. Move on to transport shutdown, which
+        // drains the output produced so far and then closes the connection.
         if eof || blocked {
             if eof {
                 log::debug!("{}: Peer closed before filter shutdown completed", st.tag());
@@ -796,7 +764,6 @@ impl IoContext {
             return;
         }
 
-        // filter shutdown timeout
         let timeout = st
             .shutdown_timeout
             .take()
@@ -810,18 +777,17 @@ impl IoContext {
                 )),
             );
         }
-        // the deadline is put back even once it has elapsed, so that the
-        // transport shutdown phase sees it expired instead of starting a
-        // second one
+        // put the deadline back even if it has elapsed, so transport shutdown
+        // sees it expired instead of starting a second one
         st.shutdown_timeout.set(Some(timeout));
     }
 
     /// Polls the shutdown deadline during the transport shutdown phase.
     ///
-    /// The deadline is created when filter shutdown starts and is not reset
-    /// here, so a single `shutdown_timeout` bounds both shutdown phases. When
-    /// it elapses the connection is terminated and any output that has not
-    /// reached the transport is lost.
+    /// The deadline is created during filter shutdown and is not reset here,
+    /// so one `shutdown_timeout` bounds both phases. When it elapses, the
+    /// connection is terminated and output that has not reached the transport
+    /// is lost.
     fn poll_shutdown_deadline(&self, cx: &mut Context<'_>) {
         let st = &self.st();
         if !st.flags.is_stopping() {
@@ -829,9 +795,8 @@ impl IoContext {
         }
 
         // Nothing is left to drain, so the connection closes cleanly on the
-        // next readiness check and the deadline does not apply. Without this
-        // the shutdown would be reported as timed out whenever the filter
-        // phase happened to consume the whole deadline.
+        // next readiness check. Without this, the shutdown would be reported
+        // as timed out whenever filter shutdown used up the whole deadline.
         if st.write_outstanding() == 0 {
             return;
         }
@@ -864,12 +829,12 @@ fn blocked_err() -> io::Error {
 
 /// Leaves the filter shutdown phase after an incomplete shutdown.
 ///
-/// Output that has not reached the transport is not lost: the transport
-/// shutdown phase drains it before closing the connection.
+/// Buffered output is not lost: the transport shutdown phase drains it before
+/// closing the connection.
 ///
-/// The error is recorded here rather than when the failure is first
-/// detected: while an error is set, `IoRef::consolidate_write_state()`
-/// short-circuits, which would stop the write buffer from draining.
+/// The error is recorded here, not when the failure is detected. While an
+/// error is set, `IoRef::consolidate_write_state()` returns early, which would
+/// stop the write buffer from draining.
 fn stop_filters(st: &IoState, err: Option<io::Error>) {
     if let Some(err) = err {
         st.set_shutdown_error(err);
@@ -889,10 +854,11 @@ fn track_read(st: &IoState, buf: &BytesMut, status: &Poll<io::Result<usize>>) {
     }
 }
 
-/// Reports a read that completed during the transport shutdown phase.
+/// Returns the read task status for a read that completed during transport
+/// shutdown.
 ///
-/// Neither a clean eof nor an error terminates the connection: the write
-/// side keeps draining until it completes or the shutdown deadline elapses.
+/// Neither EOF nor an error terminates the connection. Output keeps draining
+/// until it is done or the shutdown deadline elapses.
 fn stopping_read_status(st: &IoState, status: &Poll<io::Result<usize>>) -> IoTaskStatus {
     match status {
         Poll::Ready(Ok(n)) if *n != 0 => IoTaskStatus::Io,

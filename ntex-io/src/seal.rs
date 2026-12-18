@@ -39,16 +39,16 @@ impl Filter for Sealed {
 }
 
 #[derive(Debug)]
-/// An [`Io`] object whose filter-chain type has been erased.
+/// An [`Io`] with a type-erased filter chain.
 pub struct IoBoxed(pub(crate) Io<Sealed>);
 
 impl IoBoxed {
     #[inline]
     #[must_use]
-    /// Transfers the live I/O state into a new object.
+    /// Moves the live connection into a new `IoBoxed`.
     ///
-    /// This does not clone the connection. The current object is replaced with
-    /// a stopped placeholder and should no longer be used for I/O.
+    /// This does not clone the connection. `self` becomes a stopped
+    /// placeholder and should no longer be used for I/O.
     pub fn take(&mut self) -> Self {
         // SAFETY: `&mut self` rules out borrows of the inner `Io`
         IoBoxed(unsafe { self.0.take() })

@@ -21,9 +21,8 @@ impl Base {
 #[derive(Debug)]
 /// One processing layer wrapped around an existing filter chain.
 ///
-/// Values of this type are created by [`Io::add_filter`](crate::Io::add_filter).
-/// `F` is the outer, newly added layer and `L` is the previously installed
-/// inner chain.
+/// [`Io::add_filter`](crate::Io::add_filter) creates values of this type.
+/// `F` is the newly added outer layer and `L` is the inner chain it wraps.
 pub struct Layer<F, L = Base>(pub(crate) F, L, Cell<bool>);
 
 impl<F: FilterLayer, L: Filter> Layer<F, L> {
@@ -42,13 +41,13 @@ impl NullFilter {
     }
 }
 
-/// Complete filter-chain interface used by [`Io`](crate::Io).
+/// Interface of a complete filter chain, used by [`Io`](crate::Io).
 ///
 /// Most filters should implement [`FilterLayer`] and be installed with
 /// [`Io::add_filter`](crate::Io::add_filter). Implement this trait directly
 /// only when wrapping or replacing a complete chain.
 pub trait Filter: 'static {
-    /// Returns type-indexed information exposed by this chain.
+    /// Returns the value this chain exposes for type `id`, if any.
     fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>>;
 
     /// Processes incoming data from the transport toward the application.
@@ -57,94 +56,90 @@ pub trait Filter: 'static {
     /// Processes outgoing data from the application toward the transport.
     fn process_write_buf(&self, ctx: &mut FilterCtx<'_>) -> io::Result<()>;
 
-    /// Performs graceful shutdown from the outermost layer toward the
+    /// Shuts the chain down gracefully, from the outermost layer toward the
     /// transport.
     fn shutdown(&self, ctx: &mut FilterCtx<'_>) -> io::Result<Poll<()>>;
 
     /// Checks whether the chain is ready to process more input.
     ///
-    /// This is polled by the transport read task only, a chain that is not
-    /// ready pauses transport reads until it wakes the task given in `cx`. The
-    /// dispatcher is notified when the pause starts and when it ends, see
+    /// Only the transport read task polls this. A chain that is not ready
+    /// pauses transport reads until it wakes the task given in `cx`. The
+    /// dispatcher is notified when the pause starts and ends, see
     /// [`IoRef::is_filter_paused`](crate::IoRef::is_filter_paused). Once the
-    /// chain is ready again, input and output it holds are processed again
-    /// without waiting for new transport input. A chain that stops being ready
-    /// between polls is only observed by the next poll, it can wake the task
-    /// given to the previous one.
+    /// chain is ready again, the input and output it holds are processed
+    /// without waiting for new transport input. If the chain stops being ready
+    /// between polls, only the next poll sees it. The chain can wake the task
+    /// from the previous poll to get one.
     ///
-    /// Transport writes are not paused, output that reached the transport is
-    /// always delivered. A filter that is not ready to produce output keeps it
-    /// in its own buffers instead, see
+    /// A chain that is not ready does not pause transport writes. A filter
+    /// that is not ready to produce output keeps it in its own buffers, see
     /// [`FilterLayer::process_write_buf`]. A filter that waits for input from
-    /// the peer, for example during a TLS handshake, must not report `Pending`
-    /// here, that input would never be read.
+    /// the peer, for example during a TLS handshake, must not return `Pending`
+    /// here, because that input would never be read.
     ///
-    /// Graceful shutdown and its deadline do not depend on the chain being
-    /// ready. An error ends the connection like any filter error: the chain
-    /// is not called again and its shutdown is skipped, output that reached
-    /// the transport is still delivered within the shutdown deadline.
+    /// Graceful shutdown and its deadline do not wait for the chain. An error
+    /// ends the connection like any filter error: the chain is not called
+    /// again and its shutdown is skipped. Output that reached the transport is
+    /// still delivered within the shutdown deadline.
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
-/// Transport read readiness as decided by the io state, without the filter
-/// chain.
+/// Returns the transport read readiness from the connection state alone,
+/// without the filter chain.
 pub(crate) fn read_readiness(st: &IoState) -> Poll<Readiness> {
     if st.flags.is_force_closing() {
-        // Only an explicit `IoRef::terminate()` aborts the connection. A
-        // transport failure or an expired shutdown deadline end the
-        // connection too, but the transport still closes it gracefully.
+        // Only `IoRef::terminate()`, or dropping `Io` with undelivered output,
+        // aborts the connection. A transport failure or an expired shutdown
+        // deadline ends it too, but the transport still closes it gracefully.
         Poll::Ready(Readiness::Terminate)
     } else if st.flags.is_aborted() {
-        // The connection ended because of a failure, so no further input
-        // can be used; the transport closes it gracefully.
+        // The connection has ended, no further input can be used. The
+        // transport closes it gracefully.
         Poll::Ready(Readiness::Close)
     } else if st.flags.is_read_eof() {
-        // The transport read side is closed, no further input can
-        // arrive. This outranks filter shutdown below: a filter that
-        // waits for input would otherwise keep the transport polling a
-        // closed read side.
+        // The transport read side is closed, so no input can arrive. This
+        // comes before filter shutdown below. Otherwise a filter waiting for
+        // input would keep the transport polling a closed read side.
         Poll::Pending
     } else if st.flags.is_stopping() {
-        // Transport shutdown phase. The filters are done, so no further
-        // input can be used and the read task pauses. The receive queue
-        // is drained by the transport itself, just before it closes the
-        // connection.
+        // Transport shutdown phase. The filters are done, so no input can be
+        // used and the read task pauses.
         Poll::Pending
     } else if st.flags.is_stopping_filters() {
-        // A filter may still need input to complete its shutdown, so
-        // keep reading even though the application paused reads.
+        // A filter may still need input to finish its shutdown, so keep
+        // reading even if the application paused reads.
         Poll::Ready(Readiness::Ready)
     } else if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
-        // read buffer is full or is not processed by dispatcher yet,
-        // or output produced by reading has not drained
+        // the read buffer is full or not consumed by the dispatcher yet, or
+        // output produced by reading has not drained
         Poll::Pending
     } else {
         Poll::Ready(Readiness::Ready)
     }
 }
 
-/// Transport write readiness as decided by the io state, without the filter
-/// chain.
+/// Returns the transport write readiness from the connection state alone,
+/// without the filter chain.
 pub(crate) fn write_readiness(st: &IoState) -> Poll<Readiness> {
     if st.flags.is_force_closing() {
         // see `read_readiness`
         Poll::Ready(Readiness::Terminate)
     } else if st.flags.is_aborted() {
-        // The connection ended because of a failure, so there is nothing
-        // left to drain; the transport closes it gracefully.
+        // The connection has ended and buffered output is not written. The
+        // transport closes it gracefully.
         Poll::Ready(Readiness::Close)
     } else if st.flags.is_stopping() {
-        // Transport shutdown phase. Buffered output is drained into the
-        // transport first; `Readiness::Close` is reported only once
+        // Transport shutdown phase. Buffered output drains into the
+        // transport first, and `Readiness::Close` is reported only once
         // nothing is left to write. Output a filter holds back pauses the
-        // write task, it waits for the shutdown deadline then.
+        // write task until the shutdown deadline.
         if st.buffer.write_dst_size() != 0
             || (st.buffer.write_buf_size() != 0 && !st.flags.is_write_paused())
         {
             Poll::Ready(Readiness::Ready)
         } else if st.buffer.write_buf_size() != 0 || st.wr_inflight.get() != 0 {
-            // the transport still holds output that has not reached
-            // the peer, its completion wakes the write task
+            // output a filter holds back, or output the transport has not
+            // written yet; its write completion wakes the write task
             Poll::Pending
         } else {
             Poll::Ready(Readiness::Close)
@@ -205,8 +200,8 @@ where
                 self.process_write_buf(ctx)?;
                 self.2.set(true);
 
-                // The layer is done and its write buffer won't be processed
-                // again, retained output would be lost silently.
+                // The layer is done and its write buffer is not processed
+                // again, so retained output would be lost silently.
                 let lost = ctx.clear_write_buf();
                 if lost != 0 {
                     return Err(io::Error::other(format!(
@@ -214,9 +209,9 @@ where
                     )));
                 }
             } else {
-                // Output produced by this filter's shutdown sits in the buffer
-                // of the inner filter, which only runs its write processing
-                // here, so move it towards the transport while waiting.
+                // Output of this filter's shutdown sits in the inner filter's
+                // buffer, and only this call runs the inner write processing.
+                // Move it toward the transport while waiting.
                 ctx.with_next(|ctx| self.1.process_write_buf(ctx))?;
                 return Ok(Poll::Pending);
             }
@@ -254,8 +249,8 @@ impl Filter for NullFilter {
         None
     }
 
-    // The filter chain is gone once `Io` has been dropped, `IoContext`
-    // reports the connection closed then and does not poll the chain.
+    // The filter chain is gone once `Io` is dropped. `IoContext` then reports
+    // the connection closed and does not poll the chain.
     #[inline]
     fn poll_ready(&self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
