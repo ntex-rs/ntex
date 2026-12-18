@@ -1,5 +1,13 @@
 # Changes
 
+## [4.13.3] - unreleased
+
+* ws: `WsTransport` unmasks and decompresses binary payloads directly into its
+  read buffer, without an intermediate `Bytes` per frame
+
+* ws: Take permessage-deflate output buffers from the page cache and start
+  decompression at four times the compressed size
+
 ## [4.13.2] - 2026-12-18
 
 * http: Encode HTTP/1 request and response heads through a single

@@ -15,7 +15,7 @@ pub struct Parser;
 
 impl Parser {
     #[inline]
-    fn parse_metadata(
+    pub(super) fn parse_metadata(
         src: &[u8],
         server: bool,
         max_size: usize,

@@ -3,12 +3,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::codec::{Decoder, Encoder};
-use crate::util::{BytePage, BytePages, ByteString, Bytes, BytesMut};
+use crate::util::{BufMut, BytePage, BytePages, ByteString, Bytes, BytesMut};
 
 #[cfg(feature = "compress")]
-use super::deflate::{Deflate, DeflateConfig};
+use super::deflate::{self, Deflate, DeflateConfig};
 use super::error::ProtocolError;
 use super::frame::Parser;
+#[cfg(feature = "compress")]
+use super::mask::apply_mask;
+use super::mask::copy_masked;
 use super::proto::{CloseCode, CloseReason, OpCode};
 
 /// An outgoing WebSocket message.
@@ -64,6 +67,15 @@ pub enum Item {
     Continue(Bytes),
     /// Final fragment.
     Last(Bytes),
+}
+
+/// A frame decoded by [`Codec::decode_binary`].
+#[derive(Debug)]
+pub(super) enum Decoded {
+    /// The payload of a binary message frame was appended to the output.
+    Data,
+    /// Any other frame.
+    Frame(Frame),
 }
 
 #[derive(Debug, Clone)]
@@ -392,14 +404,126 @@ impl Codec {
     #[inline(never)]
     fn decompress(&self, payload: Option<Bytes>, fin: bool) -> Result<Bytes, ProtocolError> {
         let payload = payload.unwrap_or_default();
+        let mut out = deflate::buffer(deflate::output_size(payload.len(), self.max_size));
+        self.decompress_into(&payload, fin, &mut out)?;
+        Ok(out.freeze())
+    }
+
+    /// Decompresses the payload of a data frame of a compressed message and
+    /// appends it to `dst`.
+    #[cfg(feature = "compress")]
+    #[inline(never)]
+    fn decompress_into(
+        &self,
+        payload: &[u8],
+        fin: bool,
+        dst: &mut BytesMut,
+    ) -> Result<(), ProtocolError> {
         if fin {
             self.remove_flags(Flags::R_COMPRESSED);
         }
         self.deflate
             .as_ref()
             .expect("compressed messages require the extension")
-            .decompress(&payload, fin, self.is_server(), self.max_size)
-            .map(BytesMut::freeze)
+            .decompress_into(payload, fin, self.is_server(), self.max_size, dst)
+    }
+
+    /// Decodes the next frame like [`Decoder::decode`], but appends the
+    /// payload of a binary message frame to `dst` instead of returning it.
+    ///
+    /// The payload is unmasked or decompressed straight into `dst`. Other
+    /// frames, and binary frames the decoder rejects, are decoded by
+    /// [`Decoder::decode`]. On error, `dst` is unchanged.
+    pub(super) fn decode_binary(
+        &self,
+        src: &mut BytesMut,
+        dst: &mut BytesMut,
+    ) -> Result<Option<Decoded>, ProtocolError> {
+        let flags = self.flags();
+        if flags.contains(Flags::R_CLOSED) {
+            return Ok(self.decode(src)?.map(Decoded::Frame));
+        }
+
+        let Some((idx, fin, rsv1, opcode, length, mask)) =
+            Parser::parse_metadata(src, self.is_server(), self.max_size, self.is_compressed())?
+        else {
+            return Ok(None);
+        };
+        let first = match opcode {
+            OpCode::Binary if !flags.contains(Flags::R_CONTINUATION) => true,
+            OpCode::Continue
+                if !rsv1
+                    && flags.contains(Flags::R_CONTINUATION)
+                    && !flags.contains(Flags::R_TEXT) =>
+            {
+                false
+            }
+            // the frame is parsed again, nothing is consumed yet
+            _ => return Ok(self.decode(src)?.map(Decoded::Frame)),
+        };
+        let Some(end) = idx.checked_add(length) else {
+            return Err(ProtocolError::Overflow);
+        };
+        if src.len() < end {
+            return Ok(None);
+        }
+
+        if rsv1 {
+            self.insert_flags(Flags::R_COMPRESSED);
+        }
+        if first && !fin {
+            self.insert_flags(Flags::R_CONTINUATION);
+        } else if !first && fin {
+            self.remove_flags(Flags::R_CONTINUATION);
+        }
+
+        let start = dst.len();
+        let result = self
+            .read_data_into(&mut src[idx..end], mask, fin, dst)
+            .and_then(|()| self.check_data(&dst[start..], first.then_some(false), fin));
+        if let Err(err) = result {
+            dst.truncate(start);
+            return Err(err);
+        }
+        src.advance_to(end);
+        Ok(Some(Decoded::Data))
+    }
+
+    /// Unmasks the payload of a data frame, decompresses it if the message
+    /// is compressed, and appends it to `dst`.
+    #[cfg_attr(
+        not(feature = "compress"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    #[inline]
+    fn read_data_into(
+        &self,
+        payload: &mut [u8],
+        mask: Option<u32>,
+        fin: bool,
+        dst: &mut BytesMut,
+    ) -> Result<(), ProtocolError> {
+        #[cfg(feature = "compress")]
+        if self.flags().contains(Flags::R_COMPRESSED) {
+            if let Some(mask) = mask {
+                apply_mask(payload, mask);
+            }
+            return self.decompress_into(payload, fin, dst);
+        }
+        let _ = fin;
+
+        if let Some(mask) = mask {
+            dst.reserve(payload.len());
+            // SAFETY: `copy_masked` initializes the first `payload.len()`
+            // bytes of the spare capacity, `advance_mut` covers just them
+            unsafe {
+                copy_masked(dst.chunk_mut().as_uninit_slice_mut(), payload, mask);
+                dst.advance_mut(payload.len());
+            }
+        } else {
+            dst.extend_from_slice(payload);
+        }
+        Ok(())
     }
 
     /// Checks the payload of an incoming data frame against the message size
@@ -971,6 +1095,130 @@ mod tests {
         ));
     }
 
+    fn client_frames(codec: &Codec, msgs: Vec<Message>) -> BytesMut {
+        let mut dst = BytePages::default();
+        for msg in msgs {
+            codec.encode(msg, &mut dst).unwrap();
+        }
+        BytesMut::from(&Bytes::from(dst)[..])
+    }
+
+    fn decode_binary_all(codec: &Codec, src: &mut BytesMut, dst: &mut BytesMut) -> Vec<Decoded> {
+        let mut decoded = Vec::new();
+        while let Some(item) = codec.decode_binary(src, dst).unwrap() {
+            decoded.push(item);
+        }
+        decoded
+    }
+
+    /// STATEMENT: `decode_binary` appends unmasked binary payloads to the output after its
+    /// existing data and returns control and text frames as frames.
+    ///
+    /// HOW:
+    /// - Encode a 5000-byte binary message, a fragmented binary message split by a ping, and a
+    ///   text message with a client codec; decode them into an output that starts with `x`.
+    /// - Compare the output with `x` and the binary payloads, and check that the ping and text
+    ///   frames are returned and the input is consumed.
+    /// - Repeat with unmasked frames in client mode.
+    #[test]
+    fn decode_binary_appends_payloads() {
+        let large: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let msgs = || {
+            vec![
+                Message::Binary(Bytes::copy_from_slice(&large)),
+                Message::Continuation(Item::FirstBinary(Bytes::from_static(b"ab"))),
+                Message::Ping(Bytes::from_static(b"ping")),
+                Message::Continuation(Item::Continue(Bytes::from_static(b"cd"))),
+                Message::Continuation(Item::Last(Bytes::from_static(b"ef"))),
+                Message::Text("text".into()),
+            ]
+        };
+        let mut expected = b"x".to_vec();
+        expected.extend_from_slice(&large);
+        expected.extend_from_slice(b"abcdef");
+
+        for (encoder, decoder) in [
+            (Codec::new().set_client_mode(), Codec::new()),
+            (Codec::new(), Codec::new().set_client_mode()),
+        ] {
+            let mut src = client_frames(&encoder, msgs());
+            let mut dst = BytesMut::from(&b"x"[..]);
+            let decoded = decode_binary_all(&decoder, &mut src, &mut dst);
+            assert!(src.is_empty());
+            assert_eq!(dst, expected[..]);
+            assert!(matches!(
+                &decoded[..],
+                [
+                    Decoded::Data,
+                    Decoded::Data,
+                    Decoded::Frame(Frame::Ping(ping)),
+                    Decoded::Data,
+                    Decoded::Data,
+                    Decoded::Frame(Frame::Text(text)),
+                ] if ping == "ping" && text == "text"
+            ));
+        }
+    }
+
+    /// STATEMENT: `decode_binary` leaves the output unchanged on an error and on an incomplete
+    /// frame, and decodes a text message's continuations as frames.
+    ///
+    /// HOW:
+    /// - With `max_message_size(3)`, decode a 2-byte first fragment, then expect `Overflow` for a
+    ///   2-byte last fragment and an output that holds only the first fragment.
+    /// - Decode a frame without its last byte and expect `None`, unchanged input and output.
+    /// - Decode a fragmented text message and expect `FirstText`, `Continue` and `Last` frames
+    ///   with an empty output.
+    #[test]
+    fn decode_binary_errors_keep_output() {
+        let encoder = Codec::new().set_client_mode();
+        let codec = Codec::new().max_message_size(3);
+        let mut src = client_frames(
+            &encoder,
+            vec![
+                Message::Continuation(Item::FirstBinary(Bytes::from_static(b"ab"))),
+                Message::Continuation(Item::Last(Bytes::from_static(b"cd"))),
+            ],
+        );
+        let mut dst = BytesMut::new();
+        assert!(matches!(
+            codec.decode_binary(&mut src, &mut dst),
+            Ok(Some(Decoded::Data))
+        ));
+        assert!(matches!(
+            codec.decode_binary(&mut src, &mut dst),
+            Err(ProtocolError::Overflow)
+        ));
+        assert_eq!(dst, b"ab"[..]);
+
+        let codec = Codec::new();
+        let frame = client_frames(&encoder, vec![Message::Binary(Bytes::from_static(b"abc"))]);
+        let mut src = BytesMut::from(&frame[..frame.len() - 1]);
+        let mut dst = BytesMut::new();
+        assert!(matches!(codec.decode_binary(&mut src, &mut dst), Ok(None)));
+        assert_eq!(src, frame[..frame.len() - 1]);
+        assert!(dst.is_empty());
+
+        let mut src = client_frames(
+            &encoder,
+            vec![
+                Message::Continuation(Item::FirstText("ab".into())),
+                Message::Continuation(Item::Continue("cd".into())),
+                Message::Continuation(Item::Last("ef".into())),
+            ],
+        );
+        let decoded = decode_binary_all(&codec, &mut src, &mut dst);
+        assert!(matches!(
+            &decoded[..],
+            [
+                Decoded::Frame(Frame::Continuation(Item::FirstText(_))),
+                Decoded::Frame(Frame::Continuation(Item::Continue(_))),
+                Decoded::Frame(Frame::Continuation(Item::Last(_))),
+            ]
+        ));
+        assert!(dst.is_empty());
+    }
+
     #[cfg(feature = "compress")]
     mod deflate {
         use super::*;
@@ -1480,6 +1728,71 @@ mod tests {
             let mut src = encode(&server, Message::Text("Hello".into()));
             src.extend_from_slice(&encode(&server2, Message::Text("Hello".into())));
             assert_eq!(decode_all(&client, src), [text("Hello"), text("Hello")]);
+        }
+
+        /// STATEMENT: `decode_binary` decompresses masked and unmasked binary messages into the
+        /// output, copies uncompressed messages, and keeps the decompression context for later
+        /// messages.
+        ///
+        /// HOW:
+        /// - Encode a compressed 20,000-byte incompressible binary message, a compressed fragmented binary
+        ///   message, an uncompressed message from a codec without the extension, and the first
+        ///   message again, which refers to the first one.
+        /// - Decode them with `decode_binary` into an output that starts with `x`, in both
+        ///   directions, and compare the output with `x` and the payloads.
+        #[test]
+        fn decode_binary_decompresses() {
+            // incompressible on its own, the second copy refers to the first one
+            let large: Bytes = (0..20_000u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect::<Vec<_>>()
+                .into();
+            for (encoder, plain, decoder) in [
+                (client(), Codec::new().set_client_mode(), server()),
+                (server(), Codec::new(), client()),
+            ] {
+                let mut src = encode(&encoder, Message::Binary(large.clone()));
+                for msg in [
+                    Message::Continuation(Item::FirstBinary(Bytes::from_static(b"Hello, "))),
+                    Message::Continuation(Item::Continue(Bytes::new())),
+                    Message::Continuation(Item::Last(Bytes::from_static(b"Hello"))),
+                ] {
+                    src.extend_from_slice(&encode(&encoder, msg));
+                }
+                src.extend_from_slice(&encode(&plain, Message::Binary("!".into())));
+                let second = encode(&encoder, Message::Binary(large.clone()));
+                assert!(second.len() < 1000, "{}", second.len());
+                src.extend_from_slice(&second);
+
+                let mut dst = BytesMut::from(&b"x"[..]);
+                let decoded = decode_binary_all(&decoder, &mut src, &mut dst);
+                assert!(src.is_empty());
+                assert_eq!(decoded.len(), 6);
+                assert!(decoded.iter().all(|d| matches!(d, Decoded::Data)));
+                let expected = [&b"x"[..], &large, b"Hello, Hello!", &large].concat();
+                assert_eq!(dst, expected[..]);
+            }
+        }
+
+        /// STATEMENT: A `decode_binary` error past the decompressed size limit leaves the output
+        /// at its length before the frame.
+        ///
+        /// HOW:
+        /// - Decode a compressed 1 MiB binary message with a 1000-byte frame limit into an output
+        ///   that holds `x`, and expect `Overflow` and an output of `x`.
+        #[test]
+        fn decode_binary_overflow_keeps_output() {
+            let mut src = encode(&server(), Message::Binary(vec![0; 1024 * 1024].into()));
+            let codec = Codec::new()
+                .set_client_mode()
+                .max_size(1000)
+                .set_deflate(DeflateConfig::new());
+            let mut dst = BytesMut::from(&b"x"[..]);
+            assert!(matches!(
+                codec.decode_binary(&mut src, &mut dst),
+                Err(ProtocolError::Overflow)
+            ));
+            assert_eq!(dst, b"x"[..]);
         }
     }
 }
