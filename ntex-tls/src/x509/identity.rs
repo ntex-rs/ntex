@@ -1425,94 +1425,6 @@ mod tests {
         }
     }
 
-    /// Certificates imported into `Cert:\CurrentUser\My`. They are removed with their keys on
-    /// drop.
-    #[cfg(windows)]
-    struct UserCerts {
-        thumbprints: Vec<(String, bool)>,
-        dir: std::path::PathBuf,
-    }
-
-    #[cfg(windows)]
-    impl UserCerts {
-        /// Imports identities with their keys, and certificates without keys.
-        fn install(identities: &[(&Certificate, &testgen::Key)], certs: &[&Certificate]) -> Self {
-            use std::fmt::Write;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-
-            // tests run in parallel, so each install gets its own directory
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "ntex-tls-{}-store-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut installed = UserCerts {
-                thumbprints: Vec::new(),
-                dir,
-            };
-            let mut script = String::new();
-            for (i, (cert, key)) in identities.iter().enumerate() {
-                let path = installed.dir.join(format!("{i}.pfx"));
-                std::fs::write(&path, testgen::pkcs12(cert, key, &[], "pw")).unwrap();
-                installed
-                    .thumbprints
-                    .push((hex::encode_upper(cert.sha1()), true));
-                write!(
-                    script,
-                    "Import-PfxCertificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
-                     -Password (ConvertTo-SecureString pw -AsPlainText -Force) | Out-Null;",
-                    path.display()
-                )
-                .unwrap();
-            }
-            for (i, cert) in certs.iter().enumerate() {
-                let path = installed.dir.join(format!("{i}.cer"));
-                std::fs::write(&path, cert.der()).unwrap();
-                installed
-                    .thumbprints
-                    .push((hex::encode_upper(cert.sha1()), false));
-                write!(
-                    script,
-                    "Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
-                     | Out-Null;",
-                    path.display()
-                )
-                .unwrap();
-            }
-            assert!(powershell(&script));
-            installed
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for UserCerts {
-        fn drop(&mut self) {
-            use std::fmt::Write;
-
-            let mut script = String::new();
-            for (thumbprint, key) in &self.thumbprints {
-                let delete_key = if *key { " -DeleteKey" } else { "" };
-                let _ = write!(
-                    script,
-                    "Remove-Item Cert:\\CurrentUser\\My\\{thumbprint}{delete_key};"
-                );
-            }
-            powershell(&script);
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[cfg(windows)]
-    fn powershell(script: &str) -> bool {
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env_remove("PSModulePath")
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
     /// STATEMENT: For both identity facades, store sources select by thumbprint or by subject.
     /// By subject, they select the valid certificate with a private key that expires last.
     ///
@@ -1526,6 +1438,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn store_sources() {
+        use crate::utils::testing::UserCerts;
         use windows_sys::Win32::Security::Cryptography::CERT_SYSTEM_STORE_CURRENT_USER;
 
         let san = San::default();
@@ -1548,7 +1461,7 @@ mod tests {
                 (&newer, &newer_key),
                 (&future, &future_key),
             ],
-            &[&keyless],
+            &[("My", &keyless)],
         );
 
         let source = |select: &str| {
@@ -1611,6 +1524,57 @@ mod tests {
         }
     }
 
+    /// STATEMENT: For both identity facades, a `LocalMachine` store source searches only the
+    /// local machine's store, not the current user's.
+    ///
+    /// HOW:
+    /// - Import a certificate with its key into `Cert:\CurrentUser\My`.
+    /// - Select it by thumbprint and by subject in `CurrentUser\My`, and check that both facades
+    ///   load it.
+    /// - Make the same selections in `LocalMachine\My`, and check that both facades fail with
+    ///   `Error::NotFound`.
+    #[cfg(windows)]
+    #[test]
+    fn store_source_local_machine() {
+        use crate::utils::testing::UserCerts;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let subject = format!("ntex-tls machine {}-{nanos}", std::process::id());
+        let key = testgen::key();
+        let cert = testgen::cert(&subject, false, None, &key, &San::default(), (-1, 10));
+        let _installed = UserCerts::install(&[(&cert, &key)], &[]);
+
+        for select in [hex::encode(cert.sha1()), format!("subject={subject}")] {
+            let source = |location: &str| {
+                format!("cert:{location}\\My\\{select}")
+                    .parse::<IdentitySource>()
+                    .unwrap()
+            };
+            let user = source("CurrentUser");
+            assert_eq!(user.load().unwrap().cert(), &cert, "{select}");
+            assert_eq!(
+                ClientIdentity::load(&user).unwrap().cert(),
+                &cert,
+                "{select}"
+            );
+
+            let machine = source("LocalMachine");
+            let identity = machine.load();
+            assert!(
+                matches!(identity, Err(Error::NotFound(_))),
+                "{select}: {identity:?}"
+            );
+            let client = ClientIdentity::load(&machine);
+            assert!(
+                matches!(client, Err(Error::NotFound(_))),
+                "{select}: {client:?}"
+            );
+        }
+    }
+
     /// STATEMENT: For both identity facades, selection by subject prefers a certificate whose
     /// simple name equals the subject over one that only contains it, even if that one expires
     /// later. It skips a better match whose private key can't be opened.
@@ -1625,6 +1589,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn store_source_subject_preference() {
+        use crate::utils::testing::UserCerts;
+
         let san = San::default();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1647,8 +1613,7 @@ mod tests {
             &[],
         );
         delete_user_key(&no_key);
-        // the key is already gone, so only the certificate is removed
-        installed.thumbprints[2].1 = false;
+        installed.key_deleted(&no_key);
 
         let prefix = &subject[..subject.len() - 1];
         for (select, expected) in [
@@ -1667,8 +1632,9 @@ mod tests {
         }
     }
 
-    /// Deletes the private key of a certificate imported by [`UserCerts`]. The key provider info
-    /// stays on the certificate.
+    /// Deletes the private key of a certificate imported by
+    /// [`UserCerts`](crate::utils::testing::UserCerts). The key provider info stays on the
+    /// certificate.
     #[cfg(windows)]
     fn delete_user_key(cert: &Certificate) {
         use windows_sys::Win32::Security::Cryptography::{

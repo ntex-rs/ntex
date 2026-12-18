@@ -624,6 +624,44 @@ fn can_open_key(cert: &Cert) -> bool {
     ok
 }
 
+/// Name of the persisted CNG key of `cert`, NUL included.
+#[cfg(test)]
+pub(super) fn key_name(cert: &Certificate) -> Vec<u16> {
+    let buf = key_prov_info(cert.context()).unwrap();
+    // SAFETY: `key_prov_info` returns an aligned `CRYPT_KEY_PROV_INFO` buffer.
+    let info = unsafe { &*buf.as_ptr().cast::<CRYPT_KEY_PROV_INFO>() };
+    let name = info.pwszContainerName;
+    let mut len = 0;
+    // SAFETY: the container name is a NUL-terminated string within `buf`.
+    while unsafe { *name.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len + 1` units including the terminator were read above.
+    unsafe { std::slice::from_raw_parts(name, len + 1) }.to_vec()
+}
+
+/// Whether the current user's software key storage provider has the key `name`.
+#[cfg(test)]
+pub(super) fn key_exists(name: &[u16]) -> bool {
+    let prov = NcryptHandle::software_provider().unwrap();
+    let mut key: NCRYPT_KEY_HANDLE = 0;
+    // SAFETY: the provider is live, `name` is NUL-terminated, `key` is a local.
+    let status = unsafe {
+        NCryptOpenKey(
+            prov.as_raw(),
+            &raw mut key,
+            name.as_ptr(),
+            0,
+            NCRYPT_SILENT_FLAG,
+        )
+    };
+    if status == 0 {
+        // SAFETY: on success the caller owns the opened key handle.
+        drop(unsafe { NcryptHandle::from_raw(key) });
+    }
+    status == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,40 +702,6 @@ mod tests {
         }
     }
 
-    fn key_name(cert: &Certificate) -> Vec<u16> {
-        let buf = key_prov_info(cert.context()).unwrap();
-        // SAFETY: `key_prov_info` returns an aligned `CRYPT_KEY_PROV_INFO` buffer.
-        let info = unsafe { &*buf.as_ptr().cast::<CRYPT_KEY_PROV_INFO>() };
-        let name = info.pwszContainerName;
-        let mut len = 0;
-        // SAFETY: the container name is a NUL-terminated string within `buf`.
-        while unsafe { *name.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: `len + 1` units including the terminator were read above.
-        unsafe { std::slice::from_raw_parts(name, len + 1) }.to_vec()
-    }
-
-    fn key_exists(name: &[u16]) -> bool {
-        let prov = NcryptHandle::software_provider().unwrap();
-        let mut key: NCRYPT_KEY_HANDLE = 0;
-        // SAFETY: the provider is live, `name` is NUL-terminated, `key` is a local.
-        let status = unsafe {
-            NCryptOpenKey(
-                prov.as_raw(),
-                &raw mut key,
-                name.as_ptr(),
-                0,
-                NCRYPT_SILENT_FLAG,
-            )
-        };
-        if status == 0 {
-            // SAFETY: on success the caller owns the opened key handle.
-            drop(unsafe { NcryptHandle::from_raw(key) });
-        }
-        status == 0
-    }
-
     /// STATEMENT: Imported keys have unique names and stay persisted until the last certificate
     /// clone drops.
     ///
@@ -729,6 +733,51 @@ mod tests {
         assert!(key_exists(&other_name));
         drop(other);
         assert!(!key_exists(&other_name));
+    }
+
+    /// STATEMENT: The temporary key of a DER or PKCS#12 identity is deleted only after the
+    /// identity, its Schannel certificate, a client identity made from it and that client's CNG
+    /// key have all dropped, in any order.
+    ///
+    /// HOW:
+    /// - Load an EC identity from DER and from a PKCS#12 archive, and make the four owners from
+    ///   each load.
+    /// - Drop them in four rotated orders, so that each owner is dropped last once. Check that
+    ///   the key exists before each drop and is gone after the last one.
+    #[test]
+    fn test_identity_key_lifetime() {
+        use crate::x509::{ClientIdentity, Identity, testgen};
+
+        let key = testgen::key();
+        let san = testgen::San::default();
+        let cert = testgen::cert("ntex-tls key lifetime", false, None, &key, &san, (-1, 10));
+        let (der, pkcs8): (&[u8], _) = (cert.der(), key.pkcs8_der());
+        let pfx = testgen::pkcs12(&cert, &key, &[], "pw");
+        let loaders: [(&str, &dyn Fn() -> Identity); 2] = [
+            ("DER", &|| Identity::from_der(&[der], &pkcs8).unwrap()),
+            ("PKCS#12", &|| Identity::from_pkcs12(&pfx, "pw").unwrap()),
+        ];
+        for (loader, load) in loaders {
+            for last in 0..4 {
+                let identity = load();
+                let name = key_name(identity.schannel());
+                let schannel = identity.schannel().clone();
+                let client = ClientIdentity::from_identity(identity.clone()).unwrap();
+                let cng = client.key().clone();
+                let mut owners: [Option<Box<dyn fmt::Debug>>; 4] = [
+                    Some(Box::new(identity)),
+                    Some(Box::new(schannel)),
+                    Some(Box::new(client)),
+                    Some(Box::new(cng)),
+                ];
+                for i in 1..=4 {
+                    let owner = owners[(last + i) % 4].take().unwrap();
+                    assert!(key_exists(&name), "{loader}: {owner:?}");
+                    drop(owner);
+                }
+                assert!(!key_exists(&name), "{loader}, last {last}");
+            }
+        }
     }
 
     /// STATEMENT: PKCS#12 import rejects incorrect passwords and malformed input.

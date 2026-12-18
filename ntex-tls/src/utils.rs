@@ -463,6 +463,121 @@ pub(crate) mod testing {
             Poll::Ready(ntex_io::IoStatusUpdate::PeerGone(None))
         ));
     }
+
+    /// Certificates imported into the current user's stores. They are removed on drop,
+    /// identities with their keys.
+    #[cfg(windows)]
+    pub(crate) struct UserCerts {
+        imports: Vec<Import>,
+        dir: std::path::PathBuf,
+    }
+
+    #[cfg(windows)]
+    struct Import {
+        store: &'static str,
+        thumbprint: String,
+        delete_key: bool,
+    }
+
+    #[cfg(windows)]
+    impl UserCerts {
+        /// Imports identities with their keys into `My`, and certificates without keys into
+        /// the named stores, for example `CA`.
+        pub(crate) fn install(
+            identities: &[(&crate::x509::Certificate, &crate::x509::testgen::Key)],
+            certs: &[(&'static str, &crate::x509::Certificate)],
+        ) -> Self {
+            use std::fmt::Write;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            // tests run in parallel, so each install gets its own directory
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ntex-tls-{}-store-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut installed = UserCerts {
+                imports: Vec::new(),
+                dir,
+            };
+            let mut script = String::new();
+            for (i, (cert, key)) in identities.iter().enumerate() {
+                let path = installed.dir.join(format!("{i}.pfx"));
+                let pfx = crate::x509::testgen::pkcs12(cert, key, &[], "pw");
+                std::fs::write(&path, pfx).unwrap();
+                installed.imports.push(Import {
+                    store: "My",
+                    thumbprint: hex::encode_upper(cert.sha1()),
+                    delete_key: true,
+                });
+                write!(
+                    script,
+                    "Import-PfxCertificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\My \
+                     -Password (ConvertTo-SecureString pw -AsPlainText -Force) | Out-Null;",
+                    path.display()
+                )
+                .unwrap();
+            }
+            for (i, (store, cert)) in certs.iter().enumerate() {
+                let path = installed.dir.join(format!("{i}.cer"));
+                std::fs::write(&path, cert.der()).unwrap();
+                installed.imports.push(Import {
+                    store,
+                    thumbprint: hex::encode_upper(cert.sha1()),
+                    delete_key: false,
+                });
+                write!(
+                    script,
+                    "Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\CurrentUser\\{store} \
+                     | Out-Null;",
+                    path.display()
+                )
+                .unwrap();
+            }
+            assert!(powershell(&script));
+            installed
+        }
+
+        /// Removes `cert` on drop without deleting its key, for a key that is already gone.
+        pub(crate) fn key_deleted(&mut self, cert: &crate::x509::Certificate) {
+            let thumbprint = hex::encode_upper(cert.sha1());
+            for import in &mut self.imports {
+                if import.thumbprint == thumbprint {
+                    import.delete_key = false;
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for UserCerts {
+        fn drop(&mut self) {
+            use std::fmt::Write;
+
+            let mut script = String::new();
+            for import in &self.imports {
+                let delete_key = if import.delete_key { " -DeleteKey" } else { "" };
+                let _ = write!(
+                    script,
+                    "Remove-Item Cert:\\CurrentUser\\{}\\{}{delete_key};",
+                    import.store, import.thumbprint
+                );
+            }
+            powershell(&script);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(windows)]
+    fn powershell(script: &str) -> bool {
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env_remove("PSModulePath")
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 #[cfg(test)]

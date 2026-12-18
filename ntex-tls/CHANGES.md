@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.6] - 2026-12-16
+## [4.13.0] - 2026-12-19
 
 * schannel: imported identities send their chain from the certificates
   imported with them, by acquiring credentials with the undocumented
