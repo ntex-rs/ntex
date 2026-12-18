@@ -323,10 +323,7 @@ impl IoRef {
     where
         U: Decoder,
     {
-        if self.skip_empty_decode() {
-            return Ok(None);
-        }
-        let res = self.0.buffer.with_read_dst(self, |buf| {
+        let res = self.with_decode_buf(|buf| {
             let res = self.decode_buf(codec, buf);
             self.0
                 .flags
@@ -334,8 +331,7 @@ impl IoRef {
             self.update_read_destination(buf.len());
             res
         });
-        self.0.sync_read_buffered();
-        res
+        res.unwrap_or(Ok(None))
     }
 
     /// Attempts to decode a frame from the read buffer.
@@ -356,14 +352,7 @@ impl IoRef {
     where
         U: Decoder,
     {
-        if self.skip_empty_decode() {
-            return Ok(Decoded {
-                item: None,
-                remains: 0,
-                consumed: 0,
-            });
-        }
-        let res = self.0.buffer.with_read_dst(self, |buf| {
+        let res = self.with_decode_buf(|buf| {
             let len = buf.len();
             let res = self.decode_buf(codec, buf).map(|item| Decoded {
                 item,
@@ -376,8 +365,11 @@ impl IoRef {
             self.update_read_destination(buf.len());
             res
         });
-        self.0.sync_read_buffered();
-        res
+        res.unwrap_or(Ok(Decoded {
+            item: None,
+            remains: 0,
+            consumed: 0,
+        }))
     }
 
     /// Decodes buffered frames into `dst`, at most `max` of them.
@@ -404,10 +396,7 @@ impl IoRef {
     where
         U: Decoder,
     {
-        if self.skip_empty_decode() {
-            return Ok(DecodedItems::default());
-        }
-        let res = self.0.buffer.with_read_dst(self, |buf| {
+        let res = self.with_decode_buf(|buf| {
             let eof = self.0.flags.is_read_eof();
             let mut items = 0;
             let mut undecoded = false;
@@ -447,23 +436,30 @@ impl IoRef {
             self.update_read_destination(buf.len());
             res
         });
-        self.0.sync_read_buffered();
-        res
+        res.unwrap_or(Ok(DecodedItems::default()))
     }
 
-    /// Skips a decode attempt on an empty read buffer before eof.
+    /// Calls `f` with the application-facing read buffer for a decode
+    /// attempt, then reports the read buffer usage to the metrics.
     ///
-    /// Returns `true` after updating the read state like an attempt that
-    /// consumed nothing. The read buffer and the gauges are not touched, an
-    /// empty application-facing buffer was synced when it was emptied.
+    /// Before eof an attempt on an empty read buffer is skipped: `f` is not
+    /// called, the read state is updated like an attempt that consumed
+    /// nothing, and `None` is returned. The read buffer and the gauges are
+    /// not touched, an empty application-facing buffer was synced when it
+    /// was emptied.
     #[inline]
-    fn skip_empty_decode(&self) -> bool {
-        if self.0.flags.is_read_eof() || self.0.buffer.read_dst_size() != 0 {
-            false
+    fn with_decode_buf<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut BytesMut) -> R,
+    {
+        let skip_empty = !self.0.flags.is_read_eof();
+        if let Some((res, (size, cap))) = self.0.buffer.with_read_dst_usage(self, skip_empty, f) {
+            self.0.sync_read_buffered_for(size, cap);
+            Some(res)
         } else {
             self.0.flags.set_read_decoded(false);
             self.update_read_destination(0);
-            true
+            None
         }
     }
 

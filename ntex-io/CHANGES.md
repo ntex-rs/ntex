@@ -1,5 +1,12 @@
 # Changes
 
+## [4.10.5] - unreleased
+
+* Fewer I/O buffer borrows per read, decode and write: decodes, writes and
+  reads without filter layers get the buffer sizes from the borrow that
+  updates the buffer. `IoContext::poll_read_ready` skips the filter readiness
+  check when no filter is installed.
+
 ## [4.10.4] - 2026-12-15
 
 * Fix a stalled read when a decoded item leaves complete input in the read

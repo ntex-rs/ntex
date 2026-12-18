@@ -456,6 +456,13 @@ impl IoState {
     /// reported as zero.
     pub(crate) fn sync_read_buffered(&self) {
         let (size, cap) = self.buffer.read_buf_usage();
+        self.sync_read_buffered_for(size, cap);
+    }
+
+    /// Reports `size` and `cap`, the current read buffer usage, see
+    /// `Stack::read_buf_usage`, to the metrics.
+    #[inline]
+    pub(crate) fn sync_read_buffered_for(&self, size: usize, cap: usize) {
         let size = u32::try_from(size).unwrap_or(u32::MAX);
         let cap = u32::try_from(cap).unwrap_or(u32::MAX);
         let prev = self.rd_buffered.replace(size);

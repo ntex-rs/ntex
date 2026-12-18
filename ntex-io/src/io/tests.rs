@@ -5315,6 +5315,76 @@ async fn empty_read_buffer_is_not_decoded() {
     assert!(codec.2.get() >= 1);
 }
 
+/// STATEMENT: Eof does not report input that was already buffered as new input.
+///
+/// HOW:
+/// - Deliver input through `IoContext::release_read_buf` and attempt a decode that needs more
+///   bytes, which clears read readiness.
+/// - Report eof through `release_read_buf`, and on a second connection through
+///   `with_read_buf`; check read readiness stays cleared and the input stays buffered.
+#[ntex::test]
+async fn eof_does_not_report_buffered_input() {
+    for release in [true, false] {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        ctx.release_read_buf(BytesMut::copy_from_slice(b"abc"), Poll::Ready(Ok(3)));
+        assert!(io.flags().is_read_ready());
+        assert!(io.decode(&FixedSize(4)).unwrap().is_none());
+        assert!(!io.flags().is_read_ready());
+
+        if release {
+            ctx.release_read_buf(BytesMut::new(), Poll::Ready(Ok(0)));
+        } else {
+            ctx.with_read_buf(|_| Poll::Ready(Ok(0)));
+        }
+        assert!(io.flags().is_read_eof());
+        assert!(!io.flags().is_read_ready());
+        assert_eq!(io.read_dst_size(), 3);
+    }
+}
+
+/// STATEMENT: Read gauges count the read buffer as filter callbacks leave it.
+///
+/// HOW:
+/// - Register callbacks on an `Io` with the base filter that take the whole read buffer after
+///   read processing.
+/// - Deliver input through `IoContext::release_read_buf`, and on a second connection through
+///   `with_read_buf`; check the callbacks took it and the read gauges are zero.
+#[ntex::test]
+async fn read_gauges_follow_callback_changes() {
+    struct Cb(Rc<RefCell<Vec<u8>>>);
+    impl crate::IoCallbacks for Cb {
+        fn before_processing(&self, _: &IoRef) {}
+        fn after_processing(&self, io: &IoRef) {
+            let buf = io.with_read_dst(BytesMut::take);
+            self.0.borrow_mut().extend_from_slice(&buf);
+        }
+    }
+
+    for release in [true, false] {
+        let cfg = SharedCfg::new("SRV")
+            .add(IoConfig::default().set_metrics(true))
+            .build();
+        let metrics = cfg.get::<IoConfig>().metrics();
+        let io = Io::new(ManualTransport, cfg);
+        let taken = Rc::new(RefCell::new(Vec::new()));
+        io.register_filter_callbacks(Cb(taken.clone()));
+        let ctx = IoContext::new(io.get_ref());
+
+        if release {
+            ctx.release_read_buf(BytesMut::copy_from_slice(b"data"), Poll::Ready(Ok(4)));
+        } else {
+            ctx.with_read_buf(|buf| {
+                buf.extend_from_slice(b"data");
+                Poll::Ready(Ok(4))
+            });
+        }
+        assert_eq!(&taken.borrow()[..], b"data");
+        let m = metrics.snapshot();
+        assert_eq!((m.read_buffered, m.read_buffer_capacity), (0, 0));
+    }
+}
+
 /// STATEMENT: Local shutdown does not classify incomplete buffered input as peer truncation.
 ///
 /// HOW:

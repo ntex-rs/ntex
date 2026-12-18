@@ -365,6 +365,13 @@ impl Flags {
         self.intersects(FlagsKind::PLAIN_FILTER | FlagsKind::FILTER_FAILED)
     }
 
+    /// Checks whether the filter chain is the base filter and no filter
+    /// callbacks are registered.
+    #[inline]
+    pub(crate) fn is_plain_filter(&self) -> bool {
+        self.contains(FlagsKind::PLAIN_FILTER)
+    }
+
     /// Records that a filter or filter callbacks were installed, it is never
     /// set again.
     pub(crate) fn unset_plain_filter(&self) {
