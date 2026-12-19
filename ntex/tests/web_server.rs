@@ -257,11 +257,13 @@ async fn test_body() {
     assert_eq!(bytes, Bytes::from_static(STR.as_ref()));
 }
 
-/// STATEMENT: Gzip middleware compresses an HTTP/1 response body.
+/// STATEMENT: Gzip middleware compresses an HTTP/1 response body in memory and
+/// sends it with its compressed length.
 ///
 /// HOW:
 /// - Request gzip with automatic decompression disabled from an app using `Compress::new(ContentEncoding::Gzip)`.
-/// - Assert success, manually decode with `GzDecoder`, and compare with `STR`.
+/// - Assert success, a `Content-Length` of the received bytes without
+///   `Transfer-Encoding`, then decode with `GzDecoder` and compare with `STR`.
 #[ntex::test]
 async fn test_body_gzip() {
     let srv = test::server_with(test::config().h1(), async |_| {
@@ -278,9 +280,12 @@ async fn test_body_gzip() {
         .await
         .unwrap();
     assert!(response.status().is_success());
+    assert!(!response.headers().contains_key(TRANSFER_ENCODING));
+    let len = response.headers().get(CONTENT_LENGTH).cloned().unwrap();
 
     // read response
     let bytes = response.body().await.unwrap();
+    assert_eq!(len.to_str().unwrap(), bytes.len().to_string());
 
     // decode
     let mut e = GzDecoder::new(&bytes[..]);
