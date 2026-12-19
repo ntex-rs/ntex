@@ -39,6 +39,118 @@ fn exit_runs_when_poll_panics() {
     set_callbacks(None);
 }
 
+/// STATEMENT: A wrapped future is dropped before its callback state, and both
+/// are dropped as soon as a poll completes or panics, also when the future's
+/// destructor panics.
+///
+/// HOW:
+/// - Install callbacks that record `enter`, `exit` and `after`, and wrap a
+///   future that records its polls and its drop.
+/// - Drop a wrapper that was never polled and one that is pending; complete one,
+///   make one panic in `poll` and one panic in its destructor after completing,
+///   recording a marker when `poll` returns or the panic is caught.
+/// - Check that the future's drop precedes `after`, and that both precede the
+///   marker for the completed and the panicking polls.
+#[test]
+fn wrap_drops_future_then_callback_state() {
+    use std::{cell::RefCell, panic, task::Waker};
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    fn event(name: &'static str) {
+        EVENTS.with(|e| e.borrow_mut().push(name));
+    }
+
+    struct Fut {
+        pending: bool,
+        panic: bool,
+        drop_panic: bool,
+    }
+    impl Future for Fut {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            event("poll");
+            assert!(!self.panic, "poll panic");
+            if std::mem::take(&mut self.pending) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }
+    }
+    impl Drop for Fut {
+        fn drop(&mut self) {
+            event("drop");
+            assert!(!self.drop_panic, "drop panic");
+        }
+    }
+
+    set_callbacks(Some(TaskCallbacks {
+        before: || Some(std::ptr::null()),
+        enter: |p| {
+            event("enter");
+            p
+        },
+        exit: |_| event("exit"),
+        after: |_| event("after"),
+    }));
+    let cx = &mut Context::from_waker(Waker::noop());
+    let fut = |pending, panic, drop_panic| {
+        Box::pin(wrap(Fut {
+            pending,
+            panic,
+            drop_panic,
+        }))
+    };
+
+    drop(fut(true, false, false));
+    assert_eq!(EVENTS.take(), ["drop", "after"]);
+
+    let mut f = fut(true, false, false);
+    assert!(f.as_mut().poll(cx).is_pending());
+    event("returned");
+    drop(f);
+    assert_eq!(
+        EVENTS.take(),
+        ["enter", "poll", "exit", "returned", "drop", "after"]
+    );
+
+    let mut f = fut(false, false, false);
+    assert!(f.as_mut().poll(cx).is_ready());
+    event("returned");
+    drop(f);
+    assert_eq!(
+        EVENTS.take(),
+        ["enter", "poll", "exit", "drop", "after", "returned"]
+    );
+
+    for (poll_panic, drop_panic) in [(true, false), (false, true)] {
+        let mut f = fut(false, poll_panic, drop_panic);
+        let res = panic::catch_unwind(panic::AssertUnwindSafe(|| f.as_mut().poll(cx)));
+        assert!(res.is_err());
+        event("caught");
+        drop(f);
+        assert_eq!(
+            EVENTS.take(),
+            ["enter", "poll", "exit", "drop", "after", "caught"]
+        );
+    }
+    set_callbacks(None);
+}
+
+/// STATEMENT: Wrapping a future stores it once, adding only the callback state.
+///
+/// HOW:
+/// - Wrap a 64-byte future and check that the wrapper is no larger than the
+///   future, the optional callback state and one word.
+#[test]
+fn wrap_stores_the_future_once() {
+    let fut = std::future::ready([0u8; 64]);
+    let max = size_of_val(&fut) + size_of::<Option<Data>>() + size_of::<usize>();
+    assert!(size_of_val(&wrap(fut)) <= max);
+}
+
 /// STATEMENT: A system's task callbacks factory runs once on the system thread
 /// and on each arbiter thread, its callbacks wrap tasks opted in by `before`,
 /// and they do not leak into a later system.

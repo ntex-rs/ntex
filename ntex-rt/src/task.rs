@@ -1,4 +1,6 @@
-use std::{cell::Cell, future::Future, pin::Pin, task::Context, task::Poll};
+use std::{
+    cell::Cell, future::Future, mem, mem::ManuallyDrop, pin::Pin, task::Context, task::Poll,
+};
 
 thread_local!(
     // callbacks created by the current system's factory, set together with the current system
@@ -80,15 +82,77 @@ impl Data {
 ///
 /// Always returns the same future type, so spawning code is generated once
 /// per future rather than once per callback mode.
-pub(crate) fn wrap<F: Future>(fut: F) -> impl Future<Output = F::Output> {
-    let mut data = Data::load();
-    async move {
-        let mut f = std::pin::pin!(fut);
-        std::future::poll_fn(|cx| match data.as_mut() {
-            Some(data) => data.run(|| f.as_mut().poll(cx)),
-            None => f.as_mut().poll(cx),
-        })
-        .await
+pub(crate) fn wrap<F: Future>(fut: F) -> Wrapped<F> {
+    Wrapped {
+        fut: ManuallyDrop::new(fut),
+        data: Data::load(),
+        done: false,
+    }
+}
+
+/// A future returned by [`wrap`].
+///
+/// An `async` block would store the future twice, as a captured value and as
+/// a pinned local. Like that block, this drops the future and then the
+/// callback state as soon as a poll completes or unwinds.
+pub(crate) struct Wrapped<F> {
+    fut: ManuallyDrop<F>,
+    data: Option<Data>,
+    /// The future is dropped.
+    done: bool,
+}
+
+impl<F> Wrapped<F> {
+    /// Drops the future in place, then the callback state.
+    fn complete(&mut self) {
+        // dropped last, also when the future's destructor panics
+        let _data = self.data.take();
+        if !self.done {
+            // set first, so a panicking destructor does not run again
+            self.done = true;
+            // SAFETY: The future is dropped in place, once, and never used again.
+            unsafe { ManuallyDrop::drop(&mut self.fut) };
+        }
+    }
+}
+
+impl<F: Future> Future for Wrapped<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        /// Completes the wrapper when dropped, including when polling unwinds.
+        struct Complete<'a, F>(&'a mut Wrapped<F>);
+
+        impl<F> Drop for Complete<'_, F> {
+            fn drop(&mut self) {
+                self.0.complete();
+            }
+        }
+
+        // SAFETY: `fut` is structurally pinned, it is never moved and is dropped in place.
+        let this = unsafe { self.get_unchecked_mut() };
+        assert!(!this.done, "task future polled after completion");
+        let guard = Complete(this);
+        // SAFETY: The future is pinned with `self` and is not dropped yet.
+        let fut = unsafe { Pin::new_unchecked(&mut *guard.0.fut) };
+        let res = match guard.0.data.as_mut() {
+            Some(data) => data.run(|| fut.poll(cx)),
+            None => fut.poll(cx),
+        };
+        if res.is_pending() {
+            mem::forget(guard);
+        }
+        res
+    }
+}
+
+impl<F> Drop for Wrapped<F> {
+    fn drop(&mut self) {
+        if !self.done {
+            // SAFETY: The future is not dropped yet and is never used again.
+            unsafe { ManuallyDrop::drop(&mut self.fut) };
+        }
+        // `data` is dropped after the future
     }
 }
 
