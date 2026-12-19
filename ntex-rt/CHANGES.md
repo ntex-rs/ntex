@@ -1,5 +1,11 @@
 # Changes
 
+## [4.12.1] - unreleased
+
+* `spawn()` and `spawn_detached()` store the spawned future once instead of
+  twice, so each task allocation is smaller by at least the future's size
+  (176 to 136 bytes for an 8-byte future with neon)
+
 ## [4.12.0] - 2026-12-14
 
 * `spawn()`, `spawn_detached()`, `rt::spawn()`, `rt::spawn_detached()` and
