@@ -1,21 +1,11 @@
 # Changes
 
-## [4.10.5] - 2026-12-18
+## [4.10.5] - unreleased
 
 * Fewer I/O buffer borrows per read, decode and write: decodes, writes and
   reads without filter layers get the buffer sizes from the borrow that
   updates the buffer. `IoContext::poll_read_ready` skips the filter readiness
   check when no filter is installed.
-
-* Fix lost wakeups when the read task's waker polls the task before `wake()`
-  returns. `Io::poll_read_more`, `Io::poll_read_notify` and
-  `Io::poll_shutdown` now register the caller's waker before they wake the
-  read task. `Io::poll_recv`, `Io::poll_recv_decode` and
-  `Io::poll_recv_decode_items` wake the caller again when a decode finds no
-  item but the read task has already added input. Under read backpressure, the
-  missed wakeup could stall the connection for good. `Io::poll_read_pause` now
-  pauses reads before it wakes the read task. The runtime wakers in ntex only
-  schedule the task, so they were not affected.
 
 ## [4.10.4] - 2026-12-15
 

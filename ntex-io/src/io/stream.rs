@@ -295,17 +295,12 @@ impl<F> Io<F> {
             if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
                 // Reported input is marked undecoded, not consumed: the
                 // caller has not decoded it, and `poll_read_notify` discards
-                // this result.
-                //
-                // The waker is registered before the read task is woken: a
-                // waker that polls inline may deliver input right away.
-                if !ready {
-                    st.dispatch_task.register(cx.waker());
-                }
+                // this result
                 st.restart_read_task();
                 if ready {
                     Poll::Ready(Ok(Some(())))
                 } else {
+                    st.dispatch_task.register(cx.waker());
                     Poll::Pending
                 }
             } else if ready {
@@ -342,12 +337,11 @@ impl<F> Io<F> {
             Poll::Ready(Ok(Some(())))
         } else {
             st.flags.set_read_notify();
-            // Registered first, resuming reads may run the read task inline
-            st.dispatch_task.register(cx.waker());
             // Resume paused reads. The result is ignored: buffered input
             // does not complete this wait, and EOF and close are handled
             // above.
             let _ = self.poll_read_more(cx);
+            st.dispatch_task.register(cx.waker());
             Poll::Pending
         }
     }
@@ -438,18 +432,11 @@ impl<F> Io<F> {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
-                Poll::Pending => {
+                Poll::Pending | Poll::Ready(Ok(Some(()))) => {
                     #[cfg(feature = "trace")]
                     if decoded.remains != 0 {
                         log::trace!("{}: Not enough data to decode next frame", self.tag());
                     }
-                    Ok(decoded)
-                }
-                // Input arrived after the decode, from a read task that ran
-                // inline when the decode resumed reads. Nothing else will
-                // wake the caller for it.
-                Poll::Ready(Ok(Some(()))) => {
-                    cx.waker().wake_by_ref();
                     Ok(decoded)
                 }
                 Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
@@ -500,12 +487,7 @@ impl<F> Io<F> {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
-                Poll::Pending => Ok(decoded),
-                // New input from an inline read task, see `poll_recv_decode`
-                Poll::Ready(Ok(Some(()))) => {
-                    cx.waker().wake_by_ref();
-                    Ok(decoded)
-                }
+                Poll::Pending | Poll::Ready(Ok(Some(()))) => Ok(decoded),
                 Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
                 Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
             }
@@ -596,10 +578,6 @@ impl<F> Io<F> {
                 Poll::Ready(Ok(()))
             }
         } else {
-            // Registered first: `start_shutdown` and resuming reads wake the
-            // transport tasks, and a waker that polls inline may end the
-            // connection before this returns.
-            st.dispatch_task.register(cx.waker());
             if !st.flags.is_terminating() && !st.flags.is_stopping_filters() {
                 st.start_shutdown();
             }
@@ -621,6 +599,7 @@ impl<F> Io<F> {
             if st.flags.is_read_paused() {
                 st.resume_read_task();
             }
+            st.dispatch_task.register(cx.waker());
             Poll::Pending
         }
     }
@@ -644,9 +623,8 @@ impl<F> Io<F> {
     pub fn poll_read_pause(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
         let st = self.st();
         if !st.flags.is_read_paused() {
-            // Set first, a read task that runs inline must see the pause
-            st.flags.set_read_paused();
             st.wake_read_task();
+            st.flags.set_read_paused();
         }
         self.poll_status_update(cx)
     }
