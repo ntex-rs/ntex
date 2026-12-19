@@ -1,7 +1,7 @@
 //! Stream encoder
 use std::{
-    cell::Cell, collections::VecDeque, fmt, future::Future, io, pin::Pin, rc::Rc, task::Context,
-    task::Poll,
+    any::Any, cell::Cell, collections::VecDeque, fmt, future::Future, io, pin::Pin, rc::Rc,
+    task::Context, task::Poll,
 };
 
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
@@ -48,8 +48,11 @@ pub struct Encoder<B> {
 impl<B: MessageBody> Encoder<B> {
     /// Wrap a response body in an encoder for `encoding`.
     ///
-    /// On success the `Content-Encoding` header is set and chunked
-    /// transfer-encoding is enabled. The body is returned unchanged if the
+    /// On success the `Content-Encoding` header is set. A body already in
+    /// memory and smaller than the in-place encoding limit (16KiB for `gzip`
+    /// and `deflate`, 128KiB for `zstd`) is encoded right away and sent with
+    /// its length. Any other body is encoded as it is sent, with chunked
+    /// transfer-encoding enabled. The body is returned unchanged if the
     /// encoding is not supported, is `Identity` or `Auto`, if the response
     /// already has a `Content-Encoding` header, if the status is
     /// `101 Switching Protocols` or `204 No Content`, or if the body is empty
@@ -75,6 +78,24 @@ impl<B: MessageBody> Encoder<B> {
             return body;
         };
 
+        if let Some(data) = in_memory(&body)
+            && data.len() < encoder.limit()
+        {
+            return match encoder.encode_body(data) {
+                Ok(data) => {
+                    head.headers_mut().insert(
+                        CONTENT_ENCODING,
+                        HeaderValue::from_static(encoding.as_str()),
+                    );
+                    ResponseBody::Other(Body::Bytes(data))
+                }
+                Err(err) => {
+                    log::trace!("Failed to encode the response body to {encoding:?}: {err}");
+                    body
+                }
+            };
+        }
+
         let body = match body {
             ResponseBody::Other(b) => match b {
                 Body::None | Body::Empty => unreachable!(),
@@ -95,6 +116,19 @@ impl<B: MessageBody> Encoder<B> {
             fut: None,
             inner: Some(encoder),
         }))
+    }
+}
+
+/// Returns the data of a body that is already in memory.
+fn in_memory<B: MessageBody>(body: &ResponseBody<B>) -> Option<&Bytes> {
+    let body = match body {
+        ResponseBody::Body(b) => (b as &dyn Any).downcast_ref::<Body>()?,
+        ResponseBody::Other(b) => b,
+    };
+    if let Body::Bytes(data) = body {
+        Some(data)
+    } else {
+        None
     }
 }
 
@@ -456,6 +490,22 @@ impl ContentEncoder {
         Ok(())
     }
 
+    /// Encodes a whole body, the output is returned in one piece.
+    fn encode_body(mut self, data: &[u8]) -> io::Result<Bytes> {
+        self.write(data)?;
+        self.finish()?;
+        if self.chunks.is_empty() {
+            return Ok(self.buf.take());
+        }
+        let len = self.buf.len() + self.chunks.iter().map(Bytes::len).sum::<usize>();
+        let mut out = BytesMut::with_capacity(len);
+        for chunk in &self.chunks {
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&self.buf);
+        Ok(out.freeze())
+    }
+
     fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
         self.unflushed |= !data.is_empty();
         if let Codec::Gzip(_, crc) = &mut self.codec {
@@ -657,13 +707,10 @@ mod tests {
         assert_eq!(gunzip(&collect(&mut body).await), data.as_bytes());
 
         // typed body stream
-        let typed = "typed".repeat(205);
+        let typed = Bytes::from("typed".repeat(205));
         let mut head = ResponseHead::new(StatusCode::OK, crate::http::Version::HTTP_11);
-        let body = Encoder::<Body>::response(
-            ContentEncoding::Gzip,
-            &mut head,
-            ResponseBody::Body(Body::from(typed.clone())),
-        );
+        let stream = Chunks(vec![typed.clone()], BodySize::Sized(typed.len() as u64));
+        let body = Encoder::response(ContentEncoding::Gzip, &mut head, ResponseBody::Body(stream));
         let ResponseBody::Other(Body::Message(mut msg)) = body else {
             panic!("expected encoded body")
         };
@@ -671,7 +718,50 @@ mod tests {
         while let Some(chunk) = poll_fn(|cx| msg.poll_next_chunk(cx)).await {
             buf.extend_from_slice(&chunk.unwrap());
         }
-        assert_eq!(gunzip(&buf), typed.as_bytes());
+        assert_eq!(gunzip(&buf), typed);
+    }
+
+    /// STATEMENT: A body in memory below the in-place limit is encoded when
+    /// the response is created, so its size stays known; at the limit it is
+    /// encoded as it is sent.
+    ///
+    /// HOW:
+    /// - Encode incompressible bytes one byte below each codec's limit, as boxed
+    ///   and typed `Body`; `zstd` output spans several pages.
+    /// - Check the result is encoded bytes that decode to the input, and that
+    ///   a body at the limit has a streaming size.
+    #[crate::rt_test]
+    async fn encoder_sizes_in_memory_bodies() {
+        for (encoding, limit) in [
+            (ContentEncoding::Gzip, 16 * 1024),
+            (ContentEncoding::Deflate, 16 * 1024),
+            (ContentEncoding::Zstd, 128 * 1024),
+        ] {
+            let data = random(limit - 1);
+            for typed in [false, true] {
+                let body = Body::from(data.clone());
+                let body = if typed {
+                    ResponseBody::Body(body)
+                } else {
+                    ResponseBody::Other(body)
+                };
+                let mut head = ResponseHead::new(StatusCode::OK, crate::http::Version::HTTP_11);
+                let body = Encoder::<Body>::response(encoding, &mut head, body);
+                assert_eq!(
+                    head.headers().get(CONTENT_ENCODING).unwrap(),
+                    encoding.as_str()
+                );
+                let ResponseBody::Other(Body::Bytes(encoded)) = body else {
+                    panic!("{encoding:?} body was not encoded in place")
+                };
+                assert_eq!(decompress(encoding, &encoded), data);
+            }
+
+            let mut head = ResponseHead::new(StatusCode::OK, crate::http::Version::HTTP_11);
+            let body =
+                Encoder::<Body>::response(encoding, &mut head, Body::from(random(limit)).into());
+            assert_eq!(body.size(), BodySize::Stream, "{encoding:?}");
+        }
     }
 
     struct Chunks(Vec<Bytes>, BodySize);

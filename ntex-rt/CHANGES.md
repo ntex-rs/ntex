@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.1] - unreleased
+## [4.12.1] - 2026-12-19
 
 * `spawn()` and `spawn_detached()` store the spawned future once instead of
   twice, so each task allocation is smaller by at least the future's size

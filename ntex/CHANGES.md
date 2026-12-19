@@ -2,6 +2,10 @@
 
 ## [4.13.3] - unreleased
 
+* http: `Compress` encodes response bodies in memory below the in-place limit
+  (16KiB for `gzip` and `deflate`, 128KiB for `zstd`) when the response is
+  created and sends them with `Content-Length` instead of chunked
+
 * ws: `WsTransport` unmasks and decompresses binary payloads directly into its
   read buffer, without an intermediate `Bytes` per frame
 
