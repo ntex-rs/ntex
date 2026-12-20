@@ -2,25 +2,22 @@
 
 ## [4.13.0] - 2026-12-19
 
-* schannel: imported identities send their chain from the certificates
-  imported with them, by acquiring credentials with the undocumented
-  `SCH_CRED_MEMORY_STORE_CERT` flag; imported identities keep their import
-  store open for this. No system store is changed: before, the missing
-  certificates of the chain were added to an intermediate CA store
+* schannel: imported identities send a chain built with the certificates
+  imported with them (undocumented `SCH_CRED_MEMORY_STORE_CERT` flag) instead
+  of adding missing chain certificates to the intermediate CA store
 
-* schannel: breaking: `ChainPublishing` and `set_chain_publishing` are removed
+* schannel: breaking: `ChainPublishing` and `set_chain_publishing` are
+  removed; chain publishing for imported identities is no longer configurable
 
-* schannel: credentials are acquired with
-  `SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE`, so Schannel doesn't download
-  missing issuers of the identity's chain while acquiring them; for clients
-  this happens on the first connection, on a runtime thread
+* schannel: acquiring credentials no longer downloads missing issuers of the
+  identity's chain (`SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE`); for
+  clients, a download could block a runtime thread on the first connection
 
-* rustls: one `write_tls` call moves all queued TLS records, up to 64, to the
-  write buffer; before, each record took a separate call
+* rustls: queued TLS records, up to 64, move to the write buffer in one call
+  instead of one call per record
 
-* schannel: a handshake message fragmented over several records is repacked
-  in the read buffer, without allocating; before, the records were rebuilt in
-  a new buffer and copied back
+* schannel: a handshake message split over several records is reassembled in
+  place in the read buffer instead of in a new buffer
 
 ## [4.12.5] - 2026-12-15
 

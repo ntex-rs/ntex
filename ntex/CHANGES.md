@@ -1,16 +1,16 @@
 # Changes
 
-## [4.13.3] - unreleased
+## [4.13.3] - 2026-12-20
 
-* http: `Compress` encodes response bodies in memory below the in-place limit
-  (16KiB for `gzip` and `deflate`, 128KiB for `zstd`) when the response is
-  created and sends them with `Content-Length` instead of chunked
+* http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,
+  `deflate`) or 128 KiB (`zstd`) when the response is created, and sends them
+  with `Content-Length` instead of chunked encoding
 
 * ws: `WsTransport` unmasks and decompresses binary payloads directly into its
   read buffer, without an intermediate `Bytes` per frame
 
-* ws: Take permessage-deflate output buffers from the page cache and start
-  decompression at four times the compressed size
+* ws: permessage-deflate takes its output buffers from the page cache and
+  sizes the first one at four times the compressed size
 
 ## [4.13.2] - 2026-12-18
 

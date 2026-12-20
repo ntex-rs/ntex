@@ -3,8 +3,7 @@
 ## [1.18.1] - 2026-12-19
 
 * `io::Write::write_vectored` for `BytePages`, `PageWriter`, `BytesMut` and
-  `SpareWriter` writes all slices; before, it wrote only the first non-empty
-  slice, so callers needed a call per slice
+  `SpareWriter` writes all slices instead of only the first non-empty one
 
 ## [1.18.0] - 2026-12-18
 

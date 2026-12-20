@@ -1,6 +1,6 @@
 # Changes
 
-## [5.10.3] - unreleased
+## [5.10.3] - 2026-12-20
 
 * A readiness check completed by the caller's own poll, through
   `Pipeline::ready()`, a binding's `ready()` or a `ReadyBinding`, no longer

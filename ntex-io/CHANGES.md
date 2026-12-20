@@ -1,11 +1,10 @@
 # Changes
 
-## [4.10.5] - unreleased
+## [4.10.5] - 2026-12-18
 
-* Fewer I/O buffer borrows per read, decode and write: decodes, writes and
-  reads without filter layers get the buffer sizes from the borrow that
-  updates the buffer. `IoContext::poll_read_ready` skips the filter readiness
-  check when no filter is installed.
+* Fewer buffer borrows on the read, decode and write paths;
+  `IoContext::poll_read_ready` skips the filter readiness check when no filter
+  is installed
 
 ## [4.10.4] - 2026-12-15
 
