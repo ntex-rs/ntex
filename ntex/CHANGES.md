@@ -1,5 +1,10 @@
 # Changes
 
+## [4.13.4] - unreleased
+
+* client: Wait for a free HTTP/2 stream when the server lowers its stream limit
+  after a stream was reserved for the request, instead of failing the request
+
 ## [4.13.3] - 2026-12-20
 
 * http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,
