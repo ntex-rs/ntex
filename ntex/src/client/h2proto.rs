@@ -46,29 +46,27 @@ async fn send_request_inner(
         )
     };
 
-    let mut hdrs = h2_headers(&req);
-
-    // Content length
-    match length {
-        BodySize::None | BodySize::Stream => (),
-        BodySize::Empty => {
-            hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        }
-        BodySize::Sized(len) => {
-            hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        }
-    }
-
     // send request
-    let uri = &req.head.uri;
-    let path = match uri.path_and_query().as_str() {
-        "" => ByteString::from_static("/"),
-        path => ByteString::from(path),
-    };
-    let method = req.head.method.clone();
-    let res = if let Some(reservation) = client.reservation.take() {
-        reservation.send(method, path, hdrs, eof)
+    let reserved = client.reservation.take().and_then(|reservation| {
+        let (method, path, hdrs) = h2_request(&req, length);
+        match reservation.send(method, path, hdrs, eof) {
+            // the peer lowered its stream limit after the reservation, the
+            // request is not sent, wait for a free stream instead
+            Err(err)
+                if matches!(
+                    *err,
+                    h2::OperationError::LocalReset(frame::Reason::REFUSED_STREAM)
+                ) =>
+            {
+                None
+            }
+            res => Some(res),
+        }
+    });
+    let res = if let Some(res) = reserved {
+        res
     } else {
+        let (method, path, hdrs) = h2_request(&req, length);
         client.client.send(method, path, hdrs, eof).await
     };
     let (snd_stream, rcv_stream) = res.into_error()?;
@@ -94,6 +92,28 @@ async fn send_request_inner(
 }
 
 static TRAILERS: HeaderValue = HeaderValue::from_static("trailers");
+
+/// Builds the request method, path and headers.
+fn h2_request(req: &ClientRawRequest, length: BodySize) -> (Method, ByteString, HeaderMap) {
+    let mut hdrs = h2_headers(req);
+
+    // Content length
+    match length {
+        BodySize::None | BodySize::Stream => (),
+        BodySize::Empty => {
+            hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+        BodySize::Sized(len) => {
+            hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+    }
+
+    let path = match req.head.uri.path_and_query().as_str() {
+        "" => ByteString::from_static("/"),
+        path => ByteString::from(path),
+    };
+    (req.head.method.clone(), path, hdrs)
+}
 
 /// Merges request head and extra headers.
 fn h2_headers(req: &ClientRawRequest) -> HeaderMap {
@@ -769,5 +789,74 @@ mod tests {
         assert!(!client.has_capacity(1));
         assert!(client.has_capacity(2));
         assert!(client.has_capacity(0));
+    }
+
+    /// Stream ids of the `HEADERS` frames written by the client since the last read.
+    fn client_headers(server: &IoTest) -> Vec<u32> {
+        let data = server.read_any();
+        let mut data = data
+            .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_slice())
+            .unwrap_or(&data);
+        let mut ids = Vec::new();
+        while data.len() >= 9 {
+            let len = u32::from_be_bytes([0, data[0], data[1], data[2]]) as usize;
+            if data[3] == 1 {
+                ids.push(u32::from_be_bytes([data[5], data[6], data[7], data[8]]));
+            }
+            data = &data[9 + len..];
+        }
+        ids
+    }
+
+    /// STATEMENT: A request whose reserved stream is refused because the peer lowered its stream
+    /// limit waits for a free stream instead of failing.
+    ///
+    /// HOW:
+    /// - Reserve two streams with `begin`, then lower the peer limit to one with SETTINGS.
+    /// - Send a request on each reservation and verify only stream 1 is opened.
+    /// - Respond to stream 1, then verify the second request opens stream 3 and completes with
+    ///   its response.
+    #[crate::rt_test]
+    async fn test_refused_reservation_waits_for_stream() {
+        let (client, server) = h2_client();
+        let first = client.begin().unwrap();
+        let second = client.begin().unwrap();
+        // SETTINGS, MAX_CONCURRENT_STREAMS = 1
+        server.write([0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1]);
+        for _ in 0..50 {
+            if client.client.max_streams() == Some(1) {
+                break;
+            }
+            sleep(Millis(10)).await;
+        }
+        assert_eq!(client.client.max_streams(), Some(1));
+
+        let request = |client| {
+            let req = ClientRawRequest {
+                head: Message::new(),
+                headers: None,
+                size: BodySize::None,
+            };
+            crate::rt::spawn(send_request_inner(client, req, Body::None, Millis(5_000)))
+        };
+        let first = request(first);
+        let second = request(second);
+        sleep(Millis(50)).await;
+        assert_eq!(client_headers(&server), [1]);
+
+        // 200 with END_STREAM on stream 1
+        server.write([0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]);
+        let (head, _) = first.await.unwrap().unwrap();
+        assert_eq!(head.status, StatusCode::OK);
+        sleep(Millis(50)).await;
+        assert_eq!(client_headers(&server), [3]);
+
+        server.write([0, 0, 1, 1, 5, 0, 0, 0, 3, 0x88]);
+        let (head, _) = crate::time::timeout(Millis(5_000), second)
+            .await
+            .expect("second request stalled")
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.status, StatusCode::OK);
     }
 }
