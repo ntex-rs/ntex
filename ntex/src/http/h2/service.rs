@@ -661,6 +661,14 @@ where
                 loop {
                     match poll_fn(|cx| body.poll_next_chunk(cx)).await {
                         None => {
+                            if let Some(rem) = remaining {
+                                log::error!(
+                                    "{}: Response body for {:?} ended {rem} bytes before its length",
+                                    self.io.tag(),
+                                    stream.id()
+                                );
+                                return Err(None);
+                            }
                             #[cfg(feature = "trace")]
                             log::debug!(
                                 "{}: {:?} closing payload stream",
@@ -672,7 +680,7 @@ where
                                 .await
                                 .map_err(|_| None);
                         }
-                        Some(Ok(chunk)) => {
+                        Some(Ok(mut chunk)) => {
                             #[cfg(feature = "trace")]
                             log::debug!(
                                 "{}: {:?} sending data chunk {:?} bytes",
@@ -681,8 +689,12 @@ where
                                 chunk.len()
                             );
                             if !chunk.is_empty() {
+                                // bytes past the declared length are not sent
                                 let eof = remaining.as_mut().is_some_and(|rem| {
-                                    *rem = rem.saturating_sub(chunk.len() as u64);
+                                    if chunk.len() as u64 > *rem {
+                                        chunk.truncate(*rem as usize);
+                                    }
+                                    *rem -= chunk.len() as u64;
                                     *rem == 0
                                 });
                                 stream.send_payload(chunk, eof).await.map_err(|_| None)?;

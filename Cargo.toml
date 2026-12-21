@@ -51,6 +51,7 @@ ntex-tls = { path = "ntex-tls" }
 ntex-macros = { path = "ntex-macros" }
 ntex-util = { path = "ntex-util" }
 urly = { path = "urly" }
+ntex-h2 = { git = "https://github.com/ntex-rs/ntex-h2.git" }
 
 [workspace.dependencies]
 ntex = "4.13.2"
@@ -58,7 +59,7 @@ ntex-bytes = "1.18.1"
 ntex-codec = "2.0.0"
 ntex-dispatcher = "4.6.0"
 ntex-error = "3.1.0"
-ntex-h2 = "4.9.0"
+ntex-h2 = "4.10.0"
 ntex-http = "2.2.2"
 ntex-io = "4.10.4"
 ntex-macros = "4.8.0"
