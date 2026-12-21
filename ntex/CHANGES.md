@@ -1,6 +1,6 @@
 # Changes
 
-## [4.13.4] - unreleased
+## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
   after a stream was reserved for the request, instead of failing the request
@@ -9,6 +9,9 @@
   write backpressure, without waiting for the body stream to end
 
 * http: Reset an HTTP/2 stream when its response headers cannot be sent
+
+* http: Send exactly the declared length of a sized HTTP/2 response body, and
+  reset the stream if the body ends early
 
 ## [4.13.3] - 2026-12-20
 
