@@ -8,7 +8,7 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective};
 
 use crate::http::body::{Body, BodySize, MessageBody, ResponseBody};
-use crate::http::header::{CONTENT_ENCODING, ContentEncoding, HeaderValue};
+use crate::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, ContentEncoding, HeaderValue};
 use crate::http::{ResponseHead, StatusCode};
 use crate::rt::BlockingResult;
 use crate::util::{BufMut, BytePageSize, Bytes, BytesMut, dyn_rc_err};
@@ -52,11 +52,11 @@ impl<B: MessageBody> Encoder<B> {
     /// memory and smaller than the in-place encoding limit (16KiB for `gzip`
     /// and `deflate`, 128KiB for `zstd`) is encoded right away and sent with
     /// its length. Any other body is encoded as it is sent, with chunked
-    /// transfer-encoding enabled. The body is returned unchanged if the
-    /// encoding is not supported, is `Identity` or `Auto`, if the response
-    /// already has a `Content-Encoding` header, if the status is
-    /// `101 Switching Protocols` or `204 No Content`, or if the body is empty
-    /// or its size is known to be below 1KiB.
+    /// transfer-encoding enabled and any `Content-Length` removed. The body
+    /// is returned unchanged if the encoding is not supported, is `Identity`
+    /// or `Auto`, if the response already has a `Content-Encoding` header, if
+    /// the status is `101 Switching Protocols` or `204 No Content`, or if the
+    /// body is empty or its size is known to be below 1KiB.
     pub fn response(
         encoding: ContentEncoding,
         head: &mut ResponseHead,
@@ -104,10 +104,13 @@ impl<B: MessageBody> Encoder<B> {
             },
             ResponseBody::Body(stream) => EncoderBody::Stream(stream),
         };
-        head.headers_mut().insert(
+        let headers = head.headers_mut();
+        headers.insert(
             CONTENT_ENCODING,
             HeaderValue::from_static(encoding.as_str()),
         );
+        // the length of the source body does not frame the encoded one
+        headers.remove(CONTENT_LENGTH);
         head.no_chunking(false);
         ResponseBody::Other(Body::from_message(Encoder {
             body,

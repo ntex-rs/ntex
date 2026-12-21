@@ -623,6 +623,46 @@ async fn test_body_chunked_implicit() {
     assert_eq!(Bytes::from(dec), Bytes::from_static(STR.as_ref()));
 }
 
+/// STATEMENT: A gzip-compressed streaming response to an HTTP/1.0 request drops the
+/// uncompressed `Content-Length` set by the service and is delimited by connection close.
+///
+/// HOW:
+/// - Stream `STR` in 24-byte chunks with an explicit `Content-Length` of `STR.len()`.
+/// - Send a raw HTTP/1.0 request accepting gzip and read until the server closes.
+/// - Assert the head has no `Content-Length` and the body decodes to `STR`.
+#[ntex::test]
+async fn test_body_gzip_streaming_http10() {
+    use std::{net, time::Duration};
+
+    let srv = test::server_with(test::config().h1(), async |_| {
+        App::new()
+            .middleware(Compress::new(ContentEncoding::Gzip))
+            .service(web::resource("/").route(web::get().to(async move || {
+                HttpResponse::Ok()
+                    .content_length(STR.len() as u64)
+                    .streaming(TestBody::new(Bytes::from_static(STR.as_ref()), 24))
+            })))
+    });
+
+    let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.0\r\naccept-encoding: gzip\r\n\r\n")
+        .unwrap();
+    let mut data = Vec::new();
+    stream.read_to_end(&mut data).unwrap();
+    let pos = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+    assert!(head.contains("\r\ncontent-encoding: gzip\r\n"), "{head:?}");
+    assert!(!head.contains("content-length"), "{head:?}");
+
+    let mut dec = Vec::new();
+    GzDecoder::new(&data[pos..]).read_to_end(&mut dec).unwrap();
+    assert_eq!(dec, STR.as_bytes());
+}
+
 /// STATEMENT: A HEAD response advertises its body length without sending body bytes.
 ///
 /// HOW:
