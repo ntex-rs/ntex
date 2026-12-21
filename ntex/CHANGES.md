@@ -5,6 +5,9 @@
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
   after a stream was reserved for the request, instead of failing the request
 
+* http: Complete a sized HTTP/1 response once its declared length is sent under
+  write backpressure, without waiting for the body stream to end
+
 ## [4.13.3] - 2026-12-20
 
 * http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,

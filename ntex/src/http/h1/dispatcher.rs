@@ -564,6 +564,11 @@ where
                 // the high watermark, otherwise flushing would not wait
                 self.release_write_timer();
             }
+            // the declared length is sent and its output is flushed, the body
+            // is not polled for its end
+            if self.codec.is_body_complete() {
+                return Poll::Ready(self.response_done());
+            }
             let Poll::Ready(item) = body.poll_next_chunk(cx) else {
                 // the client half-closed the connection and has no pipelined
                 // requests, an idle body would hold the connection until its
@@ -580,12 +585,6 @@ where
             };
 
             let st = match item {
-                // the declared length is sent or the response has no body,
-                // the body is not polled further
-                Some(Ok(_)) if self.codec.is_body_complete() => {
-                    log::trace!("{}: Response body exceeds its length", self.io.tag());
-                    self.response_done()
-                }
                 Some(Ok(item)) => {
                     log::trace!("{}: Got response chunk: {:?}", self.io.tag(), item.len());
                     match self.io.encode(Message::Chunk(Some(item)), &self.codec) {
@@ -607,10 +606,7 @@ where
                         self.io.tag(),
                         self.disconnect
                     );
-                    // the end of a body with a declared length encodes nothing
-                    if self.codec.is_body_complete() {
-                        self.response_done()
-                    } else if let Err(err) = self.io.encode(Message::Chunk(None), &self.codec) {
+                    if let Err(err) = self.io.encode(Message::Chunk(None), &self.codec) {
                         self.ctl_proto_err(err.into())
                     } else {
                         self.response_done()
@@ -4907,6 +4903,77 @@ mod tests {
             2,
             "{buf:?}"
         );
+        assert!(!client.is_server_dropped());
+    }
+
+    /// STATEMENT: A sized response whose last chunk enables write backpressure completes once the output drains, without waiting for stream EOF.
+    ///
+    /// HOW:
+    /// - Return a body that emits its declared 128 KiB in one chunk and then stays pending.
+    /// - Block client reads so the chunk exceeds the 64 KiB write backpressure, pipeline two requests, then unblock reads.
+    /// - Verify both complete responses arrive on the still-open connection.
+    #[crate::rt_test]
+    async fn test_sized_body_complete_after_backpressure() {
+        const LEN: usize = 128 * 1024;
+
+        struct Stream(bool);
+        impl body::MessageBody for Stream {
+            fn size(&self) -> body::BodySize {
+                body::BodySize::Sized(LEN as u64)
+            }
+            fn poll_next_chunk(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Bytes, Rc<dyn error::Error>>>> {
+                // the stream never ends after its last chunk
+                if self.0 {
+                    Poll::Pending
+                } else {
+                    self.0 = true;
+                    Poll::Ready(Some(Ok(Bytes::from(vec![b'x'; LEN]))))
+                }
+            }
+        }
+
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(0);
+        let config: SharedCfg = SharedCfg::new("SVC").add(backpressure_config()).into();
+        crate::rt::spawn(Dispatcher::new(
+            0,
+            nio::Io::new(server, config),
+            Pipeline::new(
+                (),
+                fn_service(async |_| {
+                    Ok::<_, io::Error>(Response::Ok().message_body(Stream(false)))
+                }),
+            ),
+            None,
+            DispatcherConfig::default(),
+        ));
+
+        let req = "GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n";
+        client.write(format!("{req}{req}"));
+        sleep(Millis(100)).await;
+
+        client.remote_buffer_cap(4 * LEN);
+        let mut buf = BytesMut::new();
+        let responses = |buf: &BytesMut| buf.windows(8).filter(|w| w == b"HTTP/1.1").count();
+        for _ in 0..50 {
+            sleep(Millis(20)).await;
+            buf.extend_from_slice(&client.read_any());
+            if responses(&buf) == 2 && buf.ends_with(b"xxxx") {
+                break;
+            }
+        }
+        assert_eq!(responses(&buf), 2, "{}", buf.len());
+        // each response is its head and exactly its declared body
+        let mut rest = &buf[..];
+        for _ in 0..2 {
+            let head = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert!(rest[head..head + LEN].iter().all(|b| *b == b'x'));
+            rest = &rest[head + LEN..];
+        }
+        assert!(rest.is_empty(), "{}", rest.len());
         assert!(!client.is_server_dropped());
     }
 
