@@ -8,6 +8,8 @@
 * http: Complete a sized HTTP/1 response once its declared length is sent under
   write backpressure, without waiting for the body stream to end
 
+* http: Reset an HTTP/2 stream when its response headers cannot be sent
+
 ## [4.13.3] - 2026-12-20
 
 * http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,

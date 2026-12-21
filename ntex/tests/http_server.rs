@@ -2574,6 +2574,66 @@ async fn test_h2_response_body_end_stream() {
     }
 }
 
+/// STATEMENT: HTTP/2 resets a stream whose response headers exceed the peer's header list limit.
+///
+/// HOW:
+/// - Advertise a 256-byte maximum header list size from the client.
+/// - Return a response with a 512-byte header and verify an `INTERNAL_ERROR` stream reset.
+/// - Verify a `GET` on the same connection still succeeds.
+#[ntex::test]
+async fn test_h2_response_headers_too_large() {
+    use ntex::http::HeaderMap;
+    use ntex_h2::{MessageKind, client::SimpleClient};
+
+    let srv = test_server(async |_| {
+        HttpService::h2(async |req: Request| {
+            let mut res = Response::Ok();
+            if req.path() == "/large" {
+                res.header(
+                    HeaderName::from_static("x-large"),
+                    HeaderValue::from_bytes(&[b'a'; 512]).unwrap(),
+                );
+            }
+            Ok::<_, io::Error>(res.build())
+        })
+    });
+
+    let cfg = SharedCfg::new("CLIENT")
+        .add(ntex_h2::ServiceConfig::new().set_max_header_list_size(256))
+        .build();
+    let io = ntex::connect::connect_with(srv.addr(), &cfg).await.unwrap();
+    let client = SimpleClient::new(io, false, "localhost".into());
+
+    let (_snd, rcv) = client
+        .send(Method::GET, "/large".into(), HeaderMap::default(), true)
+        .await
+        .unwrap();
+    let msg = ntex::time::timeout(Seconds(5), rcv.recv())
+        .await
+        .expect("the stream is not reset")
+        .unwrap();
+    let MessageKind::Eof(ntex_h2::StreamEof::Error(err)) = msg.kind else {
+        panic!("unexpected message: {msg:?}")
+    };
+    assert!(
+        matches!(
+            &*err,
+            ntex_h2::StreamError::Reset(ntex_h2::frame::Reason::INTERNAL_ERROR)
+        ),
+        "{err:?}"
+    );
+
+    let (_snd, rcv) = client
+        .send(Method::GET, "/".into(), HeaderMap::default(), true)
+        .await
+        .unwrap();
+    let msg = rcv.recv().await.unwrap();
+    let MessageKind::Headers { pseudo, .. } = msg.kind else {
+        panic!("unexpected message: {msg:?}")
+    };
+    assert_eq!(pseudo.status, Some(StatusCode::OK));
+}
+
 /// Raw HTTP/2 connection preface and a `POST /` request without END_STREAM.
 fn h2_raw_post() -> Vec<u8> {
     let mut buf = Vec::new();
