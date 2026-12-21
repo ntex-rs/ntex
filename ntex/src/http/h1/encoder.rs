@@ -279,6 +279,8 @@ impl<T: MessageType> MessageEncoder<T> {
         // a response with a bodyless status never sends body bytes
         let length = match message.status() {
             Some(status) if is_bodyless(status) => BodySize::None,
+            // `205` has no content, see RFC 9110 section 15.3.6
+            Some(StatusCode::RESET_CONTENT) => BodySize::Empty,
             // a response body without framing would be delimited by connection
             // close, see RFC 9112 section 6.3
             Some(_) if length == BodySize::None && !head && !tunnel => BodySize::Empty,
