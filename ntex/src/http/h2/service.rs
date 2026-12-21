@@ -279,8 +279,9 @@ impl<Err> PublishService<Err> {
         let mut res = Response::new(status).drop_body();
         let head = res.head_mut();
         prepare_response(head, &mut BodySize::Empty);
-        let _ = stream.send_response(status, &head.headers, true);
-        if !eof {
+        if stream.send_response(status, &head.headers, true).is_err() {
+            stream.reset(h2::frame::Reason::INTERNAL_ERROR);
+        } else if !eof {
             // the request body is not needed
             stream.reset(h2::frame::Reason::NO_ERROR);
         }
@@ -378,8 +379,9 @@ impl<Err> PublishService<Err> {
                     .send_informational(StatusCode::CONTINUE, HeaderMap::new())
                     .is_err()
                 {
-                    // the stream is closed
+                    // the stream is closed or the headers cannot be sent
                     self.streams.borrow_mut().remove(&stream.id());
+                    stream.reset(h2::frame::Reason::INTERNAL_ERROR);
                     return None;
                 }
                 let (_, pseudo, headers) = expect.into_parts();
@@ -392,10 +394,13 @@ impl<Err> PublishService<Err> {
                 let head = res.head_mut();
                 h2::release_header_map(mem::replace(&mut head.headers, headers));
                 prepare_response(head, &mut BodySize::Empty);
-                let _ = stream.send_response(status, &head.headers, true);
-
-                // the request body is not needed
-                stream.reset(h2::frame::Reason::NO_ERROR);
+                let reason = if stream.send_response(status, &head.headers, true).is_err() {
+                    h2::frame::Reason::INTERNAL_ERROR
+                } else {
+                    // the request body is not needed
+                    h2::frame::Reason::NO_ERROR
+                };
+                stream.reset(reason);
                 return None;
             }
             result => {
@@ -705,8 +710,10 @@ where
                     return Ok(());
                 }
                 Err(None) => {
-                    // the stream is reset or the connection is closed
+                    // the response cannot be completed, an open stream must not
+                    // wait for it, resetting a closed stream is a no-op
                     self.streams.borrow_mut().remove(&stream.id());
+                    stream.reset(h2::frame::Reason::INTERNAL_ERROR);
                     return Ok(());
                 }
             }
