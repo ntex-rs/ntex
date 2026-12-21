@@ -21,6 +21,7 @@ bitflags! {
         const KEEPALIVE_ENABLED = 0b0000_0100;
         /// the request payload is decoded
         const PAYLOAD           = 0b0000_1000;
+        const CONNECT           = 0b0001_0000;
     }
 }
 
@@ -298,6 +299,7 @@ impl Decoder for Codec {
             head.id = self.con_id;
             let mut flags = self.flags.get();
             flags.set(Flags::HEAD, head.method == Method::HEAD);
+            flags.set(Flags::CONNECT, head.method == Method::CONNECT);
             self.flags.set(flags);
             self.version.set(head.version);
 
@@ -349,6 +351,7 @@ impl Codec {
             dst,
             res,
             flags.contains(Flags::HEAD),
+            flags.contains(Flags::CONNECT),
             flags.contains(Flags::STREAM),
             self.version.get(),
             length,
@@ -640,6 +643,82 @@ mod tests {
             assert!(!data.contains("content-length"), "{status} {data:?}");
             assert!(!data.contains("transfer-encoding"), "{status} {data:?}");
         }
+    }
+
+    /// Encodes a response with a service-set `content-length: 10` to `req`,
+    /// sends `abc` as its body unless the response is complete, and returns
+    /// the head and the bytes after it.
+    fn encode_framing(req: &str, status: StatusCode, size: BodySize) -> (String, String) {
+        let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
+        let codec = Codec::new(0, cfg.get());
+        let mut buf = BytesMut::from(req);
+        codec.decode(&mut buf).unwrap().unwrap();
+        if req.starts_with("CONNECT") {
+            // the dispatcher passes a `CONNECT` request on as an upgrade
+            codec.reset_upgrade();
+        }
+
+        let mut res = Response::with_body(status, ());
+        res.headers_mut().insert(
+            crate::http::header::CONTENT_LENGTH,
+            crate::http::header::HeaderValue::from_static("10"),
+        );
+        let mut out = BytePages::default();
+        codec.encode(Message::Item((res, size)), &mut out).unwrap();
+        if !codec.is_body_complete() {
+            codec
+                .encode(Message::Chunk(Some(Bytes::from_static(b"abc"))), &mut out)
+                .unwrap();
+            codec.encode(Message::Chunk(None), &mut out).unwrap();
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = out.take() {
+            data.extend_from_slice(&chunk);
+        }
+        let data = String::from_utf8(data).unwrap();
+        let pos = data.find("\r\n\r\n").unwrap() + 4;
+        (data[..pos].to_string(), data[pos..].to_string())
+    }
+
+    /// STATEMENT: A 2xx response to `CONNECT` has no framing headers and its body
+    /// passes through unframed.
+    ///
+    /// HOW:
+    /// - Encode `200` and `202` responses to `CONNECT` with empty, sized and streaming
+    ///   bodies and a service-set length; check there are no framing headers and the
+    ///   body follows the head as is.
+    /// - Encode a sized `407` response to `CONNECT`; check it keeps its length.
+    #[crate::rt_test]
+    async fn test_connect_response_framing() {
+        let connect = "CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\n\r\n";
+
+        for status in [StatusCode::OK, StatusCode::ACCEPTED] {
+            for (size, body) in [
+                (BodySize::None, ""),
+                (BodySize::Empty, ""),
+                (BodySize::Sized(3), "abc"),
+                (BodySize::Stream, "abc"),
+            ] {
+                let (head, rest) = encode_framing(connect, status, size);
+                assert!(
+                    !head.contains("content-length"),
+                    "{status} {size:?} {head:?}"
+                );
+                assert!(
+                    !head.contains("transfer-encoding"),
+                    "{status} {size:?} {head:?}"
+                );
+                assert_eq!(rest, body, "{status} {size:?}");
+            }
+        }
+
+        let (head, rest) = encode_framing(
+            connect,
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            BodySize::Sized(3),
+        );
+        assert!(head.contains("\r\ncontent-length: 3\r\n"), "{head:?}");
+        assert_eq!(rest, "abc");
     }
 
     fn encode_stream(req: &str, res: Response<()>) -> (String, bool) {

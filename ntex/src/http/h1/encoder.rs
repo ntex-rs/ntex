@@ -261,6 +261,7 @@ impl<T: MessageType> MessageEncoder<T> {
         dst: &mut BytePages,
         message: &T,
         head: bool,
+        connect: bool,
         stream: bool,
         version: Version,
         length: BodySize,
@@ -268,29 +269,27 @@ impl<T: MessageType> MessageEncoder<T> {
         extra_headers: Option<&HeaderMap>,
         body: Option<&[u8]>,
     ) -> Result<ConnectionType, EncodeError> {
+        // a `101` response and a 2xx response to `CONNECT` have no framing
+        // headers, the connection carries another protocol or a tunnel after
+        // the head, see RFC 9110 section 8.6 and 15.2.2
+        let tunnel = message.status().is_some_and(|status| {
+            status == StatusCode::SWITCHING_PROTOCOLS || (connect && status.is_success())
+        });
+
         // a response with a bodyless status never sends body bytes
         let length = match message.status() {
             Some(status) if is_bodyless(status) => BodySize::None,
             // a response body without framing would be delimited by connection
             // close, see RFC 9112 section 6.3
-            Some(status)
-                if length == BodySize::None
-                    && !head
-                    && status != StatusCode::SWITCHING_PROTOCOLS =>
-            {
-                BodySize::Empty
-            }
+            Some(_) if length == BodySize::None && !head && !tunnel => BodySize::Empty,
             _ => length,
         };
 
         // transfer encoding
         let mut te = if head {
             TransferEncoding::empty()
-        } else if message.status() == Some(StatusCode::SWITCHING_PROTOCOLS)
-            && matches!(length, BodySize::Sized(_) | BodySize::Stream)
-        {
-            // a `101` response has no framing headers, its body belongs to
-            // the new protocol, see RFC 9110 section 15.2.2
+        } else if tunnel && matches!(length, BodySize::Sized(_) | BodySize::Stream) {
+            // the body belongs to the new protocol or the tunnel
             TransferEncoding::eof()
         } else {
             match length {
@@ -333,7 +332,8 @@ impl<T: MessageType> MessageEncoder<T> {
         };
 
         let mut writer = dst.writer();
-        message.encode_headers(&mut writer, version, length, ctype, extra_headers);
+        let framing = if tunnel { BodySize::None } else { length };
+        message.encode_headers(&mut writer, version, framing, ctype, extra_headers);
         if let Some(body) = body {
             match te.kind {
                 TransferEncodingKind::Length(remaining) if remaining > 0 => {
@@ -373,6 +373,7 @@ impl<T: MessageType> MessageEncoder<T> {
             dst,
             message,
             head,
+            false,
             stream,
             version,
             length,
@@ -384,11 +385,14 @@ impl<T: MessageType> MessageEncoder<T> {
 }
 
 impl MessageEncoder<Response<()>> {
+    /// `head` and `connect` tell whether the request method is `HEAD` or
+    /// `CONNECT`.
     pub(crate) fn encode_response(
         &self,
         dst: &mut BytePages,
         message: &Response<()>,
         head: bool,
+        connect: bool,
         stream: bool,
         version: Version,
         length: BodySize,
@@ -396,7 +400,7 @@ impl MessageEncoder<Response<()>> {
         body: Option<&[u8]>,
     ) -> Result<ConnectionType, EncodeError> {
         self.encode_inner(
-            dst, message, head, stream, version, length, ctype, None, body,
+            dst, message, head, connect, stream, version, length, ctype, None, body,
         )
     }
 }
@@ -414,6 +418,7 @@ impl MessageEncoder<RequestHead> {
         self.encode_inner(
             dst,
             message,
+            false,
             false,
             false,
             version,
@@ -1245,6 +1250,7 @@ mod tests {
             &res,
             false,
             false,
+            false,
             Version::HTTP_11,
             BodySize::Sized(5),
             ConnectionType::KeepAlive,
@@ -1263,6 +1269,7 @@ mod tests {
             &mut pages,
             &res,
             true,
+            false,
             false,
             Version::HTTP_11,
             BodySize::Sized(5),
@@ -1287,6 +1294,7 @@ mod tests {
                 &res,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Sized(5),
                 ConnectionType::KeepAlive,
@@ -1304,6 +1312,7 @@ mod tests {
         enc.encode_response(
             &mut pages,
             &res,
+            false,
             false,
             false,
             Version::HTTP_11,
@@ -1324,6 +1333,7 @@ mod tests {
             &res,
             false,
             false,
+            false,
             Version::HTTP_11,
             BodySize::Sized(3),
             ConnectionType::KeepAlive,
@@ -1339,6 +1349,7 @@ mod tests {
         enc.encode_response(
             &mut pages,
             &res,
+            false,
             false,
             false,
             Version::HTTP_11,
@@ -1359,6 +1370,7 @@ mod tests {
         enc.encode_response(
             &mut pages,
             &res,
+            false,
             false,
             false,
             Version::HTTP_11,
@@ -1389,6 +1401,7 @@ mod tests {
         enc.encode_response(
             &mut pages,
             &res,
+            false,
             false,
             false,
             Version::HTTP_11,
@@ -1534,6 +1547,7 @@ mod tests {
                 &res,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Sized(n),
                 ConnectionType::KeepAlive,
@@ -1558,6 +1572,7 @@ mod tests {
                 &res,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Empty,
                 ConnectionType::KeepAlive,
@@ -1573,6 +1588,7 @@ mod tests {
                 &mut pages,
                 &res,
                 true,
+                false,
                 false,
                 Version::HTTP_11,
                 BodySize::None,
@@ -1594,6 +1610,7 @@ mod tests {
                 &chunked_res,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Stream,
                 ConnectionType::KeepAlive,
@@ -1613,6 +1630,7 @@ mod tests {
             enc.encode_response(
                 &mut pages,
                 &unchunked,
+                false,
                 false,
                 false,
                 Version::HTTP_11,
@@ -1637,6 +1655,7 @@ mod tests {
             enc.encode_response(
                 &mut pages,
                 &h10,
+                false,
                 false,
                 false,
                 Version::HTTP_10,
@@ -1668,6 +1687,7 @@ mod tests {
                 &res,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Sized(12),
                 ConnectionType::KeepAlive,
@@ -1691,6 +1711,7 @@ mod tests {
                 &s101,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Sized(5),
                 ConnectionType::Upgrade,
@@ -1712,6 +1733,7 @@ mod tests {
                     &res,
                     false,
                     false,
+                    false,
                     Version::HTTP_11,
                     BodySize::Sized(10),
                     ConnectionType::KeepAlive,
@@ -1730,6 +1752,7 @@ mod tests {
                 &res404,
                 false,
                 false,
+                false,
                 Version::HTTP_11,
                 BodySize::Empty,
                 ConnectionType::KeepAlive,
@@ -1744,6 +1767,7 @@ mod tests {
             enc.encode_response(
                 &mut pages,
                 &res404,
+                false,
                 false,
                 false,
                 Version::HTTP_11,
@@ -1761,6 +1785,7 @@ mod tests {
             enc.encode_response(
                 &mut pages,
                 &res599,
+                false,
                 false,
                 false,
                 Version::HTTP_11,
@@ -1808,6 +1833,7 @@ mod tests {
                 enc.encode_response(
                     &mut pages,
                     &res,
+                    false,
                     false,
                     false,
                     Version::HTTP_11,
