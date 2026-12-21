@@ -908,6 +908,9 @@ fn prepare_response(head: &mut ResponseHead, size: &mut BodySize, connect: bool)
     // `204` and `304` responses never have a body, see RFC 9110 section 15.3.5 and 15.4.5
     if head.status == StatusCode::NO_CONTENT || head.status == StatusCode::NOT_MODIFIED {
         *size = BodySize::None;
+    } else if head.status == StatusCode::RESET_CONTENT {
+        // `205` has no content, see RFC 9110 section 15.3.6
+        *size = BodySize::Empty;
     }
     // a 2xx response to `CONNECT` has no length, see RFC 9110 section 8.6
     let tunnel = connect && head.status.is_success();
@@ -1276,9 +1279,9 @@ mod tests {
     ///   that header plus a custom header, a stale `content-length` and a `date`; check
     ///   that only the custom header, the original `date` and the sized
     ///   `content-length` remain.
-    /// - Prepare `Empty`, streaming and `204` sized responses without a `date`; check the
-    ///   `content-length` is `0`, removed and removed, the size becomes `None` for `204`,
-    ///   and a `date` is added.
+    /// - Prepare `Empty`, streaming and `204` and `205` sized responses without a `date`;
+    ///   check the `content-length` is `0`, removed, removed and `0`, the size becomes
+    ///   `None` for `204` and `Empty` for `205`, and a `date` is added.
     /// - Prepare responses to `CONNECT`; check a 2xx response has no `content-length`
     ///   and keeps its size, and a `407` response keeps its length.
     #[crate::rt_test]
@@ -1319,6 +1322,13 @@ mod tests {
                 BodySize::Sized(5),
                 None,
                 Some(BodySize::None),
+            ),
+            (
+                StatusCode::RESET_CONTENT,
+                false,
+                BodySize::Sized(5),
+                Some("0"),
+                Some(BodySize::Empty),
             ),
             (StatusCode::OK, true, BodySize::Empty, None, None),
             (StatusCode::ACCEPTED, true, BodySize::Sized(5), None, None),

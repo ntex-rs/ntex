@@ -721,6 +721,29 @@ mod tests {
         assert_eq!(rest, "abc");
     }
 
+    /// STATEMENT: A `205` response has zero-length content.
+    ///
+    /// HOW:
+    /// - Encode `205` responses to `GET` and `HEAD` with sized and streaming bodies and
+    ///   a service-set length.
+    /// - Check the head has one `content-length: 0` and no `transfer-encoding`, and
+    ///   no body follows it.
+    #[crate::rt_test]
+    async fn test_reset_content_framing() {
+        for req in [
+            "GET / HTTP/1.1\r\nhost: a\r\n\r\n",
+            "HEAD / HTTP/1.1\r\nhost: a\r\n\r\n",
+        ] {
+            for size in [BodySize::Sized(3), BodySize::Stream] {
+                let (head, rest) = encode_framing(req, StatusCode::RESET_CONTENT, size);
+                assert_eq!(head.matches("content-length").count(), 1, "{head:?}");
+                assert!(head.contains("\r\ncontent-length: 0\r\n"), "{head:?}");
+                assert!(!head.contains("transfer-encoding"), "{head:?}");
+                assert_eq!(rest, "", "{req:?} {size:?}");
+            }
+        }
+    }
+
     fn encode_stream(req: &str, res: Response<()>) -> (String, bool) {
         let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
         let codec = Codec::new(0, cfg.get());
