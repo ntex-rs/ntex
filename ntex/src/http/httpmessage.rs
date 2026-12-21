@@ -83,22 +83,25 @@ pub trait HttpMessage: Sized {
         }
     }
 
-    /// Returns whether `Transfer-Encoding` contains `chunked`.
+    /// Returns whether `chunked` is the final coding in `Transfer-Encoding`.
+    ///
+    /// All header values form one list of codings, see
+    /// [RFC 9112 section 6.1](https://www.rfc-editor.org/rfc/rfc9112#section-6.1).
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Header`] when the header value is not valid
+    /// Returns [`DecodeError::Header`] when a header value is not valid
     /// UTF-8.
     fn chunked(&self) -> Result<bool, DecodeError> {
-        if let Some(encodings) = self.message_headers().get(header::TRANSFER_ENCODING) {
-            if let Ok(s) = encodings.to_str() {
-                Ok(s.to_lowercase().contains("chunked"))
-            } else {
-                Err(DecodeError::Header)
+        let mut last = "";
+        for value in self.message_headers().get_all(header::TRANSFER_ENCODING) {
+            let value = value.to_str().map_err(|_| DecodeError::Header)?;
+            // empty list elements are allowed, see RFC 9110 section 5.6.1
+            if let Some(coding) = value.rsplit(',').map(str::trim).find(|c| !c.is_empty()) {
+                last = coding;
             }
-        } else {
-            Ok(false)
         }
+        Ok(last.eq_ignore_ascii_case("chunked"))
     }
 
     #[cfg(feature = "cookie")]
@@ -230,17 +233,41 @@ mod tests {
         );
     }
 
-    /// STATEMENT: Chunked detection handles absent, valid, and non-text transfer-encoding headers.
+    /// STATEMENT: Chunked detection is true only when `chunked` is the final coding
+    /// across all transfer-encoding values, and non-text values are errors.
     ///
     /// HOW:
-    /// - Query requests with each header form and verify false, true, and error results respectively.
+    /// - Query requests without the header, with single and multiple values, with
+    ///   other final codings or look-alike names, and with a non-text value.
+    /// - Verify false, true, and error results respectively.
     #[test]
     fn test_chunked() {
         let req = TestRequest::builder().build();
         assert!(!req.chunked().unwrap());
 
-        let req = TestRequest::with_header(header::TRANSFER_ENCODING, "chunked").build();
+        for (value, chunked) in [
+            ("chunked", true),
+            ("CHUNKED", true),
+            ("gzip, chunked", true),
+            ("gzip, chunked, ", true),
+            ("chunked, gzip", false),
+            ("xchunked", false),
+            ("chunked-ext", false),
+        ] {
+            let req = TestRequest::with_header(header::TRANSFER_ENCODING, value).build();
+            assert_eq!(req.chunked().unwrap(), chunked, "{value:?}");
+        }
+
+        let req = TestRequest::builder()
+            .header(header::TRANSFER_ENCODING, "gzip")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .build();
         assert!(req.chunked().unwrap());
+        let req = TestRequest::builder()
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::TRANSFER_ENCODING, "gzip")
+            .build();
+        assert!(!req.chunked().unwrap());
 
         let req = TestRequest::builder()
             .header(
