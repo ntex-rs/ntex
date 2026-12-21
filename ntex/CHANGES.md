@@ -19,6 +19,9 @@
 * http: `HttpMessage::chunked()` checks that `chunked` is the final transfer
   coding across all `Transfer-Encoding` headers
 
+* http: Omit `Content-Length` and `Transfer-Encoding` from 2xx responses to
+  `CONNECT`
+
 ## [4.13.3] - 2026-12-20
 
 * http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,

@@ -278,7 +278,7 @@ impl<Err> PublishService<Err> {
 
         let mut res = Response::new(status).drop_body();
         let head = res.head_mut();
-        prepare_response(head, &mut BodySize::Empty);
+        prepare_response(head, &mut BodySize::Empty, false);
         if stream.send_response(status, &head.headers, true).is_err() {
             stream.reset(h2::frame::Reason::INTERNAL_ERROR);
         } else if !eof {
@@ -393,7 +393,7 @@ impl<Err> PublishService<Err> {
                 let mut res = Response::new(status).drop_body();
                 let head = res.head_mut();
                 h2::release_header_map(mem::replace(&mut head.headers, headers));
-                prepare_response(head, &mut BodySize::Empty);
+                prepare_response(head, &mut BodySize::Empty, target.method == Method::CONNECT);
                 let reason = if stream.send_response(status, &head.headers, true).is_err() {
                     h2::frame::Reason::INTERNAL_ERROR
                 } else {
@@ -439,6 +439,7 @@ impl<Err> PublishService<Err> {
         };
 
         let is_head_req = target.method == Method::HEAD;
+        let is_connect_req = target.method == Method::CONNECT;
         let head = req.head_mut();
         head.set_stream(stream.clone());
         head.uri = target.uri;
@@ -455,6 +456,7 @@ impl<Err> PublishService<Err> {
             stream,
             req,
             is_head_req,
+            is_connect_req,
         }
     }
 
@@ -553,6 +555,7 @@ struct NewRequest {
     stream: h2::StreamRef,
     req: Request,
     is_head_req: bool,
+    is_connect_req: bool,
 }
 
 impl<Err> Service<(), h2::Message> for PublishService<Err>
@@ -604,6 +607,7 @@ where
                 stream,
                 req,
                 is_head_req,
+                is_connect_req,
             } = match start {
                 Start::Done(result) => return result,
                 Start::Request(req) => req,
@@ -630,7 +634,7 @@ where
 
             let head = res.head_mut();
             let mut size = body.size();
-            prepare_response(head, &mut size);
+            prepare_response(head, &mut size, is_connect_req);
 
             #[cfg(feature = "trace")]
             log::debug!(
@@ -899,12 +903,14 @@ fn expect_continue(headers: &HeaderMap) -> bool {
     })
 }
 
-fn prepare_response(head: &mut ResponseHead, size: &mut BodySize) {
+fn prepare_response(head: &mut ResponseHead, size: &mut BodySize, connect: bool) {
     // Content length
     // `204` and `304` responses never have a body, see RFC 9110 section 15.3.5 and 15.4.5
     if head.status == StatusCode::NO_CONTENT || head.status == StatusCode::NOT_MODIFIED {
         *size = BodySize::None;
     }
+    // a 2xx response to `CONNECT` has no length, see RFC 9110 section 8.6
+    let tunnel = connect && head.status.is_success();
 
     // Find the headers to update in one pass, a lookup hashes the name even
     // if the header is absent
@@ -923,17 +929,17 @@ fn prepare_response(head: &mut ResponseHead, size: &mut BodySize) {
     }
 
     match size {
-        BodySize::None | BodySize::Stream => {
+        BodySize::Empty if !tunnel => head
+            .headers
+            .insert(header::CONTENT_LENGTH, ZERO_CONTENT_LENGTH),
+        BodySize::Sized(len) if !tunnel => {
+            head.headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(*len));
+        }
+        _ => {
             if has_length {
                 head.headers.remove(header::CONTENT_LENGTH);
             }
-        }
-        BodySize::Empty => head
-            .headers
-            .insert(header::CONTENT_LENGTH, ZERO_CONTENT_LENGTH),
-        BodySize::Sized(len) => {
-            head.headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(*len));
         }
     }
 
@@ -1273,6 +1279,8 @@ mod tests {
     /// - Prepare `Empty`, streaming and `204` sized responses without a `date`; check the
     ///   `content-length` is `0`, removed and removed, the size becomes `None` for `204`,
     ///   and a `date` is added.
+    /// - Prepare responses to `CONNECT`; check a 2xx response has no `content-length`
+    ///   and keeps its size, and a `407` response keeps its length.
     #[crate::rt_test]
     async fn test_prepare_response() {
         for name in [
@@ -1290,7 +1298,7 @@ mod tests {
             hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
 
             let mut size = BodySize::Sized(5);
-            prepare_response(&mut head, &mut size);
+            prepare_response(&mut head, &mut size, false);
             assert_eq!(size, BodySize::Sized(5));
             assert!(!head.headers.contains_key(&name), "{name}");
             assert_eq!(head.headers.len(), 3, "{name}");
@@ -1302,24 +1310,38 @@ mod tests {
             );
         }
 
-        for (status, mut size, len) in [
-            (StatusCode::OK, BodySize::Empty, Some("0")),
-            (StatusCode::OK, BodySize::Stream, None),
-            (StatusCode::NO_CONTENT, BodySize::Sized(5), None),
+        for (status, connect, mut size, len, new_size) in [
+            (StatusCode::OK, false, BodySize::Empty, Some("0"), None),
+            (StatusCode::OK, false, BodySize::Stream, None, None),
+            (
+                StatusCode::NO_CONTENT,
+                false,
+                BodySize::Sized(5),
+                None,
+                Some(BodySize::None),
+            ),
+            (StatusCode::OK, true, BodySize::Empty, None, None),
+            (StatusCode::ACCEPTED, true, BodySize::Sized(5), None, None),
+            (
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                true,
+                BodySize::Sized(5),
+                Some("5"),
+                None,
+            ),
         ] {
             let mut head = ResponseHead::new(status, Version::HTTP_2);
             head.headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static("100"));
-            prepare_response(&mut head, &mut size);
-            if status == StatusCode::NO_CONTENT {
-                assert_eq!(size, BodySize::None);
-            }
+            let old_size = size;
+            prepare_response(&mut head, &mut size, connect);
+            assert_eq!(size, new_size.unwrap_or(old_size), "{status}");
             assert_eq!(
                 head.headers
                     .get(header::CONTENT_LENGTH)
                     .map(|v| v.to_str().unwrap()),
                 len,
-                "{status}"
+                "{status} {connect}"
             );
             assert!(head.headers.contains_key(header::DATE), "{status}");
         }
