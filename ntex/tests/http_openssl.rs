@@ -14,7 +14,7 @@ use ntex::service::cfg::SharedCfg;
 use ntex::time::{Millis, Seconds, sleep, timeout};
 use ntex::util::{Bytes, BytesMut, Either, select};
 use ntex::ws::{self, handshake_response};
-use ntex::{channel::oneshot, client, rt, web::error::InternalError};
+use ntex::{channel::oneshot, rt, web::error::InternalError};
 use ntex_tls::TlsConfig;
 
 async fn load_body<S>(stream: S) -> Result<BytesMut, PayloadError>
@@ -765,11 +765,13 @@ async fn test_ws_transport() {
     assert_eq!(item, ws::Frame::Close(Some(ws::CloseCode::Away.into())));
 }
 
-/// STATEMENT: Graceful HTTP/2 shutdown waits for active handlers to finish through OpenSSL.
+/// STATEMENT: Graceful HTTP/2 shutdown waits for active handlers to finish and sends their
+/// responses through OpenSSL.
 ///
 /// HOW:
 /// - Start two delayed requests and assert both handlers are active before `stop(true)`.
-/// - Assert the client tasks observe their expected success and HTTP/2 error outcomes, and the active-handler counter is `0` after shutdown.
+/// - Assert the active-handler counter is `0` after shutdown and both requests receive
+///   `200` responses.
 #[ntex::test]
 async fn test_h2_graceful_shutdown() -> io::Result<()> {
     let count = Arc::new(AtomicUsize::new(0));
@@ -795,19 +797,16 @@ async fn test_h2_graceful_shutdown() -> io::Result<()> {
         )
     });
 
-    let req = srv.srequest(Method::GET, "/");
-    rt::spawn(async move {
-        assert!(req.send().await.is_ok());
-        sleep(Millis(100000)).await;
-    });
-    let req = srv.srequest(Method::GET, "/");
-    rt::spawn(async move {
-        assert!(matches!(
-            req.send().await.err().unwrap().into_error(),
-            client::error::ClientError::H2 { .. }
-        ));
-        sleep(Millis(100000)).await;
-    });
+    // the outcomes are checked here, a panic in a spawned task may not fail the test
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        let req = srv.srequest(Method::GET, "/");
+        let (tx, rx) = oneshot::channel();
+        rt::spawn(async move {
+            let _ = tx.send(req.send().await.ok().map(|res| res.status()));
+        });
+        responses.push(rx);
+    }
     let _ = rx.await;
     assert_eq!(count.load(Ordering::Relaxed), 2);
 
@@ -819,5 +818,9 @@ async fn test_h2_graceful_shutdown() -> io::Result<()> {
 
     let _ = rx.await;
     assert_eq!(count.load(Ordering::Relaxed), 0);
+    for rx in responses {
+        let status = timeout(Millis(5000), rx).await.unwrap().unwrap();
+        assert_eq!(status, Some(StatusCode::OK));
+    }
     Ok(())
 }
