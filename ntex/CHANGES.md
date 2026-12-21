@@ -13,6 +13,9 @@
 * http: Send exactly the declared length of a sized HTTP/2 response body, and
   reset the stream if the body ends early
 
+* http: Remove `Content-Length` from responses that `Compress` encodes while
+  streaming
+
 ## [4.13.3] - 2026-12-20
 
 * http: `Compress` compresses in-memory response bodies under 16 KiB (`gzip`,
