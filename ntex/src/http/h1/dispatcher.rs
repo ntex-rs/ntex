@@ -75,7 +75,8 @@ struct DispatcherInner<F, B, Err> {
     control: Option<Pipeline<Control<F, Err>, ControlAck<F>, DispatchError>>,
     payload: Option<PayloadSender>,
     pending_payload_error: Option<PayloadFailure>,
-    /// The response head is sent and its body is not complete
+    /// The response head of the current request is sent, an error response
+    /// is not possible
     response_started: bool,
 }
 
@@ -226,21 +227,23 @@ where
                     }
                 }
                 // consume request's payload
-                State::ReadPayload => {
-                    let result = inner.poll_request_payload(cx);
-                    if let Some(st) = inner.check_disconnect() {
-                        st
-                    } else {
-                        // a partially decoded payload keeps reading the payload
-                        ready!(result).unwrap_or_else(|| {
+                State::ReadPayload => match inner.poll_request_payload(cx) {
+                    // the payload failure is reported to the control service
+                    Poll::Ready(Some(st)) => st,
+                    result => {
+                        if let Some(st) = inner.check_disconnect() {
+                            st
+                        } else {
+                            ready!(result);
+                            // a partially decoded payload keeps reading the payload
                             if inner.payload.is_some() {
                                 State::ReadPayload
                             } else {
                                 inner.next_request()
                             }
-                        })
+                        }
                     }
-                }
+                },
                 // send response body
                 State::SendPayload { body } => {
                     ready!(inner.poll_send_payload(cx, body))
@@ -412,6 +415,7 @@ where
                 Err(RecvError::Decoder(err)) => {
                     // Malformed requests, respond with 400
                     log::trace!("{}: Malformed request: {:?}", self.io.tag(), err);
+                    self.codec.set_failed_method();
                     self.ctl_proto_err(err.into())
                 }
                 Err(RecvError::PeerGone(err)) => {
@@ -461,9 +465,10 @@ where
             msg,
             size
         );
-        // close connection if payload stream is dropped and not consumed, or
-        // the connection is going to be closed after the response
+        // close connection if payload stream is failed, or dropped and not
+        // consumed, or the connection is going to be closed after the response
         if !matches!(self.disconnect, Disconnect::None)
+            || self.pending_payload_error.is_some()
             || self.config.is_shutdown()
             || self
                 .payload
@@ -519,7 +524,8 @@ where
                 Err(err) => self.ctl_proto_err(err.into()),
             }
         } else {
-            self.ctl_peer_gone(None)
+            // reports the closed connection, the body is not polled
+            State::SendPayload { body }
         }
     }
 
@@ -528,33 +534,28 @@ where
         cx: &mut Context<'_>,
         body: &mut ResponseBody<B>,
     ) -> Poll<State<F, B, Err>> {
-        let payload_err = if let Some(err) = self.pending_payload_error.take() {
-            Some(err)
-        } else if !self.io.is_active() {
-            return Poll::Ready(self.ctl_peer_gone(None));
-        } else if !matches!(self.disconnect, Disconnect::Pending(_))
+        if self.pending_payload_error.is_none()
+            && !matches!(self.disconnect, Disconnect::Pending(_))
             && let Poll::Ready(Err(err)) = self.poll_request_payload_inner(cx)
         {
-            Some(err)
-        } else {
-            None
-        };
-        match payload_err {
-            // peer is gone or write timeout, the response cannot be completed
-            Some(PayloadFailure::PeerGone(err)) => return Poll::Ready(self.ctl_peer_gone(err)),
-            // the response head is sent, an error response is not possible,
-            // finish the response and then stop
-            Some(PayloadFailure::Protocol(err)) => {
-                log::trace!("{}: Request payload error: {:?}", self.io.tag(), err);
-                self.disconnect = Disconnect::Sent;
-            }
-            None => (),
+            log::trace!("{}: Request payload error: {:?}", self.io.tag(), err);
+            self.pending_payload_error = Some(err);
+        }
+        // peer is gone or write timeout, the response cannot be completed.
+        // after other failures the response is finished first, an error
+        // response is not possible
+        if matches!(
+            self.pending_payload_error,
+            Some(PayloadFailure::PeerGone(_))
+        ) && let Some(st) = self.take_payload_error()
+        {
+            return Poll::Ready(st);
         }
         loop {
             // encoding is a no-op once the transport is closing, the body
             // would be polled without write backpressure
             if !self.io.is_active() {
-                return Poll::Ready(self.ctl_peer_gone(None));
+                return Poll::Ready(self.ctl_closed(cx));
             }
             if self.io.is_wr_backpressure() {
                 if let Err(err) = ready!(self.poll_flush_timed(cx)) {
@@ -639,32 +640,39 @@ where
             Poll::Ready(st)
         } else {
             // check for io changes, it could be close while waiting for service call
-            let Poll::Ready(status) = self.io.poll_status_update(cx) else {
-                // write backpressure can be disabled by the status update
-                self.release_write_timer();
-                // suspends or resumes the write timer on a filter pause
-                if self.timers.active.is_write() {
-                    self.timers
-                        .start_write(&self.io, self.codec.cfg.write_timeout);
-                }
-                return Poll::Pending;
-            };
-            match status {
-                IoStatusUpdate::Timeout if self.timers.active.is_write() => {
-                    if let Err(err) = self.write_timer_expired() {
-                        Poll::Ready(self.ctl_peer_gone(Some(err)))
-                    } else {
-                        Poll::Pending
-                    }
-                }
-                IoStatusUpdate::Timeout => Poll::Pending,
-                IoStatusUpdate::WriteBackpressure => {
-                    self.timers
-                        .start_write(&self.io, self.codec.cfg.write_timeout);
+            let err = ready!(self.poll_peer_gone(cx));
+            Poll::Ready(self.ctl_peer_gone(err))
+        }
+    }
+
+    /// Waits until the peer is gone while no input is read, write
+    /// backpressure is bounded by the write timeout.
+    fn poll_peer_gone(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Error>> {
+        let Poll::Ready(status) = self.io.poll_status_update(cx) else {
+            // write backpressure can be disabled by the status update
+            self.release_write_timer();
+            // suspends or resumes the write timer on a filter pause
+            if self.timers.active.is_write() {
+                self.timers
+                    .start_write(&self.io, self.codec.cfg.write_timeout);
+            }
+            return Poll::Pending;
+        };
+        match status {
+            IoStatusUpdate::Timeout if self.timers.active.is_write() => {
+                if let Err(err) = self.write_timer_expired() {
+                    Poll::Ready(Some(err))
+                } else {
                     Poll::Pending
                 }
-                IoStatusUpdate::PeerGone(e) => Poll::Ready(self.ctl_peer_gone(e)),
             }
+            IoStatusUpdate::Timeout => Poll::Pending,
+            IoStatusUpdate::WriteBackpressure => {
+                self.timers
+                    .start_write(&self.io, self.codec.cfg.write_timeout);
+                Poll::Pending
+            }
+            IoStatusUpdate::PeerGone(err) => Poll::Ready(err),
         }
     }
 
@@ -828,7 +836,7 @@ where
             }
             Poll::Pending => {
                 self.timers.pause_payload(&self.io);
-                Poll::Pending
+                self.poll_payload_peer_gone(cx)
             }
             Poll::Ready(bstream::Status::Dropped | bstream::Status::Eof) => {
                 // service call is not interested in payload
@@ -836,9 +844,17 @@ where
                 // connection
                 self.payload = None;
                 self.set_disconnect(ServiceDisconnectReason::PayloadDropped);
-                Poll::Pending
+                self.poll_payload_peer_gone(cx)
             }
         }
+    }
+
+    /// Waits until the peer is gone while the request payload is not read,
+    /// then fails the payload.
+    fn poll_payload_peer_gone(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), PayloadFailure>> {
+        let err = ready!(self.poll_peer_gone(cx));
+        self.set_payload_error(PayloadError::Incomplete(err.as_ref().map(clone_io_error)));
+        Poll::Ready(Err(PayloadFailure::PeerGone(err)))
     }
 
     /// Flushes output during write backpressure, bounded by the write
@@ -935,6 +951,7 @@ where
         if self.timers.active == Timer::Headers {
             self.handle_timeout().map_err(|err| {
                 log::trace!("{}: Slow request timeout", self.io.tag());
+                self.codec.set_failed_method();
                 self.ctl_proto_err(err)
             })
         } else if self.start_headers_timer(
@@ -1014,11 +1031,13 @@ where
         }
     }
 
-    /// Handles a sent response: reports a pending disconnect, or reads
-    /// the rest of the request payload, or the next request.
+    /// Handles a sent response: reports a pending disconnect or a payload
+    /// failure, or reads the rest of the request payload, or the next request.
     fn response_done(&mut self) -> State<F, B, Err> {
-        self.response_started = false;
+        self.response_started = true;
         if let Some(st) = self.check_disconnect() {
+            st
+        } else if let Some(st) = self.take_payload_error() {
             st
         } else if self.payload.is_some() {
             self.start_payload_timer();
@@ -1031,6 +1050,7 @@ where
     /// Reads the next request, unless the last response closes the
     /// connection, then pipelined requests are not processed.
     fn next_request(&mut self) -> State<F, B, Err> {
+        self.response_started = false;
         // reading a request reports the shutdown
         if self.codec.keepalive() || self.config.is_shutdown() {
             self.codec.reset_method();
@@ -1071,10 +1091,9 @@ where
         match result {
             ControlResult::Publish(req) => self.publish(req),
             // the response head is sent, an error response would be written
-            // into the unfinished body
+            // into the unfinished body or follow the complete response
             ControlResult::ProtocolError(..) if self.response_started => {
-                log::trace!("{}: Response is incomplete, close", self.io.tag());
-                self.response_started = false;
+                log::trace!("{}: Response is already sent, close", self.io.tag());
                 self.io.close();
                 self.stop()
             }
@@ -1171,6 +1190,17 @@ where
             CloseReason::PeerGone
         });
         self.ctl_disconnect(Control::peer_gone(err))
+    }
+
+    /// Reports a closed connection with its transport error, the request
+    /// payload cannot be completed.
+    fn ctl_closed(&mut self, cx: &mut Context<'_>) -> State<F, B, Err> {
+        let err = match self.io.poll_status_update(cx) {
+            Poll::Ready(IoStatusUpdate::PeerGone(err)) => err,
+            _ => None,
+        };
+        self.set_payload_error(PayloadError::Incomplete(err.as_ref().map(clone_io_error)));
+        self.ctl_peer_gone(err)
     }
 
     fn ctl_svc_disconnect(&mut self, reason: ServiceDisconnectReason) -> State<F, B, Err> {
@@ -4151,10 +4181,13 @@ mod tests {
     /// HOW:
     /// - Reject the request with `403` while retaining its body reader.
     /// - Verify payload-reading state/timing and eventual dispatcher completion without dropping the retained reader.
+    /// - Verify the control service gets one `ProtocolError::SlowPayloadTimeout` and nothing follows the response.
     #[crate::rt_test]
     async fn test_payload_timer_starts_after_expect_response() {
         let stash = Rc::new(RefCell::new(None));
         let stash2 = stash.clone();
+        let timeouts = Rc::new(Cell::new(0));
+        let timeouts2 = timeouts.clone();
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(1024);
         let config: SharedCfg = SharedCfg::new("SVC")
@@ -4172,6 +4205,10 @@ mod tests {
                 (),
                 fn_service(move |req: Control<Base, io::Error>| {
                     let stash = stash2.clone();
+                    if let Control::Disconnect(Reason::ProtocolError(e)) = &req {
+                        assert!(matches!(e.get_ref(), ProtocolError::SlowPayloadTimeout));
+                        timeouts2.set(timeouts2.get() + 1);
+                    }
                     async move {
                         if let Control::Request(mut req) = req {
                             // keep the payload stream alive
@@ -4198,6 +4235,8 @@ mod tests {
         let res = timeout(Millis(3500), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
         assert!(res.unwrap().is_ok());
         assert!(stash.borrow().is_some());
+        assert_eq!(timeouts.get(), 1);
+        assert!(client.read_any().is_empty());
     }
 
     /// STATEMENT: Peer loss during pending request control prevents application dispatch and reports one disconnect.
@@ -5555,8 +5594,9 @@ mod tests {
     /// HOW:
     /// - Complete a `HEAD` request, then send a malformed request, or a partial request head
     ///   that times out; check the control service's response arrives with its body.
-    /// - Fail a `HEAD` request in the application service; check the same response has a
-    ///   length and no body.
+    /// - Fail a `HEAD` request in the application service, or send one with a malformed request
+    ///   line, target or header, or an incomplete head; check the same response has a length
+    ///   and no body.
     #[crate::rt_test]
     async fn test_error_response_body_after_head() {
         const HEAD: &str = "HEAD / HTTP/1.1\r\nhost: a\r\n\r\n";
@@ -5566,6 +5606,10 @@ mod tests {
             (Some(HEAD), "GET / HTTP/9\r\n\r\n", "failed", "decode"),
             (Some(HEAD), "GET / HTTP/1.1\r\nhost:", "failed", &slow),
             (None, "HEAD /err HTTP/1.1\r\nhost: a\r\n\r\n", "", "error"),
+            (None, "HEAD / HTTP/9\r\n\r\n", "", "decode"),
+            (None, "HEAD http://[ HTTP/1.1\r\n\r\n", "", "decode"),
+            (None, "HEAD / HTTP/1.1\r\n\r\n", "", "decode"),
+            (Some(HEAD), "HEAD / HTTP/1.1\r\nhost:", "", &slow),
         ] {
             let (client, server) = IoTest::create();
             client.remote_buffer_cap(4096);
@@ -5827,6 +5871,336 @@ mod tests {
         wait_until(Millis(1000), || done.get()).await;
         assert!(done.get());
         assert!(client.read_any().is_empty());
+    }
+
+    /// STATEMENT: A transport error is noticed while a service call holds its request payload
+    /// unread, or has dropped it, and fails the held payload.
+    ///
+    /// HOW:
+    /// - Run the dispatcher with a slow service call that holds a payload over the
+    ///   backpressure threshold, or drops the payload at once, then reset the connection.
+    /// - Verify the peer-loss event and the dispatcher completion before the call finishes.
+    /// - Verify the held payload yields its buffered data, then `PayloadError::Incomplete`.
+    #[crate::rt_test]
+    async fn test_peer_gone_while_payload_is_not_read() {
+        for hold in [true, false] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let received = Rc::new(RefCell::new(None));
+            let received2 = received.clone();
+            let h1 = ctl_h1(
+                server,
+                &ev,
+                async move |mut req: Request| {
+                    let mut pl = hold.then_some(req.take_payload());
+                    sleep(Millis(300)).await;
+                    let mut size = 0;
+                    let mut err = None;
+                    if let Some(pl) = &mut pl {
+                        while let Some(item) = stream_recv(pl).await {
+                            match item {
+                                Ok(chunk) => size += chunk.len(),
+                                Err(e) => err = Some(e),
+                            }
+                        }
+                    }
+                    *received2.borrow_mut() = Some((size, err));
+                    Ok(Response::Ok().build())
+                },
+                |msg| Ok(msg.ack()),
+            );
+            let stopped = Rc::new(Cell::new(false));
+            let stopped2 = stopped.clone();
+            crate::rt::spawn(async move {
+                assert!(h1.await.is_ok());
+                stopped2.set(true);
+            });
+
+            client.write("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 100000\r\n\r\n");
+            client.write(vec![b'x'; 40_000]);
+            sleep(Millis(50)).await;
+            assert_eq!(events(&ev), ["request"], "hold: {hold}");
+
+            client.read_error(io::Error::from(io::ErrorKind::ConnectionReset));
+            wait_until(Millis(100), || stopped.get()).await;
+            assert!(stopped.get(), "hold: {hold}");
+            assert!(received.borrow().is_none(), "hold: {hold}");
+            assert_eq!(events(&ev), ["request", "peer-gone:true"]);
+
+            wait_until(Millis(1000), || received.borrow().is_some()).await;
+            let (size, err) = received.borrow_mut().take().unwrap();
+            if hold {
+                assert!(size >= 32 * 1024, "{size}");
+                assert!(
+                    matches!(err, Some(PayloadError::Incomplete(Some(_)))),
+                    "{err:?}"
+                );
+            }
+            assert!(client.read_any().is_empty());
+        }
+    }
+
+    /// STATEMENT: A request payload failure after the response is reported to the control
+    /// service and does not produce a second response.
+    ///
+    /// HOW:
+    /// - Send a complete response while the application holds the unfinished payload.
+    /// - Reset the connection with the payload below or over the backpressure threshold,
+    ///   or send a malformed chunk.
+    /// - Verify the disconnect event, the dispatcher completion while the payload is still
+    ///   held, and that nothing follows the response.
+    #[crate::rt_test]
+    async fn test_payload_failure_after_response() {
+        for (size, reset, event) in [
+            (10, true, "peer-gone:true"),
+            (40_000, true, "peer-gone:true"),
+            (10, false, "decode"),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let held = Rc::new(RefCell::new(None));
+            let held2 = held.clone();
+            let h1 = ctl_h1(
+                server,
+                &ev,
+                async move |mut req: Request| {
+                    *held2.borrow_mut() = Some(req.take_payload());
+                    Ok(Response::Ok().body("ok"))
+                },
+                |msg| Ok(msg.ack()),
+            );
+            let stopped = Rc::new(Cell::new(false));
+            let stopped2 = stopped.clone();
+            crate::rt::spawn(async move {
+                assert!(h1.await.is_ok());
+                stopped2.set(true);
+            });
+
+            client.write("POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n");
+            client.write(format!("{size:x}\r\n{}\r\n", "x".repeat(size)));
+            sleep(Millis(50)).await;
+            let buf = client.read_any();
+            assert!(buf.starts_with(b"HTTP/1.1 200 OK\r\n"), "{buf:?}");
+            assert!(buf.ends_with(b"\r\n\r\nok"), "{buf:?}");
+            assert_eq!(events(&ev), ["request"]);
+            assert!(!stopped.get());
+
+            if reset {
+                client.read_error(io::Error::from(io::ErrorKind::ConnectionReset));
+            } else {
+                client.write("zz\r\n");
+            }
+            wait_until(Millis(1000), || stopped.get()).await;
+            assert!(stopped.get(), "size: {size}, reset: {reset}");
+            assert_eq!(events(&ev), ["request", event]);
+            assert!(held.borrow().is_some());
+            let buf = client.read_any();
+            assert!(buf.is_empty(), "{buf:?}");
+        }
+    }
+
+    /// STATEMENT: A failure while the response body is sent is reported to the control service
+    /// with its cause and fails the held request payload.
+    ///
+    /// HOW:
+    /// - Stream a response in two chunks while the application holds the unfinished payload,
+    ///   and send a malformed chunk or reset the connection between the chunks.
+    /// - After a malformed chunk, verify the complete response, then one decode event and no
+    ///   second response.
+    /// - After a reset, verify the peer-loss event and the payload error have the I/O error.
+    #[crate::rt_test]
+    async fn test_failure_while_response_body_is_sent() {
+        for (reset, event) in [(false, "decode"), (true, "peer-gone:true")] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let held = Rc::new(RefCell::new(None));
+            let held2 = held.clone();
+            let (tx, rx) = crate::channel::mpsc::channel::<Result<Bytes, io::Error>>();
+            let rx = RefCell::new(Some(rx));
+            let h1 = ctl_h1(
+                server,
+                &ev,
+                async move |mut req: Request| {
+                    *held2.borrow_mut() = Some(req.take_payload());
+                    Ok(Response::Ok().streaming(rx.borrow_mut().take().unwrap()))
+                },
+                |msg| Ok(msg.ack()),
+            );
+            let stopped = Rc::new(Cell::new(false));
+            let stopped2 = stopped.clone();
+            crate::rt::spawn(async move {
+                assert!(h1.await.is_ok());
+                stopped2.set(true);
+            });
+
+            tx.send(Ok(Bytes::from_static(b"one"))).unwrap();
+            client.write("POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n");
+            client.write("2\r\nab\r\n");
+            sleep(Millis(50)).await;
+            let buf = client.read_any();
+            assert!(buf.ends_with(b"\r\n\r\n3\r\none\r\n"), "{buf:?}");
+
+            if reset {
+                client.read_error(io::Error::from(io::ErrorKind::ConnectionReset));
+            } else {
+                client.write("zz\r\n");
+                sleep(Millis(50)).await;
+                assert_eq!(events(&ev), ["request"]);
+                assert!(!stopped.get());
+                tx.send(Ok(Bytes::from_static(b"two"))).unwrap();
+                drop(tx);
+            }
+            wait_until(Millis(1000), || stopped.get()).await;
+            assert!(stopped.get(), "reset: {reset}");
+            assert_eq!(events(&ev), ["request", event]);
+            let buf = client.read_any();
+            let rest: &[u8] = if reset { b"" } else { b"3\r\ntwo\r\n0\r\n\r\n" };
+            assert_eq!(buf, rest);
+
+            let mut held = held.borrow_mut().take().unwrap();
+            assert_eq!(stream_recv(&mut held).await.unwrap().unwrap(), "ab");
+            let err = stream_recv(&mut held).await.unwrap().unwrap_err();
+            if reset {
+                assert!(matches!(err, PayloadError::Incomplete(Some(_))), "{err:?}");
+            } else {
+                assert!(matches!(err, PayloadError::Decode(_)), "{err:?}");
+            }
+        }
+    }
+
+    /// STATEMENT: A failure during a control call that ends with a response is reported to the
+    /// control service, and the response is the last one of the connection.
+    ///
+    /// HOW:
+    /// - Delay the answer to a request, and send a malformed chunk or reset the connection
+    ///   meanwhile, then answer with a response with or without a body.
+    /// - After a malformed chunk, verify a single response with `connection: close`, then one
+    ///   decode event.
+    /// - After a reset, verify no response and a peer-loss event with the I/O error.
+    #[crate::rt_test]
+    async fn test_failure_before_control_response() {
+        const POST: &str = "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n";
+        const GET: &str = "GET / HTTP/1.1\r\nhost: a\r\n\r\n";
+
+        for (req, reset, body) in [
+            (POST, false, ""),
+            (POST, false, "failed"),
+            (POST, true, ""),
+            (GET, true, ""),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let ev2 = ev.clone();
+            let h1 = Dispatcher::<_, body::Body, io::Error>::new(
+                0,
+                nio::Io::new(server, SharedCfg::default()),
+                Pipeline::new(
+                    (),
+                    fn_service(async |_| Ok::<_, io::Error>(Response::Ok().build())),
+                ),
+                Some(Pipeline::new(
+                    (),
+                    fn_service(move |msg: Control<Base, io::Error>| {
+                        let ev = ev2.clone();
+                        async move {
+                            let name = match msg {
+                                Control::Request(req) => {
+                                    sleep(Millis(100)).await;
+                                    let res = Response::Forbidden().body(body);
+                                    return Ok::<_, DispatchError>(req.fail_with(res));
+                                }
+                                Control::Disconnect(Reason::ProtocolError(_)) => "protocol",
+                                Control::Disconnect(Reason::PeerGone(ref p)) => {
+                                    if p.get_ref().is_some() {
+                                        "peer-gone:true"
+                                    } else {
+                                        "peer-gone:false"
+                                    }
+                                }
+                                _ => "other",
+                            };
+                            ev.borrow_mut().push(name.to_string());
+                            Ok(msg.ack())
+                        }
+                    }),
+                )),
+                DispatcherConfig::default(),
+            );
+            let stopped = Rc::new(Cell::new(false));
+            let stopped2 = stopped.clone();
+            crate::rt::spawn(async move {
+                assert!(h1.await.is_ok());
+                stopped2.set(true);
+            });
+
+            client.write(req);
+            sleep(Millis(30)).await;
+            if reset {
+                client.read_error(io::Error::from(io::ErrorKind::ConnectionReset));
+            } else {
+                client.write("zz\r\n");
+            }
+            wait_until(Millis(1000), || stopped.get()).await;
+            assert!(stopped.get(), "{req:?}, reset: {reset}");
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            if reset {
+                assert_eq!(events(&ev), ["peer-gone:true"], "{req:?}");
+                assert!(buf.is_empty(), "{buf:?}");
+            } else {
+                assert_eq!(events(&ev), ["protocol"], "{body:?}");
+                let (head, rest) = buf.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{buf:?}");
+                assert!(head.contains("\r\nconnection: close"), "{buf:?}");
+                assert_eq!(rest, body);
+            }
+        }
+    }
+
+    /// STATEMENT: A malformed request gets an error response after a previous response that was
+    /// sent before its request payload was complete.
+    ///
+    /// HOW:
+    /// - Respond while the application holds the unfinished payload, then complete the payload.
+    /// - Send a malformed request and verify the `400` response and the decode event.
+    #[crate::rt_test]
+    async fn test_error_response_after_early_response() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let ev = Events::default();
+        let held = Rc::new(RefCell::new(None));
+        let held2 = held.clone();
+        let h1 = ctl_h1(
+            server,
+            &ev,
+            async move |mut req: Request| {
+                *held2.borrow_mut() = Some(req.take_payload());
+                Ok(Response::Ok().body("ok"))
+            },
+            |msg| Ok(msg.ack()),
+        );
+        crate::rt::spawn(async move {
+            let _ = h1.await;
+        });
+
+        client.write("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\nab");
+        sleep(Millis(50)).await;
+        assert!(client.read_any().ends_with(b"\r\n\r\nok"));
+
+        client.write("cd");
+        sleep(Millis(50)).await;
+        assert!(client.read_any().is_empty());
+
+        client.write("GET / HTTP/9.9\r\n\r\n");
+        sleep(Millis(50)).await;
+        let buf = client.read_any();
+        assert!(buf.starts_with(b"HTTP/1.1 400 Bad Request\r\n"), "{buf:?}");
+        assert_eq!(events(&ev), ["request", "decode"]);
+        assert!(held.borrow().is_some());
     }
 
     #[derive(Default)]

@@ -13,6 +13,18 @@
 * http: Send the body of an HTTP/1 error response for a malformed or timed out
   request that follows a `HEAD` request, see RFC 9112 section 6.3
 
+* http: Notice an HTTP/1 connection reset while the request payload is held unread
+  or dropped, not only once the service call completes
+
+* http: Notify the HTTP/1 control service if the request payload fails while the
+  response is being sent or after it, and never send a second response
+
+* http: Pass the I/O error to the HTTP/1 control service if the connection fails
+  while a response is being sent
+
+* http: Send no body with an HTTP/1 error response to a malformed or timed out
+  `HEAD` request, see RFC 9110 section 9.3.2
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit

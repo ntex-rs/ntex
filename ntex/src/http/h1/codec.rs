@@ -226,6 +226,14 @@ impl Codec {
         self.remove_flags(Flags::HEAD | Flags::CONNECT);
     }
 
+    /// Applies the method of a request whose head is malformed or incomplete,
+    /// an error response to a `HEAD` request has no body.
+    pub(super) fn set_failed_method(&self) {
+        if self.decoder.is_head_method() {
+            self.insert_flags(Flags::HEAD);
+        }
+    }
+
     pub(super) fn reset_upgrade(&self) {
         self.ctype.set(ConnectionType::Close);
     }
