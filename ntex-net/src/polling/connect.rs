@@ -1,4 +1,4 @@
-use std::{cell::Cell, cell::RefCell, io, mem, os::fd::AsRawFd, os::fd::RawFd, rc::Rc, task::Poll};
+use std::{cell::Cell, cell::RefCell, io, mem, os::fd::AsRawFd, os::fd::RawFd, rc::Rc};
 
 use ntex_io::Io;
 use ntex_rt::{Arbiter, syscall};
@@ -69,53 +69,70 @@ impl ConnectOps {
         cfg: SharedCfg,
         uds: bool,
     ) -> Receiver<Io> {
-        let result =
-            syscall!(break libc::connect(sock.as_raw_fd(), addr.as_ptr().cast(), addr.len()));
-        if let Poll::Ready(res) = result {
-            match res {
-                Err(err) => {
-                    crate::helpers::close_socket(sock);
-                    Receiver::new(Err(err))
-                }
-                Ok(_) => {
-                    if uds {
-                        let stream = UnixStream(sock, self.0.streams.clone(), Origin::Prepared);
-                        Receiver::new(Ok(Io::new(stream, cfg)))
-                    } else {
-                        let stream = TcpStream(sock, self.0.streams.clone(), Origin::Prepared);
-                        Receiver::new(Ok(Io::new(stream, cfg)))
-                    }
+        let result = loop {
+            match syscall!(libc::connect(
+                sock.as_raw_fd(),
+                addr.as_ptr().cast(),
+                addr.len()
+            )) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                result => break result,
+            }
+        };
+
+        match result {
+            Ok(_) => {
+                if uds {
+                    let stream = UnixStream(sock, self.0.streams.clone(), Origin::Prepared);
+                    Receiver::new(Ok(Io::new(stream, cfg)))
+                } else {
+                    let stream = TcpStream(sock, self.0.streams.clone(), Origin::Prepared);
+                    Receiver::new(Ok(Io::new(stream, cfg)))
                 }
             }
-        } else {
-            // connect is async
-            let fd = sock.as_raw_fd();
-            let mut connects = self.0.connects.borrow_mut();
-            let entry = connects.vacant_entry();
-            let id = u32::try_from(entry.key()).expect("Too many connects");
-            let generation = self.0.generation.get();
-            self.0.generation.set(generation.wrapping_add(1));
-
-            // a socket that fails to attach is not registered, so it is closed
-            // without a detach
-            let key = Key::new(id, generation).id();
-            // SAFETY: The connect owns the socket until the stream takes it over,
-            // every path detaches it before closing it.
-            if let Err(err) = unsafe { self.0.api.try_attach(fd, key, Event::writable(0)) } {
+            Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {
+                self.wait_connected(sock, cfg, uds)
+            }
+            // `EAGAIN` is a failure as well: Linux returns it for a unix socket
+            // when the backlog of the listener is full. The socket is not
+            // connecting then, but epoll reports it as writable without an
+            // error, like a connected one.
+            Err(err) => {
                 crate::helpers::close_socket(sock);
-                return Receiver::new(Err(err));
+                Receiver::new(Err(err))
             }
-
-            let (sender, rx) = channel::with_cancel(self.0.clone(), id);
-            entry.insert(Item {
-                sock,
-                cfg,
-                sender,
-                uds,
-                generation,
-            });
-            rx
         }
+    }
+
+    /// Waits for a connect in progress, its socket becomes writable once it
+    /// is connected or failed.
+    fn wait_connected(&self, sock: Socket, cfg: SharedCfg, uds: bool) -> Receiver<Io> {
+        let fd = sock.as_raw_fd();
+        let mut connects = self.0.connects.borrow_mut();
+        let entry = connects.vacant_entry();
+        let id = u32::try_from(entry.key()).expect("Too many connects");
+        let generation = self.0.generation.get();
+        self.0.generation.set(generation.wrapping_add(1));
+
+        // a socket that fails to attach is not registered, so it is closed
+        // without a detach
+        let key = Key::new(id, generation).id();
+        // SAFETY: The connect owns the socket until the stream takes it over,
+        // every path detaches it before closing it.
+        if let Err(err) = unsafe { self.0.api.try_attach(fd, key, Event::writable(0)) } {
+            crate::helpers::close_socket(sock);
+            return Receiver::new(Err(err));
+        }
+
+        let (sender, rx) = channel::with_cancel(self.0.clone(), id);
+        entry.insert(Item {
+            sock,
+            cfg,
+            sender,
+            uds,
+            generation,
+        });
+        rx
     }
 }
 
@@ -261,6 +278,8 @@ impl Handler for ConnectOpsBatcher {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
     use super::*;
 
     /// STATEMENT: Dropping the receiver of a pending connect releases its slot, and a late
@@ -462,5 +481,51 @@ mod tests {
         }
         assert!(ops.0.connects.borrow().is_empty());
         assert!(!ops.0.api.has_changes(), "a failed operation is queued");
+    }
+
+    /// STATEMENT: A unix connect fails at once with the error of the system
+    /// when the backlog of the listener is full.
+    ///
+    /// HOW:
+    /// - Listen on a socket file without accepting, and connect plain
+    ///   non-blocking sockets until one fails.
+    /// - Start a connect and poll the receiver once; expect the same error and
+    ///   no stored connect. Linux fails with `EAGAIN`, waiting for the socket
+    ///   then returned an unconnected stream.
+    #[ntex::test]
+    async fn full_unix_backlog_fails_connect() {
+        let reactor = Reactor::new().unwrap();
+        let ops = ConnectOps::get(&reactor);
+        let path = std::env::temp_dir().join(format!("ntex-backlog-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let addr = SockAddr::unix(&path).unwrap();
+        let socket = || {
+            let sock = Socket::new(addr.domain(), socket2::Type::STREAM, None).unwrap();
+            crate::helpers::prep_socket(sock).unwrap()
+        };
+        let listener = socket();
+        listener.bind(&addr).unwrap();
+        listener.listen(1).unwrap();
+
+        let mut queued = Vec::new();
+        let expected = loop {
+            let sock = socket();
+            match sock.connect(&addr) {
+                Ok(()) => queued.push(sock),
+                Err(err) => break err,
+            }
+            assert!(queued.len() < 1024, "the backlog does not fill up");
+        };
+
+        let mut rx = ops.connect(socket(), &addr, SharedCfg::default(), true);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let result = std::pin::Pin::new(&mut rx).poll(&mut cx);
+        let _ = std::fs::remove_file(&path);
+        match result {
+            Poll::Ready(Err(err)) => assert_eq!(err.raw_os_error(), expected.raw_os_error()),
+            Poll::Ready(Ok(_)) => panic!("connected to a full backlog"),
+            Poll::Pending => panic!("the connect is pending"),
+        }
+        assert!(ops.0.connects.borrow().is_empty());
     }
 }

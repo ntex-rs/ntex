@@ -6,6 +6,9 @@
   kernel supports it (Linux 6.15+), so an idle reactor is not accounted as
   iowait and IO pressure; older kernels wait as before
 
+* polling: Fail a Unix socket connect on Linux when the backlog of the listener
+  is full. It returned an unconnected stream, whose first read or write failed
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
