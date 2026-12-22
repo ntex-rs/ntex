@@ -555,6 +555,8 @@ impl<F> Io<F> {
                 return Poll::Pending;
             }
         }
+        // The flush flag is still set only if all output was written before the
+        // connection ended, discarding output clears it
         if st.flags.is_peer_gone() && !st.flags.is_write_flush() {
             Poll::Ready(Err(st.error_or_disconnected()))
         } else {

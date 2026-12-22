@@ -38,6 +38,17 @@ struct Buffer {
     read: Cell<Option<BytesMut>>,
 }
 
+/// Result of [`Stack::discard_write`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum DiscardedOutput {
+    /// There was no output
+    Empty,
+    /// Output was dropped
+    Dropped,
+    /// A write buffer is in use and may still hold output
+    InUse,
+}
+
 impl fmt::Debug for Stack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stack")
@@ -521,18 +532,21 @@ impl Stack {
 
     /// Frees all buffered output and keeps the input.
     ///
-    /// Returns `false` if a write buffer is in use. Its user clears it when
-    /// done, see `IoState::is_output_discarded`.
-    pub(crate) fn discard_write(&self) -> bool {
-        let mut cleared = true;
+    /// A write buffer in use is skipped. Its user clears it when done, see
+    /// `IoState::is_output_discarded`.
+    pub(crate) fn discard_write(&self) -> DiscardedOutput {
+        let mut res = DiscardedOutput::Empty;
         for b in self.borrow().buffers() {
             if let Ok(mut wb) = b.write.try_borrow_mut() {
+                if !wb.is_empty() && res == DiscardedOutput::Empty {
+                    res = DiscardedOutput::Dropped;
+                }
                 wb.clear();
             } else {
-                cleared = false;
+                res = DiscardedOutput::InUse;
             }
         }
-        cleared
+        res
     }
 }
 
