@@ -5240,6 +5240,81 @@ mod tests {
         }
     }
 
+    /// STATEMENT: A streaming response that rejects an upgrade before upgrade control is
+    /// chunked and closes the connection.
+    ///
+    /// HOW:
+    /// - Send upgrade requests with and without a body, a `CONNECT` request, and an upgrade
+    ///   with `Expect: 100-continue`.
+    /// - Reject them with a streaming `403` in `Control::Request` or `Control::Expect`; drop
+    ///   the request payload or keep it until the response is read.
+    /// - Check the response has `transfer-encoding: chunked`, `connection: close` and a chunked
+    ///   body, and the dispatcher stops.
+    #[crate::rt_test]
+    async fn test_early_upgrade_reject_framing() {
+        for req in [
+            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: keep-alive, upgrade\r\n\
+             upgrade: websocket\r\n\r\n",
+            "POST /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
+             content-length: 3\r\n\r\nabc",
+            "CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+             expect: 100-continue\r\n\r\n",
+        ] {
+            for keep in [false, true] {
+                let (client, server) = IoTest::create();
+                client.remote_buffer_cap(4096);
+                let ev = Events::default();
+                let payload = Rc::new(RefCell::new(None));
+                let payload2 = payload.clone();
+                let mut h1 = ctl_h1(
+                    server,
+                    &ev,
+                    async |_| panic!("the request is rejected"),
+                    move |msg| {
+                        let body = futures_util::stream::iter([Ok::<_, io::Error>(
+                            Bytes::from_static(b"abc"),
+                        )]);
+                        let res = Response::Forbidden().streaming(body);
+                        let take = |req: &mut Request| {
+                            keep.then(|| payload2.borrow_mut().replace(req.take_payload()));
+                        };
+                        match msg {
+                            Control::Request(mut req) if !req.get_ref().head().expect() => {
+                                take(req.get_mut());
+                                Ok(req.fail_with(res))
+                            }
+                            Control::Expect(mut exp) => {
+                                take(exp.get_mut());
+                                Ok(exp.fail_with(res))
+                            }
+                            msg => Ok(msg.ack()),
+                        }
+                    },
+                );
+
+                client.write(req);
+                // a kept payload keeps the dispatcher running
+                let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                let mut done = timeout(Millis(100), fut).await.is_ok();
+                let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+                let (head, body) = buf.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{buf:?}");
+                assert!(head.contains("\r\ntransfer-encoding: chunked"), "{buf:?}");
+                assert!(head.contains("\r\nconnection: close"), "{buf:?}");
+                assert_eq!(body, "3\r\nabc\r\n0\r\n\r\n", "{req:?}");
+
+                payload.borrow_mut().take();
+                if !done {
+                    let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                    done = timeout(Millis(1000), fut).await.is_ok();
+                }
+                assert!(done, "{req:?}");
+            }
+        }
+    }
+
     /// STATEMENT: Error control can replace an application failure with a response or another error.
     ///
     /// HOW:

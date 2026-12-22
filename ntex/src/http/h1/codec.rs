@@ -17,7 +17,6 @@ bitflags! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
     struct Flags: u8 {
         const HEAD              = 0b0000_0001;
-        const STREAM            = 0b0000_0010;
         const KEEPALIVE_ENABLED = 0b0000_0100;
         /// the request payload is decoded
         const PAYLOAD           = 0b0000_1000;
@@ -222,9 +221,6 @@ impl Codec {
     }
 
     pub(super) fn reset_upgrade(&self) {
-        let mut flags = self.flags.get();
-        flags.remove(Flags::STREAM);
-        self.flags.set(flags);
         self.ctype.set(ConnectionType::Close);
     }
 
@@ -303,19 +299,23 @@ impl Decoder for Codec {
             self.flags.set(flags);
             self.version.set(head.version);
 
-            let ctype = head.connection_type();
-            if ctype == ConnectionType::KeepAlive && !flags.contains(Flags::KEEPALIVE_ENABLED) {
-                self.ctype.set(ConnectionType::Close);
+            // the connection is not reused after an upgrade request, a `101`
+            // response sets its own connection type
+            let keepalive = head.connection_type() == ConnectionType::KeepAlive
+                && flags.contains(Flags::KEEPALIVE_ENABLED)
+                && !matches!(payload, PayloadType::Stream(_));
+            self.ctype.set(if keepalive {
+                ConnectionType::KeepAlive
             } else {
-                self.ctype.set(ctype);
-            }
+                ConnectionType::Close
+            });
 
             match payload {
                 PayloadType::None => Ok(Some(CodecMessage::Request(req, None))),
                 PayloadType::Payload(payload) => self.request(req, payload, src).map(Some),
                 PayloadType::Stream(payload) => {
                     self.payload.replace(payload);
-                    self.insert_flags(Flags::STREAM | Flags::PAYLOAD);
+                    self.insert_flags(Flags::PAYLOAD);
                     Ok(Some(CodecMessage::RequestStreaming(req, None)))
                 }
             }
@@ -352,7 +352,6 @@ impl Codec {
             res,
             flags.contains(Flags::HEAD),
             flags.contains(Flags::CONNECT),
-            flags.contains(Flags::STREAM),
             self.version.get(),
             length,
             ctype,
@@ -653,10 +652,6 @@ mod tests {
         let codec = Codec::new(0, cfg.get());
         let mut buf = BytesMut::from(req);
         codec.decode(&mut buf).unwrap().unwrap();
-        if req.starts_with("CONNECT") {
-            // the dispatcher passes a `CONNECT` request on as an upgrade
-            codec.reset_upgrade();
-        }
 
         let mut res = Response::with_body(status, ());
         res.headers_mut().insert(
