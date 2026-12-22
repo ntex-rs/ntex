@@ -6,6 +6,9 @@
   terminated before all output is written. Previously they could report success
   for discarded output
 
+* Waking all waiters when a connection ends takes linear time in the number of
+  tags
+
 ## [4.10.5] - 2026-12-18
 
 * Fewer buffer borrows on the read, decode and write paths;

@@ -1,7 +1,7 @@
 //! Per-connection waker lists grouped by tag, stored in a slab.
 //!
 //! Registered wakers are kept as [`LocalWaker`] handles.
-use std::{borrow::Cow, cell::Cell, pin::Pin, task::Context, task::Poll, task::Waker};
+use std::{borrow::Cow, cell::Cell, mem, pin::Pin, task::Context, task::Poll, task::Waker};
 
 use ntex_rt::LocalWaker;
 use ntex_util::HashMap;
@@ -165,17 +165,20 @@ impl Waiters {
 
     /// Removes all entries and moves their wakers to `out`.
     pub(crate) fn take_all(&mut self, out: &mut Vec<LocalWaker>) {
-        while let Some(&tag) = self.tags.keys().next() {
-            self.take(tag, out);
+        for (_, idx) in mem::take(&mut self.tags) {
+            self.release_list(idx, out);
         }
     }
 
     /// Removes all entries of the tag and moves their wakers to `out`.
     pub(crate) fn take(&mut self, tag: usize, out: &mut Vec<LocalWaker>) {
-        let Some(mut idx) = self.tags.remove(&tag) else {
-            return;
-        };
+        if let Some(idx) = self.tags.remove(&tag) {
+            self.release_list(idx, out);
+        }
+    }
 
+    /// Releases a tag list that is already unlinked from the map.
+    fn release_list(&mut self, mut idx: u16, out: &mut Vec<LocalWaker>) {
         while idx != NONE {
             let next = self.entries[idx as usize].next;
             out.extend(self.release(idx));
