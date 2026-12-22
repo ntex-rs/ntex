@@ -971,7 +971,7 @@ where
     }
 
     fn update_hdrs_timer(&mut self, decoded: &Decoded<CodecMessage>) -> Option<State<F, B, Err>> {
-        let partial = self.codec.is_reading_hdrs() || decoded.remains != 0;
+        let partial = self.codec.is_reading_hdrs();
         let remains = decoded.remains as u32;
 
         if decoded.item.is_some() {
@@ -2190,6 +2190,85 @@ mod tests {
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
     }
 
+    /// STATEMENT: Empty lines after a request do not start the next one, the keep-alive timer
+    /// keeps running.
+    ///
+    /// HOW:
+    /// - Follow a `POST` body with empty lines: in the same write, later, split between CR and LF,
+    ///   repeated, or with a CR only.
+    /// - Verify the keep-alive timer is active and is not restarted by later empty lines.
+    /// - Let it expire and verify the `KeepAlive` close reason without a `408` response, or send
+    ///   the next request in two parts and verify header timing and a `200` response.
+    #[crate::rt_test]
+    async fn test_empty_lines_keep_keepalive_timer() {
+        const POST: &str = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nab";
+
+        for (first, lines) in [
+            ("\r\n", &[][..]),
+            ("", &["\r\n"][..]),
+            ("", &["\r", "\n"][..]),
+            ("\r", &["\n\r\n", "\r\n"][..]),
+            ("", &["\r"][..]),
+        ] {
+            for expire in [true, false] {
+                let (client, server) = IoTest::create();
+                client.remote_buffer_cap(1024);
+                let config: SharedCfg = SharedCfg::new("SVC")
+                    .add(
+                        HttpServiceConfig::new()
+                            .set_headers_read_rate(Seconds(10), Seconds(20), 1)
+                            .set_keepalive(Seconds(10)),
+                    )
+                    .into();
+                let mut h1 = Dispatcher::new(
+                    0,
+                    nio::Io::new(server, config),
+                    Pipeline::new((), async |_| Ok::<_, io::Error>(Response::Ok().build())),
+                    None,
+                    DispatcherConfig::default(),
+                );
+
+                client.write(format!("{POST}{first}"));
+                sleep(Millis(50)).await;
+                assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+                sleep(Millis(50)).await;
+                assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert_eq!(h1.inner.timers.active, Timer::KeepAlive, "{first:?}");
+                let hnd = h1.inner.io.timer_handle();
+
+                for line in lines {
+                    client.write(*line);
+                    sleep(Millis(50)).await;
+                    assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+                    assert_eq!(h1.inner.timers.active, Timer::KeepAlive, "{lines:?}");
+                    assert_eq!(h1.inner.io.timer_handle(), hnd, "{lines:?}");
+                }
+
+                if expire {
+                    h1.inner.io.notify_timeout();
+                    let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                    assert!(timeout(Millis(3000), fut).await.unwrap().is_ok());
+                    assert!(client.read_any().is_empty(), "{lines:?}");
+                    assert_eq!(
+                        h1.inner.io.close_reason(),
+                        Some(nio::CloseReason::KeepAlive)
+                    );
+                } else {
+                    client.write("\nGET / HTTP/1.1\r\n");
+                    sleep(Millis(50)).await;
+                    assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+                    assert_eq!(h1.inner.timers.active, Timer::Headers, "{lines:?}");
+
+                    client.write("host: a\r\n\r\n");
+                    sleep(Millis(50)).await;
+                    assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+                    sleep(Millis(50)).await;
+                    assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+                }
+            }
+        }
+    }
+
     /// STATEMENT: Head bytes decoded during write backpressure remain counted in header-rate progress.
     ///
     /// HOW:
@@ -2457,7 +2536,8 @@ mod tests {
     /// STATEMENT: First-request bytes switch client timing to header-rate timing with its full cumulative budget.
     ///
     /// HOW:
-    /// - Send a partial head after an idle poll and inspect consumed bytes and remaining budget.
+    /// - Send an empty line after an idle poll and verify client timing is not switched.
+    /// - Send a partial head and inspect consumed bytes and remaining budget.
     /// - Finish the head and verify a successful response.
     #[crate::rt_test]
     async fn test_headers_rate_starts_with_first_byte() {
@@ -2465,8 +2545,12 @@ mod tests {
         client.remote_buffer_cap(1024);
         let mut h1 = client_timeout_h1(server);
 
-        assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert_eq!(h1.inner.timers.active, Timer::ClientTimeout);
+        for data in ["", "\r\n"] {
+            client.write(data);
+            sleep(Millis(50)).await;
+            assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
+            assert_eq!(h1.inner.timers.active, Timer::ClientTimeout);
+        }
 
         let partial = "GET / HTTP/1.1\r\nhost: localhost\r\n";
         client.write(partial);
