@@ -463,7 +463,8 @@ where
         );
         // close connection if payload stream is dropped and not consumed, or
         // the connection is going to be closed after the response
-        if matches!(self.disconnect, Disconnect::Pending(_))
+        if !matches!(self.disconnect, Disconnect::None)
+            || self.config.is_shutdown()
             || self
                 .payload
                 .as_ref()
@@ -1030,7 +1031,8 @@ where
     /// Reads the next request, unless the last response closes the
     /// connection, then pipelined requests are not processed.
     fn next_request(&mut self) -> State<F, B, Err> {
-        if self.codec.keepalive() {
+        // reading a request reports the shutdown
+        if self.codec.keepalive() || self.config.is_shutdown() {
             State::ReadRequest
         } else {
             log::trace!("{}: Connection is not persistent, close", self.io.tag());
@@ -5066,6 +5068,63 @@ mod tests {
         );
     }
 
+    /// STATEMENT: An error response that ends the connection has `Connection: close`.
+    ///
+    /// HOW:
+    /// - Send a malformed request after an HTTP/1.1 and an HTTP/1.0 keep-alive request, a
+    ///   malformed chunked body, a request that fails in the service, and a partial request
+    ///   head that times out.
+    /// - Check the status, that `close` is the only connection option, and that the
+    ///   dispatcher stops.
+    #[crate::rt_test]
+    async fn test_error_response_connection_close() {
+        const BAD: &str = "GET / HTTP/9\r\n\r\n";
+
+        for (first, req, status) in [
+            (Some("GET / HTTP/1.1\r\nhost: a\r\n\r\n"), BAD, "400"),
+            (
+                Some("GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n"),
+                BAD,
+                "400",
+            ),
+            (
+                None,
+                "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+                "400",
+            ),
+            (None, "GET /err HTTP/1.1\r\nhost: a\r\n\r\n", "500"),
+            (None, "GET / HTTP/1.1\r\nhost:", "408"),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let mut h1 = h1(server, async |mut req: Request| {
+                let mut pl = req.take_payload();
+                while let Some(Ok(_)) = stream_recv(&mut pl).await {}
+                if req.path() == "/err" {
+                    Err(io::Error::other("failed"))
+                } else {
+                    Ok(Response::Ok().build())
+                }
+            });
+
+            if let Some(first) = first {
+                client.write(first);
+                let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                assert!(timeout(Millis(100), fut).await.is_err());
+                assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+            }
+
+            client.write(req);
+            let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+            assert!(matches!(timeout(Millis(5000), fut).await, Ok(Ok(()))));
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            assert!(buf.starts_with(&format!("HTTP/1.1 {status} ")), "{buf:?}");
+            assert!(buf.contains("\r\nconnection: close\r\n"), "{buf:?}");
+            assert_eq!(buf.matches("connection:").count(), 1, "{buf:?}");
+        }
+    }
+
     type Events = Rc<RefCell<Vec<String>>>;
 
     /// Creates a dispatcher with a control service that records every event
@@ -5313,6 +5372,48 @@ mod tests {
                 assert!(done, "{req:?}");
             }
         }
+    }
+
+    /// STATEMENT: A response sent during graceful shutdown has `Connection: close`, and the
+    /// disconnect is reported as `Shutdown`.
+    ///
+    /// HOW:
+    /// - Start shutdown while the service handles a request, then let it respond.
+    /// - Check the response, the control events, and the close reason.
+    #[crate::rt_test]
+    async fn test_shutdown_response_connection_close() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let ev = Events::default();
+        let (tx, rx) = crate::channel::oneshot::channel::<()>();
+        let rx = Rc::new(RefCell::new(Some(rx)));
+        let mut h1 = ctl_h1(
+            server,
+            &ev,
+            async move |_| {
+                let rx = rx.borrow_mut().take().unwrap();
+                rx.await.unwrap();
+                Ok(Response::Ok().body("TEST"))
+            },
+            |msg| Ok(msg.ack()),
+        );
+
+        client.write("GET / HTTP/1.1\r\nhost: a\r\n\r\n");
+        let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+        assert!(timeout(Millis(50), fut).await.is_err());
+        assert!(matches!(h1.st, State::CallPublish { .. }));
+
+        h1.inner.config.shutdown();
+        tx.send(()).unwrap();
+        let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+        assert!(matches!(timeout(Millis(1000), fut).await, Ok(Ok(()))));
+
+        let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 200 OK\r\n"), "{buf:?}");
+        assert!(buf.contains("\r\nconnection: close\r\n"), "{buf:?}");
+        assert!(buf.ends_with("\r\n\r\nTEST"), "{buf:?}");
+        assert_eq!(*ev.borrow(), ["request", "service:Shutdown"]);
+        assert_eq!(h1.inner.io.close_reason(), Some(nio::CloseReason::Shutdown));
     }
 
     /// STATEMENT: Error control can replace an application failure with a response or another error.
