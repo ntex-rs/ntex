@@ -1,19 +1,22 @@
 //! HTTP/1 protocol dispatcher
-use std::{any::Any, future, io, mem, pin::Pin, rc::Rc, task::Context, task::Poll, task::ready};
+use std::{any::Any, cell::Cell, future, io, mem, pin::Pin, rc::Rc};
+use std::{task::Context, task::Poll, task::ready};
 
 use crate::channel::bstream;
+use crate::io::cfg::FrameReadRate;
 use crate::io::{CloseReason, Decoded, Filter, Io, IoStatusUpdate, RecvError};
 use crate::service::pipeline::{Pipeline, PipelineCall};
-use crate::util::{Bytes, clone_io_error};
+use crate::{time::Seconds, util::Bytes, util::clone_io_error};
 
 use crate::http::body::{Body, BodySize, MessageBody, ResponseBody};
 use crate::http::error::{DecodeError, DispatchError, PayloadError, ResponseError};
 use crate::http::message::CurrentIo;
 use crate::http::{
-    self, StatusCode, config::DispatcherConfig, request::Request, response::Response,
+    self, HeaderMap, StatusCode, config::DispatcherConfig, request::Request, response::Response,
 };
 
 use super::control::{Control, ControlAck, ControlResult, ServiceDisconnectReason};
+use super::decoder::PayloadDecoder;
 use super::encoder::SMALL_BODY_SIZE;
 use super::payload::{Payload, PayloadSender};
 use super::{Message, ProtocolError, codec::Codec, codec::CodecMessage};
@@ -21,6 +24,26 @@ use super::{timer::Timer, timer::Timers};
 
 /// Merged small chunks decoded in one poll before the payload reader yields.
 const PAYLOAD_MERGED_CHUNKS_PER_POLL: usize = 8 * 1024;
+
+/// A dropped request payload with at most this many bytes left is read to its
+/// end, so the connection can be reused.
+const MAX_DRAIN_SIZE: u64 = 256 * 1024;
+
+/// Bounds reading of a dropped request payload after the response, every
+/// period needs some input.
+const DISCARD_RATE: FrameReadRate = FrameReadRate {
+    rate: 0,
+    timeout: Seconds(5),
+    max_timeout: Seconds(30),
+};
+
+/// Bounds reading of input whose end is not known, or that the client may
+/// never send. The period is not extended.
+const DISCARD_UNKNOWN_RATE: FrameReadRate = FrameReadRate {
+    rate: 0,
+    timeout: Seconds(1),
+    max_timeout: Seconds(1),
+};
 
 pin_project_lite::pin_project! {
     /// Dispatcher for HTTP/1.1 protocol
@@ -43,7 +66,95 @@ enum State<F, B, Err> {
     SendPayload {
         body: ResponseBody<B>,
     },
+    /// Discards the rest of the request before the connection is closed.
+    Linger,
     Stop,
+}
+
+/// Destination of the request payload
+#[derive(Debug)]
+enum RequestPayload {
+    /// The application reads the payload.
+    Stream(PayloadSender),
+    /// The application does not need the payload, up to `limit` bytes are
+    /// read and discarded.
+    Discard {
+        limit: Cell<u64>,
+        rate: FrameReadRate,
+    },
+}
+
+impl RequestPayload {
+    fn discard(limit: u64, rate: FrameReadRate) -> Self {
+        Self::Discard {
+            limit: Cell::new(limit),
+            rate,
+        }
+    }
+
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<bstream::Status> {
+        match self {
+            Self::Stream(sender) => sender.poll_ready(cx),
+            Self::Discard { .. } => Poll::Ready(bstream::Status::Ready),
+        }
+    }
+
+    /// Counts `consumed` input bytes, returns `false` if more than `limit`
+    /// bytes are discarded.
+    fn consume(&self, consumed: usize) -> bool {
+        if let Self::Discard { limit, .. } = self {
+            let Some(left) = limit.get().checked_sub(consumed as u64) else {
+                return false;
+            };
+            limit.set(left);
+        }
+        true
+    }
+
+    fn feed_data(&self, data: Bytes) {
+        if let Self::Stream(sender) = self {
+            sender.feed_data(data);
+        }
+    }
+
+    fn feed_eof(&self, trailers: Option<HeaderMap>) {
+        if let Self::Stream(sender) = self {
+            if let Some(trailers) = trailers {
+                sender.feed_trailers(trailers);
+            }
+            sender.feed_eof();
+        }
+    }
+
+    fn set_error(&self, err: PayloadError) {
+        if let Self::Stream(sender) = self {
+            sender.set_error(err);
+        }
+    }
+
+    /// Returns `true` if the application dropped the payload.
+    fn is_dropped(&self) -> bool {
+        matches!(self, Self::Stream(sender) if sender.is_closed())
+    }
+}
+
+/// Progress of the response to the current request
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Progress {
+    None,
+    /// The head is sent, an error response is not possible.
+    Started,
+    Complete,
+}
+
+/// State of the input that belongs to the current request
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Input {
+    Valid,
+    /// The request is malformed or too slow, its end cannot be found.
+    Invalid,
+    /// The client is gone or stopped sending.
+    Ended,
 }
 
 /// Request payload failure
@@ -73,11 +184,12 @@ struct DispatcherInner<F, B, Err> {
     disconnect: Disconnect,
     service: Pipeline<Request, Response<B>, Err>,
     control: Option<Pipeline<Control<F, Err>, ControlAck<F>, DispatchError>>,
-    payload: Option<PayloadSender>,
+    payload: Option<RequestPayload>,
     pending_payload_error: Option<PayloadFailure>,
-    /// The response head of the current request is sent, an error response
-    /// is not possible
-    response_started: bool,
+    response: Progress,
+    input: Input,
+    /// The client may wait for `100 Continue` before it sends the payload
+    continue_pending: bool,
 }
 
 /// Owns the transport inline until an upgrade needs to share it with the dispatcher.
@@ -88,6 +200,10 @@ enum DispatcherIo<F> {
 }
 
 impl<F> DispatcherIo<F> {
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
     fn share(&mut self) -> Rc<Io<F>> {
         let io = match mem::replace(self, Self::Shared(None)) {
             Self::Owned(io) => Rc::new(io),
@@ -143,7 +259,9 @@ where
                 io: DispatcherIo::Owned(io),
                 payload: None,
                 pending_payload_error: None,
-                response_started: false,
+                response: Progress::None,
+                input: Input::Valid,
+                continue_pending: false,
                 disconnect: Disconnect::None,
             },
         }
@@ -248,6 +366,16 @@ where
                 State::SendPayload { body } => {
                     ready!(inner.poll_send_payload(cx, body))
                 }
+                // discard the rest of the request, the disconnect is reported already
+                State::Linger => match inner.poll_request_payload_inner(cx) {
+                    Poll::Ready(Err(_)) => {
+                        inner.input = Input::Ended;
+                        inner.stop()
+                    }
+                    Poll::Pending if inner.payload.is_some() => return Poll::Pending,
+                    _ if inner.payload.is_some() => State::Linger,
+                    _ => inner.stop(),
+                },
                 // shutdown io
                 State::Stop => {
                     let _ = ready!(inner.io.poll_shutdown(cx));
@@ -261,8 +389,8 @@ where
 impl<F, B, Err> Drop for DispatcherInner<F, B, Err> {
     fn drop(&mut self) {
         // a detached service call must not wait for the rest of the payload
-        if let Some(sender) = self.payload.take() {
-            sender.set_error(PayloadError::Incomplete(None));
+        if let Some(payload) = self.payload.take() {
+            payload.set_error(PayloadError::Incomplete(None));
         }
     }
 }
@@ -387,10 +515,11 @@ where
                         ps.feed_data(chunk);
                     }
                     req.replace_payload(http::Payload::H1(pl));
-                    self.payload = Some(ps);
+                    self.payload = Some(RequestPayload::Stream(ps));
 
                     // the client does not send the body before `100 Continue`
-                    if !req.head().expect() {
+                    self.continue_pending = req.head().expect();
+                    if !self.continue_pending {
                         self.start_payload_timer();
                         // the body received together with the head is read
                         self.timers.payload_consumed(received as u32);
@@ -416,6 +545,7 @@ where
                     // Malformed requests, respond with 400
                     log::trace!("{}: Malformed request: {:?}", self.io.tag(), err);
                     self.codec.set_failed_method();
+                    self.input = Input::Invalid;
                     self.ctl_proto_err(err.into())
                 }
                 Err(RecvError::PeerGone(err)) => {
@@ -465,15 +595,20 @@ where
             msg,
             size
         );
-        // close connection if payload stream is failed, or dropped and not
-        // consumed, or the connection is going to be closed after the response
+        let dropped = self
+            .payload
+            .as_ref()
+            .is_some_and(RequestPayload::is_dropped);
+        if dropped && matches!(self.disconnect, Disconnect::None) {
+            self.payload_dropped();
+        }
+
+        // close connection if payload stream is failed, or dropped with too
+        // much data left, or the connection is going to be closed after the
+        // response
         if !matches!(self.disconnect, Disconnect::None)
             || self.pending_payload_error.is_some()
             || self.config.is_shutdown()
-            || self
-                .payload
-                .as_ref()
-                .is_some_and(|sender| sender.is_closed())
         {
             msg.head_mut()
                 .set_connection_type(http::ConnectionType::Close);
@@ -484,7 +619,9 @@ where
         // so we skip response processing for dropped connection
         if self.io.is_active() {
             // a small in-memory body is encoded together with the head
-            let small = if self.payload.is_none() && self.pending_payload_error.is_none() {
+            let small = if !matches!(self.payload, Some(RequestPayload::Stream(_)))
+                && self.pending_payload_error.is_none()
+            {
                 small_body(&mut body, size)
             } else {
                 None
@@ -518,7 +655,12 @@ where
                 // request or with a small body sent above, is complete
                 Ok(()) if self.codec.is_body_complete() => self.response_done(),
                 Ok(()) => {
-                    self.response_started = true;
+                    self.response = Progress::Started;
+                    if !matches!(self.disconnect, Disconnect::None)
+                        && (dropped || self.payload.is_none())
+                    {
+                        self.discard_while_sending();
+                    }
                     State::SendPayload { body }
                 }
                 Err(err) => self.ctl_proto_err(err.into()),
@@ -535,7 +677,7 @@ where
         body: &mut ResponseBody<B>,
     ) -> Poll<State<F, B, Err>> {
         if self.pending_payload_error.is_none()
-            && !matches!(self.disconnect, Disconnect::Pending(_))
+            && (self.is_discarding() || !matches!(self.disconnect, Disconnect::Pending(_)))
             && let Poll::Ready(Err(err)) = self.poll_request_payload_inner(cx)
         {
             log::trace!("{}: Request payload error: {:?}", self.io.tag(), err);
@@ -699,18 +841,19 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), PayloadFailure>> {
         // check if payload data is required
-        let Some(sender) = &self.payload else {
+        let Some(payload) = &self.payload else {
             return Poll::Ready(Ok(()));
         };
 
-        match sender.poll_ready(cx) {
+        match payload.poll_ready(cx) {
             Poll::Ready(bstream::Status::Ready) => {
                 // read request payload
                 let mut updated = false;
                 let mut pending = None;
                 let mut merged = 0;
+                let discard = self.is_discarding();
                 self.release_write_timer();
-                while let Some(sender) = self.payload.as_ref() {
+                while let Some(payload) = self.payload.as_ref() {
                     let result = if pending.is_some() {
                         self.io.decode_item(&self.codec).map_err(RecvError::Decoder)
                     } else {
@@ -741,11 +884,14 @@ where
                         Ok(decoded) => {
                             self.timers
                                 .payload_decoded(&self.io, decoded.consumed as u32);
+                            if !payload.consume(decoded.consumed) {
+                                return self.discard_failed(cx);
+                            }
                             match decoded.item {
                                 Some(CodecMessage::PayloadChunk(chunk)) => {
                                     updated = true;
                                     merged += self.codec.merged_chunks();
-                                    sender.feed_data(chunk);
+                                    payload.feed_data(chunk);
 
                                     // decoding of merged small chunks is bounded per
                                     // poll, other tasks run before the rest of the
@@ -764,15 +910,15 @@ where
                                     // the payload ends with the call that consumes
                                     // its last bytes
                                     if let Some(chunk) = chunk {
-                                        sender.feed_data(chunk);
-                                    }
-                                    if let Some(trailers) = trailers {
-                                        sender.feed_trailers(trailers);
+                                        payload.feed_data(chunk);
                                     }
                                     updated = true;
-                                    sender.feed_eof();
+                                    payload.feed_eof(trailers);
                                     self.timers.payload_done(&self.io);
                                     self.payload = None;
+                                    if discard && self.response == Progress::None {
+                                        return self.poll_payload_peer_gone(cx);
+                                    }
                                     break;
                                 }
                                 Some(
@@ -781,7 +927,7 @@ where
                                 None => {
                                     // the filter chain pauses reading, the
                                     // peer is not charged for it
-                                    if self.io.is_filter_paused() {
+                                    if self.io.is_filter_paused() && !discard {
                                         self.timers.suspend_read(&self.io);
                                     }
                                     break;
@@ -797,7 +943,9 @@ where
                                 PayloadFailure::PeerGone(Some(err))
                             }
                             Poll::Pending => {
-                                self.timers.pause_payload(&self.io);
+                                if !discard {
+                                    self.timers.pause_payload(&self.io);
+                                }
                                 break;
                             }
                         },
@@ -810,10 +958,20 @@ where
                         }
                         Err(RecvError::Timeout) => {
                             if let Err(err) = self.handle_timeout() {
+                                if discard {
+                                    self.input = Input::Ended;
+                                    return self.discard_failed(cx);
+                                }
+                                self.input = Input::Invalid;
                                 PayloadFailure::Protocol(err)
                             } else {
                                 continue;
                             }
+                        }
+                        // the client stopped sending, but can read the response
+                        Err(RecvError::PeerGone(_)) if discard && self.io.is_active() => {
+                            self.input = Input::Ended;
+                            return self.discard_failed(cx);
                         }
                         Err(RecvError::PeerGone(err)) => {
                             self.set_payload_error(PayloadError::Incomplete(
@@ -822,6 +980,10 @@ where
                             PayloadFailure::PeerGone(err)
                         }
                         Err(RecvError::Decoder(e)) => {
+                            self.input = Input::Invalid;
+                            if discard {
+                                return self.discard_failed(cx);
+                            }
                             self.set_payload_error(PayloadError::Decode(e));
                             PayloadFailure::Protocol(ProtocolError::Decode(e))
                         }
@@ -839,14 +1001,101 @@ where
                 self.poll_payload_peer_gone(cx)
             }
             Poll::Ready(bstream::Status::Dropped | bstream::Status::Eof) => {
-                // service call is not interested in payload
-                // wait until future completes and then close
-                // connection
-                self.payload = None;
-                self.set_disconnect(ServiceDisconnectReason::PayloadDropped);
-                self.poll_payload_peer_gone(cx)
+                // service call is not interested in payload, the rest of it
+                // is discarded, or the connection is closed once the future
+                // completes
+                self.payload_dropped();
+                if self.is_discarding() {
+                    self.poll_request_payload_inner(cx)
+                } else {
+                    self.poll_payload_peer_gone(cx)
+                }
             }
         }
+    }
+
+    fn is_discarding(&self) -> bool {
+        matches!(self.payload, Some(RequestPayload::Discard { .. }))
+    }
+
+    /// Handles a request payload dropped by the application.
+    ///
+    /// If little is left it is discarded and the connection is reused,
+    /// otherwise the connection is closed after the response. The input after
+    /// an upgrade request, which is not persistent, is left for its new owner.
+    fn payload_dropped(&mut self) {
+        self.payload = None;
+        self.timers.payload_done(&self.io);
+
+        if matches!(self.disconnect, Disconnect::None)
+            && self.codec.keepalive()
+            && self.codec.is_payload_within(MAX_DRAIN_SIZE)
+            && !self.continue_pending
+        {
+            self.payload = Some(RequestPayload::discard(MAX_DRAIN_SIZE, DISCARD_RATE));
+            self.start_payload_timer();
+        } else {
+            self.set_disconnect(ServiceDisconnectReason::PayloadDropped);
+            self.discard_while_sending();
+        }
+    }
+
+    /// The end of a discarded payload is not reached, the connection cannot
+    /// be reused.
+    fn discard_failed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), PayloadFailure>> {
+        self.payload = None;
+        self.timers.payload_done(&self.io);
+        if matches!(self.disconnect, Disconnect::None) {
+            self.set_disconnect(ServiceDisconnectReason::PayloadDropped);
+        }
+        self.discard_while_sending();
+
+        if self.is_discarding() {
+            self.poll_request_payload_inner(cx)
+        } else if self.response == Progress::None {
+            self.poll_payload_peer_gone(cx)
+        } else {
+            // the state of the connection is checked by the caller
+            Poll::Pending
+        }
+    }
+
+    /// Discards the rest of the request while the response is sent, the client
+    /// can wait with reading the response until its request is sent.
+    fn discard_while_sending(&mut self) {
+        if self.response == Progress::Started {
+            self.start_discard();
+        }
+    }
+
+    /// Starts to discard the rest of the request, the connection is closed
+    /// after the response.
+    ///
+    /// Input that arrives after the connection is closed resets it, and a
+    /// reset can destroy a response the client has not read yet, see RFC 9112
+    /// section 9.6. Returns `false` if no input is expected.
+    fn start_discard(&mut self) -> bool {
+        // the client reads a response without a length until the connection is
+        // closed, and an upgrade hands the connection to another owner
+        if self.io.is_shared() || !self.io.is_active() || self.codec.is_response_until_close() {
+            return false;
+        }
+
+        let rate = match self.input {
+            Input::Valid if !self.codec.is_payload_pending() => return false,
+            Input::Valid if !self.continue_pending => DISCARD_RATE,
+            Input::Valid => DISCARD_UNKNOWN_RATE,
+            Input::Invalid => {
+                self.codec.set_payload(PayloadDecoder::eof());
+                DISCARD_UNKNOWN_RATE
+            }
+            Input::Ended => return false,
+        };
+        self.set_payload_error(PayloadError::Incomplete(None));
+        self.timers.payload_done(&self.io);
+        self.payload = Some(RequestPayload::discard(u64::MAX, rate));
+        self.start_payload_timer();
+        true
     }
 
     /// Waits until the peer is gone while the request payload is not read,
@@ -916,11 +1165,11 @@ where
     fn handle_timeout(&mut self) -> Result<(), ProtocolError> {
         // check read rate
         let (cfg, payload) = match self.timers.active {
-            Timer::Headers => (&self.codec.cfg.headers_read_rate, false),
-            Timer::Payload => (&self.codec.cfg.payload_read_rate, true),
+            Timer::Headers => (self.codec.cfg.headers_read_rate, false),
+            Timer::Payload => (self.payload_rate(), true),
             _ => return Ok(()),
         };
-        let Some(cfg) = *cfg else {
+        let Some(cfg) = cfg else {
             return Ok(());
         };
         if self.timers.extend(&self.io, cfg) {
@@ -952,6 +1201,7 @@ where
             self.handle_timeout().map_err(|err| {
                 log::trace!("{}: Slow request timeout", self.io.tag());
                 self.codec.set_failed_method();
+                self.input = Input::Invalid;
                 self.ctl_proto_err(err)
             })
         } else if self.start_headers_timer(
@@ -1026,15 +1276,33 @@ where
                 Timer::Stopped | Timer::Idle | Timer::Write
             )
         {
-            self.timers
-                .start_payload(&self.io, self.codec.cfg.payload_read_rate);
+            self.timers.start_payload(&self.io, self.payload_rate());
+        }
+    }
+
+    /// Returns the read rate of the request payload, a discarded payload is
+    /// timed once the response is complete.
+    fn payload_rate(&self) -> Option<FrameReadRate> {
+        match self.payload {
+            Some(RequestPayload::Discard { rate, .. }) => {
+                (self.response == Progress::Complete).then_some(rate)
+            }
+            _ => self.codec.cfg.payload_read_rate,
         }
     }
 
     /// Handles a sent response: reports a pending disconnect or a payload
     /// failure, or reads the rest of the request payload, or the next request.
     fn response_done(&mut self) -> State<F, B, Err> {
-        self.response_started = true;
+        self.response = Progress::Complete;
+        // the response closes the connection, discarding does not keep it
+        if self.is_discarding()
+            && matches!(self.disconnect, Disconnect::None)
+            && !self.codec.keepalive()
+        {
+            self.set_disconnect(ServiceDisconnectReason::PayloadDropped);
+        }
+
         if let Some(st) = self.check_disconnect() {
             st
         } else if let Some(st) = self.take_payload_error() {
@@ -1050,7 +1318,7 @@ where
     /// Reads the next request, unless the last response closes the
     /// connection, then pipelined requests are not processed.
     fn next_request(&mut self) -> State<F, B, Err> {
-        self.response_started = false;
+        self.response = Progress::None;
         // reading a request reports the shutdown
         if self.codec.keepalive() || self.config.is_shutdown() {
             self.codec.reset_method();
@@ -1092,9 +1360,8 @@ where
             ControlResult::Publish(req) => self.publish(req),
             // the response head is sent, an error response would be written
             // into the unfinished body or follow the complete response
-            ControlResult::ProtocolError(..) if self.response_started => {
+            ControlResult::ProtocolError(..) if self.response != Progress::None => {
                 log::trace!("{}: Response is already sent, close", self.io.tag());
-                self.io.close();
                 self.stop()
             }
             ControlResult::Response(res, body)
@@ -1105,6 +1372,7 @@ where
                 if let Err(err) = result {
                     return self.ctl_peer_gone(Some(err));
                 }
+                self.continue_pending = false;
                 self.start_payload_timer();
                 if req.upgrade() {
                     self.ctl_upgrade(req)
@@ -1184,6 +1452,7 @@ where
     }
 
     fn ctl_peer_gone(&mut self, err: Option<io::Error>) -> State<F, B, Err> {
+        self.input = Input::Ended;
         self.io.set_close_reason(if err.is_some() {
             CloseReason::Io
         } else {
@@ -1256,11 +1525,18 @@ where
         }
     }
 
+    /// Closes the connection, after a complete response the rest of the
+    /// request is discarded first.
     fn stop(&mut self) -> State<F, B, Err> {
-        log::debug!("{}: Dispatcher is stopped", self.io.tag());
-
         self.timers.stop(&self.io);
-        State::Stop
+
+        if self.response == Progress::Complete && self.start_discard() {
+            log::trace!("{}: Discard the rest of the request", self.io.tag());
+            State::Linger
+        } else {
+            log::debug!("{}: Dispatcher is stopped", self.io.tag());
+            State::Stop
+        }
     }
 }
 
@@ -1680,7 +1956,7 @@ mod tests {
 
         h1.inner.timers.stop(&h1.inner.io);
         h1.inner.codec.set_payload(PayloadDecoder::length(4));
-        h1.inner.payload = Some(Payload::create().0);
+        h1.inner.payload = Some(RequestPayload::Stream(Payload::create().0));
         h1.inner.start_payload_timer();
         h1.inner.timers.payload_decoded(&h1.inner.io, 2);
         assert_eq!(h1.inner.timers.progress.max_timeout, Seconds(5));
@@ -1758,7 +2034,7 @@ mod tests {
         );
         let (tx, rx) = Payload::create();
         h1.inner.codec.set_payload(PayloadDecoder::length(4));
-        h1.inner.payload = Some(tx);
+        h1.inner.payload = Some(RequestPayload::Stream(tx));
         h1.inner.timers.stop(&h1.inner.io);
         h1.inner.timers.active = Timer::PayloadPaused;
         h1.inner.timers.progress.max_timeout = Seconds::ZERO;
@@ -1897,7 +2173,7 @@ mod tests {
             );
             let (tx, rx) = Payload::create();
             h1.inner.codec.set_payload(PayloadDecoder::chunked());
-            h1.inner.payload = Some(tx);
+            h1.inner.payload = Some(RequestPayload::Stream(tx));
 
             client.write(format!("{}0\r\n\r\n", chunk.repeat(count)));
             sleep(Millis(50)).await;
@@ -3190,7 +3466,8 @@ mod tests {
     ///
     /// HOW:
     /// - Send a `POST` with `connection: upgrade` and `upgrade: websocket` and no body length.
-    /// - Verify the `400` response, zero service calls, and connection close.
+    /// - Verify the `400` response, zero service calls, and connection close once the client
+    ///   closes its side.
     #[crate::rt_test]
     async fn test_ws_upgrade_non_get_rejected() {
         let (client, server) = IoTest::create();
@@ -3211,6 +3488,7 @@ mod tests {
         let buf = client.read_any();
         assert!(buf.starts_with(b"HTTP/1.1 400 Bad Request\r\n"), "{buf:?}");
         assert_eq!(calls.get(), 0);
+        client.close().await;
         assert!(client.is_server_dropped());
     }
 
@@ -3267,7 +3545,8 @@ mod tests {
     /// HOW:
     /// - With Host validation enabled and with the default configuration, send requests with
     ///   a missing or duplicate Host and with userinfo, a path or a list of hosts in Host.
-    /// - Require `400`, no service calls and a closed connection.
+    /// - Require `400`, no service calls, and a closed connection once the client closes its
+    ///   side.
     #[crate::rt_test]
     async fn test_invalid_host_rejected() {
         for (req, validate) in [
@@ -3306,6 +3585,7 @@ mod tests {
                 "{req:?} {buf:?}"
             );
             assert_eq!(calls.get(), 0, "{req:?}");
+            client.close().await;
             assert!(client.is_server_dropped(), "{req:?}");
         }
     }
@@ -4656,10 +4936,13 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// STATEMENT: Service failure returns an internal-server-error response and closes the connection.
+    /// STATEMENT: Service failure returns an internal-server-error response and closes the connection
+    /// once the request body is received.
     ///
     /// HOW:
-    /// - Fail a handler for a body-bearing request and inspect inactive I/O, status bytes, and the original error text.
+    /// - Fail a handler for a body-bearing request, send the body 50 ms later, and require the
+    ///   dispatcher to stop within a second.
+    /// - Inspect inactive I/O, status bytes, and the original error text.
     #[crate::rt_test]
     async fn test_service_error() {
         let (client, server) = IoTest::create();
@@ -4669,8 +4952,15 @@ mod tests {
         let mut h1 = h1(server, |_| {
             Box::pin(async { Err::<Response<()>, _>(io::Error::other("error")) })
         });
-        // required because io shutdown is async operation
-        assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
+        let (res, ()) = crate::util::join(
+            timeout(Seconds(1), poll_fn(|cx| Pin::new(&mut h1).poll(cx))),
+            async {
+                sleep(Millis(50)).await;
+                client.write([b'x'; 512]);
+            },
+        )
+        .await;
+        assert!(matches!(res, Ok(Ok(()))));
 
         assert!(!h1.inner.io.is_active());
         let buf = client.local_buffer(BytesMut::take);
@@ -4760,35 +5050,6 @@ mod tests {
         let received = mark.load(Ordering::Relaxed);
         assert!((1800..=5400).contains(&received), "received: {received}");
         assert_eq!(err_mark.load(Ordering::Relaxed), 1);
-    }
-
-    /// STATEMENT: Dropping an unfinished payload during service execution marks the response for connection closure.
-    ///
-    /// HOW:
-    /// - Drop the request reader, delay the response, and send more body bytes.
-    /// - Check the successful response advertises close and the transport is subsequently dropped.
-    #[crate::rt_test]
-    async fn test_payload_dropped_before_response_closes() {
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(4096);
-
-        spawn_h1(server, async |mut req: Request| {
-            drop(req.take_payload());
-            sleep(Millis(100)).await;
-            Ok::<_, io::Error>(Response::Ok().body("TEST"))
-        });
-
-        client.write("POST /test HTTP/1.1\r\nhost: localhost\r\ncontent-length: 512\r\n\r\n");
-        sleep(Millis(50)).await;
-        client.write("aaaaa");
-
-        let buf = client.read().await.unwrap();
-        assert!(
-            buf.starts_with(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n"),
-            "{buf:?}"
-        );
-        sleep(Millis(50)).await;
-        assert!(client.is_server_dropped());
     }
 
     /// STATEMENT: Transport reset drops a pending response body for immediate and delayed handlers.
@@ -5167,29 +5428,680 @@ mod tests {
         assert!(buf.len() > 128 * 1024);
     }
 
-    /// STATEMENT: An unconsumed request payload forces connection closure after the response.
+    /// STATEMENT: The rest of a small request payload dropped by the service is discarded and the
+    /// connection serves the next request.
     ///
     /// HOW:
-    /// - Ignore a declared request body and return a small response.
-    /// - Verify inactive I/O and explicit close framing on the successful response.
+    /// - Send a request head, then its length-delimited or chunked body together with a second
+    ///   request, before or after the response to the first request, also after `100 Continue`.
+    /// - Drop the payload before the response, or while a streaming response is sent.
+    /// - Verify two `200` responses without `connection: close` and the order of the requests.
     #[crate::rt_test]
-    async fn test_unconsumed_payload() {
+    async fn test_dropped_payload_is_discarded() {
+        const BODIES: [(&str, &str); 3] = [
+            ("content-length: 10", "0123456789"),
+            ("expect: 100-continue\r\ncontent-length: 10", "0123456789"),
+            (
+                "transfer-encoding: chunked",
+                "5\r\n01234\r\n5\r\n56789\r\n0\r\ntrailer: a\r\n\r\n",
+            ),
+        ];
+        for (path, (framing, payload)) in ["/late", "/early", "/stream"]
+            .into_iter()
+            .flat_map(|path| BODIES.map(|body| (path, body)))
+        {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen2 = seen.clone();
+            spawn_h1(server, async move |mut req: Request| {
+                seen2.borrow_mut().push(req.path().to_string());
+                let payload = req.take_payload();
+                Ok::<_, io::Error>(match req.path() {
+                    "/early" => {
+                        drop(payload);
+                        sleep(Millis(100)).await;
+                        Response::Ok().body("TEST")
+                    }
+                    "/stream" => {
+                        let mut payload = Some(payload);
+                        Response::Ok().streaming(futures_util::stream::once(Box::pin(async move {
+                            sleep(Millis(20)).await;
+                            payload.take();
+                            sleep(Millis(80)).await;
+                            Ok::<_, io::Error>(Bytes::from_static(b"TEST"))
+                        })))
+                    }
+                    _ => Response::Ok().body("TEST"),
+                })
+            });
+
+            client.write(format!(
+                "POST {path} HTTP/1.1\r\nhost: a\r\n{framing}\r\n\r\n"
+            ));
+            sleep(Millis(50)).await;
+            let (first, second) = payload.split_at(3);
+            client.write(first);
+            sleep(Millis(10)).await;
+            client.write(format!("{second}GET /next HTTP/1.1\r\nhost: a\r\n\r\n"));
+            sleep(Millis(150)).await;
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            assert_eq!(buf.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{buf:?}");
+            assert_eq!(buf.matches("TEST").count(), 2, "{buf:?}");
+            assert!(!buf.contains("connection: close"), "{path} {buf:?}");
+            assert_eq!(*seen.borrow(), [path, "/next"], "{framing}");
+            assert!(!client.is_server_dropped());
+        }
+    }
+
+    /// STATEMENT: At most 256 KiB of a dropped payload is discarded to reuse the connection.
+    ///
+    /// HOW:
+    /// - Drop a payload with a declared length at the limit and one byte above it, and chunked
+    ///   payloads of 200 KiB and 300 KiB.
+    /// - Send the body before or after the response, together with a second request.
+    /// - Verify the second request is served only within the limit, otherwise the connection
+    ///   closes without another response.
+    /// - Verify the first response has `connection: close` if the excess is known in time.
+    #[crate::rt_test]
+    async fn test_dropped_payload_limit() {
+        const LIMIT: usize = 256 * 1024;
+
+        fn chunked(size: usize) -> Vec<u8> {
+            let mut body = Vec::new();
+            for _ in 0..size / 1024 {
+                body.extend_from_slice(b"400\r\n");
+                body.extend_from_slice(&[b'x'; 1024]);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"0\r\n\r\n");
+            body
+        }
+
+        for (size, is_chunked, body_first, close, reused) in [
+            (LIMIT, false, false, false, true),
+            (LIMIT, false, true, false, true),
+            (LIMIT + 1, false, false, true, false),
+            (LIMIT + 1, false, true, true, false),
+            (200 * 1024, true, false, false, true),
+            (200 * 1024, true, true, false, true),
+            (300 * 1024, true, false, false, false),
+            (300 * 1024, true, true, true, false),
+        ] {
+            let case = format!("{size} chunked:{is_chunked} first:{body_first}");
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            spawn_h1(server, async move |mut req: Request| {
+                drop(req.take_payload());
+                if body_first {
+                    sleep(Millis(150)).await;
+                }
+                Ok::<_, io::Error>(Response::Ok().body("TEST"))
+            });
+
+            let (framing, mut body) = if is_chunked {
+                ("transfer-encoding: chunked".to_string(), chunked(size))
+            } else {
+                (format!("content-length: {size}"), vec![b'x'; size])
+            };
+            client.write(format!("POST / HTTP/1.1\r\nhost: a\r\n{framing}\r\n\r\n"));
+            sleep(Millis(50)).await;
+            assert_eq!(client.local_buffer(|buf| buf.is_empty()), body_first);
+
+            body.extend_from_slice(b"GET /next HTTP/1.1\r\nhost: a\r\n\r\n");
+            client.write(body);
+            sleep(Millis(400)).await;
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            let responses = buf.matches("HTTP/1.1 200 OK\r\n").count();
+            assert_eq!(responses, if reused { 2 } else { 1 }, "{case} {buf:?}");
+            assert_eq!(buf.contains("connection: close"), close, "{case} {buf:?}");
+            assert_eq!(client.is_server_dropped(), !reused, "{case}");
+        }
+    }
+
+    /// STATEMENT: The rest of a large request payload is discarded before the connection is
+    /// closed, until the payload ends or the client closes the connection.
+    ///
+    /// HOW:
+    /// - Drop a payload with a large declared length, or a small one if the response of the
+    ///   service closes the connection. Read the response with `connection: close`.
+    /// - Send the body in parts, verify all of it is read and the connection stays open
+    ///   between the parts.
+    /// - Send the last part or close the client side, and verify the connection is closed.
+    #[crate::rt_test]
+    async fn test_close_discards_payload() {
+        const LARGE: usize = 256 * 1024;
+
+        for (part, complete) in [(LARGE, true), (LARGE, false), (2, true), (2, false)] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            crate::rt::spawn(ctl_h1(
+                server,
+                &ev,
+                async move |_| {
+                    let mut res = Response::PayloadTooLarge();
+                    if part != LARGE {
+                        res.force_close();
+                    }
+                    Ok(res.body("large"))
+                },
+                |msg| Ok(msg.ack()),
+            ));
+
+            client.write(format!(
+                "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: {}\r\n\r\n",
+                part * 4
+            ));
+            let buf = client.read().await.unwrap();
+            assert!(buf.starts_with(b"HTTP/1.1 413 "), "{buf:?}");
+            assert!(
+                buf.windows(21).any(|w| w == b"\r\nconnection: close\r\n"),
+                "{buf:?}"
+            );
+
+            for _ in 0..3 {
+                client.write(vec![b'x'; part]);
+                sleep(Millis(100)).await;
+                assert!(client.remote_buffer(|buf| buf.is_empty()));
+                assert!(!client.is_server_dropped());
+            }
+            if complete {
+                client.write(vec![b'x'; part]);
+                sleep(Millis(100)).await;
+            } else {
+                client.close().await;
+            }
+            assert!(client.is_server_dropped());
+            assert!(client.read_any().is_empty());
+            assert_eq!(events(&ev), ["request", "service:PayloadDropped"]);
+        }
+    }
+
+    /// STATEMENT: Discarding before the connection is closed ends without a cooperating client.
+    ///
+    /// HOW:
+    /// - Reject a malformed request head, a malformed chunk, a slow head, a slow body and a
+    ///   refused expectation, the client keeps sending every 100 ms. Verify the input is read
+    ///   and the connection is closed about a second after the response.
+    /// - Drop a large or a small payload, the client sends nothing. Verify the connection is
+    ///   closed after about five seconds, also if the client does not read the response. A one
+    ///   second write timeout closes it earlier in that case. Verify `PayloadDropped` is
+    ///   reported, not a slow payload.
+    #[crate::rt_test]
+    async fn test_close_discard_timeout() {
+        const LARGE: &str = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n";
+        const SMALL: &str = "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\n";
+
+        async fn check(req: &str, sends: bool, write_timeout: Option<Seconds>, secs: u128) {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(if write_timeout.is_none() { 4096 } else { 0 });
+            let reason = Rc::new(Cell::new(None));
+            let reason2 = reason.clone();
+            let rate = (Seconds(1), Seconds(1), 1024);
+            let io = nio::Io::new(
+                server,
+                SharedCfg::new("TEST")
+                    .add(nio::IoConfig::new().set_write_backpressure(16))
+                    .add(
+                        HttpServiceConfig::new()
+                            .set_headers_read_rate(rate.0, rate.1, rate.2)
+                            .set_payload_read_rate(rate.0, rate.1, rate.2)
+                            .set_write_timeout(write_timeout.unwrap_or_default()),
+                    ),
+            );
+            let mut h1 = Dispatcher::new(
+                0,
+                io,
+                Pipeline::new((), async |mut req: Request| {
+                    if req.path() == "/read" {
+                        let mut pl = req.take_payload();
+                        while let Some(Ok(_)) = stream_recv(&mut pl).await {}
+                    }
+                    Ok::<_, io::Error>(Response::Ok().body("TEST"))
+                }),
+                Some(Pipeline::new(
+                    (),
+                    fn_service(move |msg: Control<Base, io::Error>| {
+                        if let Control::Disconnect(Reason::Service(r)) = &msg {
+                            reason2.set(Some(r.reason()));
+                        }
+                        async move {
+                            Ok::<_, DispatchError>(match msg {
+                                Control::Expect(exp) => {
+                                    exp.fail_with(Response::ExpectationFailed().build())
+                                }
+                                msg => msg.ack(),
+                            })
+                        }
+                    }),
+                )),
+                DispatcherConfig::default(),
+            );
+
+            client.write(req);
+            let mut start = std::time::Instant::now();
+            let mut buf = BytesMut::new();
+            let stopped = Cell::new(false);
+            crate::util::join(
+                async {
+                    let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                    timeout(Seconds(15), fut).await.unwrap().unwrap();
+                    stopped.set(true);
+                },
+                async {
+                    while !stopped.get() {
+                        sleep(Millis(100)).await;
+                        let data = client.read_any();
+                        if buf.is_empty() && !data.is_empty() {
+                            start = std::time::Instant::now();
+                        }
+                        buf.extend_from_slice(&data);
+                        if sends && !stopped.get() {
+                            assert!(client.remote_buffer(|buf| buf.is_empty()), "{req:?}");
+                            client.write("more");
+                        }
+                    }
+                },
+            )
+            .await;
+            let elapsed = start.elapsed().as_millis();
+            let expected = if secs == 1 { 500..4000 } else { 4000..8000 };
+            assert!(expected.contains(&elapsed), "{req:?} {elapsed}");
+            assert_eq!(buf.starts_with(b"HTTP/1.1 "), write_timeout.is_none());
+            if !sends {
+                assert_eq!(reason.get(), Some(ServiceDisconnectReason::PayloadDropped));
+            }
+        }
+
+        let rejected = [
+            "GET / HTTP/9\r\n\r\n",
+            "POST /read HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+            "GET / HTTP/1.1\r\nhost: a",
+            "POST /read HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n",
+            "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\
+             expect: 100-continue\r\n\r\n",
+        ];
+        let silent = [
+            (LARGE, None, 5),
+            (SMALL, None, 5),
+            // the client does not read
+            (LARGE, Some(Seconds::ZERO), 5),
+            (LARGE, Some(Seconds(1)), 1),
+        ];
+        crate::util::join(
+            crate::util::join_all(rejected.map(|req| check(req, true, None, 1))),
+            crate::util::join_all(silent.map(|(req, write, secs)| check(req, false, write, secs))),
+        )
+        .await;
+    }
+
+    /// STATEMENT: The connection is closed at once if the client waits for the close or no
+    /// request input is left.
+    ///
+    /// HOW:
+    /// - Drop a large payload and send a response delimited by connection close or a response
+    ///   with a failing body, send a complete non-persistent request, and reject an upgrade
+    ///   request with an unread body.
+    /// - Verify a `200` or `403` response and that the dispatcher stops within 500 ms.
+    #[crate::rt_test]
+    async fn test_close_without_discard() {
+        for (req, status) in [
+            (
+                "POST /stream HTTP/1.0\r\ncontent-length: 1048576\r\n\r\n",
+                "200",
+            ),
+            (
+                "POST /fail HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n",
+                "200",
+            ),
+            (
+                "POST / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
+                 content-length: 4\r\n\r\nbody",
+                "200",
+            ),
+            (
+                "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
+                 content-length: 4\r\n\r\n",
+                "403",
+            ),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let mut h1 = ctl_h1(
+                server,
+                &Events::default(),
+                async |req: Request| {
+                    Ok(match req.path() {
+                        "/stream" => {
+                            Response::Ok().streaming(futures_util::stream::iter([
+                                Ok::<_, io::Error>(Bytes::from_static(b"TEST")),
+                            ]))
+                        }
+                        "/fail" => Response::Ok().streaming(futures_util::stream::iter([
+                            Ok(Bytes::from_static(b"TEST")),
+                            Err(io::Error::other("body")),
+                        ])),
+                        _ => Response::Ok().body("TEST"),
+                    })
+                },
+                |msg| {
+                    Ok(match msg {
+                        Control::Upgrade(req) => req.fail_with(Response::Forbidden().build()),
+                        msg => msg.ack(),
+                    })
+                },
+            );
+            client.write(req);
+            let res = timeout(Millis(500), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+            assert!(matches!(res, Ok(Ok(()))), "{req:?}");
+            let buf = client.read_any();
+            assert!(
+                buf.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+                "{req:?} {buf:?}"
+            );
+        }
+    }
+
+    /// STATEMENT: A dropped payload is not timed while the service call is running.
+    ///
+    /// HOW:
+    /// - Drop a small payload and send nothing for six seconds, longer than the discard
+    ///   timeout, then send the body and a second request while the call is still running.
+    /// - Verify two `200` responses without `connection: close`.
+    #[crate::rt_test]
+    async fn test_dropped_payload_not_timed_before_response() {
         let (client, server) = IoTest::create();
         client.remote_buffer_cap(4096);
-        client.write("GET /test HTTP/1.1\r\nhost: localhost\r\ncontent-length:512\r\n\r\n");
-
-        let mut h1 = h1(server, async move |_| {
+        spawn_h1(server, async |mut req: Request| {
+            drop(req.take_payload());
+            if req.path() == "/" {
+                sleep(Millis(6200)).await;
+            }
             Ok::<_, io::Error>(Response::Ok().body("TEST"))
         });
-        // required because io shutdown is async operation
-        assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
 
-        assert!(!h1.inner.io.is_active());
-        let buf = client.local_buffer(BytesMut::take);
-        assert_eq!(
-            &buf[..55],
-            b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n"
+        client.write("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\n");
+        sleep(Millis(6000)).await;
+        client.write("bodyGET /next HTTP/1.1\r\nhost: a\r\n\r\n");
+        sleep(Millis(500)).await;
+
+        let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert_eq!(buf.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{buf:?}");
+        assert!(!buf.contains("connection: close"), "{buf:?}");
+    }
+
+    /// STATEMENT: A final response sent instead of `100 Continue` ends the connection, the
+    /// client may or may not send the request body after it.
+    ///
+    /// HOW:
+    /// - Reject a request with a small body and `Expect: 100-continue` in `Control::Request`,
+    ///   then send another request without the body.
+    /// - Verify a single `403` response with `connection: close` and the disconnect reason.
+    #[crate::rt_test]
+    async fn test_response_instead_of_continue_closes() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let ev = Events::default();
+        crate::rt::spawn(ctl_h1(
+            server,
+            &ev,
+            async |_| Ok(Response::Ok().build()),
+            |msg| {
+                Ok(match msg {
+                    Control::Request(req) => req.fail_with(Response::Forbidden().build()),
+                    msg => msg.ack(),
+                })
+            },
+        ));
+
+        client.write(
+            "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\nexpect: 100-continue\r\n\r\n",
         );
+        sleep(Millis(50)).await;
+        client.write("GET /next HTTP/1.1\r\nhost: a\r\n\r\n");
+        sleep(Millis(50)).await;
+        client.close().await;
+
+        let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 403 "), "{buf:?}");
+        assert!(buf.contains("\r\nconnection: close\r\n"), "{buf:?}");
+        assert_eq!(buf.matches("HTTP/1.1").count(), 1, "{buf:?}");
+        assert!(client.is_server_dropped());
+        assert_eq!(events(&ev), ["request", "service:PayloadDropped"]);
+    }
+
+    /// STATEMENT: The dispatcher does not discard input that belongs to the owner of an
+    /// upgraded connection.
+    ///
+    /// HOW:
+    /// - Drop the payload of an upgrade request with a small body in the upgrade handler and
+    ///   wait until the body arrives, then take the connection.
+    /// - Verify the body is read from the connection.
+    #[crate::rt_test]
+    async fn test_upgrade_input_is_not_discarded() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let received = Rc::new(RefCell::new(None));
+        let received2 = received.clone();
+        let mut h1 = Dispatcher::<Base, body::Body, io::Error>::new(
+            0,
+            nio::Io::new(server, SharedCfg::default()),
+            Pipeline::new((), async |_: Request| {
+                Ok::<_, io::Error>(Response::Ok().build())
+            }),
+            Some(Pipeline::new(
+                (),
+                fn_service(async move |msg: Control<Base, io::Error>| {
+                    Ok::<_, DispatchError>(match msg {
+                        Control::Upgrade(mut upg) => {
+                            drop(upg.get_mut().take_payload());
+                            sleep(Millis(100)).await;
+                            let (ack, io, _, _) = upg.handle();
+                            let data =
+                                timeout(Millis(200), io.recv(&crate::codec::BytesCodec)).await;
+                            *received2.borrow_mut() = data.ok();
+                            ack
+                        }
+                        msg => msg.ack(),
+                    })
+                }),
+            )),
+            DispatcherConfig::default(),
+        );
+
+        client.write(
+            "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
+             content-length: 4\r\n\r\n",
+        );
+        crate::util::join(
+            async {
+                let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                assert!(matches!(timeout(Seconds(1), fut).await, Ok(Ok(()))));
+            },
+            async {
+                sleep(Millis(50)).await;
+                client.write("body");
+            },
+        )
+        .await;
+        let data = received.borrow_mut().take();
+        assert_eq!(data.unwrap().unwrap().unwrap(), "body");
+    }
+
+    /// STATEMENT: Discarding keeps the reason of the disconnect and does not end the response
+    /// early.
+    ///
+    /// HOW:
+    /// - Refuse an expectation with a large response to a client that does not read, and send
+    ///   a large chunk followed by a malformed one. Verify all input is read.
+    /// - Read the response, verify it is complete and `ExpectFailed` is the only disconnect.
+    #[crate::rt_test]
+    async fn test_expect_failed_payload_is_discarded() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(0);
+        let ev = Events::default();
+        crate::rt::spawn(ctl_h1(
+            server,
+            &ev,
+            async |_| Ok(Response::Ok().build()),
+            |msg| {
+                Ok(match msg {
+                    Control::Expect(exp) => {
+                        let chunk = Bytes::from(vec![b'r'; 16 * 1024]);
+                        let body = std::iter::repeat_n(chunk, 64).map(Ok::<_, io::Error>);
+                        exp.fail_with(
+                            Response::ExpectationFailed()
+                                .streaming(futures_util::stream::iter(body)),
+                        )
+                    }
+                    msg => msg.ack(),
+                })
+            },
+        ));
+
+        client.write(
+            "POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\
+             expect: 100-continue\r\n\r\n",
+        );
+        sleep(Millis(50)).await;
+        let mut body = b"100000\r\n".to_vec();
+        body.resize(body.len() + 1024 * 1024, b'x');
+        body.extend_from_slice(b"\r\n");
+        for data in [body, b"zz\r\n".to_vec(), vec![b'x'; 1024 * 1024]] {
+            client.write(data);
+            sleep(Millis(200)).await;
+            assert_eq!(client.remote_buffer(|buf| buf.len()), 0);
+            assert!(!client.is_server_dropped());
+        }
+
+        client.remote_buffer_cap(4 * 1024 * 1024);
+        sleep(Millis(100)).await;
+        client.close().await;
+        let buf = client.read_any();
+        assert!(buf.starts_with(b"HTTP/1.1 417 "));
+        assert!(buf.ends_with(b"\r\n0\r\n\r\n"));
+        assert!(client.is_server_dropped());
+        assert_eq!(events(&ev), ["request", "expect", "service:ExpectFailed"]);
+    }
+
+    /// STATEMENT: Malformed framing of a dropped payload does not replace the response of the
+    /// service.
+    ///
+    /// HOW:
+    /// - Drop a chunked payload, send a malformed chunk before the delayed response.
+    /// - Verify a single `200` response with `connection: close` and the disconnect reason.
+    #[crate::rt_test]
+    async fn test_dropped_payload_decode_error() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let ev = Events::default();
+        crate::rt::spawn(ctl_h1(
+            server,
+            &ev,
+            async |mut req: Request| {
+                drop(req.take_payload());
+                sleep(Millis(100)).await;
+                Ok(Response::Ok().body("TEST"))
+            },
+            |msg| Ok(msg.ack()),
+        ));
+
+        client.write("POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n");
+        sleep(Millis(50)).await;
+        client.write("zz\r\n");
+        sleep(Millis(100)).await;
+        client.close().await;
+
+        let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 200 OK\r\n"), "{buf:?}");
+        assert!(buf.contains("\r\nconnection: close\r\n"), "{buf:?}");
+        assert_eq!(buf.matches("HTTP/1.1").count(), 1, "{buf:?}");
+        assert!(client.is_server_dropped());
+        assert_eq!(events(&ev), ["request", "service:PayloadDropped"]);
+    }
+
+    /// STATEMENT: The rest of a dropped payload is read while the response waits for the
+    /// client, a client that reads the response only after sending its request makes progress.
+    ///
+    /// HOW:
+    /// - Send a large response to a client that does not read, and drop the request payload
+    ///   while the service is called, together with its response or while the response is sent.
+    /// - Send a body above the discard limit, length-delimited or chunked, or a part of it and
+    ///   then close the client side. Verify all of it is read.
+    /// - Read the response, verify it is complete and the connection is closed.
+    #[crate::rt_test]
+    async fn test_dropped_payload_read_during_response() {
+        for (path, framing, body) in [
+            ("/before", "content-length: 1048576", vec![b'x'; 1024]),
+            ("/during", "content-length: 1048576", vec![b'x'; 1024]),
+            ("/early", "content-length: 1048576", vec![b'x'; 1024 * 1024]),
+            (
+                "/before",
+                "content-length: 1048576",
+                vec![b'x'; 1024 * 1024],
+            ),
+            (
+                "/during",
+                "content-length: 1048576",
+                vec![b'x'; 1024 * 1024],
+            ),
+            ("/before", "transfer-encoding: chunked", {
+                let mut body = b"100000\r\n".to_vec();
+                body.resize(body.len() + 1024 * 1024, b'x');
+                body.extend_from_slice(b"\r\n0\r\n\r\n");
+                body
+            }),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(0);
+            spawn_h1(server, async |mut req: Request| {
+                let mut payload = (req.path() == "/during").then(|| req.take_payload());
+                if req.path() == "/early" {
+                    drop(req.take_payload());
+                    sleep(Millis(20)).await;
+                }
+                let mut chunks = 64;
+                Ok::<_, io::Error>(Response::Ok().streaming(futures_util::stream::poll_fn(
+                    move |_| {
+                        payload.take();
+                        chunks -= 1;
+                        Poll::Ready(
+                            (chunks >= 0)
+                                .then(|| Ok::<_, io::Error>(Bytes::from(vec![b'r'; 16 * 1024]))),
+                        )
+                    },
+                )))
+            });
+
+            client.write(format!(
+                "POST {path} HTTP/1.1\r\nhost: a\r\n{framing}\r\n\r\n"
+            ));
+            sleep(Millis(50)).await;
+            let unfinished = body.len() == 1024;
+            client.write(body);
+            if unfinished {
+                client.close().await;
+            }
+            sleep(Millis(300)).await;
+            assert_eq!(client.remote_buffer(|buf| buf.len()), 0, "{path} {framing}");
+            assert!(!client.is_server_dropped(), "{path} {unfinished}");
+
+            client.remote_buffer_cap(4 * 1024 * 1024);
+            let mut buf = BytesMut::new();
+            loop {
+                let data = timeout(Seconds(2), client.read()).await.unwrap().unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                buf.extend_from_slice(&data);
+            }
+            let buf = String::from_utf8(buf.to_vec()).unwrap();
+            assert!(buf.ends_with("\r\n0\r\n\r\n"), "{path} {framing}");
+            assert_eq!(buf.matches('r').count() / 1024, 1024);
+        }
     }
 
     /// STATEMENT: An error response that ends the connection has `Connection: close`.
@@ -5658,7 +6570,7 @@ mod tests {
             );
 
             client.write("GET / HTTP/1.1\r\nhost: a\r\ncontent-length: x\r\n\r\n");
-            let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+            let res = timeout(Millis(3000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
             assert!(matches!(res, Ok(Ok(()))));
 
             let buf = client.read_any();
@@ -5745,6 +6657,7 @@ mod tests {
     /// HOW:
     /// - Reject expectation control with a response or error and inspect the request path.
     /// - Verify final status, absent continue bytes, zero application calls, and ordered failure events.
+    /// - Verify the dispatcher stops within three seconds, the client does not send the body.
     #[crate::rt_test]
     async fn test_expect_failed() {
         for with_err in [false, true] {
@@ -5777,7 +6690,7 @@ mod tests {
                 "POST /upload HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\
                  expect: 100-continue\r\n\r\n",
             );
-            let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+            let res = timeout(Millis(3000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
             assert!(matches!(res, Ok(Ok(()))));
 
             let buf = client.read_any();
@@ -5962,12 +6875,13 @@ mod tests {
     ///
     /// HOW:
     /// - Run the dispatcher with a slow service call that holds a payload over the
-    ///   backpressure threshold, or drops the payload at once, then reset the connection.
+    ///   backpressure threshold, or drops an unfinished or complete payload at once, then
+    ///   reset the connection.
     /// - Verify the peer-loss event and the dispatcher completion before the call finishes.
     /// - Verify the held payload yields its buffered data, then `PayloadError::Incomplete`.
     #[crate::rt_test]
     async fn test_peer_gone_while_payload_is_not_read() {
-        for hold in [true, false] {
+        for (hold, size) in [(true, 100_000), (false, 100_000), (false, 40_000)] {
             let (client, server) = IoTest::create();
             client.remote_buffer_cap(4096);
             let ev = Events::default();
@@ -6001,7 +6915,9 @@ mod tests {
                 stopped2.set(true);
             });
 
-            client.write("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 100000\r\n\r\n");
+            client.write(format!(
+                "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: {size}\r\n\r\n"
+            ));
             client.write(vec![b'x'; 40_000]);
             sleep(Millis(50)).await;
             assert_eq!(events(&ev), ["request"], "hold: {hold}");

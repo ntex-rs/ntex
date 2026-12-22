@@ -937,6 +937,16 @@ impl PayloadDecoder {
         )
     }
 
+    /// Returns `false` if the payload is known to have more than `limit` bytes
+    /// left, or has no end.
+    pub(super) fn is_within(&self, limit: u64) -> bool {
+        match self.kind.get() {
+            Kind::Length(remaining) => remaining <= limit,
+            Kind::Chunked(..) => true,
+            Kind::Eof => false,
+        }
+    }
+
     /// Returns `true` if a chunked payload stopped before its trailer section.
     pub(super) fn is_trailers(&self) -> bool {
         matches!(self.kind.get(), Kind::Chunked(ChunkedState::Trailers, ..))

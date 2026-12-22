@@ -31,6 +31,13 @@
 * http: Reject HTTP/2 requests without a host, with an empty `:authority` or `Host`,
   or with a repeated or malformed `Host`, see RFC 9110 sections 4.2 and 7.2
 
+* http: Read and discard up to 256 KiB of an HTTP/1 request body that the service
+  leaves unread, and keep the connection, see RFC 9112 section 9.3
+
+* http: Keep reading for a limited time before closing an HTTP/1 connection with an
+  unfinished or malformed request, so the client does not lose the response to a
+  connection reset, see RFC 9112 section 9.6
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit

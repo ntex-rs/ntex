@@ -213,8 +213,26 @@ impl Codec {
         self.payload.merged_chunks()
     }
 
+    /// Returns `true` if the end of the request body is not decoded yet.
+    ///
+    /// Input after an upgrade request has no end and is not a request body.
+    pub(super) fn is_payload_pending(&self) -> bool {
+        self.flags.get().contains(Flags::PAYLOAD) && !self.payload.is_eof()
+    }
+
+    /// Returns `false` if more than `limit` bytes of the request body are left.
+    ///
+    /// The size of a chunked body is not known, it is not limited.
+    pub(super) fn is_payload_within(&self, limit: u64) -> bool {
+        self.payload.is_within(limit)
+    }
+
+    /// Returns `true` if the end of the response is the end of the connection.
+    pub(super) fn is_response_until_close(&self) -> bool {
+        self.encoder.is_until_close()
+    }
+
     /// Continues decoding the request body with `payload`.
-    #[cfg(test)]
     pub(super) fn set_payload(&self, payload: PayloadDecoder) {
         self.payload.replace(payload);
         self.insert_flags(Flags::PAYLOAD);

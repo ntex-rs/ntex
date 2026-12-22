@@ -51,8 +51,8 @@ pub enum ServiceDisconnectReason {
     UpgradeFailed,
     /// Expectation handling failed.
     ExpectFailed,
-    /// The application dropped an unread request payload, preventing reuse of
-    /// the connection.
+    /// The application dropped an unread request payload and the rest of it is
+    /// too large or did not arrive in time, preventing reuse of the connection.
     PayloadDropped,
 }
 

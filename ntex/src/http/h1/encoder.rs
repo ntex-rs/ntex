@@ -247,6 +247,11 @@ impl<T: MessageType> MessageEncoder<T> {
         self.te.get().kind == TransferEncodingKind::Length(0)
     }
 
+    /// Returns `true` if the message body is delimited by connection close.
+    pub(crate) fn is_until_close(&self) -> bool {
+        self.te.get().kind == TransferEncodingKind::Eof
+    }
+
     /// Returns the number of bytes left in a length-delimited body.
     pub(crate) fn remaining_length(&self) -> Option<u64> {
         match self.te.get().kind {
