@@ -28,6 +28,9 @@
 * http: Ignore an empty line sent after an HTTP/1 request, it no longer ends an idle
   keep-alive connection with a 408 response, see RFC 9112 section 2.2
 
+* http: Reject HTTP/2 requests without a host, with an empty `:authority` or `Host`,
+  or with a repeated or malformed `Host`, see RFC 9110 sections 4.2 and 7.2
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
