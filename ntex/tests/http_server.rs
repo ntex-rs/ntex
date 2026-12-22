@@ -1036,6 +1036,61 @@ async fn test_http1_handle_not_consumed_payload() {
     assert_eq!(&data[..17], b"HTTP/1.1 200 OK\r\n");
 }
 
+/// STATEMENT: The client receives the whole response even if it is still sending the request.
+///
+/// HOW:
+/// - Drop a one-megabyte request body, refuse an expectation and reject a malformed head. Each
+///   response has a one-megabyte body.
+/// - Send more input every 50 ms for half a second, finish sending and only then read. Verify
+///   the complete response arrives and the connection ends without a reset.
+#[ntex::test]
+async fn test_http1_response_not_lost_on_close() {
+    const SIZE: usize = 1024 * 1024;
+
+    let srv = test_server(async |_| {
+        HttpService::h1(async |_| {
+            Ok::<_, io::Error>(Response::Ok().body(Bytes::from(vec![b'x'; SIZE])))
+        })
+        .control(async |msg: Control<_, _>| {
+            let body = Bytes::from(vec![b'x'; SIZE]);
+            Ok::<_, io::Error>(match msg {
+                Control::Expect(exp) => exp.fail_with(Response::ExpectationFailed().body(body)),
+                Control::Disconnect(h1::control::Reason::ProtocolError(err)) => {
+                    err.fail_with(Response::BadRequest().body(body))
+                }
+                msg => msg.ack(),
+            })
+        })
+    });
+
+    for (req, status) in [
+        (
+            "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n",
+            "200",
+        ),
+        (
+            "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\
+             expect: 100-continue\r\n\r\n",
+            "417",
+        ),
+        ("POST / HTTP/9\r\nhost: a\r\n\r\n", "400"),
+    ] {
+        let mut stream = net::TcpStream::connect(srv.addr()).unwrap();
+        stream.set_read_timeout(Some(TEN_SECONDS)).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        for _ in 0..10 {
+            sleep(Millis(50)).await;
+            stream.write_all(&[b'y'; 1024]).unwrap();
+        }
+        stream.shutdown(net::Shutdown::Write).unwrap();
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).unwrap();
+        assert_eq!(&data[9..12], status.as_bytes());
+        let head = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(data.len() - head, SIZE, "{status}");
+    }
+}
+
 /// STATEMENT: Disconnecting an HTTP/1 client reports an error to its pending payload reader.
 ///
 /// HOW:

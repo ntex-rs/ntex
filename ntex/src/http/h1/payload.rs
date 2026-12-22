@@ -13,8 +13,10 @@ use crate::util::{Bytes, Stream};
 ///
 /// The HTTP/1 dispatcher stops reading body data while this stream's buffer is
 /// full. Consuming items therefore releases transport-level backpressure.
-/// Dropping the stream before the complete body has been decoded prevents the
-/// connection from being reused and causes the dispatcher to disconnect it.
+///
+/// If the stream is dropped before the complete body has been decoded, the
+/// dispatcher reads and discards up to 256 KiB of the rest and keeps the
+/// connection. With more left, it sends the response and closes the connection.
 ///
 /// Dereferences to a [`bstream::Receiver`]. When the entire body arrived with
 /// the request head, streaming it does not require constructing that receiver.
