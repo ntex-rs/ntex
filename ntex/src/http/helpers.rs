@@ -23,6 +23,33 @@ pub(crate) fn is_valid_target(
     }
 }
 
+/// Bytes of `uri-host [":" port]`: unreserved, `%`, sub-delims, `:` and the
+/// IP-literal brackets, see [RFC 3986 section 3.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2).
+static HOST_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = (i as u8).is_ascii_alphanumeric();
+        i += 1;
+    }
+    let other = b"-._~%!$&'()*+,;=:[]";
+    let mut i = 0;
+    while i < other.len() {
+        table[other[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// Checks that a `Host` value only has bytes of `uri-host [":" port]`.
+///
+/// Rejects userinfo, a path, query or fragment, whitespace (a list of hosts)
+/// and non-ASCII bytes. The port and IP-literal syntax is only checked by
+/// [`HttpServiceConfig::set_host_validation`](super::HttpServiceConfig::set_host_validation).
+pub(crate) fn is_host_bytes(val: &[u8]) -> bool {
+    val.iter().all(|&b| HOST_BYTES[usize::from(b)])
+}
+
 /// How request targets are processed while decoding.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetPolicy {

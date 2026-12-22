@@ -2336,6 +2336,72 @@ async fn test_h2_malformed_request_uri() {
     }
 }
 
+/// STATEMENT: With the default configuration, HTTP/2 requests with an empty or invalid host
+/// are rejected before they reach the application and without closing the connection.
+///
+/// HOW:
+/// - Send requests with an empty `:authority`, and with a valid one next to an empty,
+///   repeated or malformed `Host`, with open and closed request bodies.
+/// - Require an empty `400` response that ends the stream, and `200` for a valid `Host` sent
+///   afterwards on the same connection.
+/// - Check that the service got only the valid requests.
+#[ntex::test]
+async fn test_h2_invalid_host() {
+    use ntex::http::HeaderMap;
+    use ntex::time::timeout;
+    use ntex_h2::{MessageKind, client::SimpleClient};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    let srv = test::server(async move |_| {
+        let calls = calls2.clone();
+        HttpService::h2(async move |_: Request| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, io::Error>(Response::Ok().build())
+        })
+    });
+
+    for (authority, requests) in [
+        ("", vec![(vec![], 400), (vec!["localhost"], 400)]),
+        (
+            "localhost",
+            vec![
+                (vec![""], 400),
+                (vec!["localhost", "localhost"], 400),
+                (vec!["localhost/path"], 400),
+                (vec!["localhost"], 200),
+            ],
+        ),
+    ] {
+        let io = ntex::connect::connect(srv.addr()).await.unwrap();
+        let client = SimpleClient::new(io, false, authority.into());
+        for (hosts, status) in requests {
+            let mut hdrs = HeaderMap::default();
+            for host in &hosts {
+                hdrs.append(header::HOST, HeaderValue::from_static(host));
+            }
+            for (method, end) in [(Method::GET, true), (Method::POST, false)] {
+                let (_snd, rcv) = client
+                    .send(method, "/".into(), hdrs.clone(), end)
+                    .await
+                    .unwrap();
+                let msg = timeout(Seconds(5), rcv.recv()).await.unwrap().unwrap();
+                let MessageKind::Headers { pseudo, eof, .. } = msg.kind else {
+                    panic!("unexpected message: {msg:?}")
+                };
+                assert_eq!(
+                    pseudo.status.unwrap().as_u16(),
+                    status,
+                    "{authority:?} {hosts:?}"
+                );
+                assert!(eof);
+            }
+        }
+        assert!(!client.is_closed());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
 /// STATEMENT: The `HttpServiceConfig` header limit rejects HTTP/2 streams without closing connections.
 ///
 /// HOW:
@@ -2724,8 +2790,10 @@ fn h2_raw_post() -> Vec<u8> {
     buf.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     // SETTINGS
     buf.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-    // HEADERS, END_HEADERS: `:method POST`, `:scheme http`, `:path /`
-    buf.extend_from_slice(&[0, 0, 3, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 0x84]);
+    // HEADERS, END_HEADERS: `:method POST`, `:scheme http`, `:path /`,
+    // `:authority localhost`
+    buf.extend_from_slice(&[0, 0, 14, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 0x84, 0x01, 9]);
+    buf.extend_from_slice(b"localhost");
     buf
 }
 

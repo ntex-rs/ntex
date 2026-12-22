@@ -7,6 +7,7 @@ use urly::Url;
 
 use super::encoder::is_bodyless;
 use crate::http::config::HttpServiceConfig;
+use crate::http::helpers::is_host_bytes;
 use crate::http::message::{ConnectionType, ResponseHead};
 use crate::http::{HeaderItem, error::DecodeError, header::HeaderMap, request::Request};
 use crate::util::{ByteString, Bytes, BytesMut};
@@ -816,33 +817,6 @@ fn transfer_codings(val: &[u8]) -> Option<(bool, bool)> {
         }
     }
     Some((chunked, other))
-}
-
-/// Bytes of `uri-host [":" port]`: unreserved, `%`, sub-delims, `:` and the
-/// IP-literal brackets, see [RFC 3986 section 3.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2).
-static HOST_BYTES: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut i = 0;
-    while i < table.len() {
-        table[i] = (i as u8).is_ascii_alphanumeric();
-        i += 1;
-    }
-    let other = b"-._~%!$&'()*+,;=:[]";
-    let mut i = 0;
-    while i < other.len() {
-        table[other[i] as usize] = true;
-        i += 1;
-    }
-    table
-};
-
-/// Checks that a `Host` value only has bytes of `uri-host [":" port]`.
-///
-/// Rejects userinfo, a path, query or fragment, whitespace (a list of hosts)
-/// and non-ASCII bytes. The port and IP-literal syntax is only checked by
-/// [`HttpServiceConfig::set_host_validation`].
-fn is_host_bytes(val: &[u8]) -> bool {
-    val.iter().all(|&b| HOST_BYTES[usize::from(b)])
 }
 
 #[inline]

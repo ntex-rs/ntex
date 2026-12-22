@@ -335,7 +335,11 @@ impl HttpServiceConfig {
     /// (`user@host`), a path, whitespace or non-ASCII bytes, are always
     /// rejected, regardless of this setting, see
     /// [RFC 9112 section 3.2](https://www.rfc-editor.org/rfc/rfc9112#section-3.2).
-    /// This setting does not affect HTTP/2. It is disabled by default.
+    ///
+    /// This setting does not affect HTTP/2, which always rejects a repeated
+    /// `Host`, one with such bytes, and `http` and `https` requests that have
+    /// neither `:authority` nor `Host` or an empty value in either. It is
+    /// disabled by default.
     pub fn set_host_validation(mut self, enabled: bool) -> Self {
         self.validate_host = enabled;
         self

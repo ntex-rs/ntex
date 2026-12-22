@@ -8,7 +8,7 @@ use crate::http::body::{Body, BodySize, MessageBody, ResponseBody};
 use crate::http::config::{DispatcherConfig, HttpServiceConfig};
 use crate::http::error::{DispatchError, H2Error, ResponseError};
 use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use crate::http::helpers::{TargetPolicy, process_request_target};
+use crate::http::helpers::{TargetPolicy, is_host_bytes, process_request_target};
 use crate::http::message::{CurrentIo, ResponseHead};
 use crate::http::{DateService, Method, Request, Response, StatusCode, Version};
 use crate::io::{Filter, Io, IoBoxed, IoRef, types};
@@ -331,11 +331,17 @@ impl<Err> PublishService<Err> {
 
         // a malformed request is a stream error, the connection stays open,
         // see RFC 9113 section 8.1.1
-        let Some(target) = request_uri(&pseudo, self.target_policy) else {
+        let target = if check_host(&pseudo, &headers) {
+            request_uri(&pseudo, self.target_policy)
+        } else {
+            None
+        };
+        let Some(target) = target else {
             log::debug!(
-                "{}: Malformed request on {:?}: {pseudo:?}",
+                "{}: Malformed request on {:?}: {pseudo:?}, host: {:?}",
                 self.io.tag(),
-                stream.id()
+                stream.id(),
+                headers.get(header::HOST)
             );
             self.reject(&stream, StatusCode::BAD_REQUEST, eof);
             return Start::Done(Ok(()));
@@ -778,6 +784,30 @@ struct Target {
     authority: Option<ByteString>,
 }
 
+/// Checks that a request names a host and that its `Host` header is valid.
+///
+/// An `http` or `https` request needs `:authority` or `Host`, and neither may be
+/// empty, see RFC 9110 sections 4.2 and 7.2. Other schemes may have no authority,
+/// and `CONNECT` has no scheme, `request_uri` requires its `:authority`. As in
+/// HTTP/1, `Host` must not be repeated or have bytes outside of a host and port.
+fn check_host(pseudo: &h2::frame::PseudoHeaders, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST);
+    let host = hosts.next().map(HeaderValue::as_bytes);
+    if hosts.next().is_some() || !host.is_none_or(is_host_bytes) {
+        return false;
+    }
+
+    let authority = pseudo.authority.as_ref().map(ByteString::as_str);
+    let has_host = (authority.is_some() || host.is_some())
+        && authority != Some("")
+        && host != Some(b"".as_slice());
+    has_host
+        || !pseudo
+            .scheme
+            .as_ref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+}
+
 /// Builds the request target from HTTP/2 pseudo-headers, validating and
 /// normalizing it according to `policy`.
 ///
@@ -1119,6 +1149,68 @@ mod tests {
         let uri = request_uri(&pseudo, TargetPolicy::Normalize).unwrap().uri;
         assert_eq!(uri.path(), "*");
         assert_eq!(uri.as_str(), "*");
+    }
+
+    /// STATEMENT: An HTTP/2 request with the `http` or `https` scheme must name a non-empty
+    /// host, and `Host` must be a single value with only the bytes of a host and port.
+    ///
+    /// HOW:
+    /// - Check combinations of `:authority` and `Host` values, including missing, empty,
+    ///   repeated and malformed ones, for both schemes in lower and upper case.
+    /// - Check that the same values without a scheme (`CONNECT`) or with another scheme are
+    ///   rejected only for a repeated or malformed `Host`.
+    /// - Check that a `Host` that differs from `:authority` is accepted.
+    #[test]
+    fn test_check_host() {
+        // authority, `Host` values, valid for http, valid for other schemes
+        let cases: &[(Option<&str>, &[&str], bool, bool)] = &[
+            (Some("a.com"), &[], true, true),
+            (None, &["a.com:80"], true, true),
+            (None, &["[::1]:80"], true, true),
+            (Some("a.com"), &["a.com"], true, true),
+            (Some("a.com"), &["b.com"], true, true),
+            // no host
+            (None, &[], false, true),
+            (Some(""), &[], false, true),
+            (None, &[""], false, true),
+            (Some(""), &["a.com"], false, true),
+            (Some("a.com"), &[""], false, true),
+            // repeated or malformed `Host`
+            (None, &["a.com", "b.com"], false, false),
+            (Some("a.com"), &["a.com", "a.com"], false, false),
+            (None, &["a.com/x"], false, false),
+            (Some("a.com"), &["u@a.com"], false, false),
+            (Some("a.com"), &["a.com, b.com"], false, false),
+            (Some("a.com"), &["m\u{fc}nchen.de"], false, false),
+        ];
+        for (authority, hosts, http, other) in cases {
+            let mut headers = HeaderMap::default();
+            for host in *hosts {
+                headers.append(
+                    header::HOST,
+                    HeaderValue::from_bytes(host.as_bytes()).unwrap(),
+                );
+            }
+            for (scheme, valid) in [
+                (Some("http"), http),
+                (Some("https"), http),
+                (Some("HTTP"), http),
+                (Some("HTTPS"), http),
+                (Some("coap"), other),
+                (None, other),
+            ] {
+                let pseudo = h2::frame::PseudoHeaders {
+                    scheme: scheme.map(Into::into),
+                    authority: authority.map(Into::into),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    check_host(&pseudo, &headers),
+                    *valid,
+                    "{scheme:?} {authority:?} {hosts:?}"
+                );
+            }
+        }
     }
 
     /// STATEMENT: HTTP/2 preserves authority boundaries for opt-in transport validation.
