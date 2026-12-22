@@ -14,6 +14,7 @@ use crate::{codec::Decoder, service::cfg::Cfg};
 
 /// Incoming message decoder
 pub(crate) struct MessageDecoder<T: MessageType> {
+    /// a message head is partially received
     hdrs: Cell<bool>,
     /// the start line of the last message has the `HEAD` method
     head: Cell<bool>,
@@ -231,10 +232,6 @@ impl<T: MessageType> MessageDecoder<T> {
         src: &mut BytesMut,
         inner: &mut Inner<T>,
     ) -> Result<Option<(T, PayloadType)>, DecodeError> {
-        if !src.is_empty() {
-            self.hdrs.set(true);
-        }
-
         // leading empty lines are not part of the start line and its size
         // limit, positions in `line_st` stay valid only while nothing is
         // removed from `src`
@@ -245,6 +242,11 @@ impl<T: MessageType> MessageDecoder<T> {
                 inner.consumed += skip;
             }
         }
+        // an empty line does not start a message, a lone CR can be the first
+        // half of an empty line
+        self.hdrs
+            .set(inner.val.is_some() || !matches!(&src[..], [] | [b'\r']));
+
         let len = src.len();
         let max_line = inner.cfg.max_start_line_size;
         if inner.val.is_none() {
@@ -1924,6 +1926,8 @@ mod tests {
     ///
     /// HOW:
     /// - Feed repeated blank lines before a valid request and inspect buffer consumption and decoded path.
+    /// - Check that `is_reading_hdrs()` is set by the first byte of the request and not by empty
+    ///   lines or a split CR, and stays set until the head ends, also while the buffer is empty.
     /// - Exceed a small buffer budget using blank lines alone and check the reported size.
     #[test]
     fn test_leading_empty_lines() {
@@ -1933,10 +1937,26 @@ mod tests {
             buf.extend_from_slice(b"\r\n");
             assert!(reader.decode(&mut buf).unwrap().is_none());
             assert!(buf.is_empty());
+            assert!(!reader.is_reading_hdrs());
         }
-        buf.extend_from_slice(b"\nGET /test HTTP/1.1\r\nhost: a\r\n\r\n");
+        for (data, reading) in [
+            ("\r", false),
+            ("\n", false),
+            ("\r\n\r", false),
+            ("\nG", true),
+            ("ET /test HTTP/1.1\r\n", true),
+            ("", true),
+            ("host: a\r\n", true),
+            ("\r", true),
+        ] {
+            buf.extend_from_slice(data.as_bytes());
+            assert!(reader.decode(&mut buf).unwrap().is_none());
+            assert_eq!(reader.is_reading_hdrs(), reading, "{data:?}");
+        }
+        buf.extend_from_slice(b"\n");
         let req = reader.decode(&mut buf).unwrap().unwrap().0;
         assert_eq!(req.path(), "/test");
+        assert!(!reader.is_reading_hdrs());
 
         // empty lines count towards the buffer limit
         let cfg: SharedCfg = SharedCfg::new("test")

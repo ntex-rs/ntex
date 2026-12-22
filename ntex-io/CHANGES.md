@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.6] - unreleased
+## [4.10.6] - 2026-12-22
 
 * `Io::send` and a full `Io::flush` return an error if the connection is
   terminated before all output is written. Previously they could report success

@@ -25,6 +25,9 @@
 * http: Send no body with an HTTP/1 error response to a malformed or timed out
   `HEAD` request, see RFC 9110 section 9.3.2
 
+* http: Ignore an empty line sent after an HTTP/1 request, it no longer ends an idle
+  keep-alive connection with a 408 response, see RFC 9112 section 2.2
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
