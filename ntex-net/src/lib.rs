@@ -278,6 +278,10 @@ pub async fn tcp_connect(addr: SocketAddr, cfg: SharedCfg) -> io::Result<Io> {
 #[inline]
 /// Opens a Unix domain socket connection.
 ///
+/// When the backlog of the listener is full, the polling reactor fails with the
+/// error of the system, [`WouldBlock`](io::ErrorKind::WouldBlock) on Linux. The
+/// `io-uring` reactor waits until the listener accepts a connection.
+///
 /// # Panics
 ///
 /// Panics if called outside an ntex runtime, for example from a plain thread
