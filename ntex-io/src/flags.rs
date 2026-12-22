@@ -461,6 +461,10 @@ impl Flags {
         self.insert(FlagsKind::WR_FLUSH);
     }
 
+    pub(crate) fn unset_write_flush(&self) {
+        self.remove(FlagsKind::WR_FLUSH);
+    }
+
     pub(crate) fn set_read_notify(&self) {
         self.insert(FlagsKind::RD_NOTIFY);
     }

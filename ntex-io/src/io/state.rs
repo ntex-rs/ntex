@@ -6,6 +6,7 @@ use ntex_bytes::BytesTracker;
 use ntex_bytes::{BytePageSize, BytesMut};
 use ntex_service::cfg::Cfg;
 
+use crate::buf::DiscardedOutput;
 #[cfg(feature = "tracker")]
 use crate::cfg::BufTracker;
 use crate::cfg::IoConfig;
@@ -128,8 +129,7 @@ impl IoState {
         self.set_error(err);
         if self.flags.begin_terminate(force) {
             log::trace!("{}: Terminate io", self.cfg().tag());
-            // buffers held by the transport are gone with it
-            self.wr_inflight.set(0);
+            self.discard_inflight();
             self.wake_read_task();
             self.wake_write_task();
             self.wake_dispatch_task();
@@ -162,10 +162,27 @@ impl IoState {
     /// Frees output that can no longer be delivered, see
     /// [`is_output_discarded`](Self::is_output_discarded).
     fn discard_output(&self) {
-        self.wr_inflight.set(0);
+        self.discard_inflight();
+        let res = self.buffer.discard_write();
+        if res != DiscardedOutput::Empty {
+            // see `discard_inflight`
+            self.flags.unset_write_flush();
+        }
         // with a buffer in use, its user updates the buffered size afterwards
-        if self.buffer.discard_write() {
+        if res != DiscardedOutput::InUse {
             self.sync_write_buffered();
+        }
+    }
+
+    /// Drops the accounting of buffers held by the transport, they are gone
+    /// with it.
+    ///
+    /// A full flush waiting for that output has failed. The flush flag is
+    /// cleared, otherwise `Io::poll_flush` takes the missing output for a
+    /// flush that completed before the connection ended.
+    fn discard_inflight(&self) {
+        if self.wr_inflight.replace(0) != 0 {
+            self.flags.unset_write_flush();
         }
     }
 

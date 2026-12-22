@@ -2493,6 +2493,85 @@ async fn full_flush_waits_for_inflight_write() {
     ));
 }
 
+/// STATEMENT: A pending or cancelled full flush fails once the connection ends and its output is discarded.
+///
+/// HOW:
+/// - Poll a full flush with eight bytes buffered, held by a filter, or in flight, then end the connection
+///   with `terminate`, `stop`, or `stopped`, none of which records an error.
+/// - Check the next full flush returns `NotConnected`.
+/// - Check `send` waiting for a blocked peer fails when the connection is terminated from another task.
+#[ntex::test]
+async fn full_flush_fails_if_output_is_discarded() {
+    async fn check(name: &str, io: Io<impl Filter>, end: impl FnOnce(&IoContext)) {
+        let ctx = IoContext::new(io.get_ref());
+        assert_eq!(io.st().write_outstanding(), 8, "{name}");
+        assert!(lazy(|cx| io.poll_flush(cx, true)).await.is_pending());
+
+        end(&ctx);
+        assert_eq!(io.st().write_outstanding(), 0, "{name}");
+        match lazy(|cx| io.poll_flush(cx, true)).await {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{name}"),
+            res => panic!("{name}: {res:?}"),
+        }
+    }
+
+    let buffered = || {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        io.encode_slice(b"12345678").unwrap();
+        io
+    };
+    let r = buffered();
+    let io = r.get_ref();
+    check("terminate", r, |_| io.terminate()).await;
+    check("stopped", buffered(), |ctx| ctx.stopped(None)).await;
+
+    let r = buffered().add_filter(HoldOutput::default());
+    let io = r.get_ref();
+    check("held", r, |_| io.terminate()).await;
+
+    // the transport owns the output, the write buffer is empty
+    let r = buffered();
+    let _page = IoContext::new(r.get_ref()).with_write_dst(BytePages::take);
+    check("in-flight", r, |ctx| ctx.stop(None)).await;
+
+    let (client, server) = IoTest::create();
+    let io = Io::new(server, SharedCfg::new("SRV"));
+    let ioref = io.get_ref();
+    ntex::rt::spawn(async move {
+        sleep(Millis(25)).await;
+        ioref.terminate();
+    });
+    let res = timeout(Millis(1000), io.send(Bytes::from_static(BIN), &BytesCodec)).await;
+    assert!(matches!(res, Ok(Err(Either::Right(_)))), "{res:?}");
+    assert!(client.read_any().is_empty());
+}
+
+/// STATEMENT: A full flush whose output is written succeeds even if the connection ends before the next poll.
+///
+/// HOW:
+/// - Poll a full flush, report its output written, and terminate the connection.
+/// - Check the flush completes, and that a later flush reports the ended connection.
+#[ntex::test]
+async fn full_flush_completed_before_connection_ends() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+    let ctx = IoContext::new(io.get_ref());
+    io.encode_slice(b"12345678").unwrap();
+    let page = ctx.with_write_dst(BytePages::take).unwrap();
+    assert!(lazy(|cx| io.poll_flush(cx, true)).await.is_pending());
+
+    assert_eq!(ctx.update_write_status(Ok(page.len())), IoTaskStatus::Pause);
+    io.terminate();
+    ctx.stopped(None);
+    assert!(matches!(
+        lazy(|cx| io.poll_flush(cx, true)).await,
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        lazy(|cx| io.poll_flush(cx, true)).await,
+        Poll::Ready(Err(_))
+    ));
+}
+
 /// STATEMENT: In-flight output keeps write backpressure active after buffered pages are taken.
 ///
 /// HOW:

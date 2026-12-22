@@ -1,5 +1,11 @@
 # Changes
 
+## [4.10.6] - unreleased
+
+* `Io::send` and a full `Io::flush` return an error if the connection is
+  terminated before all output is written. Previously they could report success
+  for discarded output
+
 ## [4.10.5] - 2026-12-18
 
 * Fewer buffer borrows on the read, decode and write paths;
