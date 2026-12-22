@@ -6,6 +6,10 @@
   request with chunked framing and `Connection: close`, see RFC 9112 sections
   7.1 and 9.6
 
+* http: Send `Connection: close` with HTTP/1 error responses that end the
+  connection and with responses sent during graceful shutdown, see RFC 9112
+  section 9.6
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
