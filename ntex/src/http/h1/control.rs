@@ -540,6 +540,9 @@ impl<Err> NotReady<Err> {
 }
 
 /// A protocol error reported to the control service.
+///
+/// If the response to the current request has already started, the connection
+/// is closed and the acknowledged response is not sent.
 #[derive(Debug)]
 pub struct ProtocolError(super::ProtocolError);
 

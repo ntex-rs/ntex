@@ -15,6 +15,8 @@ use crate::{codec::Decoder, service::cfg::Cfg};
 /// Incoming message decoder
 pub(crate) struct MessageDecoder<T: MessageType> {
     hdrs: Cell<bool>,
+    /// the start line of the last message has the `HEAD` method
+    head: Cell<bool>,
     inner: Cell<Option<Box<Inner<T>>>>,
 }
 
@@ -59,6 +61,7 @@ impl<T: MessageType> MessageDecoder<T> {
     pub(crate) fn new(cfg: Cfg<HttpServiceConfig>) -> Self {
         MessageDecoder {
             hdrs: Cell::new(false),
+            head: Cell::new(false),
             inner: Cell::new(Some(Box::new(Inner {
                 cfg,
                 st: State::default(),
@@ -76,6 +79,12 @@ impl<T: MessageType> MessageDecoder<T> {
     pub(super) fn is_reading_hdrs(&self) -> bool {
         self.hdrs.get()
     }
+
+    /// Returns `true` if the last message is a `HEAD` request, even if it is
+    /// malformed or incomplete.
+    pub(super) fn is_head_method(&self) -> bool {
+        self.head.get()
+    }
 }
 
 impl<T: MessageType> Clone for MessageDecoder<T> {
@@ -83,6 +92,7 @@ impl<T: MessageType> Clone for MessageDecoder<T> {
         let inner = self.inner.take().unwrap();
         let val = MessageDecoder {
             hdrs: Cell::new(false),
+            head: Cell::new(false),
             inner: Cell::new(Some(Box::new(Inner {
                 st: State::default(),
                 val: None,
@@ -238,6 +248,9 @@ impl<T: MessageType> MessageDecoder<T> {
         let len = src.len();
         let max_line = inner.cfg.max_start_line_size;
         if inner.val.is_none() {
+            if T::REQUEST {
+                self.head.set(src.starts_with(b"HEAD "));
+            }
             // RFC 9112 §3: a method that alone exceeds the start-line limit
             // is rejected as an invalid method, not as a long target
             if T::REQUEST && len > max_line && !src[..=max_line].contains(&b' ') {
