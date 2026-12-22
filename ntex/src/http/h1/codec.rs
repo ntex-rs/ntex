@@ -220,6 +220,12 @@ impl Codec {
         self.insert_flags(Flags::PAYLOAD);
     }
 
+    /// Forgets the method of the completed request, it doesn't apply to an error
+    /// response sent before the next request is decoded.
+    pub(super) fn reset_method(&self) {
+        self.remove_flags(Flags::HEAD | Flags::CONNECT);
+    }
+
     pub(super) fn reset_upgrade(&self) {
         self.ctype.set(ConnectionType::Close);
     }

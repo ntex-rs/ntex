@@ -1033,6 +1033,7 @@ where
     fn next_request(&mut self) -> State<F, B, Err> {
         // reading a request reports the shutdown
         if self.codec.keepalive() || self.config.is_shutdown() {
+            self.codec.reset_method();
             State::ReadRequest
         } else {
             log::trace!("{}: Connection is not persistent, close", self.io.tag());
@@ -5545,6 +5546,69 @@ mod tests {
             };
             assert!(buf.starts_with(status), "{buf:?}");
             assert_eq!(events(&ev), ["decode"]);
+        }
+    }
+
+    /// STATEMENT: An error response sent after a completed `HEAD` request has its body, an
+    /// error response to the `HEAD` request itself has none.
+    ///
+    /// HOW:
+    /// - Complete a `HEAD` request, then send a malformed request, or a partial request head
+    ///   that times out; check the control service's response arrives with its body.
+    /// - Fail a `HEAD` request in the application service; check the same response has a
+    ///   length and no body.
+    #[crate::rt_test]
+    async fn test_error_response_body_after_head() {
+        const HEAD: &str = "HEAD / HTTP/1.1\r\nhost: a\r\n\r\n";
+        let slow = format!("protocol:{}", ProtocolError::SlowRequestTimeout);
+
+        for (first, req, body, event) in [
+            (Some(HEAD), "GET / HTTP/9\r\n\r\n", "failed", "decode"),
+            (Some(HEAD), "GET / HTTP/1.1\r\nhost:", "failed", &slow),
+            (None, "HEAD /err HTTP/1.1\r\nhost: a\r\n\r\n", "", "error"),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let mut h1 = ctl_h1(
+                server,
+                &ev,
+                async |req: Request| {
+                    if req.path() == "/err" {
+                        Err(io::Error::other("failed"))
+                    } else {
+                        Ok(Response::Ok().body("ok"))
+                    }
+                },
+                |msg| {
+                    let res = Response::BadRequest().body("failed");
+                    match msg {
+                        Control::Disconnect(Reason::Error(err)) => Ok(err.fail_with(res)),
+                        Control::Disconnect(Reason::ProtocolError(err)) => Ok(err.fail_with(res)),
+                        msg => Ok(msg.ack()),
+                    }
+                },
+            );
+
+            if let Some(first) = first {
+                client.write(first);
+                let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                assert!(timeout(Millis(100), fut).await.is_err());
+                let buf = client.read_any();
+                assert!(buf.starts_with(b"HTTP/1.1 200 OK\r\n"), "{buf:?}");
+                assert!(buf.ends_with(b"\r\n\r\n"), "{buf:?}");
+            }
+
+            client.write(req);
+            let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+            assert!(matches!(timeout(Millis(5000), fut).await, Ok(Ok(()))));
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            let (head, rest) = buf.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{buf:?}");
+            assert!(head.contains("\r\ncontent-length: 6\r\n"), "{buf:?}");
+            assert_eq!(rest, body, "{req:?}");
+            assert_eq!(events(&ev).last().unwrap(), event);
         }
     }
 
