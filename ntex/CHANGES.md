@@ -64,6 +64,9 @@
 * http: Hide `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`
   values in the `Debug` output of requests and responses
 
+* http: `Response::cookies()` skips a `Set-Cookie` value that is not valid UTF-8,
+  instead of hiding the cookies after it
+
 * http: Show the stream error in the message of `PayloadError::Http2Payload`
 
 * http: Add `Response::Locked`, deprecate the misspelled `Response::Locaked`
