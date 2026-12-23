@@ -46,8 +46,12 @@ pub enum ServiceDisconnectReason {
     Shutdown,
     /// The HTTP/1 dispatcher relinquished the connection after an upgrade was
     /// handed to the application or control service.
+    ///
+    /// Not reported if the application service declines the upgrade and the
+    /// connection is kept.
     UpgradeHandled,
-    /// Upgrade handling failed.
+    /// The control service rejected an upgrade and the connection cannot be
+    /// kept, for example because the request or the response asks to close it.
     UpgradeFailed,
     /// Expectation handling failed.
     ExpectFailed,
@@ -72,8 +76,8 @@ pub(super) enum ControlResult<F> {
     Expect(Request),
     /// handle request upgrade
     Upgrade(Request),
-    /// upgrade acked
-    UpgradeAck(Request),
+    /// upgrade acked, the application can take the connection
+    UpgradeAck(Request, Rc<RequestIoAccess<F>>),
     /// upgrade handled
     UpgradeHandled,
     /// forward request to publish service
@@ -277,12 +281,31 @@ pub struct Upgrade<F> {
     codec: Codec,
 }
 
-struct RequestIoAccess<F> {
-    io: Rc<Io<F>>,
+/// Lets the application take the connection of an acknowledged upgrade.
+pub(super) struct RequestIoAccess<F> {
+    // `None` once the connection is taken or the upgrade is declined
+    io: Cell<Option<Rc<Io<F>>>>,
     // `get()` must not borrow `io`, it is taken through a shared reference
     ioref: IoRef,
     codec: Codec,
     taken: Cell<bool>,
+}
+
+impl<F> RequestIoAccess<F> {
+    fn new(io: Rc<Io<F>>, codec: Codec) -> Self {
+        RequestIoAccess {
+            ioref: io.get_ref(),
+            io: Cell::new(Some(io)),
+            codec,
+            taken: Cell::new(false),
+        }
+    }
+
+    /// Declines the upgrade, the application cannot take the connection
+    /// anymore. Returns `false` if it is taken already.
+    pub(super) fn revoke(&self) -> bool {
+        self.io.take().is_some()
+    }
 }
 
 impl<F> fmt::Debug for RequestIoAccess<F> {
@@ -300,15 +323,16 @@ impl<F: Filter> crate::http::message::IoAccess for RequestIoAccess<F> {
     }
 
     fn take(&self) -> Option<(IoBoxed, Codec)> {
-        if self.ioref.is_in_filter_callbacks() || self.taken.replace(true) {
-            None
-        } else {
-            // SAFETY: `io` is shared with the dispatcher only, which borrows it
-            // only within its own calls into the io; filter callbacks run inside
-            // such calls and are rejected above, `get()` borrows the separate `ioref`
-            let io = unsafe { self.io.take() };
-            Some((io.into(), self.codec.clone()))
+        if self.ioref.is_in_filter_callbacks() {
+            return None;
         }
+        let io = self.io.take()?;
+        self.taken.set(true);
+        // SAFETY: `io` is shared with the dispatcher only, which borrows it
+        // only within its own calls into the io; filter callbacks run inside
+        // such calls and are rejected above, `get()` borrows the separate `ioref`
+        let io = unsafe { io.take() };
+        Some((io.into(), self.codec.clone()))
     }
 }
 
@@ -336,18 +360,19 @@ impl<F: Filter> Upgrade<F> {
     ///
     /// The application can take ownership of the connection and codec through
     /// [`RequestHead::take_io`](crate::http::RequestHead::take_io).
+    ///
+    /// If the application responds without taking the connection, the upgrade
+    /// is declined and the connection is kept for the next request, see
+    /// [RFC 9110 section 7.8](https://www.rfc-editor.org/rfc/rfc9110#section-7.8).
+    /// The connection is closed after a `101` response, a response to
+    /// `CONNECT`, and if the request or the response asks to close it.
     pub fn ack(mut self) -> ControlAck<F> {
         // Move io into request
-        let io = Rc::new(RequestIoAccess {
-            ioref: self.io.get_ref(),
-            io: self.io,
-            codec: self.codec,
-            taken: Cell::new(false),
-        });
-        self.req.head_mut().io = CurrentIo::new(io);
+        let io = Rc::new(RequestIoAccess::new(self.io, self.codec));
+        self.req.head_mut().io = CurrentIo::new(io.clone());
 
         ControlAck {
-            result: ControlResult::UpgradeAck(self.req),
+            result: ControlResult::UpgradeAck(self.req, io),
         }
     }
 
@@ -372,6 +397,9 @@ impl<F: Filter> Upgrade<F> {
 
     #[inline]
     /// Rejects the upgrade with the response generated from `err`.
+    ///
+    /// The connection is kept for the next request, except after a `CONNECT`
+    /// request or if the request or the response asks to close it.
     pub fn fail<E: ResponseError>(self, err: E) -> ControlAck<F> {
         let res: Response = (&err).into();
         let (res, body) = res.into_parts();
@@ -383,6 +411,9 @@ impl<F: Filter> Upgrade<F> {
 
     #[inline]
     /// Rejects the upgrade with a custom response.
+    ///
+    /// The connection is kept for the next request, except after a `CONNECT`
+    /// request or if the request or the response asks to close it.
     pub fn fail_with(self, res: Response) -> ControlAck<F> {
         let (res, body) = res.into_parts();
 
@@ -686,12 +717,7 @@ mod tests {
         let (_, server) = IoTest::create();
         let cfg: SharedCfg = SharedCfg::new("TEST").add(HttpServiceConfig::new()).into();
         let io = Rc::new(Io::new(server, cfg.clone()));
-        let access = RequestIoAccess {
-            ioref: io.get_ref(),
-            io,
-            codec: Codec::new(1, cfg.get()),
-            taken: Cell::new(false),
-        };
+        let access = RequestIoAccess::new(io, Codec::new(1, cfg.get()));
 
         let ioref = access.get().unwrap();
         let debug = format!("{access:?}");
@@ -706,6 +732,25 @@ mod tests {
         assert_eq!(ioref.tag(), "TEST");
         assert!(access.get().is_none());
         assert!(access.take().is_none());
+        assert!(!access.revoke());
+    }
+
+    /// STATEMENT: Revoked request transport access cannot be taken and releases the transport, its reference stays available.
+    ///
+    /// HOW:
+    /// - Revoke the access and check `take()` returns `None`, `get()` returns the reference and the transport is not shared anymore.
+    #[crate::rt_test]
+    async fn request_io_access_revoke() {
+        let (_, server) = IoTest::create();
+        let cfg: SharedCfg = SharedCfg::new("TEST").add(HttpServiceConfig::new()).into();
+        let io = Rc::new(Io::new(server, cfg.clone()));
+        let access = RequestIoAccess::new(io.clone(), Codec::new(1, cfg.get()));
+
+        assert!(access.revoke());
+        assert!(!access.revoke());
+        assert!(access.take().is_none());
+        assert_eq!(access.get().unwrap().tag(), "TEST");
+        assert_eq!(Rc::strong_count(&io), 1);
     }
 
     /// STATEMENT: Request transport access cannot be taken from filter callbacks, which run while the dispatcher borrows the transport.
@@ -726,18 +771,11 @@ mod tests {
         let (_, server) = IoTest::create();
         let cfg: SharedCfg = SharedCfg::new("TEST").add(HttpServiceConfig::new()).into();
         let io = Rc::new(Io::new(server, cfg.clone()));
-        let access = Rc::new(RequestIoAccess {
-            ioref: io.get_ref(),
-            io,
-            codec: Codec::new(1, cfg.get()),
-            taken: Cell::new(false),
-        });
+        let access = Rc::new(RequestIoAccess::new(io.clone(), Codec::new(1, cfg.get())));
         let rejected = Rc::new(Cell::new(None));
-        access
-            .io
-            .register_filter_callbacks(Cb(access.clone(), rejected.clone()));
+        io.register_filter_callbacks(Cb(access.clone(), rejected.clone()));
 
-        access.io.with_buf(|_| ()).unwrap();
+        io.with_buf(|_| ()).unwrap();
         assert_eq!(rejected.get(), Some(true));
         assert!(access.get().is_some());
         let (io, _) = access.take().unwrap();

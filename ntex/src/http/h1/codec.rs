@@ -36,8 +36,8 @@ pub enum CodecMessage {
     /// messages and ends with [`CodecMessage::PayloadEof`].
     ///
     /// Holds the first body chunk if it was received together with the
-    /// request head. An upgrade or `CONNECT` request without a declared body
-    /// length streams the rest of the connection, its body never ends with
+    /// request head. A `CONNECT` request without a declared body length
+    /// streams the rest of the connection, its body never ends with
     /// [`CodecMessage::PayloadEof`].
     RequestStreaming(Request, Option<Bytes>),
     /// A request body chunk.
@@ -72,10 +72,12 @@ pub enum CodecMessage {
 /// the input buffer.
 ///
 /// The body of a request with `Expect: 100-continue` is not decoded together
-/// with its head, the client sends it after `100 Continue`. An upgrade or
-/// `CONNECT` request ends HTTP message framing; transfer the connection and
-/// any buffered bytes to the upgraded protocol instead of decoding another
-/// HTTP request.
+/// with its head, the client sends it after `100 Continue`.
+///
+/// If an upgrade or `CONNECT` request is accepted, the input after it belongs
+/// to the new protocol; transfer the connection and any buffered bytes instead
+/// of decoding another HTTP request. After an upgrade is declined, decoding
+/// continues with the body of the request, if it has one, and the next request.
 ///
 /// `Ok(None)` means that more bytes are required. A [`DecodeError`] indicates
 /// invalid framing, including invalid framing of the body received together
@@ -215,7 +217,7 @@ impl Codec {
 
     /// Returns `true` if the end of the request body is not decoded yet.
     ///
-    /// Input after an upgrade request has no end and is not a request body.
+    /// Input after a `CONNECT` request has no end and is not a request body.
     pub(super) fn is_payload_pending(&self) -> bool {
         self.flags.get().contains(Flags::PAYLOAD) && !self.payload.is_eof()
     }
@@ -252,6 +254,8 @@ impl Codec {
         }
     }
 
+    /// Prepares the codec for the new owner of an upgraded connection, a
+    /// response it encodes closes the connection unless it is a `101`.
     pub(super) fn reset_upgrade(&self) {
         self.ctype.set(ConnectionType::Close);
     }
@@ -331,11 +335,12 @@ impl Decoder for Codec {
             self.flags.set(flags);
             self.version.set(head.version);
 
-            // the connection is not reused after an upgrade request, a `101`
-            // response sets its own connection type
-            let keepalive = head.connection_type() == ConnectionType::KeepAlive
+            // a declined upgrade keeps the connection, a `101` response sets its
+            // own connection type. The client may send tunnel data right after
+            // `CONNECT`, it must not be decoded as a request
+            let keepalive = head.connection_type() != ConnectionType::Close
                 && flags.contains(Flags::KEEPALIVE_ENABLED)
-                && !matches!(payload, PayloadType::Stream(_));
+                && !flags.contains(Flags::CONNECT);
             self.ctype.set(if keepalive {
                 ConnectionType::KeepAlive
             } else {
@@ -829,11 +834,10 @@ mod tests {
         assert!(!keepalive);
     }
 
-    /// STATEMENT: Chunked request decoding preserves pipeline boundaries and upgrade requests disable reuse.
+    /// STATEMENT: Chunked request decoding preserves pipeline boundaries.
     ///
     /// HOW:
     /// - Decode merged small chunks, EOF, and a following request from one buffer.
-    /// - Exercise upgrade token combinations and disabled keepalive configuration, inspecting request and codec state.
     #[test]
     fn test_http_request_chunked_payload_and_next_message() {
         let cfg: SharedCfg = SharedCfg::new("DBG").add(HttpServiceConfig::new()).into();
@@ -871,43 +875,64 @@ mod tests {
         };
         assert_eq!(*req.method(), Method::POST);
         assert!(req.chunked().unwrap());
+    }
 
-        let codec = Codec::new(0, cfg.get());
-        let mut buf = BytesMut::from(
-            "GET /test HTTP/1.1\r\nhost: localhost\r\n\
-             connection: upgrade\r\nupgrade: websocket\r\n\r\n",
-        );
-        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
-            panic!()
+    /// STATEMENT: An upgrade request keeps the connection persistent unless it asks to close it or keep-alive is disabled, `CONNECT` does not.
+    ///
+    /// HOW:
+    /// - Decode upgrade and `CONNECT` requests followed by data, and check the message kind, `keepalive()` and the buffer.
+    /// - Reset a clone of the codec for the new owner and check only the clone is not persistent.
+    #[test]
+    fn test_upgrade_request_persistence() {
+        let codec = |ka| {
+            let cfg: SharedCfg = SharedCfg::new("DBG")
+                .add(HttpServiceConfig::new().set_keepalive(ka))
+                .into();
+            Codec::new(0, cfg.get())
         };
-        assert!(req.upgrade());
-        assert!(!codec.keepalive());
-        codec.reset_upgrade();
-        assert!(!codec.keepalive());
+        let on = KeepAlive::Timeout(Seconds(5));
+        for (ka, start, hdrs, kind, keepalive) in [
+            (on, "GET /", "connection: upgrade", "request", true),
+            // `Connection: keep-alive, Upgrade` is sent by browsers
+            (
+                on,
+                "GET /",
+                "connection: keep-alive, Upgrade",
+                "request",
+                true,
+            ),
+            (on, "GET /", "connection: upgrade, close", "request", false),
+            (
+                KeepAlive::Disabled,
+                "GET /",
+                "connection: upgrade",
+                "request",
+                false,
+            ),
+            (
+                on,
+                "CONNECT a:443",
+                "connection: upgrade",
+                "streaming",
+                false,
+            ),
+            (on, "CONNECT a:443", "content-length: 3", "streaming", false),
+        ] {
+            let codec = codec(ka);
+            let mut buf = BytesMut::from(
+                format!("{start} HTTP/1.1\r\nhost: a\r\nupgrade: test\r\n{hdrs}\r\n\r\nraw")
+                    .as_str(),
+            );
+            let msg = decode(&codec, &mut buf);
+            assert_eq!(parts(msg), (kind, None, None), "{start} {hdrs}");
+            assert_eq!(codec.keepalive(), keepalive, "{start} {hdrs}");
+            assert_eq!(&buf[..], b"raw", "{start} {hdrs}");
 
-        // `Connection: keep-alive, Upgrade` is sent by browsers
-        let codec = Codec::new(0, cfg.get());
-        let mut buf = BytesMut::from(
-            "GET /test HTTP/1.1\r\nhost: localhost\r\n\
-             connection: keep-alive, Upgrade\r\nupgrade: websocket\r\n\r\n",
-        );
-        let CodecMessage::RequestStreaming(req, None) = decode(&codec, &mut buf) else {
-            panic!()
-        };
-        assert!(req.upgrade());
-
-        let codec = Codec::new(0, cfg.get());
-        let mut buf = BytesMut::from("GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        let CodecMessage::Request(req, None) = decode(&codec, &mut buf) else {
-            panic!()
-        };
-        assert!(!req.upgrade());
-
-        let cfg: SharedCfg = SharedCfg::new("DBG")
-            .add(HttpServiceConfig::new().set_keepalive(KeepAlive::Disabled))
-            .into();
-        let codec = Codec::new(0, cfg.get());
-        assert!(!codec.keepalive());
+            let owner = codec.clone();
+            owner.reset_upgrade();
+            assert!(!owner.keepalive());
+            assert_eq!(codec.keepalive(), keepalive, "{start} {hdrs}");
+        }
     }
 
     /// STATEMENT: Zero keep-alive timeouts make HTTP/1 connections non-persistent, while `Os` and nonzero timeouts stay persistent.

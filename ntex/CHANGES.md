@@ -3,8 +3,14 @@
 ## [4.13.5] - unreleased
 
 * http: Send a streaming response that rejects an HTTP/1 upgrade or `CONNECT`
-  request with chunked framing and `Connection: close`, see RFC 9112 sections
-  7.1 and 9.6
+  request with chunked framing, and with `Connection: close` for `CONNECT`, see
+  RFC 9112 sections 7.1 and 9.6
+
+* http: Keep the HTTP/1 connection after an upgrade is declined, unless either side
+  asks to close it, see RFC 9110 section 7.8
+
+* http: Give an HTTP/1 upgrade request without a body an empty payload, the data of
+  the new protocol is read from the I/O stream, see RFC 9112 section 6.3
 
 * http: Send `Connection: close` with HTTP/1 error responses that end the
   connection and with responses sent during graceful shutdown, see RFC 9112
