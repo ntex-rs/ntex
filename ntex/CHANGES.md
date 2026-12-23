@@ -44,6 +44,17 @@
   unfinished or malformed request, so the client does not lose the response to a
   connection reset, see RFC 9112 section 9.6
 
+* http: `Compress` and `Encoder` no longer compress partial content (`206` or
+  `Content-Range`), see RFC 9110 section 15.3.7
+
+* http: `Compress` and `Encoder` make a strong `ETag` weak and remove
+  `Accept-Ranges` when they compress a response, so a download is not resumed with
+  uncompressed bytes. Such a tag does not satisfy `If-Match`, see RFC 9110
+  sections 8.8.1 and 13.1.1
+
+* web: `Compress` leaves a response with `Cache-Control: no-transform` uncompressed,
+  unless the response selects its encoding, see RFC 9110 section 7.7
+
 * http: Accept an empty body with a `Content-Encoding` header in the web extractors,
   the client and `Decoder`, instead of failing it as truncated
 

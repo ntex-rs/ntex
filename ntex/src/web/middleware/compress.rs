@@ -1,7 +1,8 @@
 //! `Middleware` for compressing response body.
 use crate::http::encoding::Encoder;
 use crate::http::header::{
-    ACCEPT_ENCODING, CONTENT_ENCODING, ContentEncoding, HeaderMap, HeaderValue, VARY,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, ContentEncoding, HeaderMap, HeaderName,
+    HeaderValue, VARY,
 };
 use crate::service::{Ctx, Middleware, Service};
 use crate::web::{BodyEncoding, State, WebRequest, WebResponse};
@@ -13,13 +14,23 @@ use crate::web::{BodyEncoding, State, WebRequest, WebResponse};
 /// Use `BodyEncoding` trait for overriding response compression.
 /// To disable compression set encoding to `ContentEncoding::Identity` value.
 ///
+/// Partial content (a `206` response or one with a `Content-Range` header) is
+/// never compressed. A response with `Cache-Control: no-transform` is
+/// compressed only if it selects its encoding with `BodyEncoding`.
+///
+/// A compressed response gets a weak `ETag`, because a strong one promises
+/// identical bytes, and no `Accept-Ranges`. `If-None-Match` accepts a weak tag,
+/// `If-Match` does not. If clients send the tag back in `If-Match`, for example
+/// to update the resource, set the encoding of the response to
+/// `ContentEncoding::Identity`.
+///
 /// The encoding is negotiated from the request's `Accept-Encoding` header.
 /// `identity` is used instead of compression only if the client gives it a
 /// strictly higher weight, explicitly or via `*`. Responses whose encoding is
 /// negotiated get `Vary: Accept-Encoding`, so caches keep one copy per
 /// encoding. The header is not added if compression is disabled, if the
-/// response selects its encoding with `BodyEncoding` or already has a
-/// `Content-Encoding` header.
+/// response selects its encoding with `BodyEncoding`, already has a
+/// `Content-Encoding` header or has `Cache-Control: no-transform`.
 ///
 /// Each compressed response keeps its encoder until the body ends, up to
 /// 1.5MiB for `zstd`, see [`crate::http::encoding`].
@@ -100,6 +111,8 @@ where
 
         let enc = if let Some(enc) = resp.response().get_encoding() {
             enc
+        } else if no_transform(resp.headers()) {
+            ContentEncoding::Identity
         } else {
             if self.encoding != ContentEncoding::Identity
                 && !resp.headers().contains_key(CONTENT_ENCODING)
@@ -113,13 +126,22 @@ where
     }
 }
 
-/// Add `accept-encoding` to the `Vary` header unless it is already covered.
-fn add_vary(headers: &mut HeaderMap) {
-    let covered = headers
-        .get_all(VARY)
+/// Items of a comma-separated header.
+fn items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(name)
         .filter_map(|val| val.to_str().ok())
         .flat_map(|val| val.split(','))
         .map(str::trim)
+}
+
+fn no_transform(headers: &HeaderMap) -> bool {
+    items(headers, CACHE_CONTROL).any(|name| name.eq_ignore_ascii_case("no-transform"))
+}
+
+/// Add `accept-encoding` to the `Vary` header unless it is already covered.
+fn add_vary(headers: &mut HeaderMap) {
+    let covered = items(headers, VARY)
         .any(|name| name == "*" || name.eq_ignore_ascii_case("accept-encoding"));
     if !covered {
         headers.append(VARY, HeaderValue::from_static("accept-encoding"));
@@ -582,5 +604,69 @@ mod tests {
         let resp = call_service(&srv, req).await;
         assert!(resp.headers().get(VARY).is_none());
         assert!(resp.headers().get(CONTENT_ENCODING).is_none());
+    }
+
+    /// STATEMENT: `Cache-Control: no-transform` turns off negotiated compression, but not an
+    /// encoding the response selects.
+    ///
+    /// HOW:
+    /// - Request gzip and check that `no-transform`, alone, mixed-case in a list and in a second
+    ///   header, leaves the response without `Content-Encoding` and `Vary` and keeps its `ETag`.
+    /// - Check that other directives, including one that only contains the name, are compressed.
+    /// - Check that a `BodyEncoding` override is still compressed.
+    #[crate::rt_test]
+    async fn test_compress_no_transform() {
+        use crate::http::header::ETAG;
+        use crate::web::test::{TestRequest, call_service, init_service};
+        use crate::web::{self, App, HttpRequest, HttpResponse};
+
+        let srv = init_service(App::new().middleware(Compress::default()).route(
+            "/",
+            web::get().to(async |req: HttpRequest| {
+                let mut resp = HttpResponse::Ok();
+                resp.header(ETAG, "\"v1\"");
+                for value in req.headers().get_all("x-cache") {
+                    resp.header(CACHE_CONTROL, value.clone());
+                }
+                if req.headers().contains_key("x-override") {
+                    resp.encoding(ContentEncoding::Gzip);
+                }
+                resp.body("a".repeat(1024))
+            }),
+        ))
+        .await;
+        let headers = async |cache: &[&str], explicit: bool| {
+            let mut req = TestRequest::default().header(ACCEPT_ENCODING, "gzip");
+            for value in cache {
+                req = req.header("x-cache", *value);
+            }
+            if explicit {
+                req = req.header("x-override", "1");
+            }
+            let resp = call_service(&srv, req.to_request()).await;
+            [CONTENT_ENCODING, VARY, ETAG].map(|name| {
+                let value = resp.headers().get(name);
+                value.map_or(String::new(), |v| v.to_str().unwrap().to_string())
+            })
+        };
+
+        for cache in [
+            &["no-transform"][..],
+            &["no-cache, No-Transform"],
+            &["no-cache", "no-transform"],
+        ] {
+            assert_eq!(headers(cache, false).await, ["", "", "\"v1\""], "{cache:?}");
+        }
+        for cache in [&[][..], &["no-cache"], &["x-no-transform"]] {
+            assert_eq!(
+                headers(cache, false).await,
+                ["gzip", "accept-encoding", "W/\"v1\""],
+                "{cache:?}"
+            );
+        }
+        assert_eq!(
+            headers(&["no-transform"], true).await,
+            ["gzip", "", "W/\"v1\""]
+        );
     }
 }
