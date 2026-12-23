@@ -1348,6 +1348,29 @@ async fn client_bodiless_response_ignores_content_length_limit() {
     }
 }
 
+/// STATEMENT: An empty response body is accepted whatever its `Content-Encoding`.
+///
+/// HOW:
+/// - Use `raw_server` to send a `gzip` response with an empty chunked body, and
+///   one whose body is ended by connection closure without any data.
+/// - Assert `body()` returns empty bytes for both.
+#[ntex::test]
+async fn client_empty_encoded_response() {
+    let chunked = raw_server(
+        b"HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    let close =
+        raw_server(b"HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n");
+
+    let client = Client::new();
+    for addr in [chunked, close] {
+        let url = format!("http://{addr}/");
+        let response = client.get(url.as_str()).send().await.unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(response.body().await.unwrap(), Bytes::new());
+    }
+}
+
 /// STATEMENT: Pooled connections are keyed by the `address()` override, so a
 /// request for the same authority with another address reaches that server.
 ///

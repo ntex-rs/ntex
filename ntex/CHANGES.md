@@ -44,6 +44,9 @@
   unfinished or malformed request, so the client does not lose the response to a
   connection reset, see RFC 9112 section 9.6
 
+* http: Accept an empty body with a `Content-Encoding` header in the web extractors,
+  the client and `Decoder`, instead of failing it as truncated
+
 * http: Shut down the application service of a connection if its control service
   cannot be created
 

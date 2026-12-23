@@ -36,7 +36,8 @@ static ZSTD_MEMORY: ZstdMemory = ZstdMemory::new(ZSTD_MEMORY_LIMIT);
 /// Payload stream decoder.
 ///
 /// Decompresses a stream of payload chunks. `gzip`, `deflate` and `zstd` are
-/// decoded; other encodings pass the stream through unchanged.
+/// decoded; other encodings pass the stream through unchanged. A stream that
+/// ends without any data is an empty payload in every encoding.
 #[derive(derive_more::Debug)]
 pub struct Decoder<S> {
     #[debug(skip)]
@@ -45,6 +46,8 @@ pub struct Decoder<S> {
     eof: bool,
     /// The stream is decoded
     decode: bool,
+    /// The decoder received input
+    started: bool,
     /// Input that is not decoded yet
     #[debug(skip)]
     pending: Option<Bytes>,
@@ -81,6 +84,7 @@ where
             stream,
             fut: None,
             eof: false,
+            started: false,
             pending: None,
             ready: VecDeque::new(),
         }
@@ -183,6 +187,7 @@ where
                 Poll::Ready(Some(Ok(chunk))) => {
                     if self.inner.is_some() {
                         if !chunk.is_empty() {
+                            self.started = true;
                             self.pending = Some(chunk);
                         }
                         continue;
@@ -191,7 +196,9 @@ where
                 }
                 Poll::Ready(None) => {
                     self.eof = true;
-                    if let Some(decoder) = self.inner.take() {
+                    if let Some(decoder) = self.inner.take()
+                        && self.started
+                    {
                         decoder.finish()?;
                     }
                     return Poll::Ready(None);
@@ -945,7 +952,7 @@ mod tests {
     /// STATEMENT: Zstd rejects incomplete, corrupt, and over-window-limit frames while accepting the maximum permitted window.
     ///
     /// HOW:
-    /// - Decode truncated, empty, corrupt, 16 MiB-window, and 8 MiB-window inputs.
+    /// - Decode truncated, corrupt, 16 MiB-window, and 8 MiB-window inputs.
     /// - Verify errors for the invalid cases and correct data at the accepted limit.
     #[crate::rt_test]
     async fn zstd_decoder_errors() {
@@ -954,9 +961,6 @@ mod tests {
         // truncated
         let chunks = vec![Bytes::copy_from_slice(&compressed[..compressed.len() - 4])];
         assert!(decode(ContentEncoding::Zstd, chunks).await.is_err());
-
-        // empty body
-        assert!(decode(ContentEncoding::Zstd, vec![]).await.is_err());
 
         // corrupted
         let out = decode(ContentEncoding::Zstd, vec![Bytes::from_static(b"not zstd")]).await;
@@ -1081,6 +1085,7 @@ mod tests {
             ))),
             stream: stream::iter(chunks),
             eof: false,
+            started: false,
             decode: true,
             pending: None,
             ready: VecDeque::new(),
@@ -1139,6 +1144,36 @@ mod tests {
             }
         }
         assert!(result.is_err());
+    }
+
+    /// STATEMENT: A stream that ends without data decodes to an empty payload, one that ends
+    /// after its first byte is truncated.
+    ///
+    /// HOW:
+    /// - For `gzip`, `deflate` and `zstd`, decode a stream without chunks and one with only
+    ///   empty chunks, and compare the output with an empty payload.
+    /// - Decode only the first compressed byte, surrounded by empty chunks, and check that it
+    ///   fails with `UnexpectedEof`.
+    #[crate::rt_test]
+    async fn decoder_empty_stream() {
+        for encoding in [
+            ContentEncoding::Gzip,
+            ContentEncoding::Deflate,
+            ContentEncoding::Zstd,
+        ] {
+            for chunks in [vec![], vec![Bytes::new(), Bytes::new()]] {
+                assert_eq!(decode(encoding, chunks).await.unwrap(), b"", "{encoding:?}");
+            }
+
+            let first = Bytes::copy_from_slice(&compress(encoding, b"hello")[..1]);
+            let err = decode(encoding, vec![Bytes::new(), first, Bytes::new()])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, PayloadError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+                "{encoding:?} {err:?}"
+            );
+        }
     }
 
     fn bytewise(data: &[u8]) -> Vec<Bytes> {
@@ -1207,7 +1242,7 @@ mod tests {
                 assert!(out.is_err(), "{encoding:?} {pos}");
             }
 
-            for n in [0, 1, 11, len - 1] {
+            for n in [1, 11, len - 1] {
                 let chunks = vec![Bytes::copy_from_slice(&compressed[..n])];
                 let out = decode(encoding, chunks).await;
                 assert!(out.is_err(), "{encoding:?} truncated to {n}");
