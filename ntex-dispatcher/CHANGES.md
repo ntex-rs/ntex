@@ -13,6 +13,14 @@
   a handler that waited for it never finished. The write timeout now stops on
   this release, a later backpressure period no longer keeps its deadline
 
+* Fix a connection leak when the peer is gone while the service is paused and
+  input is still buffered. An incomplete frame is dropped at once; complete
+  frames are dropped if the service takes none of them within the shutdown
+  timeout
+
+* Stop at once when a call or response encoding fails while the service is
+  paused. The dispatcher waited until the service was ready again
+
 ## [4.6.0] - 2026-11-30
 
 * Use valid pipeline readiness without `Pipeline::poll_ready()`, which

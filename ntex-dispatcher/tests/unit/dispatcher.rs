@@ -1716,6 +1716,307 @@ async fn peer_gone_during_pause_dispatches_buffered_frames() {
     );
 }
 
+/// Starts a dispatcher limited to one in-flight call. The call for the first
+/// frame completes only after the stop event. Records `item`, the stop reason,
+/// `done` for that call, and `finished` for the dispatcher.
+fn stuck_call_dispatcher<C>(server: IoTest, codec: C) -> (IoRef, Rc<RefCell<Vec<String>>>)
+where
+    C: Decoder<Item = Bytes, Error = io::Error>
+        + Encoder<Item = Bytes, Error = io::Error>
+        + 'static,
+{
+    let io = Io::from(server);
+    let ioref = io.get_ref();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let (ev, ev2) = (events.clone(), events.clone());
+    let stopped = Condition::new();
+    let disp = Dispatcher::new(
+        io,
+        codec,
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<C>| {
+                let (ev, stopped) = (ev.clone(), stopped.clone());
+                async move {
+                    match msg {
+                        DispatchItem::Item(_) => {
+                            ev.borrow_mut().push("item".to_string());
+                            stopped.wait().await;
+                            ev.borrow_mut().push("done".to_string());
+                        }
+                        DispatchItem::Stop(reason) => {
+                            ev.borrow_mut().push(match reason {
+                                Reason::Io(err) => format!("io: {:?}", err.map(|e| e.kind())),
+                                reason => format!("{reason:?}"),
+                            });
+                            stopped.notify(());
+                        }
+                        DispatchItem::Control(_) => {}
+                    }
+                    Ok::<_, ()>(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1);
+    spawn(async move {
+        let _ = disp.await;
+        ev2.borrow_mut().push("finished".to_string());
+    });
+    (ioref, events)
+}
+
+/// STATEMENT: A paused dispatcher stops at once when the peer is gone and no complete frame is
+/// left in the read buffer.
+///
+/// HOW:
+/// - With `max_inflight(1)`, the call for the first frame completes only after the stop event.
+/// - Fail a write with a partial frame buffered, and verify the stop event carries the write error.
+/// - Terminate the connection after EOF in a partial frame, and verify the stop event reports
+///   `UnexpectedEof`.
+/// - Terminate the connection with a malformed frame buffered, and verify the stop event reports the
+///   decoder error.
+/// - In each case verify the call and the dispatcher complete within half the shutdown timeout.
+#[ntex::test]
+async fn peer_gone_during_pause_ignores_incomplete_frame() {
+    let expect = |stop: &str| ["item", stop, "done", "finished"].map(str::to_string);
+    let finished = |events: &Rc<RefCell<Vec<String>>>| events.borrow().len() == 4;
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("12345678abc");
+    let (io, events) = stuck_call_dispatcher(server, BCodec(8));
+    sleep(Millis(25)).await;
+    client.write_error(io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
+    io.encode(Bytes::from_static(b"push"), &BCodec(8)).unwrap();
+    wait_until(Millis(500), || finished(&events)).await;
+    assert_eq!(*events.borrow(), expect("io: Some(ConnectionReset)"));
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("12345678abc");
+    client.close().await;
+    let (io, events) = stuck_call_dispatcher(server, BCodec(8));
+    sleep(Millis(25)).await;
+    io.terminate();
+    wait_until(Millis(500), || finished(&events)).await;
+    assert_eq!(*events.borrow(), expect("io: Some(UnexpectedEof)"));
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("ax");
+    let (io, events) = stuck_call_dispatcher(server, XCodec);
+    sleep(Millis(25)).await;
+    io.terminate();
+    wait_until(Millis(500), || finished(&events)).await;
+    let events = events.borrow();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(events[1].starts_with("Reason::Decoder("), "{events:?}");
+}
+
+/// STATEMENT: Frames buffered when the peer is gone delay the stop of a paused dispatcher by at
+/// most the shutdown timeout.
+///
+/// HOW:
+/// - With `max_inflight(1)`, the call for the first of two frames completes only after the stop
+///   event.
+/// - Terminate the connection, and verify no stop event is delivered during the first half of the
+///   one-second shutdown timeout.
+/// - Verify the stop event then arrives, the second frame is dropped, and the call and the
+///   dispatcher complete.
+#[ntex::test]
+async fn peer_gone_during_pause_bounds_wait_for_service() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("1234567887654321");
+    let (io, events) = stuck_call_dispatcher(server, BCodec(8));
+    sleep(Millis(25)).await;
+    io.terminate();
+
+    sleep(Millis(500)).await;
+    assert!(io.is_closed());
+    assert_eq!(*events.borrow(), ["item"]);
+
+    wait_until(Millis(2000), || events.borrow().len() == 4).await;
+    assert_eq!(*events.borrow(), ["item", "io: None", "done", "finished"]);
+}
+
+/// STATEMENT: A service that keeps taking frames gets every buffered frame after the peer is gone,
+/// even if handling them all takes longer than the shutdown timeout.
+///
+/// HOW:
+/// - Buffer five frames for a `max_inflight(1)` service that handles a frame in 400 ms, and
+///   terminate the connection while it handles the first.
+/// - Verify the service is called for all five frames before the stop event, with a one-second
+///   shutdown timeout.
+#[ntex::test]
+async fn peer_gone_during_pause_wait_restarts_per_frame() {
+    let events: Events = Rc::new(RefCell::new(Vec::new()));
+    let ev = events.clone();
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("1234567812345678123456781234567812345678");
+
+    let io = Io::from(server);
+    let ioref = io.get_ref();
+    let disp = Dispatcher::new(
+        io,
+        BCodec(8),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let ev = ev.clone();
+                async move {
+                    if let DispatchItem::Item(_) = msg {
+                        ev.borrow_mut().push("item");
+                        sleep(Millis(400)).await;
+                    } else {
+                        ev.borrow_mut().push("stop");
+                    }
+                    Ok::<_, ()>(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1);
+    let disp = spawn(disp);
+    sleep(Millis(25)).await;
+    ioref.terminate();
+
+    timeout(Millis(5000), disp).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        &events.borrow()[..],
+        &["item", "item", "item", "item", "item", "stop"]
+    );
+}
+
+/// STATEMENT: A failed call or response encoding stops the dispatcher while the service is not
+/// ready.
+///
+/// HOW:
+/// - Handle a frame with a service that closes its readiness gate for good, then completes the call
+///   with a service error or with a response that `ErrCodec` fails to encode.
+/// - Verify the matching close reason is set at once, and the dispatcher returns the service error
+///   or `Ok(())` for the encoder error.
+#[ntex::test]
+async fn failed_call_stops_dispatcher_while_not_ready() {
+    struct Srv(Gate, RefCell<Option<oneshot::Receiver<()>>>, bool);
+
+    impl Service<(), DispatchItem<ErrCodec>> for Srv {
+        type Res = Option<Bytes>;
+        type Error = &'static str;
+
+        fn bind(&self, ctx: BindCtx<'_>) {
+            ctx.subscribe(self.0.changed());
+        }
+
+        async fn ready(&self, _: Ctx<'_, Self>) -> Result<(), Self::Error> {
+            self.0.ready().await;
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            msg: DispatchItem<ErrCodec>,
+            _: Ctx<'_, Self>,
+        ) -> Result<Option<Bytes>, Self::Error> {
+            let DispatchItem::Item(item) = msg else {
+                return Ok(None);
+            };
+            self.0.close(self.1.borrow_mut().take().unwrap());
+            sleep(Millis(50)).await;
+            if self.2 { Ok(Some(item)) } else { Err("call") }
+        }
+    }
+
+    for (encode, reason, result) in [
+        (false, CloseReason::Service, Err("call")),
+        (true, CloseReason::Encoder, Ok(())),
+    ] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        client.write("data");
+        let (_open, rx) = oneshot::channel();
+        let (disp, state) = Dispatcher::debug(
+            Io::from(server),
+            ErrCodec,
+            Srv(Gate::default(), RefCell::new(Some(rx)), encode),
+        );
+        let disp = spawn(disp);
+
+        wait_until(Millis(500), || state.0.close_reason().is_some()).await;
+        assert_eq!(state.0.close_reason(), Some(reason));
+        assert_eq!(timeout(Millis(4000), disp).await.unwrap().unwrap(), result);
+    }
+}
+
+/// STATEMENT: A failed control call stops the dispatcher while the in-flight limit is reached.
+///
+/// HOW:
+/// - With `max_inflight(1)`, the frame handler queues output above the write watermark against a
+///   blocked peer and completes only after the stop event.
+/// - Fail the `WBackPressureEnabled` call, and verify the stop event is delivered and the handler
+///   completes.
+/// - Let the peer read, and verify the dispatcher returns the control call error.
+#[ntex::test]
+async fn failed_control_call_stops_dispatcher_at_max_inflight() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    client.write("12345678");
+
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(IoConfig::new().set_write_backpressure(1024)),
+    );
+    let ioref = io.get_ref();
+    let events: Events = Rc::new(RefCell::new(Vec::new()));
+    let ev = events.clone();
+    let stopped = Condition::new();
+    let disp = Dispatcher::new(
+        io,
+        BCodec(8),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let (ev, stopped, ioref) = (ev.clone(), stopped.clone(), ioref.clone());
+                async move {
+                    match msg {
+                        DispatchItem::Item(_) => {
+                            ev.borrow_mut().push("item");
+                            ioref
+                                .encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
+                                .unwrap();
+                            stopped.wait().await;
+                            ev.borrow_mut().push("done");
+                        }
+                        DispatchItem::Control(_) => {
+                            ev.borrow_mut().push("control");
+                            return Err("control");
+                        }
+                        DispatchItem::Stop(Reason::Service) => {
+                            ev.borrow_mut().push("stop");
+                            stopped.notify(());
+                        }
+                        DispatchItem::Stop(_) => ev.borrow_mut().push("unexpected stop"),
+                    }
+                    Ok(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1);
+    let disp = spawn(disp);
+
+    wait_until(Millis(500), || events.borrow().len() == 4).await;
+    assert_eq!(&events.borrow()[..], &["item", "control", "stop", "done"]);
+
+    client.remote_buffer_cap(16 * 1024);
+    assert_eq!(
+        timeout(Millis(4000), disp).await.unwrap().unwrap(),
+        Err("control")
+    );
+}
+
 /// STATEMENT: A service error while handling the stop event becomes the dispatcher result.
 ///
 /// HOW:

@@ -116,8 +116,9 @@
 //!   response may take.
 //! - [`set_shutdown_timeout`](ntex_io::IoConfig::set_shutdown_timeout) bounds
 //!   transport shutdown and, separately, the dispatcher's wait for readiness
-//!   during stop delivery. It is not a general deadline for service calls or
-//!   service shutdown; see [`Dispatcher`].
+//!   during stop delivery and its wait for a paused service to take the frames
+//!   left by a peer that is gone. It is not a general deadline for service
+//!   calls or service shutdown; see [`Dispatcher`].
 //!
 //! Keep-alive, frame-read, and write timeouts are disabled by default.
 //! [`Dispatcher::max_inflight`] separately limits normal frame admission;
@@ -300,6 +301,14 @@ pub enum Reason<U: Encoder + Decoder> {
 /// service shutdown, and then finishes transport shutdown. This drain also
 /// applies to transport failures; it has no general service-call deadline.
 ///
+/// A failed service call or response encoding stops the dispatcher even while
+/// it is paused for readiness or in-flight capacity. If the connection ends
+/// during such a pause, complete frames that were already received are still
+/// dispatched, but each must be taken within the transport's
+/// [`shutdown_timeout`](ntex_io::IoConfig::shutdown_timeout). After that the
+/// dispatcher stops and drops the remaining frames. It stops at once if only
+/// an incomplete frame is left.
+///
 /// If pending stop delivery is blocked by readiness beyond the transport's
 /// [`shutdown_timeout`](ntex_io::IoConfig::shutdown_timeout), the dispatcher
 /// starts transport shutdown without waiting for it. Stop delivery, draining,
@@ -395,6 +404,16 @@ where
     items: Vec<<U as Decoder>::Item>,
     // stop condition decoded after the queued frames
     queued_stop: Option<Reason<U>>,
+    // set while a paused service has frames left from a peer that is gone
+    leftover: Option<Leftover>,
+}
+
+/// Input left when the peer is gone while the service is paused.
+struct Leftover {
+    // queued frames and buffered bytes, they only change when the service
+    // takes a frame
+    size: (usize, usize),
+    timeout: Sleep,
 }
 
 pub(crate) struct DispatcherShared<U, Err>
@@ -540,6 +559,7 @@ where
                 max_inflight: u32::MAX,
                 items: Vec::new(),
                 queued_stop: None,
+                leftover: None,
             },
         }
     }
@@ -1095,6 +1115,8 @@ where
         };
         match ready {
             Poll::Ready(Ok(())) => Poll::Ready(self.check_error()),
+            // a failed call stops the dispatcher without waiting for readiness
+            Poll::Pending if self.shared.failed.get() => Poll::Ready(self.handle_error()),
             // pause io read task
             Poll::Pending => {
                 log::trace!(
@@ -1120,24 +1142,13 @@ where
                         }
                         Poll::Ready(PollService::Continue)
                     }
-                    // frames that were already received are dispatched once
-                    // the service is ready, as in the processing state
-                    IoStatusUpdate::PeerGone(_)
-                        if !self.items.is_empty() || self.shared.io.read_dst_size() != 0 =>
-                    {
+                    IoStatusUpdate::PeerGone(err) => {
+                        let reason = ready!(self.poll_leftover(err, cx));
                         log::trace!(
-                            "{}: Peer is gone during pause, wait for service",
+                            "{}: Peer is gone during pause, stopping dispatcher",
                             self.shared.io.tag()
                         );
-                        Poll::Pending
-                    }
-                    IoStatusUpdate::PeerGone(err) => {
-                        log::trace!(
-                            "{}: Peer is gone during pause, stopping dispatcher: {:?}",
-                            self.shared.io.tag(),
-                            err
-                        );
-                        self.st = self.stop(Reason::Io(err));
+                        self.st = self.stop(reason);
                         Poll::Ready(PollService::Continue)
                     }
                     IoStatusUpdate::WriteBackpressure => {
@@ -1160,6 +1171,38 @@ where
                 Poll::Ready(PollService::Continue)
             }
         }
+    }
+
+    /// Waits for a paused service to take the frames received before the peer
+    /// was gone, returns the stop reason once the wait is over.
+    ///
+    /// It is over at once if no complete frame is left, no more input can
+    /// arrive. Otherwise the service has the shutdown timeout to take the next
+    /// frame. A call that holds the last in-flight slot may complete only after
+    /// the stop event, so the wait has to be bounded.
+    fn poll_leftover(&mut self, err: Option<io::Error>, cx: &mut Context<'_>) -> Poll<Reason<U>> {
+        let io = &self.shared.io;
+        if self.items.is_empty() {
+            match io.poll_recv_decode_items(&self.shared.codec, &mut self.items, 1, cx) {
+                Err(RecvError::Decoder(err)) => return Poll::Ready(Reason::Decoder(err)),
+                Err(RecvError::PeerGone(err)) => return Poll::Ready(Reason::Io(err)),
+                _ => {}
+            }
+        }
+
+        let size = (self.items.len(), io.read_dst_size());
+        let leftover = match &mut self.leftover {
+            Some(leftover) if leftover.size == size => leftover,
+            leftover => {
+                log::trace!("{}: Peer is gone during pause, wait for service", io.tag());
+                leftover.insert(Leftover {
+                    size,
+                    timeout: sleep(io.cfg().shutdown_timeout()),
+                })
+            }
+        };
+        ready!(leftover.timeout.poll_elapsed(cx));
+        Poll::Ready(Reason::Io(err))
     }
 
     /// Starts the write timeout when write backpressure is enabled.
