@@ -2,6 +2,7 @@ use std::{cell::Ref, cell::RefMut, convert::Infallible, fmt, future, net, rc::Rc
 
 use urly::Url;
 
+use crate::http::helpers::fmt_headers;
 use crate::http::{HeaderMap, HttpMessage, Message, Method, Payload, RequestHead, Version};
 use crate::{Cfg, io::IoRef, io::types, router::Path, util::Extensions};
 
@@ -311,11 +312,7 @@ impl fmt::Debug for HttpRequest {
         if !self.match_info().is_empty() {
             writeln!(f, "  params: {:?}", self.match_info())?;
         }
-        writeln!(f, "  headers:")?;
-        for (key, val) in self.headers() {
-            writeln!(f, "    {key:?}: {val:?}")?;
-        }
-        Ok(())
+        fmt_headers(f, self.headers())
     }
 }
 
@@ -331,6 +328,7 @@ mod tests {
     /// HOW:
     /// - Format requests with a content-type header and a query-bearing URI.
     /// - Assert both identify `HttpRequest`, and the latter has no peer and uses GET.
+    /// - Format a request with an authorization header and assert its value is redacted.
     #[test]
     fn test_debug() {
         let req = TestRequest::with_header("content-type", "text/plain").to_http_request();
@@ -342,6 +340,10 @@ mod tests {
         assert!(dbg.contains("HttpRequest"));
         assert!(req.peer_addr().is_none());
         assert_eq!(req.method(), &Method::GET);
+
+        let req = TestRequest::with_header("authorization", "secret").to_http_request();
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("\"authorization\": <REDACTED>"), "{dbg}");
     }
 
     /// STATEMENT: A request without cookie headers yields an empty cookie collection.

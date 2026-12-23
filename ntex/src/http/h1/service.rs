@@ -1,6 +1,6 @@
 use crate::error::IntoFailure;
 use crate::http::error::{DispatchError, ResponseError};
-use crate::http::{Request, Response, config::DispatcherConfig};
+use crate::http::{Request, Response, config::DispatcherConfig, service::create_control};
 use crate::io::{Filter, Io, types};
 use crate::service::pipeline::{Pipeline, PipelineFactory};
 use crate::service::{Ctx, IntoServiceFactory, RequestState, Service, ServiceFactory};
@@ -99,10 +99,7 @@ where
         let (st, io) = req.unpack();
 
         let svc = self.sf.create(st.clone()).await?;
-        let ctl = match &self.ctl {
-            Some(ctl) => Some(ctl.create(st).await?),
-            None => None,
-        };
+        let ctl = create_control(self.ctl.as_ref(), st, &svc).await?;
 
         let id = self.config.next_id();
         let (_guard, inflight) = self.config.insert_io(io.get_ref());

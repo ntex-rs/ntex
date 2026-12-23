@@ -11,7 +11,7 @@ use crate::Cfg;
 use crate::error::Error;
 use crate::http::header::{AsName, CONTENT_LENGTH, HeaderValue};
 use crate::http::{HeaderMap, HttpMessage, Payload, ResponseHead, StatusCode, Version};
-use crate::http::{error::PayloadError, helpers::take_trimmed};
+use crate::http::{error::PayloadError, helpers::fmt_headers, helpers::take_trimmed};
 use crate::time::{Deadline, Millis};
 use crate::util::{Bytes, BytesMut, Extensions, Stream};
 
@@ -245,11 +245,7 @@ impl From<ServiceResponse> for ClientResponse {
 impl fmt::Debug for ClientResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "\nClientResponse {:?} {}", self.version(), self.status())?;
-        writeln!(f, "  headers:")?;
-        for (key, val) in self.headers() {
-            writeln!(f, "    {key:?}: {val:?}")?;
-        }
-        Ok(())
+        fmt_headers(f, self.headers())
     }
 }
 
@@ -593,6 +589,18 @@ mod tests {
     use super::*;
     use crate::client::{error::ClientPayloadError, test::TestResponse};
     use crate::http::header;
+
+    /// STATEMENT: `ClientResponse` debug output redacts cookies.
+    ///
+    /// HOW:
+    /// - Format a response with a `Set-Cookie` header.
+    /// - Assert the header is printed with its value redacted.
+    #[test]
+    fn test_debug_redacts_cookies() {
+        let res = TestResponse::with_header(header::SET_COOKIE, "sid=secret").build();
+        let dbg = format!("{res:?}");
+        assert!(dbg.contains("\"set-cookie\": <REDACTED>"), "{dbg}");
+    }
 
     /// STATEMENT: Body collection validates length and size limits and returns a compact payload.
     ///

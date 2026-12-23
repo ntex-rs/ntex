@@ -10,6 +10,7 @@ use crate::http::StatusCode;
 use crate::http::body::{Body, BodyStream, MessageBody, ResponseBody};
 use crate::http::error::{HttpError, ResponseError};
 use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use crate::http::helpers::fmt_headers;
 use crate::http::message::{ConnectionType, Message, ResponseHead};
 use crate::util::{Bytes, BytesMut, Extensions, Stream};
 
@@ -292,10 +293,7 @@ impl<B: MessageBody> fmt::Debug for Response<B> {
             self.head.status,
             self.head.reason.unwrap_or(""),
         );
-        let _ = writeln!(f, "  headers:");
-        for (key, val) in &self.head.headers {
-            let _ = writeln!(f, "    {key:?}: {val:?}");
-        }
+        let _ = fmt_headers(f, &self.head.headers);
         let _ = writeln!(f, "  body: {:?}", self.body.size());
         res
     }
@@ -781,10 +779,7 @@ impl fmt::Debug for ResponseBuilder {
             head.status,
             head.reason.unwrap_or(""),
         );
-        let _ = writeln!(f, "  headers:");
-        for (key, val) in &head.headers {
-            let _ = writeln!(f, "    {key:?}: {val:?}");
-        }
+        let _ = fmt_headers(f, &head.headers);
         res
     }
 }
@@ -869,7 +864,7 @@ impl<B: MessageBody> Error for Response<B> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::header::{CONTENT_TYPE, COOKIE};
+    use crate::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
 
     /// STATEMENT: Taking a response transfers its body into an independent head without copying extensions.
     ///
@@ -902,26 +897,33 @@ mod tests {
         assert_eq!(resp.extensions().get::<u8>(), Some(&1));
     }
 
-    /// STATEMENT: Response, head, and builder debug output identify their respective types.
+    /// STATEMENT: Response, head, and builder debug output identify their respective types,
+    /// and the response and the builder redact cookies.
     ///
     /// HOW:
-    /// - Format responses and a builder with repeated cookie headers and check the type labels.
+    /// - Format a response, its head and a builder with repeated `Set-Cookie` headers and check
+    ///   the type labels.
+    /// - Check the response and the builder print no cookie value.
     #[test]
     fn test_debug() {
         let resp = Response::Ok()
-            .header(COOKIE, HeaderValue::from_static("cookie1=value1; "))
-            .header(COOKIE, HeaderValue::from_static("cookie2=value2; "))
+            .header(SET_COOKIE, HeaderValue::from_static("cookie1=value1; "))
+            .header(SET_COOKIE, HeaderValue::from_static("cookie2=value2; "))
             .build();
         let dbg = format!("{resp:?}");
         assert!(dbg.contains("Response"));
+        assert_eq!(dbg.matches("\"set-cookie\": <REDACTED>").count(), 2);
+        assert!(!dbg.contains("value"), "{dbg}");
         let dbg = format!("{:?}", resp.head());
         assert!(dbg.contains("ResponseHead"));
 
         let mut resp = Response::Ok();
-        resp.header(COOKIE, HeaderValue::from_static("cookie1=value1; "));
-        resp.header(COOKIE, HeaderValue::from_static("cookie2=value2; "));
+        resp.header(SET_COOKIE, HeaderValue::from_static("cookie1=value1; "));
+        resp.header(SET_COOKIE, HeaderValue::from_static("cookie2=value2; "));
         let dbg = format!("{resp:?}");
         assert!(dbg.contains("ResponseBuilder"));
+        assert_eq!(dbg.matches("\"set-cookie\": <REDACTED>").count(), 2);
+        assert!(!dbg.contains("value"), "{dbg}");
     }
 
     /// STATEMENT: Builder debug output does not panic after the builder produced or

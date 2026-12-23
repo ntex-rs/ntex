@@ -1,4 +1,27 @@
+use std::fmt;
+
+use super::header::{self, HeaderMap};
 use crate::util::{Bytes, BytesMut};
+
+/// Writes `headers` for the `Debug` output of a message, without credentials.
+pub(crate) fn fmt_headers(f: &mut fmt::Formatter<'_>, headers: &HeaderMap) -> fmt::Result {
+    writeln!(f, "  headers:")?;
+    for (key, val) in headers {
+        if [
+            header::AUTHORIZATION,
+            header::PROXY_AUTHORIZATION,
+            header::COOKIE,
+            header::SET_COOKIE,
+        ]
+        .contains(key)
+        {
+            writeln!(f, "    {key:?}: <REDACTED>")?;
+        } else {
+            writeln!(f, "    {key:?}: {val:?}")?;
+        }
+    }
+    Ok(())
+}
 
 /// Checks target syntax and the method/protocol's target form without rewriting it.
 pub(crate) fn is_valid_target(
@@ -141,6 +164,37 @@ pub(crate) fn push_cookie(buf: &mut Vec<u8>, name: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::{Request, header::HeaderValue};
+
+    /// STATEMENT: Debug output of headers hides the values of credential headers only.
+    ///
+    /// HOW:
+    /// - Format a request with `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`
+    ///   and `Host` headers.
+    /// - Check the first four are printed as redacted and the `Host` value is printed.
+    #[test]
+    fn debug_hides_credentials() {
+        let secret = [
+            header::AUTHORIZATION,
+            header::PROXY_AUTHORIZATION,
+            header::COOKIE,
+            header::SET_COOKIE,
+        ];
+        let mut req = Request::new();
+        for name in secret.clone() {
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static("secret"));
+        }
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("localhost"));
+
+        let dbg = format!("{req:?}");
+        for name in secret {
+            assert!(dbg.contains(&format!("{name:?}: <REDACTED>")), "{dbg}");
+        }
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(dbg.contains("\"host\": \"localhost\""), "{dbg}");
+    }
 
     /// STATEMENT: Body extraction copies only when retaining the buffer would waste excessive capacity.
     ///

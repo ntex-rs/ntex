@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::http::body::{Body, MessageBody, ResponseBody};
+use crate::http::helpers::fmt_headers;
 use crate::http::{HeaderMap, Response, ResponseHead, StatusCode};
 
 use super::{HttpRequest, State, WebResponseError};
@@ -136,10 +137,7 @@ impl fmt::Debug for WebResponse {
             self.response.head().status,
             self.response.head().reason.unwrap_or(""),
         );
-        let _ = writeln!(f, "  headers:");
-        for (key, val) in &self.response.head().headers {
-            let _ = writeln!(f, "    {key:?}: {val:?}");
-        }
+        let _ = fmt_headers(f, &self.response.head().headers);
         let _ = writeln!(f, "  body: {:?}", self.response.body().size());
         res
     }
@@ -190,6 +188,24 @@ mod tests {
         let (resp, req) = res.into_parts();
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(req.path(), "/path");
+    }
+
+    /// STATEMENT: `WebResponse` debug output redacts cookies.
+    ///
+    /// HOW:
+    /// - Format a response with `Set-Cookie` and `Content-Type` headers.
+    /// - Assert the cookie value is redacted and the content type is printed.
+    #[test]
+    fn test_debug_redacts_cookies() {
+        let res = TestRequest::default().to_srv_response(
+            HttpResponse::Ok()
+                .header("set-cookie", "sid=secret")
+                .header("content-type", "text/plain")
+                .build(),
+        );
+        let dbg = format!("{res:?}");
+        assert!(dbg.contains("\"set-cookie\": <REDACTED>"), "{dbg}");
+        assert!(dbg.contains("\"content-type\": \"text/plain\""), "{dbg}");
     }
 
     /// STATEMENT: An unclassified I/O error produces an internal-server-error response.

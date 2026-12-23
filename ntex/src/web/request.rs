@@ -2,7 +2,7 @@ use std::{cell::Ref, cell::RefMut, fmt, net};
 
 use urly::Url;
 
-use crate::http::header;
+use crate::http::helpers::fmt_headers;
 use crate::http::{HeaderMap, HttpMessage, Method, Payload, RequestHead, Response, Version};
 use crate::io::{IoRef, types};
 use crate::router::{Path, Resource};
@@ -326,15 +326,7 @@ impl<St> fmt::Debug for WebRequest<St> {
         if !self.match_info().is_empty() {
             writeln!(f, "  params: {:?}", self.match_info())?;
         }
-        writeln!(f, "  headers:")?;
-        for (key, val) in self.headers() {
-            if key == header::AUTHORIZATION {
-                writeln!(f, "    {key:?}: <REDACTED>")?;
-            } else {
-                writeln!(f, "    {key:?}: {val:?}")?;
-            }
-        }
-        Ok(())
+        fmt_headers(f, self.headers())
     }
 }
 

@@ -2,7 +2,8 @@ use std::{cell::Ref, cell::RefMut, fmt, mem, net};
 
 use urly::Url;
 
-use crate::http::header::{self, HeaderMap};
+use crate::http::header::HeaderMap;
+use crate::http::helpers::fmt_headers;
 use crate::http::httpmessage::HttpMessage;
 use crate::http::message::{Message, RequestHead};
 use crate::http::{Method, Version, payload::Payload};
@@ -191,21 +192,14 @@ impl fmt::Debug for Request {
         if let Some(q) = self.uri().query() {
             writeln!(f, "  query: ?{q:?}")?;
         }
-        writeln!(f, "  headers:")?;
-        for (key, val) in self.headers() {
-            if key == header::AUTHORIZATION {
-                writeln!(f, "    {key:?}: <REDACTED>")?;
-            } else {
-                writeln!(f, "    {key:?}: {val:?}")?;
-            }
-        }
-        Ok(())
+        fmt_headers(f, self.headers())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::header;
 
     /// STATEMENT: Request mutations remain visible through headers, extensions, URI, chunking, and debug access.
     ///
