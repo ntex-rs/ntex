@@ -273,6 +273,11 @@ pub enum Reason<U: Encoder + Decoder> {
 /// being reordered into request order. Use `max_inflight(1)` to serialize
 /// normal frame handling.
 ///
+/// A service call must not change how the codec decodes the frames that follow:
+/// they may already be decoded when the call starts. Decoder state that depends
+/// on a frame, such as a negotiated frame size, must be updated while that frame
+/// is decoded.
+///
 /// Write backpressure pauses frame decoding and calls for decoded frames, and
 /// produces [`Control::WBackPressureEnabled`]. When enough output drains, the
 /// dispatcher produces [`Control::WBackPressureDisabled`] and resumes normal
