@@ -255,8 +255,10 @@ struct SendState {
     zc: bool,
     /// Zero-copy send with `IORING_SEND_ZC_REPORT_USAGE`
     zc_report: bool,
-    /// Output was already returned to the write buffer for a resend
-    resent: bool,
+    /// The first completion of a zero-copy send accounted for the output: it
+    /// was reported as written or returned to the write buffer. The
+    /// notification only releases the pages
+    accounted: bool,
 }
 
 impl Operation {
@@ -801,11 +803,11 @@ impl Handler for StreamOpsHandler {
                                 log::trace!("{}: Zero-copy send was copied, disable ({:?})", item.tag(), item.fd());
                                 item.flags.insert(Flags::NO_ZC);
                             }
-                            if state.resent {
+                            if state.accounted {
                                 let _ = st.ops.remove(user_data);
                                 return;
                             }
-                            let has_result = state.result.is_some();
+                            // the send failed, the kernel is done with the pages
                             let res = state.result.unwrap_or(res);
                             if matches!(res, Err(ref e) if e.raw_os_error() == Some(libc::ECANCELED)) {
                                 #[cfg(feature = "trace")]
@@ -821,12 +823,7 @@ impl Handler for StreamOpsHandler {
                                 let _ = st.ops.remove(user_data);
                                 return;
                             }
-                            // unsent output was returned with the first completion
-                            let res = if has_result {
-                                res.and_then(write_status)
-                            } else {
-                                complete_send(&item.ctx, buf, res)
-                            };
+                            let res = complete_send(&item.ctx, buf, res);
                             if item.ctx.update_write_status(res) == IoTaskStatus::Io {
                                 st.send(id, &self.inner.api);
                             }
@@ -840,12 +837,19 @@ impl Handler for StreamOpsHandler {
                                 if n < buf.len() {
                                     buf.release_shared(&item.ctx, n);
                                 }
-                                st.send(id, &self.inner.api);
+                                // The socket accepted the output, so it is
+                                // written, as for a copied send. The kernel
+                                // notifies once the peer acknowledged it, which
+                                // takes a round trip
+                                state.accounted = true;
+                                if item.ctx.update_write_status(Ok(n)) == IoTaskStatus::Io {
+                                    st.send(id, &self.inner.api);
+                                }
                             } else if let Some(retry) = ZcRetry::check(&state, &res) {
                                 retry.apply(item, &mut st.zc_report);
                                 // the kernel may hold pages until the notification
                                 buf.release_shared(&item.ctx, 0);
-                                state.resent = true;
+                                state.accounted = true;
                                 st.send(id, &self.inner.api);
                             }
                             // insert op back for "notify" handling
@@ -1433,7 +1437,7 @@ impl StreamOpsStorage {
                         result: None,
                         zc: use_zc,
                         zc_report,
-                        resent: false,
+                        accounted: false,
                     },
                 ))) as u32;
                 item.wr_op = NonZeroU32::new(op_id);
@@ -3299,6 +3303,75 @@ mod tests {
             |op: &Operation| matches!(op, Operation::Send { .. } | Operation::SendOne { .. });
         assert!(find_op(&ops, is_send).is_some());
         assert!(ops.0.api.take_inline());
+    }
+
+    /// STATEMENT: The first completion of a zero-copy send reports the accepted output as
+    /// written and returns the rest for the next send, the notification that follows
+    /// does not count it again.
+    ///
+    /// HOW:
+    /// - Register a stream, buffer two 16 KiB pages and store them as a zero-copy send
+    ///   that is not submitted.
+    /// - Complete it with 20,000 bytes and check only the rest is outstanding.
+    /// - Dispatch until the rest is written and check the peer received exactly it.
+    /// - Deliver the notification and check the operation is released and the number of
+    ///   written bytes did not change.
+    #[ntex::test]
+    async fn zero_copy_send_is_accounted_once() {
+        const PAGE: usize = 16 * 1024;
+        const SENT: usize = 20_000;
+        // `IORING_CQE_F_MORE` and `IORING_CQE_F_NOTIF`
+        const MORE: u32 = 2;
+        const NOTIF: u32 = 8;
+
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+        let cfg: SharedCfg = SharedCfg::new("ZC")
+            .add(IoConfig::new().set_metrics(true))
+            .into();
+        let metrics = cfg.get::<IoConfig>().metrics();
+        let (io, ctl, mut peer) = register_with(&ops, cfg);
+
+        let data: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8).collect();
+        for page in data.chunks(PAGE) {
+            io.encode_bytes(Bytes::copy_from_slice(page)).unwrap();
+        }
+        let op = ops.0.with(|st| {
+            let buf = st.streams[ctl.id]
+                .ctx
+                .with_write_dst(|dst| SendData::take(dst, SEND_MAX_PAGES, SEND_MAX_SIZE))
+                .unwrap();
+            let state = SendState {
+                result: None,
+                zc: true,
+                zc_report: false,
+                accounted: false,
+            };
+            let op = st.add_operation(buf.into_op(ctl.id, state));
+            st.streams[ctl.id].wr_op = NonZeroU32::new(op);
+            op as usize
+        });
+        assert_eq!(metrics.snapshot().write_buffered, data.len());
+
+        handler.completed(op, MORE, Ok(SENT));
+        assert_eq!(metrics.snapshot().bytes_written, SENT as u64);
+        assert_eq!(metrics.snapshot().write_buffered, data.len() - SENT);
+
+        dispatch_until(&reactor, || metrics.snapshot().write_buffered == 0);
+        let mut rest = vec![0; data.len() - SENT];
+        std::io::Read::read_exact(&mut peer, &mut rest).unwrap();
+        assert_eq!(rest, data[SENT..]);
+
+        assert!(ops.0.with(|st| st.ops.contains(op)));
+        handler.completed(op, NOTIF, Ok(0));
+        assert!(!ops.0.with(|st| st.ops.contains(op)));
+        assert_eq!(metrics.snapshot().bytes_written, data.len() as u64);
+        assert!(io.is_active());
     }
 
     /// STATEMENT: A write buffer page of 4 GiB is sent in parts instead of failing the
