@@ -9,6 +9,10 @@
 * polling: Fail a Unix socket connect on Linux when the backlog of the listener
   is full. It returned an unconnected stream, whose first read or write failed
 
+* io-uring: Limit the completions handled per runtime turn. Under constant load
+  a turn could last as long as the load, timers did not fire and the worker did
+  not stop
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
