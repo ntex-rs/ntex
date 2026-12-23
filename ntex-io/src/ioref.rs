@@ -1,4 +1,4 @@
-use std::{any, fmt, hash, io};
+use std::{any, fmt, hash, io, mem};
 
 use ntex_bytes::{BytePage, BytePages, BytesMut};
 use ntex_codec::{Decoder, Encoder};
@@ -1062,7 +1062,9 @@ impl IoRef {
                 self.0.buffer.write_buf_size(),
                 self.0.flags
             );
+            let guard = WriteGuard(self);
             hnd.write(IoContext::from_ref(self));
+            mem::forget(guard);
             self.restore_handle(hnd);
         }
         if self.0.flags.is_write_paused() {
@@ -1096,6 +1098,18 @@ impl IoRef {
             let _guard = CallbacksGuard::enter(&self.0.flags);
             f(cb);
         });
+    }
+}
+
+/// Terminates the connection if a transport or filter panics while it writes.
+///
+/// The transport handle is lost then and nothing else could write.
+struct WriteGuard<'a>(&'a IoRef);
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        let err = io::Error::other("write panicked");
+        self.0.0.terminate_connection(Some(err));
     }
 }
 

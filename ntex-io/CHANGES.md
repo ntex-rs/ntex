@@ -9,6 +9,13 @@
 * Waking all waiters when a connection ends takes linear time in the number of
   tags
 
+* A filter can start a timer or write to another connection while it processes a
+  scheduled write. Previously this could panic with `RefCell already borrowed`
+
+* A filter or transport that panics during a write terminates its own
+  connection. Previously other connections with scheduled writes could stop
+  sending
+
 ## [4.10.5] - 2026-12-18
 
 * Fewer buffer borrows on the read, decode and write paths;

@@ -72,13 +72,7 @@ impl DriverWrites {
             if bits & PENDING != 0 {
                 // nothing would send the scheduled writes, the next scheduled
                 // write starts the write task, which sends them as well
-                let _ = MANAGER.try_with(|cell| {
-                    if let Ok(mut mgr) = cell.try_borrow_mut()
-                        && let Some(mgr) = mgr.as_mut()
-                    {
-                        mgr.iops.running = false;
-                    }
-                });
+                IoManager::try_with(|mgr| mgr.iops.running = false);
             }
         }
     }
@@ -100,6 +94,10 @@ impl DriverWrites {
     /// Sending can wake tasks. A driver that flushes after the runtime became
     /// idle should mark it awake first, so these wakes do not notify the
     /// driver.
+    ///
+    /// Sending can also schedule writes, for example if a filter writes to
+    /// another connection. They are not sent by this call, so a driver must
+    /// check [`is_pending`](Self::is_pending) again before it waits.
     pub fn flush(&self) {
         if self.is_pending() {
             Self::flush_pending();
@@ -108,13 +106,7 @@ impl DriverWrites {
 
     fn flush_pending() {
         WRITES.set(WRITES.get() & !PENDING);
-        // do not create a manager: after the arbiter shuts down there is
-        // none, and a new one has nothing to send
-        let _ = MANAGER.try_with(|cell| {
-            if let Some(mgr) = cell.borrow_mut().as_mut() {
-                Iops::run_ops(mgr);
-            }
-        });
+        Iops::run();
     }
 }
 
@@ -455,6 +447,18 @@ impl IoManager {
             .unwrap_or_else(|_| (f.take().unwrap())(&mut IoManager::default()))
     }
 
+    /// Calls `f` with the current thread's manager. Returns `None` if there is
+    /// none or it is in use.
+    fn try_with<F, R>(f: F) -> Option<R>
+    where
+        F: FnOnce(&mut IoManager) -> R,
+    {
+        MANAGER
+            .try_with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+            .ok()
+            .flatten()
+    }
+
     fn reset() {
         // drop outside of the borrow, the connections it holds may
         // unregister themselves
@@ -563,26 +567,29 @@ impl Iops {
     pub(crate) fn schedule_write(id: Id) {
         IoManager::with(|mgr| {
             mgr.iops.ops.push(id);
-
-            if !mgr.iops.running {
-                mgr.iops.running = true;
-                let mode = WRITES.get();
-                if mode & DRIVER != 0 {
-                    WRITES.set(mode | PENDING);
-                } else if let Some(waker) = &mgr.iops.waker {
-                    waker.wake_by_ref();
-                } else {
-                    let task = IOPS_TASK
-                        .try_with(|id| {
-                            id.set(id.get().wrapping_add(1));
-                            id.get()
-                        })
-                        .unwrap_or_default();
-                    mgr.iops.task = task;
-                    spawn_detached(Iops::task(task));
-                }
-            }
+            mgr.iops.start();
         });
+    }
+
+    /// Makes the driver or the write task send the scheduled writes.
+    fn start(&mut self) {
+        if !self.running {
+            self.running = true;
+            let mode = WRITES.get();
+            if mode & DRIVER != 0 {
+                WRITES.set(mode | PENDING);
+            } else if let Some(waker) = &self.waker {
+                waker.wake_by_ref();
+            } else {
+                self.task = IOPS_TASK
+                    .try_with(|id| {
+                        id.set(id.get().wrapping_add(1));
+                        id.get()
+                    })
+                    .unwrap_or_default();
+                spawn_detached(Iops::task(self.task));
+            }
+        }
     }
 
     async fn task(id: u64) {
@@ -592,11 +599,8 @@ impl Iops {
 
         impl Drop for Guard {
             fn drop(&mut self) {
-                let waker = MANAGER.try_with(|cell| {
-                    if let Ok(mut mgr) = cell.try_borrow_mut()
-                        && let Some(mgr) = mgr.as_mut()
-                        && mgr.iops.task == self.0
-                    {
+                let waker = IoManager::try_with(|mgr| {
+                    if mgr.iops.task == self.0 {
                         mgr.iops.running = false;
                         mgr.iops.waker.take()
                     } else {
@@ -609,8 +613,10 @@ impl Iops {
 
         let _guard = Guard(id);
         std::future::poll_fn(|cx| {
-            Iops::run();
+            // the waker is stored before the batch runs, a write scheduled by
+            // the batch wakes this task then instead of spawning another one
             let replaced = IoManager::with(|mgr| {
+                mgr.iops.running = false;
                 if mgr.iops.task == id
                     && !mgr
                         .iops
@@ -624,30 +630,79 @@ impl Iops {
                 }
             });
             drop(replaced);
+            Iops::run();
             Poll::<()>::Pending
         })
         .await;
     }
 
+    /// Sends the scheduled writes.
+    ///
+    /// The manager is not borrowed while a connection writes, its filters can
+    /// start timers and write to other connections. Writes scheduled then are
+    /// left for the next batch.
     pub(crate) fn run() {
-        IoManager::with(Iops::run_ops);
-    }
+        // do not create a manager: after the arbiter shuts down there is
+        // none, and a new one has nothing to send
+        let Some(ops) = IoManager::try_with(|mgr| {
+            mgr.iops.running = false;
+            mem::take(&mut mgr.iops.ops)
+        }) else {
+            return;
+        };
 
-    fn run_ops(mgr: &mut IoManager) {
-        mgr.iops.running = false;
-
-        let mut ops = mem::take(&mut mgr.iops.ops);
-        for id in ops.drain(..) {
-            if let Some(io) = mgr.get(id) {
+        let mut batch = Batch {
+            ops,
+            next: 0,
+            done: false,
+        };
+        while let Some(&id) = batch.ops.get(batch.next) {
+            batch.next += 1;
+            if let Some(io) = IoManager::try_with(|mgr| mgr.get(id).cloned()).flatten() {
                 io.ops_send_buf();
             }
         }
-        let _ = mem::replace(&mut mgr.iops.ops, ops);
+        batch.done = true;
     }
 
     #[cfg(test)]
     pub(crate) fn is_registered(io: &IoRef) -> bool {
         IoManager::with(|mgr| mgr.iops.ops.contains(&io.id()))
+    }
+}
+
+/// Scheduled writes taken from the manager while they are sent.
+///
+/// Dropping it returns the vector for reuse. If a write panicked, the writes
+/// behind it are scheduled again: their connections are still marked as
+/// scheduled and would never send otherwise.
+struct Batch {
+    ops: Vec<Id>,
+    /// Index of the next write.
+    next: usize,
+    /// No write panicked.
+    done: bool,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let waker = IoManager::try_with(|mgr| {
+            let iops = &mut mgr.iops;
+            self.ops.drain(..self.next);
+            self.ops.append(&mut iops.ops);
+            iops.ops = mem::take(&mut self.ops);
+
+            if self.done || iops.ops.is_empty() {
+                None
+            } else {
+                // the panic ends the write task, start a new one
+                let waker = iops.waker.take();
+                iops.running = false;
+                iops.start();
+                waker
+            }
+        });
+        drop(waker);
     }
 }
 
@@ -1185,5 +1240,122 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Writes to another connection when it is asked to write, then panics or
+    /// starts a timer.
+    #[derive(Debug)]
+    struct Relay {
+        to: IoRef,
+        panics: bool,
+    }
+
+    impl crate::IoStream for Relay {
+        fn start(self, _: crate::IoContext) -> Box<dyn crate::Handle> {
+            Box::new(self)
+        }
+    }
+
+    impl crate::Handle for Relay {
+        fn write(&self, _: &crate::IoContext) {
+            self.to.encode_slice(b"relay").unwrap();
+            assert!(!self.panics, "write failed");
+            self.to.start_timer(Seconds(5));
+        }
+    }
+
+    /// Creates a connection whose scheduled writes are handled by `Relay`.
+    fn relay(to: &crate::Io, panics: bool) -> crate::Io {
+        let to = to.get_ref();
+        let io = crate::Io::new(Relay { to, panics }, ntex_service::cfg::SharedCfg::new("R"));
+        // the write task is paused, so a scheduled write calls the transport
+        io.get_ref().0.flags.set_write_paused();
+        io
+    }
+
+    /// STATEMENT: A panic of one write fails its connection only. The writes queued behind it,
+    /// and one it scheduled before it failed, are sent by a new write task.
+    ///
+    /// HOW:
+    /// - Write from a connection that writes to another one and then panics, once with a
+    ///   third connection queued behind it and once as the last of the batch.
+    /// - Run the batch and check it panics, the failed connection is terminating with an error,
+    ///   the other connections are still queued and a new write task is started.
+    /// - Check their peers get the data.
+    #[ntex::test]
+    async fn write_panic_keeps_other_writes() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let _mode = DriverWrites::with_mode(false);
+
+        for is_last in [false, true] {
+            let (client1, server1) = IoTest::create();
+            client1.remote_buffer_cap(1024);
+            let io1 = Io::new(server1, SharedCfg::new("T"));
+            let (client2, server2) = IoTest::create();
+            client2.remote_buffer_cap(1024);
+            let io2 = Io::new(server2, SharedCfg::new("T"));
+            let failed = relay(&io1, true);
+            // the write tasks of the connections pause
+            sleep(Millis(5)).await;
+
+            failed.encode_slice(b"data").unwrap();
+            if !is_last {
+                io2.encode_slice(b"data").unwrap();
+            }
+            let task = iops_state().1;
+            assert!(catch_unwind(AssertUnwindSafe(Iops::run)).is_err());
+
+            assert!(failed.get_ref().0.flags.is_terminating());
+            let err = failed.encode_slice(b"more").unwrap_err();
+            assert_eq!(err.to_string(), "write panicked");
+
+            assert!(Iops::is_registered(&io1));
+            assert_eq!(Iops::is_registered(&io2), !is_last);
+            assert!(!Iops::is_registered(&failed));
+            let (running, new_task, _) = iops_state();
+            assert!(running, "nothing sends the queued writes");
+            assert_ne!(new_task, task);
+
+            sleep(Millis(5)).await;
+            assert_eq!(&client1.read_any()[..], b"relay");
+            if !is_last {
+                assert_eq!(&client2.read_any()[..], b"data");
+            }
+        }
+    }
+
+    /// STATEMENT: The I/O manager is available while scheduled writes run. A write scheduled then
+    /// is sent by the same write task, also in the first batch of the task.
+    ///
+    /// HOW:
+    /// - Write from a connection that writes to another one and starts a timer for it.
+    /// - Check the peer of the other connection gets the data and the timer is set.
+    /// - Check the write task is idle and is still the one the first write started.
+    #[ntex::test]
+    async fn write_schedules_other_write() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let _mode = DriverWrites::with_mode(false);
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let io = Io::new(server, SharedCfg::new("T"));
+        let relay = relay(&io, false);
+        sleep(Millis(5)).await;
+
+        relay.encode_slice(b"data").unwrap();
+        let (running, task, waker) = iops_state();
+        assert!(running && !waker, "the write task is not new");
+        sleep(Millis(5)).await;
+
+        assert_eq!(&client.read_any()[..], b"relay");
+        assert!(io.timer_handle().is_set());
+        assert_eq!(iops_state(), (false, task, true));
     }
 }
