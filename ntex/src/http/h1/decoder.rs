@@ -322,7 +322,6 @@ impl<T: MessageType> fmt::Debug for MessageDecoder<T> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PayloadLength {
     Payload(PayloadType),
-    Upgrade,
     None,
 }
 
@@ -398,14 +397,9 @@ impl State {
         if self.flags.contains(Flags::CHUNKED) {
             // Chunked encoding
             PayloadLength::Payload(PayloadType::Payload(PayloadDecoder::chunked()))
-        } else if let Some(len) = self.content_length
-            // some clients (dart) send "content-length: 0" with websocket upgrade
-            && !(len == 0 && self.flags.contains(Flags::WS_UPGRADE))
-        {
+        } else if let Some(len) = self.content_length {
             // Content-Length
             PayloadLength::Payload(PayloadType::Payload(PayloadDecoder::length(len)))
-        } else if self.flags.contains(Flags::HAS_UPGRADE) {
-            PayloadLength::Upgrade
         } else {
             PayloadLength::None
         }
@@ -687,19 +681,13 @@ impl MessageType for Request {
         // payload decoder
         let decoder = match length {
             PayloadLength::Payload(pl) => pl,
-            PayloadLength::Upgrade => {
-                // upgrade(websocket)
+            PayloadLength::None if self.method() == Method::CONNECT => {
                 self.head_mut().set_upgrade();
                 PayloadType::Stream(PayloadDecoder::eof())
             }
-            PayloadLength::None => {
-                if self.method() == Method::CONNECT {
-                    self.head_mut().set_upgrade();
-                    PayloadType::Stream(PayloadDecoder::eof())
-                } else {
-                    PayloadType::None
-                }
-            }
+            // an upgrade request without a declared length has no body, see
+            // RFC 9112 section 6.3
+            PayloadLength::None => PayloadType::None,
         };
 
         Ok(decoder)
@@ -1583,10 +1571,6 @@ mod tests {
             } else {
                 panic!()
             }
-        }
-
-        fn is_unhandled(&self) -> bool {
-            matches!(self, PayloadType::Stream(_))
         }
     }
 
@@ -2753,11 +2737,11 @@ mod tests {
         assert_eq!(req.head().connection_type(), ConnectionType::Upgrade);
     }
 
-    /// STATEMENT: Both upgrade and connection-upgrade headers are required to leave ordinary HTTP framing.
+    /// STATEMENT: Both upgrade and connection-upgrade headers are required for an upgrade request.
     ///
     /// HOW:
-    /// - Decode incomplete upgrade combinations and verify the next pipelined request or fixed body remains ordinary HTTP.
-    /// - Supply both headers and verify streaming upgrade payload classification.
+    /// - Decode incomplete upgrade combinations with a pipelined request or a fixed body and check they are ordinary requests.
+    /// - Supply both headers and check the request is an upgrade without a body.
     #[test]
     fn test_upgrade_requires_connection_option() {
         let reader = MessageDecoder::<Request>::default();
@@ -2773,7 +2757,6 @@ mod tests {
             assert!(!req.upgrade(), "{req:?}");
             assert_eq!(req.head().connection_type(), ConnectionType::KeepAlive);
             assert_eq!(pl, PayloadType::None);
-            // the next request is not consumed as upgraded stream
             let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
             assert_eq!(req.path(), "/next");
         }
@@ -2795,7 +2778,7 @@ mod tests {
         );
         let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
         assert!(req.upgrade());
-        assert!(matches!(pl, PayloadType::Stream(_)));
+        assert_eq!(pl, PayloadType::None);
     }
 
     /// STATEMENT: A websocket upgrade with a method other than `GET` is rejected,
@@ -2846,7 +2829,7 @@ mod tests {
         );
         let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
         assert!(req.upgrade());
-        assert!(matches!(pl, PayloadType::Stream(_)));
+        assert_eq!(pl, PayloadType::None);
     }
 
     /// STATEMENT: Expectation parsing recognizes a complete case-insensitive 100-continue token within lists.
@@ -2881,7 +2864,7 @@ mod tests {
     ///
     /// HOW:
     /// - Decode HTTP/1.0 with both headers and a following request, checking flags, preserved headers, and pipeline boundary.
-    /// - Verify equivalent HTTP/1.1 headers activate expectation and upgrade streaming.
+    /// - Verify equivalent HTTP/1.1 headers activate the expectation and the upgrade.
     #[test]
     fn test_http10_ignores_expect_and_upgrade() {
         let mut buf = BytesMut::from(
@@ -2900,7 +2883,6 @@ mod tests {
         // the headers are still available
         assert_eq!(req.headers().get(header::UPGRADE).unwrap(), "websocket");
         assert_eq!(req.headers().get(header::EXPECT).unwrap(), "100-continue");
-        // the next request is not consumed as upgraded stream
         let (req, _) = reader.decode(&mut buf).unwrap().unwrap();
         assert_eq!(req.path(), "/next");
 
@@ -2914,7 +2896,7 @@ mod tests {
         let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
         assert!(req.upgrade());
         assert!(req.head().expect());
-        assert!(matches!(pl, PayloadType::Stream(_)));
+        assert_eq!(pl, PayloadType::None);
     }
 
     /// STATEMENT: HTTP/1.1 requests require exactly one `Host` header, any
@@ -3134,10 +3116,11 @@ mod tests {
         expect_parse_err!(&mut buf);
     }
 
-    /// STATEMENT: A valid upgrade request exposes subsequent bytes as an upgraded stream rather than an HTTP body.
+    /// STATEMENT: An upgrade request without framing headers has no body, the data after it is left in the buffer.
     ///
     /// HOW:
-    /// - Decode upgrade headers followed by raw data and inspect upgrade flags and stream payload classification.
+    /// - Decode upgrade headers followed by raw data and check the upgrade flags, the empty payload and the buffer.
+    /// - Decode `CONNECT` with and without the upgrade headers and check it streams the rest of the connection.
     #[test]
     fn test_http_request_upgrade() {
         let mut buf = BytesMut::from(
@@ -3150,19 +3133,31 @@ mod tests {
         let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
         assert_eq!(req.head().connection_type(), ConnectionType::Upgrade);
         assert!(req.upgrade());
-        assert!(pl.is_unhandled());
+        assert_eq!(pl, PayloadType::None);
+        assert_eq!(&buf[..], b"some raw data");
+
+        for hdrs in ["", "connection: upgrade\r\nupgrade: test\r\n"] {
+            let mut buf = BytesMut::from(
+                format!("CONNECT localhost:443 HTTP/1.1\r\nhost: localhost\r\n{hdrs}\r\nraw")
+                    .as_str(),
+            );
+            let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
+            assert!(req.upgrade(), "{hdrs:?}");
+            assert!(matches!(pl, PayloadType::Stream(_)), "{hdrs:?}");
+            assert_eq!(&buf[..], b"raw", "{hdrs:?}");
+        }
     }
 
-    /// STATEMENT: Upgrade framing ignores zero length, respects nonzero body length, and rejects duplicate lengths.
+    /// STATEMENT: An upgrade request with a zero length has no body, a nonzero length delimits its body, and duplicate lengths are rejected.
     ///
     /// HOW:
-    /// - Decode both header orders for zero/nonzero upgrade lengths and inspect stream or fixed-body behavior.
+    /// - Decode both header orders for zero/nonzero upgrade lengths and check the payload and the bytes left in the buffer.
     /// - Verify duplicate content lengths still fail after an upgrade header.
     #[test]
     fn test_http_request_upgrade_content_length() {
         let reader = MessageDecoder::<Request>::default();
 
-        // zero content-length is ignored regardless of header order
+        // zero content-length is no body regardless of header order
         for hdrs in [
             "content-length: 0\r\nupgrade: websocket\r\n",
             "upgrade: websocket\r\ncontent-length: 0\r\n",
@@ -3175,7 +3170,8 @@ mod tests {
             );
             let (req, pl) = reader.decode(&mut buf).unwrap().unwrap();
             assert!(req.upgrade(), "{hdrs:?}");
-            assert!(pl.is_unhandled(), "{hdrs:?}");
+            assert_eq!(pl, PayloadType::None, "{hdrs:?}");
+            assert_eq!(&buf[..], b"raw", "{hdrs:?}");
         }
 
         // non-zero content-length delimits the body regardless of header order

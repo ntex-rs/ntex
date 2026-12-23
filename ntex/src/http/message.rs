@@ -300,6 +300,12 @@ impl RequestHead {
     /// the HTTP/1 control service. This is a one-shot operation: subsequent
     /// calls return [`None`]. Calls made from filter callbacks of the
     /// connection return [`None`] and leave the handle in place.
+    ///
+    /// The I/O stream holds the data the client sent after the request head,
+    /// including the part of the request body that is not read yet. Take it
+    /// before the service responds: a response other than `101` declines the
+    /// upgrade, the connection is then used for the next request and this
+    /// method returns [`None`].
     pub fn take_io(&self) -> Option<(IoBoxed, Codec)> {
         self.io.take()
     }

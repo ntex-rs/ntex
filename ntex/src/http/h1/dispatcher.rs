@@ -15,7 +15,9 @@ use crate::http::{
     self, HeaderMap, StatusCode, config::DispatcherConfig, request::Request, response::Response,
 };
 
-use super::control::{Control, ControlAck, ControlResult, ServiceDisconnectReason};
+use super::control::{
+    Control, ControlAck, ControlResult, RequestIoAccess, ServiceDisconnectReason,
+};
 use super::decoder::PayloadDecoder;
 use super::encoder::SMALL_BODY_SIZE;
 use super::payload::{Payload, PayloadSender};
@@ -190,12 +192,17 @@ struct DispatcherInner<F, B, Err> {
     input: Input,
     /// The client may wait for `100 Continue` before it sends the payload
     continue_pending: bool,
+    /// The upgrade is not accepted or declined yet, the input may belong to a
+    /// new owner
+    upgrade_pending: bool,
+    /// Lets the application take the connection until it responds
+    io_access: Option<Rc<RequestIoAccess<F>>>,
 }
 
 /// Owns the transport inline until an upgrade needs to share it with the dispatcher.
 enum DispatcherIo<F> {
     Owned(Io<F>),
-    // `None` only while `share` moves the owned transport into the `Rc`.
+    // `None` only while the transport is moved into or out of the `Rc`.
     Shared(Option<Rc<Io<F>>>),
 }
 
@@ -211,6 +218,21 @@ impl<F> DispatcherIo<F> {
         };
         *self = Self::Shared(Some(io.clone()));
         io
+    }
+
+    /// Takes the transport back after a declined upgrade, returns `false` if
+    /// it is still shared.
+    fn unshare(&mut self) -> bool {
+        if let Self::Shared(io) = self {
+            match Rc::try_unwrap(io.take().unwrap()) {
+                Ok(io) => *self = Self::Owned(io),
+                Err(rc) => {
+                    *io = Some(rc);
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -262,6 +284,8 @@ where
                 response: Progress::None,
                 input: Input::Valid,
                 continue_pending: false,
+                upgrade_pending: false,
+                io_access: None,
                 disconnect: Disconnect::None,
             },
         }
@@ -517,6 +541,7 @@ where
                     req.replace_payload(http::Payload::H1(pl));
                     self.payload = Some(RequestPayload::Stream(ps));
 
+                    self.upgrade_pending = req.upgrade();
                     // the client does not send the body before `100 Continue`
                     self.continue_pending = req.head().expect();
                     if !self.continue_pending {
@@ -586,6 +611,16 @@ where
             );
             msg = Response::new(StatusCode::INTERNAL_SERVER_ERROR).drop_body();
             body = ResponseBody::Other(Body::Empty);
+        }
+
+        // a response other than `101` declines the upgrade unless the
+        // application has taken the connection
+        self.upgrade_pending = false;
+        if let Some(access) = self.io_access.take() {
+            let declined = msg.status() != StatusCode::SWITCHING_PROTOCOLS && access.revoke();
+            if !declined || !self.keep_declined(&msg) {
+                self.set_disconnect(ServiceDisconnectReason::UpgradeHandled);
+            }
         }
 
         let size = body.size();
@@ -767,6 +802,18 @@ where
             };
             return Poll::Ready(st);
         }
+    }
+
+    /// Takes the connection back after a declined upgrade.
+    ///
+    /// Returns `false` if it cannot be used for the next request.
+    fn keep_declined(&mut self, res: &Response<()>) -> bool {
+        self.io.unshare()
+            && self.codec.keepalive()
+            && matches!(
+                res.head().ctype(),
+                None | Some(http::ConnectionType::KeepAlive)
+            )
     }
 
     /// we might need to read more data into a request payload
@@ -1000,6 +1047,12 @@ where
                 self.timers.pause_payload(&self.io);
                 self.poll_payload_peer_gone(cx)
             }
+            // the new owner of an upgraded connection gets the input, it is
+            // not discarded until the upgrade is declined
+            Poll::Ready(_) if self.upgrade_pending => {
+                self.timers.pause_payload(&self.io);
+                self.poll_payload_peer_gone(cx)
+            }
             Poll::Ready(bstream::Status::Dropped | bstream::Status::Eof) => {
                 // service call is not interested in payload, the rest of it
                 // is discarded, or the connection is closed once the future
@@ -1021,8 +1074,7 @@ where
     /// Handles a request payload dropped by the application.
     ///
     /// If little is left it is discarded and the connection is reused,
-    /// otherwise the connection is closed after the response. The input after
-    /// an upgrade request, which is not persistent, is left for its new owner.
+    /// otherwise the connection is closed after the response.
     fn payload_dropped(&mut self) {
         self.payload = None;
         self.timers.payload_done(&self.io);
@@ -1386,15 +1438,17 @@ where
                 self.send_response(res, body.into())
             }
             ControlResult::Upgrade(req) => self.ctl_upgrade(req),
-            ControlResult::UpgradeAck(req) => {
-                self.set_disconnect(ServiceDisconnectReason::UpgradeHandled);
+            ControlResult::UpgradeAck(req, access) => {
+                self.io_access = Some(access);
                 self.publish(req)
             }
             ControlResult::UpgradeHandled => {
                 self.ctl_svc_disconnect(ServiceDisconnectReason::UpgradeHandled)
             }
             ControlResult::UpgradeFailed(res, body) => {
-                self.set_disconnect(ServiceDisconnectReason::UpgradeFailed);
+                if !self.keep_declined(&res) {
+                    self.set_disconnect(ServiceDisconnectReason::UpgradeFailed);
+                }
                 self.send_response(res, body.into())
             }
             ControlResult::Stop => self.stop(),
@@ -1415,9 +1469,10 @@ where
     }
 
     fn ctl_upgrade(&mut self, req: Request) -> State<F, B, Err> {
-        self.codec.reset_upgrade();
+        let codec = self.codec.clone();
+        codec.reset_upgrade();
         let io = self.io.share();
-        self.control(Control::upgrade(req, io, self.codec.clone()))
+        self.control(Control::upgrade(req, io, codec))
     }
 
     /// `enabled` is false for a connection that is not kept alive, which
@@ -5743,65 +5798,37 @@ mod tests {
     ///
     /// HOW:
     /// - Drop a large payload and send a response delimited by connection close or a response
-    ///   with a failing body, send a complete non-persistent request, and reject an upgrade
-    ///   request with an unread body.
-    /// - Verify a `200` or `403` response and that the dispatcher stops within 500 ms.
+    ///   with a failing body, and send a complete non-persistent request.
+    /// - Verify a `200` response and that the dispatcher stops within 500 ms.
     #[crate::rt_test]
     async fn test_close_without_discard() {
-        for (req, status) in [
-            (
-                "POST /stream HTTP/1.0\r\ncontent-length: 1048576\r\n\r\n",
-                "200",
-            ),
-            (
-                "POST /fail HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n",
-                "200",
-            ),
-            (
-                "POST / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
-                 content-length: 4\r\n\r\nbody",
-                "200",
-            ),
-            (
-                "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
-                 content-length: 4\r\n\r\n",
-                "403",
-            ),
+        for req in [
+            "POST /stream HTTP/1.0\r\ncontent-length: 1048576\r\n\r\n",
+            "POST /fail HTTP/1.1\r\nhost: a\r\ncontent-length: 1048576\r\n\r\n",
+            "POST / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\
+             content-length: 4\r\n\r\nbody",
         ] {
             let (client, server) = IoTest::create();
             client.remote_buffer_cap(4096);
-            let mut h1 = ctl_h1(
-                server,
-                &Events::default(),
-                async |req: Request| {
-                    Ok(match req.path() {
-                        "/stream" => {
-                            Response::Ok().streaming(futures_util::stream::iter([
-                                Ok::<_, io::Error>(Bytes::from_static(b"TEST")),
-                            ]))
-                        }
-                        "/fail" => Response::Ok().streaming(futures_util::stream::iter([
-                            Ok(Bytes::from_static(b"TEST")),
-                            Err(io::Error::other("body")),
-                        ])),
-                        _ => Response::Ok().body("TEST"),
-                    })
-                },
-                |msg| {
-                    Ok(match msg {
-                        Control::Upgrade(req) => req.fail_with(Response::Forbidden().build()),
-                        msg => msg.ack(),
-                    })
-                },
-            );
+            let mut h1 = h1(server, async |req: Request| {
+                Ok::<_, io::Error>(match req.path() {
+                    "/stream" => {
+                        Response::Ok().streaming(futures_util::stream::iter([Ok::<_, io::Error>(
+                            Bytes::from_static(b"TEST"),
+                        )]))
+                    }
+                    "/fail" => Response::Ok().streaming(futures_util::stream::iter([
+                        Ok(Bytes::from_static(b"TEST")),
+                        Err(io::Error::other("body")),
+                    ])),
+                    _ => Response::Ok().body("TEST"),
+                })
+            });
             client.write(req);
             let res = timeout(Millis(500), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
             assert!(matches!(res, Ok(Ok(()))), "{req:?}");
             let buf = client.read_any();
-            assert!(
-                buf.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
-                "{req:?} {buf:?}"
-            );
+            assert!(buf.starts_with(b"HTTP/1.1 200 "), "{req:?} {buf:?}");
         }
     }
 
@@ -5877,58 +5904,340 @@ mod tests {
     /// upgraded connection.
     ///
     /// HOW:
-    /// - Drop the payload of an upgrade request with a small body in the upgrade handler and
-    ///   wait until the body arrives, then take the connection.
-    /// - Verify the body is read from the connection.
+    /// - Drop the payload of an upgrade request with a small body in `Control::Request`, in
+    ///   `Control::Upgrade` or in the application, and wait until the body arrives.
+    /// - Take the connection with `Upgrade::handle()` or `take_io()` and verify the body is
+    ///   read from it.
     #[crate::rt_test]
     async fn test_upgrade_input_is_not_discarded() {
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(4096);
-        let received = Rc::new(RefCell::new(None));
-        let received2 = received.clone();
-        let mut h1 = Dispatcher::<Base, body::Body, io::Error>::new(
-            0,
-            nio::Io::new(server, SharedCfg::default()),
-            Pipeline::new((), async |_: Request| {
-                Ok::<_, io::Error>(Response::Ok().build())
-            }),
-            Some(Pipeline::new(
-                (),
-                fn_service(async move |msg: Control<Base, io::Error>| {
-                    Ok::<_, DispatchError>(match msg {
-                        Control::Upgrade(mut upg) => {
-                            drop(upg.get_mut().take_payload());
+        async fn recv(io: impl Into<nio::IoBoxed>) -> Option<Bytes> {
+            let fut = io.into();
+            let fut = fut.recv(&crate::codec::BytesCodec);
+            timeout(Millis(200), fut).await.ok()?.unwrap()
+        }
+
+        for (drop_in, handle) in [
+            ("request", true),
+            ("request", false),
+            ("upgrade", true),
+            ("upgrade", false),
+            ("app", false),
+        ] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let received = Rc::new(RefCell::new(None));
+            let received2 = received.clone();
+            let received3 = received.clone();
+            let mut h1 = Dispatcher::<Base, body::Body, io::Error>::new(
+                0,
+                nio::Io::new(server, SharedCfg::default()),
+                Pipeline::new(
+                    (),
+                    fn_service(async move |mut req: Request| {
+                        if drop_in == "app" {
+                            drop(req.take_payload());
                             sleep(Millis(100)).await;
+                        }
+                        let (io, _) = req.head().take_io().unwrap();
+                        *received2.borrow_mut() = recv(io).await;
+                        Ok::<_, io::Error>(Response::Ok().build())
+                    }),
+                ),
+                Some(Pipeline::new(
+                    (),
+                    fn_service(async move |msg: Control<Base, io::Error>| {
+                        Ok::<_, DispatchError>(match msg {
+                            Control::Request(mut req) if drop_in == "request" => {
+                                drop(req.get_mut().take_payload());
+                                sleep(Millis(100)).await;
+                                req.ack()
+                            }
+                            Control::Upgrade(mut upg) => {
+                                if drop_in == "upgrade" {
+                                    drop(upg.get_mut().take_payload());
+                                    sleep(Millis(100)).await;
+                                }
+                                if handle {
+                                    let (ack, io, _, _) = upg.handle();
+                                    *received3.borrow_mut() = recv(io).await;
+                                    ack
+                                } else {
+                                    upg.ack()
+                                }
+                            }
+                            msg => msg.ack(),
+                        })
+                    }),
+                )),
+                DispatcherConfig::default(),
+            );
+
+            client.write(
+                "GET / HTTP/1.1\r\nhost: a\r\nconnection: keep-alive, upgrade\r\n\
+                 upgrade: test\r\ncontent-length: 4\r\n\r\n",
+            );
+            crate::util::join(
+                async {
+                    let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                    assert!(matches!(timeout(Seconds(1), fut).await, Ok(Ok(()))));
+                },
+                async {
+                    sleep(Millis(50)).await;
+                    client.write("body");
+                },
+            )
+            .await;
+            sleep(Millis(50)).await;
+            let data = received.borrow_mut().take();
+            assert_eq!(data.as_deref(), Some(&b"body"[..]), "{drop_in} {handle}");
+        }
+    }
+
+    /// STATEMENT: An application that responds without taking the connection declines the
+    /// upgrade, and the connection is used for the next request.
+    ///
+    /// HOW:
+    /// - Send upgrade requests without a body, with a sized and with a chunked body, followed
+    ///   by another request, together with the head or while the service runs.
+    /// - Read or drop the payload, respond with `200` and keep the first request.
+    /// - Check both responses, the received body, the control events, and that the connection
+    ///   cannot be taken with the kept request and is owned by the dispatcher.
+    #[crate::rt_test]
+    async fn test_declined_upgrade_keeps_connection() {
+        for (framing, body, expected) in [
+            ("", "", ""),
+            ("content-length: 0\r\n", "", ""),
+            ("content-length: 4\r\n", "body", "body"),
+            (
+                "transfer-encoding: chunked\r\n",
+                "4\r\nbody\r\n0\r\n\r\n",
+                "body",
+            ),
+        ] {
+            for (read, split) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{framing:?} {read} {split}");
+                let (client, server) = IoTest::create();
+                client.remote_buffer_cap(4096);
+                let ev = Events::default();
+                let kept = Rc::new(RefCell::new(None));
+                let kept2 = kept.clone();
+                let mut h1 = ctl_h1(
+                    server,
+                    &ev,
+                    async move |mut req: Request| {
+                        assert!(req.head().io.as_ref().is_some());
+                        if req.path() == "/next" {
+                            assert!(!req.upgrade());
+                            assert!(req.head().take_io().is_none());
+                            return Ok(Response::Ok().build());
+                        }
+                        let mut data = BytesMut::new();
+                        let mut payload = req.take_payload();
+                        if read {
+                            while let Some(chunk) = payload.recv().await {
+                                data.extend_from_slice(&chunk.unwrap());
+                            }
+                        }
+                        drop(payload);
+                        sleep(Millis(50)).await;
+                        *kept2.borrow_mut() = Some(req);
+                        Ok(Response::Ok().body(data.freeze()))
+                    },
+                    |msg| Ok(msg.ack()),
+                );
+
+                let head = format!(
+                    "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n{framing}\r\n"
+                );
+                let rest = format!("{body}GET /next HTTP/1.1\r\nhost: a\r\n\r\n");
+                if split {
+                    client.write(head);
+                } else {
+                    client.write(head + &rest);
+                }
+                crate::util::join(
+                    async {
+                        let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                        assert!(timeout(Millis(200), fut).await.is_err(), "{case}");
+                    },
+                    async {
+                        sleep(Millis(20)).await;
+                        if split {
+                            client.write(rest);
+                        }
+                    },
+                )
+                .await;
+
+                let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+                assert_eq!(
+                    buf.matches("HTTP/1.1 200 OK\r\n").count(),
+                    2,
+                    "{case} {buf:?}"
+                );
+                assert!(!buf.contains("connection: "), "{case} {buf:?}");
+                let (_, first) = buf.split_once("\r\n\r\n").unwrap();
+                let expected = if read { expected } else { "" };
+                assert!(
+                    first.starts_with(&format!("{expected}HTTP/1.1 200 ")),
+                    "{case} {buf:?}"
+                );
+                assert_eq!(events(&ev), ["request", "upgrade", "request"], "{case}");
+                assert!(matches!(h1.inner.io, DispatcherIo::Owned(_)), "{case}");
+                let kept = kept.borrow_mut().take().unwrap();
+                assert!(kept.head().take_io().is_none(), "{case}");
+            }
+        }
+    }
+
+    /// STATEMENT: The connection is closed after an upgrade that is not taken if the service
+    /// responds with `101`, the request is a `CONNECT`, or either side asks to close it.
+    ///
+    /// HOW:
+    /// - Send such requests with a pipelined request and respond without taking the connection.
+    /// - Check a single response, the disconnect reason and that the dispatcher stops.
+    /// - Check the connection cannot be taken with the kept request after a response other
+    ///   than `101`.
+    #[crate::rt_test]
+    async fn test_upgrade_not_taken_closes() {
+        let upgrade = "connection: upgrade\r\nupgrade: test\r\n";
+        let close = "connection: upgrade, close\r\nupgrade: test\r\n";
+        for (start, hdrs, status) in [
+            ("GET /101", upgrade, "101"),
+            ("GET /close", upgrade, "200"),
+            ("GET /", close, "200"),
+            ("CONNECT a:443", "", "200"),
+            ("CONNECT a:443", upgrade, "200"),
+        ] {
+            let case = format!("{start} {hdrs:?}");
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let ev = Events::default();
+            let kept = Rc::new(RefCell::new(None));
+            let kept2 = kept.clone();
+            let mut h1 = ctl_h1(
+                server,
+                &ev,
+                async move |req: Request| {
+                    let res = match req.path() {
+                        "/101" => Response::new(StatusCode::SWITCHING_PROTOCOLS),
+                        "/close" => Response::Ok().force_close().build(),
+                        _ => Response::Ok().build(),
+                    };
+                    *kept2.borrow_mut() = Some(req);
+                    Ok(res)
+                },
+                |msg| Ok(msg.ack()),
+            );
+
+            client.write(format!(
+                "{start} HTTP/1.1\r\nhost: a\r\n{hdrs}\r\nGET /next HTTP/1.1\r\nhost: a\r\n\r\n"
+            ));
+            let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+            assert!(matches!(res, Ok(Ok(()))), "{case}");
+
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            assert!(
+                buf.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{case} {buf:?}"
+            );
+            assert_eq!(buf.matches("HTTP/1.1 ").count(), 1, "{case} {buf:?}");
+            assert_eq!(
+                buf.contains("\r\nconnection: close\r\n"),
+                status != "101",
+                "{case} {buf:?}"
+            );
+            assert_eq!(
+                events(&ev),
+                ["request", "upgrade", "service:UpgradeHandled"],
+                "{case}"
+            );
+            if status != "101" {
+                let kept = kept.borrow_mut().take().unwrap();
+                assert!(kept.head().take_io().is_none(), "{case}");
+            }
+        }
+    }
+
+    /// STATEMENT: Data sent right after an upgrade request without a body is not its payload,
+    /// the new owner of the connection reads it.
+    ///
+    /// HOW:
+    /// - Send an upgrade request and data in one write, read the payload to its end, and wait.
+    /// - Take the connection with `take_io()` or `Upgrade::handle()` and read the data from it.
+    #[crate::rt_test]
+    async fn test_upgrade_early_data() {
+        for handle in [false, true] {
+            let (client, server) = IoTest::create();
+            client.remote_buffer_cap(4096);
+            let taken = Rc::new(RefCell::new(None));
+            let taken2 = taken.clone();
+            let taken3 = taken.clone();
+            let mut h1 = ctl_h1(
+                server,
+                &Events::default(),
+                async move |mut req: Request| {
+                    assert!(req.payload().recv().await.is_none());
+                    sleep(Millis(50)).await;
+                    *taken2.borrow_mut() = Some(req.head().take_io().unwrap().0);
+                    Ok(Response::Ok().build())
+                },
+                move |msg| {
+                    Ok(match msg {
+                        Control::Upgrade(upg) if handle => {
                             let (ack, io, _, _) = upg.handle();
-                            let data =
-                                timeout(Millis(200), io.recv(&crate::codec::BytesCodec)).await;
-                            *received2.borrow_mut() = data.ok();
+                            *taken3.borrow_mut() = Some(io.into());
                             ack
                         }
                         msg => msg.ack(),
                     })
-                }),
-            )),
-            DispatcherConfig::default(),
-        );
+                },
+            );
+
+            client.write(
+                "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\r\nearly",
+            );
+            let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+            assert!(matches!(res, Ok(Ok(()))), "{handle}");
+            assert!(client.read_any().is_empty(), "{handle}");
+
+            let io = taken.borrow_mut().take().unwrap();
+            let data = timeout(Millis(200), io.recv(&crate::codec::BytesCodec)).await;
+            assert_eq!(data.unwrap().unwrap().unwrap(), "early", "{handle}");
+        }
+    }
+
+    /// STATEMENT: The application cannot take the connection of an upgrade request after the
+    /// dispatcher has sent an error response.
+    ///
+    /// HOW:
+    /// - Send an upgrade request with an invalid chunked body, the service waits for the payload
+    ///   error and then for the error response.
+    /// - Check `take_io()` returns `None` and the client gets a single `400` response.
+    #[crate::rt_test]
+    async fn test_upgrade_io_is_revoked_by_error_response() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+        let taken = Rc::new(Cell::new(None));
+        let taken2 = taken.clone();
+        let mut h1 = h1(server, async move |mut req: Request| {
+            assert!(req.payload().recv().await.unwrap().is_err());
+            sleep(Millis(50)).await;
+            taken2.set(Some(req.head().take_io().is_some()));
+            Ok::<_, io::Error>(Response::Ok().build())
+        });
 
         client.write(
             "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
-             content-length: 4\r\n\r\n",
+             transfer-encoding: chunked\r\n\r\nzz\r\n",
         );
-        crate::util::join(
-            async {
-                let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
-                assert!(matches!(timeout(Seconds(1), fut).await, Ok(Ok(()))));
-            },
-            async {
-                sleep(Millis(50)).await;
-                client.write("body");
-            },
-        )
-        .await;
-        let data = received.borrow_mut().take();
-        assert_eq!(data.unwrap().unwrap().unwrap(), "body");
+        let _ = timeout(Millis(100), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+        sleep(Millis(50)).await;
+
+        let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 400 "), "{buf:?}");
+        assert_eq!(buf.matches("HTTP/1.1 ").count(), 1, "{buf:?}");
+        assert_eq!(taken.get(), Some(false));
     }
 
     /// STATEMENT: Discarding keeps the reason of the disconnect and does not end the response
@@ -6275,24 +6584,32 @@ mod tests {
         assert_eq!(events(&ev), ["request"]);
     }
 
-    /// STATEMENT: Rejected upgrades send the chosen failure response without dispatching the application or pipelined request.
+    /// STATEMENT: Rejected upgrades send the chosen failure response without dispatching the application, and keep the connection unless either side asks to close it.
     ///
     /// HOW:
-    /// - Reject upgrade control with a response or error and inspect request/I/O accessors.
-    /// - Verify the corresponding status, single response, zero application calls, and ordered failure events.
+    /// - Reject upgrade control with a response or error and inspect request/I/O accessors, with a pipelined request.
+    /// - Verify the corresponding status and that the pipelined request is served.
+    /// - Send the request with `connection: close`, or close with the response, and verify a single response and the failure event.
     #[crate::rt_test]
     async fn test_upgrade_failed() {
-        for with_err in [false, true] {
+        for (with_err, conn, force_close) in [
+            (false, "upgrade", false),
+            (true, "upgrade", false),
+            (false, "upgrade, close", false),
+            (true, "upgrade, close", false),
+            (false, "upgrade", true),
+        ] {
+            let case = format!("{with_err} {conn:?} {force_close}");
             let (client, server) = IoTest::create();
             client.remote_buffer_cap(4096);
             let ev = Events::default();
-            let calls = Rc::new(Cell::new(0));
-            let calls2 = calls.clone();
+            let paths = Rc::new(RefCell::new(Vec::new()));
+            let paths2 = paths.clone();
             let mut h1 = ctl_h1(
                 server,
                 &ev,
-                async move |_| {
-                    calls2.set(calls2.get() + 1);
+                async move |req: Request| {
+                    paths2.borrow_mut().push(req.path().to_string());
                     Ok(Response::Ok().build())
                 },
                 move |msg| match msg {
@@ -6300,62 +6617,87 @@ mod tests {
                         assert_eq!(upg.get_ref().path(), "/ws");
                         assert_eq!(upg.get_mut().path(), "/ws");
                         assert!(!upg.io().is_closed());
+                        let mut res = Response::Forbidden();
                         if with_err {
                             Ok(upg.fail(io::Error::other("upgrade")))
+                        } else if force_close {
+                            Ok(upg.fail_with(res.force_close().build()))
                         } else {
-                            Ok(upg.fail_with(Response::Forbidden().build()))
+                            Ok(upg.fail_with(res.build()))
                         }
                     }
                     msg => Ok(msg.ack()),
                 },
             );
 
-            client.write(
-                "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
-                 upgrade: websocket\r\n\r\nGET /next HTTP/1.1\r\nhost: a\r\n\r\n",
-            );
-            let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
-            assert!(matches!(res, Ok(Ok(()))));
+            client.write(format!(
+                "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: {conn}\r\n\
+                 upgrade: websocket\r\n\r\nGET /next HTTP/1.1\r\nhost: a\r\n\r\n"
+            ));
+            let res = timeout(Millis(200), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
 
-            let buf = client.read_any();
-            let status: &[u8] = if with_err {
-                b"HTTP/1.1 500 Internal Server Error\r\n"
+            let buf = String::from_utf8(client.read_any().to_vec()).unwrap();
+            let status = if with_err {
+                "HTTP/1.1 500 Internal Server Error\r\n"
             } else {
-                b"HTTP/1.1 403 Forbidden\r\n"
+                "HTTP/1.1 403 Forbidden\r\n"
             };
-            assert!(buf.starts_with(status), "{buf:?}");
-            // the pipelined request is not processed
-            assert_eq!(
-                buf.windows(9).filter(|w| w == b"HTTP/1.1 ").count(),
-                1,
-                "{buf:?}"
-            );
-            assert_eq!(calls.get(), 0);
-            assert_eq!(events(&ev), ["request", "upgrade", "service:UpgradeFailed"]);
+            assert!(buf.starts_with(status), "{case} {buf:?}");
+            if conn == "upgrade" && !force_close {
+                assert!(res.is_err(), "{case}");
+                assert!(buf[1..].contains("HTTP/1.1 200 OK\r\n"), "{case} {buf:?}");
+                assert!(!buf.contains("connection: "), "{case} {buf:?}");
+                assert_eq!(*paths.borrow(), ["/next"], "{case}");
+                assert_eq!(events(&ev), ["request", "upgrade", "request"], "{case}");
+            } else {
+                assert!(matches!(res, Ok(Ok(()))), "{case}");
+                assert_eq!(buf.matches("HTTP/1.1 ").count(), 1, "{case} {buf:?}");
+                assert!(buf.contains("\r\nconnection: close\r\n"), "{case} {buf:?}");
+                assert!(paths.borrow().is_empty(), "{case}");
+                assert_eq!(
+                    events(&ev),
+                    ["request", "upgrade", "service:UpgradeFailed"],
+                    "{case}"
+                );
+            }
         }
     }
 
     /// STATEMENT: A streaming response that rejects an upgrade before upgrade control is
-    /// chunked and closes the connection.
+    /// chunked and keeps the connection, after `CONNECT` and `Expect: 100-continue` it closes it.
     ///
     /// HOW:
     /// - Send upgrade requests with and without a body, a `CONNECT` request, and an upgrade
     ///   with `Expect: 100-continue`.
     /// - Reject them with a streaming `403` in `Control::Request` or `Control::Expect`; drop
     ///   the request payload or keep it until the response is read.
-    /// - Check the response has `transfer-encoding: chunked`, `connection: close` and a chunked
-    ///   body, and the dispatcher stops.
+    /// - Check the response has `transfer-encoding: chunked` and a chunked body.
+    /// - Check the next request gets a response, or the response has `connection: close` and
+    ///   the dispatcher stops.
     #[crate::rt_test]
     async fn test_early_upgrade_reject_framing() {
-        for req in [
-            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: keep-alive, upgrade\r\n\
-             upgrade: websocket\r\n\r\n",
-            "POST /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
-             content-length: 3\r\n\r\nabc",
-            "CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n",
-            "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
-             expect: 100-continue\r\n\r\n",
+        for (req, closes) in [
+            (
+                "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
+                 upgrade: websocket\r\n\r\n",
+                false,
+            ),
+            (
+                "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: keep-alive, upgrade\r\n\
+                 upgrade: websocket\r\n\r\n",
+                false,
+            ),
+            (
+                "POST /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: test\r\n\
+                 content-length: 3\r\n\r\nabc",
+                false,
+            ),
+            ("CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\n\r\n", true),
+            (
+                "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
+                 upgrade: websocket\r\nexpect: 100-continue\r\n\r\n",
+                true,
+            ),
         ] {
             for keep in [false, true] {
                 let (client, server) = IoTest::create();
@@ -6397,10 +6739,19 @@ mod tests {
                 let (head, body) = buf.split_once("\r\n\r\n").unwrap();
                 assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{buf:?}");
                 assert!(head.contains("\r\ntransfer-encoding: chunked"), "{buf:?}");
-                assert!(head.contains("\r\nconnection: close"), "{buf:?}");
+                assert_eq!(head.contains("\r\nconnection: close"), closes, "{buf:?}");
                 assert_eq!(body, "3\r\nabc\r\n0\r\n\r\n", "{req:?}");
 
                 payload.borrow_mut().take();
+                if !closes {
+                    assert!(!done, "{req:?}");
+                    client.write("GET /next HTTP/1.1\r\nhost: a\r\n\r\n");
+                    let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
+                    assert!(timeout(Millis(100), fut).await.is_err(), "{req:?}");
+                    let buf = client.read_any();
+                    assert!(buf.starts_with(b"HTTP/1.1 403 "), "{req:?} {buf:?}");
+                    continue;
+                }
                 if !done {
                     let fut = poll_fn(|cx| Pin::new(&mut h1).poll(cx));
                     done = timeout(Millis(1000), fut).await.is_ok();
@@ -6712,7 +7063,8 @@ mod tests {
     /// HOW:
     /// - Send an upgrade request with `Expect: 100-continue`, acknowledge the expectation, and
     ///   reject the upgrade with `403`.
-    /// - Verify `100 Continue` precedes `403`, no application calls, and the event order.
+    /// - Verify `100 Continue` precedes `403`, no application calls, the event order, and that
+    ///   the connection is kept.
     #[crate::rt_test]
     async fn test_expect_continue_then_upgrade() {
         let (client, server) = IoTest::create();
@@ -6737,8 +7089,8 @@ mod tests {
             "GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
              expect: 100-continue\r\n\r\n",
         );
-        let res = timeout(Millis(1000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
-        assert!(matches!(res, Ok(Ok(()))));
+        let res = timeout(Millis(200), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
+        assert!(res.is_err());
 
         let buf = client.read_any();
         assert!(
@@ -6746,10 +7098,7 @@ mod tests {
             "{buf:?}"
         );
         assert_eq!(calls.get(), 0);
-        assert_eq!(
-            events(&ev),
-            ["request", "expect", "upgrade", "service:UpgradeFailed"]
-        );
+        assert_eq!(events(&ev), ["request", "expect", "upgrade"]);
     }
 
     /// STATEMENT: Response-body failure reports a protocol error without terminating chunk framing or serving the next request.
