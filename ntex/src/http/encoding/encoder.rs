@@ -8,7 +8,10 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective};
 
 use crate::http::body::{Body, BodySize, MessageBody, ResponseBody};
-use crate::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, ContentEncoding, HeaderValue};
+use crate::http::header::{
+    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ContentEncoding, ETAG,
+    HeaderMap, HeaderValue,
+};
 use crate::http::{ResponseHead, StatusCode};
 use crate::rt::BlockingResult;
 use crate::util::{BufMut, BytePageSize, Bytes, BytesMut, dyn_rc_err};
@@ -55,13 +58,25 @@ impl<B: MessageBody> Encoder<B> {
     /// transfer-encoding enabled and any `Content-Length` removed. The body
     /// is returned unchanged if the encoding is not supported, is `Identity`
     /// or `Auto`, if the response already has a `Content-Encoding` header, if
-    /// the status is `101 Switching Protocols` or `204 No Content`, or if the
-    /// body is empty or its size is known to be below 1KiB.
+    /// the status is `101 Switching Protocols`, `204 No Content` or `304 Not
+    /// Modified`, or if the body is empty or its size is known to be below
+    /// 1KiB. Partial content, a `206` response or one with a `Content-Range`
+    /// header, is never encoded.
+    ///
+    /// An encoded response has other bytes than the source body, so its strong
+    /// `ETag` is made weak and `Accept-Ranges` is removed. The `ETag` of a `304`
+    /// response is made weak as well, to match the encoded `200` response.
     pub fn response(
         encoding: ContentEncoding,
         head: &mut ResponseHead,
         body: ResponseBody<B>,
     ) -> ResponseBody<B> {
+        if head.status == StatusCode::NOT_MODIFIED {
+            if Encoder::can_encode(encoding) && !head.headers().contains_key(&CONTENT_ENCODING) {
+                weaken_etag(head.headers_mut());
+            }
+            return body;
+        }
         let size = match body.size() {
             BodySize::None | BodySize::Empty => return body,
             BodySize::Sized(size) if size < MIN_SIZE => return body,
@@ -69,6 +84,8 @@ impl<B: MessageBody> Encoder<B> {
             BodySize::Stream => None,
         };
         if head.headers().contains_key(&CONTENT_ENCODING)
+            || head.headers().contains_key(&CONTENT_RANGE)
+            || head.status == StatusCode::PARTIAL_CONTENT
             || head.status == StatusCode::SWITCHING_PROTOCOLS
             || head.status == StatusCode::NO_CONTENT
         {
@@ -83,10 +100,7 @@ impl<B: MessageBody> Encoder<B> {
         {
             return match encoder.encode_body(data) {
                 Ok(data) => {
-                    head.headers_mut().insert(
-                        CONTENT_ENCODING,
-                        HeaderValue::from_static(encoding.as_str()),
-                    );
+                    set_encoding(head.headers_mut(), encoding);
                     ResponseBody::Other(Body::Bytes(data))
                 }
                 Err(err) => {
@@ -105,10 +119,7 @@ impl<B: MessageBody> Encoder<B> {
             ResponseBody::Body(stream) => EncoderBody::Stream(stream),
         };
         let headers = head.headers_mut();
-        headers.insert(
-            CONTENT_ENCODING,
-            HeaderValue::from_static(encoding.as_str()),
-        );
+        set_encoding(headers, encoding);
         // the length of the source body does not frame the encoded one
         headers.remove(CONTENT_LENGTH);
         head.no_chunking(false);
@@ -119,6 +130,27 @@ impl<B: MessageBody> Encoder<B> {
             fut: None,
             inner: Some(encoder),
         }))
+    }
+}
+
+/// Updates the headers of a response whose body is encoded.
+fn set_encoding(headers: &mut HeaderMap, encoding: ContentEncoding) {
+    headers.insert(
+        CONTENT_ENCODING,
+        HeaderValue::from_static(encoding.as_str()),
+    );
+    // ranges are served from the source body, they do not fit the encoded one
+    headers.remove(ACCEPT_RANGES);
+    weaken_etag(headers);
+}
+
+/// Makes a strong `ETag` weak, a strong one promises identical bytes.
+fn weaken_etag(headers: &mut HeaderMap) {
+    if let Some(tag) = headers.get(&ETAG)
+        && tag.as_bytes().starts_with(b"\"")
+        && let Ok(tag) = HeaderValue::from_bytes(&[b"W/", tag.as_bytes()].concat())
+    {
+        headers.insert(ETAG, tag);
     }
 }
 
@@ -539,6 +571,7 @@ mod tests {
 
     use super::*;
     use crate::http::body::BodyStream;
+    use crate::http::header::HeaderName;
     use crate::rt::spawn_blocking;
 
     /// STATEMENT: A blocking encoding error ends the output stream without changing its streaming size classification.
@@ -722,6 +755,114 @@ mod tests {
             buf.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(gunzip(&buf), typed);
+    }
+
+    fn head_with(status: StatusCode, headers: &[(HeaderName, &'static str)]) -> ResponseHead {
+        let mut head = ResponseHead::new(status, crate::http::Version::HTTP_11);
+        for (name, value) in headers {
+            head.headers_mut()
+                .insert(name.clone(), HeaderValue::from_static(value));
+        }
+        head
+    }
+
+    /// STATEMENT: Partial content is never encoded, whatever its size or body type, and keeps
+    /// its strong `ETag`.
+    ///
+    /// HOW:
+    /// - Pass a `206` with `Content-Range`, a multipart `206` without it and a `416` with
+    ///   `Content-Range` to the encoder, as bytes and as a stream.
+    /// - Check that no `Content-Encoding` is set, the `ETag` is unchanged and the data is sent
+    ///   as it is.
+    #[crate::rt_test]
+    async fn encoder_skips_partial_content() {
+        let data = "data".repeat(256);
+        for (status, range) in [
+            (StatusCode::PARTIAL_CONTENT, Some("bytes 0-1023/4096")),
+            (StatusCode::PARTIAL_CONTENT, None),
+            (StatusCode::RANGE_NOT_SATISFIABLE, Some("bytes */4096")),
+        ] {
+            for stream in [false, true] {
+                let mut head = head_with(status, &[(ETAG, "\"v1\"")]);
+                if let Some(range) = range {
+                    head.headers_mut()
+                        .insert(CONTENT_RANGE, HeaderValue::from_static(range));
+                }
+                let body = Body::from(data.clone());
+                let body = if stream { Body::from_message(body) } else { body };
+                let mut body =
+                    Encoder::<Body>::response(ContentEncoding::Gzip, &mut head, body.into());
+                assert!(!head.headers().contains_key(CONTENT_ENCODING), "{status}");
+                assert_eq!(head.headers().get(ETAG).unwrap(), "\"v1\"");
+                assert_eq!(collect(&mut body).await, data.as_bytes());
+            }
+        }
+    }
+
+    /// STATEMENT: An encoded response has a weak `ETag` and no `Accept-Ranges`, a response that
+    /// is not encoded keeps both.
+    ///
+    /// HOW:
+    /// - Encode bytes and a stream with strong, weak, malformed and non-text tags, and compare
+    ///   the resulting `ETag` and `Accept-Ranges` headers.
+    /// - Repeat with a body below the size limit and with `Identity`.
+    #[crate::rt_test]
+    async fn encoder_weakens_etag() {
+        let response = |encoding, tag: &[u8], body: Body| {
+            let mut head = head_with(StatusCode::OK, &[(ACCEPT_RANGES, "bytes")]);
+            head.headers_mut()
+                .insert(ETAG, HeaderValue::from_bytes(tag).unwrap());
+            let _ = Encoder::<Body>::response(encoding, &mut head, body.into());
+            let tag = head.headers().get(ETAG).unwrap().as_bytes().to_vec();
+            (tag, head.headers().contains_key(ACCEPT_RANGES))
+        };
+        let large = || Body::from("data".repeat(256));
+
+        for (tag, expected) in [
+            (&b"\"v1\""[..], &b"W/\"v1\""[..]),
+            (b"\"\"", b"W/\"\""),
+            (b"\"\xff\"", b"W/\"\xff\""),
+            (b"W/\"v1\"", b"W/\"v1\""),
+            (b"v1", b"v1"),
+        ] {
+            for body in [large(), Body::from_message(large())] {
+                let result = response(ContentEncoding::Gzip, tag, body);
+                assert_eq!(result, (expected.to_vec(), false));
+            }
+        }
+
+        let strong = b"\"v1\"";
+        let result = response(ContentEncoding::Gzip, strong, Body::from("small"));
+        assert_eq!(result, (strong.to_vec(), true));
+        let result = response(ContentEncoding::Identity, strong, large());
+        assert_eq!(result, (strong.to_vec(), true));
+    }
+
+    /// STATEMENT: The `ETag` of a `304` response matches the one of the encoded `200` response.
+    ///
+    /// HOW:
+    /// - Pass `304` responses with a strong tag to the encoder and check that the tag is weak
+    ///   for `gzip`, and unchanged for `Identity`, `Auto`, `br` and a response that already has a
+    ///   `Content-Encoding`.
+    #[crate::rt_test]
+    async fn encoder_weakens_etag_of_not_modified() {
+        let etag = |encoding, headers: &[(HeaderName, &'static str)]| {
+            let mut head = head_with(StatusCode::NOT_MODIFIED, headers);
+            let body = Encoder::<Body>::response(encoding, &mut head, Body::Empty.into());
+            assert!(matches!(body, ResponseBody::Other(Body::Empty)));
+            head.headers().get(ETAG).unwrap().clone()
+        };
+        let tag = [(ETAG, "\"v1\"")];
+        assert_eq!(etag(ContentEncoding::Gzip, &tag), "W/\"v1\"");
+        for encoding in [
+            ContentEncoding::Identity,
+            ContentEncoding::Auto,
+            ContentEncoding::Br,
+        ] {
+            assert_eq!(etag(encoding, &tag), "\"v1\"");
+        }
+        let encoded = [(ETAG, "\"v1\""), (CONTENT_ENCODING, "br")];
+        assert_eq!(etag(ContentEncoding::Gzip, &encoded), "\"v1\"");
     }
 
     /// STATEMENT: A body in memory below the in-place limit is encoded when
