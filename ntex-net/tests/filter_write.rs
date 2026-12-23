@@ -12,6 +12,9 @@
 //! A filter may also write to another connection while it processes output.
 //! On the IOCP backend that write panicked and aborted the process: the send
 //! that ran the filter held the storage shared by all streams of the worker.
+//! A write too small to be sent right away panicked on every backend that
+//! writes in place, because the I/O manager was in use while it sent the
+//! scheduled writes. Starting a timer in a filter failed the same way.
 
 use std::{cell::Cell, io::Read, io::Write, net, thread, time::Duration};
 
@@ -246,4 +249,128 @@ async fn filter_writes_to_other_connection_while_processing_output() {
             .expect("output not delivered");
         assert!(res.iter().all(|b| *b == byte));
     }
+}
+
+/// Passes output through. While it moves output it starts a timer for another
+/// connection and writes a few bytes to it, or panics.
+#[derive(Debug)]
+struct Relay {
+    to: IoRef,
+    panics: bool,
+}
+
+impl FilterLayer for Relay {
+    fn process_read_buf(&self, _: &FilterBuf<'_>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn process_write_buf(&self, buf: &FilterBuf<'_>) -> std::io::Result<()> {
+        let moved = buf.with_write_buffers(|src, dst| {
+            let mut moved = false;
+            while let Some(p) = src.take() {
+                dst.append(p);
+                moved = true;
+            }
+            moved
+        });
+        if moved {
+            assert!(!self.panics, "filter failed");
+            self.to.start_timer(ntex::time::Seconds(5));
+            self.to.encode_slice(b"relay")?;
+        }
+        Ok(())
+    }
+}
+
+/// Creates a connection and a peer that fails reads after 2 seconds.
+fn connection() -> (ntex_io::Io, net::TcpStream) {
+    let (srv, peer) = tcp_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let io = ntex_net::from_tcp_stream(srv, SharedCfg::default()).unwrap();
+    (io, peer)
+}
+
+/// Reads `N` bytes from `peer` on a thread, returns the peer as well.
+async fn read<const N: usize>(mut peer: net::TcpStream) -> ([u8; N], net::TcpStream) {
+    ntex::rt::spawn_blocking(move || {
+        let mut buf = [0; N];
+        peer.read_exact(&mut buf).expect("output not delivered");
+        (buf, peer)
+    })
+    .await
+    .unwrap()
+}
+
+/// STATEMENT: A filter can start a timer and write a small amount to another
+/// connection while it processes a scheduled write.
+///
+/// HOW:
+/// - Open two connections and wait until their write tasks are paused.
+/// - Write 4 bytes to the first one; its `Relay` filter starts a timer for the
+///   second one and writes 5 bytes to it.
+/// - Expect both peers to read their data and the timer to be set.
+#[ntex::test]
+async fn filter_uses_other_connection_in_scheduled_write() {
+    let (other, other_peer) = connection();
+    let (io, peer) = connection();
+    let io = io.add_filter(Relay {
+        to: other.get_ref(),
+        panics: false,
+    });
+    ntex::time::sleep(ntex::time::Millis(50)).await;
+
+    io.encode_slice(b"data").unwrap();
+    assert_eq!(&read::<4>(peer).await.0, b"data");
+    assert_eq!(&read::<5>(other_peer).await.0, b"relay");
+    assert!(other.timer_handle().is_set());
+}
+
+/// STATEMENT: A filter that panics in a scheduled write fails its own
+/// connection only. Other connections that write in the same turn stay usable.
+///
+/// HOW:
+/// - Open three connections, the second one with a filter that panics, and wait
+///   until their write tasks are paused.
+/// - Write to all of them in one turn, then to the first and the last again.
+/// - Expect the peers of these two to read both writes and the last connection
+///   to complete a full flush.
+/// - Expect the peer of the second one to read EOF, and its writes to fail.
+///
+/// Tokio only: a panic of a task stops the worker of the native backends, and
+/// compio does not send scheduled writes in place.
+#[cfg(feature = "tokio")]
+#[ntex::test]
+async fn filter_panic_keeps_other_connections() {
+    let (io1, peer1) = connection();
+    let (failed, mut failed_peer) = connection();
+    let (io2, peer2) = connection();
+    let failed = failed.add_filter(Relay {
+        to: io1.get_ref(),
+        panics: true,
+    });
+    ntex::time::sleep(ntex::time::Millis(50)).await;
+
+    io1.encode_slice(b"data").unwrap();
+    failed.encode_slice(b"data").unwrap();
+    io2.encode_slice(b"data").unwrap();
+    let (buf, peer1) = read::<4>(peer1).await;
+    assert_eq!(&buf, b"data");
+    let (buf, peer2) = read::<4>(peer2).await;
+    assert_eq!(&buf, b"data");
+
+    io1.encode_slice(b"more").unwrap();
+    io2.encode_slice(b"more").unwrap();
+    assert_eq!(&read::<4>(peer1).await.0, b"more");
+    assert_eq!(&read::<4>(peer2).await.0, b"more");
+    ntex::time::timeout(ntex::time::Seconds(2), io2.flush(true))
+        .await
+        .expect("full flush does not complete")
+        .unwrap();
+
+    let eof = ntex::rt::spawn_blocking(move || failed_peer.read(&mut [0; 8]))
+        .await
+        .unwrap();
+    assert_eq!(eof.expect("connection is not closed"), 0);
+    let err = failed.encode_slice(b"more").unwrap_err();
+    assert_eq!(err.to_string(), "write panicked");
 }
