@@ -11,7 +11,7 @@ use std::{cell::Cell, rc::Rc, time::Duration, time::Instant};
 
 use ntex::codec::BytesCodec;
 use ntex::io::{FilterBuf, FilterLayer, Io, IoConfig, types::PeerAddr};
-use ntex::time::{Seconds, sleep};
+use ntex::time::{Seconds, sleep, timeout};
 use ntex::util::Bytes;
 use ntex_rt::{BlockFuture, Runner, System};
 use ntex_service::cfg::SharedCfg;
@@ -100,7 +100,7 @@ async fn recv_exact(io: &Io, len: usize) -> Vec<u8> {
     data
 }
 
-/// A connected TCP pair, the client side uses a small send buffer.
+/// A connected TCP pair, the client side uses a send buffer of `sndbuf` bytes.
 fn tcp_pair(sndbuf: Option<usize>) -> (net::TcpStream, net::TcpStream) {
     let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
@@ -317,6 +317,43 @@ fn zero_copy_sends() {
             assert!(received == data, "page {page}: {} bytes", received.len());
         });
     }
+}
+
+/// STATEMENT: A full flush of a zero-copy send completes once the socket accepts the
+/// output, it does not wait until the peer acknowledges it.
+///
+/// HOW:
+/// - Connect TCP with a send buffer that takes all the output to a peer that does not
+///   read.
+/// - Send two 128 KiB chunks, each larger than the peer's receive window, so the kernel
+///   keeps the pages; expect each send to complete within 5 s.
+/// - Let the peer read and shut down; expect all the data in order, then EOF.
+#[test]
+fn zero_copy_flush_does_not_wait_for_peer() {
+    const CHUNK: usize = 128 * 1024;
+
+    run(64, move || async {
+        let (sock, mut peer) = tcp_pair(Some(1 << 20));
+        let io = ntex_net::from_tcp_stream(sock, cfg()).unwrap();
+        let data = pattern(2 * CHUNK);
+        for chunk in data.chunks(CHUNK) {
+            timeout(
+                Seconds(5),
+                io.send(Bytes::copy_from_slice(chunk), &BytesCodec),
+            )
+            .await
+            .expect("send waits for the peer")
+            .unwrap();
+        }
+
+        let reader = thread::spawn(move || read_all(&mut peer, Duration::ZERO));
+        io.shutdown().await.unwrap();
+        drop(io);
+
+        let (received, err) = reader.join().unwrap();
+        assert_eq!(err, None);
+        assert!(received == data, "{} bytes", received.len());
+    });
 }
 
 /// STATEMENT: The rest of a gathered send the kernel accepted partially is resent in

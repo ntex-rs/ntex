@@ -13,6 +13,11 @@
   a turn could last as long as the load, timers did not fire and the worker did
   not stop
 
+* io-uring: Count zero-copy output as written once the socket accepts it, not
+  once the peer acknowledges it. Such output was limited to one write buffer
+  per round trip, a full flush waited for the peer, and closing the connection
+  could reset it before a slow peer received everything
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
