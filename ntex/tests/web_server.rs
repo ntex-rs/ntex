@@ -809,6 +809,43 @@ async fn test_gzip_encoding() {
     assert_eq!(bytes, Bytes::from_static(STR.as_ref()));
 }
 
+/// STATEMENT: An empty request body is accepted whatever its `Content-Encoding`.
+///
+/// HOW:
+/// - Send a `GET` without a body, a `POST` with `content-length: 0` and a `POST` with an
+///   empty chunked body, each with `content-encoding: gzip`, to a route that extracts `Bytes`.
+/// - Assert the route sees the expected `Content-Length` and `Transfer-Encoding` and no data.
+#[ntex::test]
+async fn test_empty_encoded_body() {
+    let srv = test::server_with(test::config().h1(), async |_| {
+        App::new().service(web::resource("/").route(web::to(
+            async |req: web::HttpRequest, body: Bytes| {
+                let len = req.headers().get(CONTENT_LENGTH);
+                let te = req.headers().get(TRANSFER_ENCODING);
+                format!("{len:?} {te:?} {}", body.len())
+            },
+        )))
+    });
+
+    let encoded = |req: client::ClientRequest| req.header(CONTENT_ENCODING, "gzip");
+    let empty = TestBody::new(Bytes::new(), 1);
+    for (response, expected) in [
+        (encoded(srv.get("/")).send().await, "None None 0"),
+        (
+            encoded(srv.post("/")).send_body("").await,
+            r#"Some("0") None 0"#,
+        ),
+        (
+            encoded(srv.post("/")).send_stream(empty).await,
+            r#"None Some("chunked") 0"#,
+        ),
+    ] {
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{expected}");
+        assert_eq!(response.body().await.unwrap(), expected);
+    }
+}
+
 /// STATEMENT: The server decodes a large repetitive gzip request body.
 ///
 /// HOW:
