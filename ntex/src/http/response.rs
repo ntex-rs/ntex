@@ -122,6 +122,9 @@ impl<B> Response<B> {
 
     #[cfg(feature = "cookie")]
     /// Get an iterator for the cookies set by this response.
+    ///
+    /// `Set-Cookie` headers that are not valid UTF-8 or cannot be parsed are
+    /// skipped.
     #[inline]
     pub fn cookies(&self) -> CookieIter<'_> {
         CookieIter {
@@ -302,8 +305,6 @@ impl<B: MessageBody> fmt::Debug for Response<B> {
 #[cfg(feature = "cookie")]
 #[derive(Debug)]
 /// Iterator over valid `Set-Cookie` header values in a response.
-///
-/// Malformed header values are skipped.
 pub struct CookieIter<'a> {
     iter: header::GetAll<'a>,
 }
@@ -315,7 +316,9 @@ impl<'a> Iterator for CookieIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Cookie<'a>> {
         for v in self.iter.by_ref() {
-            if let Ok(c) = Cookie::parse_encoded(v.to_str().ok()?) {
+            if let Ok(s) = v.to_str()
+                && let Ok(c) = Cookie::parse_encoded(s)
+            {
                 return Some(c);
             }
         }
@@ -1065,6 +1068,26 @@ mod tests {
         assert_eq!((v.name(), v.value()), ("original", "val100"));
         let v = iter.next().unwrap();
         assert_eq!((v.name(), v.value()), ("cookie3", "val300"));
+    }
+
+    /// STATEMENT: A malformed `Set-Cookie` header is skipped without hiding the valid cookies
+    /// around it.
+    ///
+    /// HOW:
+    /// - Build a response with the `Set-Cookie` headers `a=1`, a non-UTF-8 value, `garbage` and
+    ///   `b=2`.
+    /// - Confirm `cookies` returns `a` and `b` in order.
+    #[cfg(feature = "cookie")]
+    #[test]
+    fn test_cookies_malformed_header() {
+        let resp = Response::Ok()
+            .header(SET_COOKIE, "a=1")
+            .header(SET_COOKIE, HeaderValue::from_bytes(b"c=\xff").unwrap())
+            .header(SET_COOKIE, "garbage")
+            .header(SET_COOKIE, "b=2")
+            .build();
+        let cookies: Vec<_> = resp.cookies().map(|c| c.to_string()).collect();
+        assert_eq!(cookies, ["a=1", "b=2"]);
     }
 
     /// STATEMENT: A response builder keeps the selected status and the custom header it was given.
