@@ -9,6 +9,7 @@ use urly::Url;
 use crate::error::Error;
 use crate::http::error::HttpError;
 use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use crate::http::helpers::fmt_headers;
 use crate::http::{ConnectionType, Method, Version, body::Body};
 use crate::{Cfg, PipelineBinding, time::Millis, util::Bytes, util::Stream};
 
@@ -573,15 +574,7 @@ impl fmt::Debug for ClientRequest {
             "\nClientRequest {:?} {}:{}",
             self.request.head.version, self.request.head.method, self.request.head.uri
         )?;
-        writeln!(f, "  headers:")?;
-        for (key, val) in &self.request.head.headers {
-            if key == header::AUTHORIZATION {
-                writeln!(f, "    {key:?}: <REDACTED>")?;
-            } else {
-                writeln!(f, "    {key:?}: {val:?}")?;
-            }
-        }
-        Ok(())
+        fmt_headers(f, &self.request.head.headers)
     }
 }
 

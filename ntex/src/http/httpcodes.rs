@@ -60,7 +60,13 @@ impl Response {
     STATIC_RESP!(ExpectationFailed, StatusCode::EXPECTATION_FAILED);
     STATIC_RESP!(MisdirectedRequest, StatusCode::MISDIRECTED_REQUEST);
     STATIC_RESP!(UnprocessableEntity, StatusCode::UNPROCESSABLE_ENTITY);
-    STATIC_RESP!(Locaked, StatusCode::LOCKED);
+    STATIC_RESP!(Locked, StatusCode::LOCKED);
+    #[doc(hidden)]
+    #[deprecated(since = "4.13.5", note = "use `Response::Locked`")]
+    #[allow(non_snake_case)]
+    pub fn Locaked() -> ResponseBuilder {
+        Response::Locked()
+    }
     STATIC_RESP!(FailedDependency, StatusCode::FAILED_DEPENDENCY);
     STATIC_RESP!(TooEarly, StatusCode::TOO_EARLY);
     STATIC_RESP!(UpgradeRequired, StatusCode::UPGRADE_REQUIRED);

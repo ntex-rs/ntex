@@ -191,7 +191,7 @@ pub enum PayloadError {
     #[error("The payload has already been taken.")]
     AlreadyTaken,
     /// Http2 payload error
-    #[error("")]
+    #[error("{0}")]
     Http2Payload(
         #[from]
         #[source]
@@ -420,11 +420,12 @@ mod tests {
         assert!(matches!(DecodeError::from(err), DecodeError::Utf8));
     }
 
-    /// STATEMENT: Cloned payload errors retain their display information across all exercised variants.
+    /// STATEMENT: Every payload error has a display message, and its clone has the same one.
     ///
     /// HOW:
-    /// - Clone incomplete, encoding, size, unknown-length, already-taken, HTTP/2, decode, and I/O failures
-    ///   and compare formatted messages.
+    /// - Format incomplete, encoding, size, unknown-length, already-taken, HTTP/2, decode, and I/O failures
+    ///   and check that no message is empty.
+    /// - Clone each error and compare the messages.
     #[test]
     fn test_payload_error_clone() {
         let errs = [
@@ -439,6 +440,7 @@ mod tests {
             PayloadError::Io(io::Error::other("io")),
         ];
         for err in &errs {
+            assert!(!err.to_string().is_empty(), "{err:?}");
             assert_eq!(err.to_string(), err.clone().to_string());
         }
     }

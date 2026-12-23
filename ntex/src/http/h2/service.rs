@@ -10,6 +10,7 @@ use crate::http::error::{DispatchError, H2Error, ResponseError};
 use crate::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use crate::http::helpers::{TargetPolicy, is_host_bytes, process_request_target};
 use crate::http::message::{CurrentIo, ResponseHead};
+use crate::http::service::create_control;
 use crate::http::{DateService, Method, Request, Response, StatusCode, Version};
 use crate::io::{Filter, Io, IoBoxed, IoRef, types};
 use crate::service::cfg::Configuration;
@@ -108,10 +109,7 @@ where
         let (st, io) = req.unpack();
 
         let svc = self.sf.create(st.clone()).await?;
-        let ctl = match &self.ctl {
-            Some(ctl) => Some(ctl.create(st).await?),
-            None => None,
-        };
+        let ctl = create_control(self.ctl.as_ref(), st, &svc).await?;
 
         let id = self.config.next_id();
         let (_guard, inflight) = self.config.insert_io(io.get_ref());

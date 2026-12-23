@@ -44,6 +44,16 @@
   unfinished or malformed request, so the client does not lose the response to a
   connection reset, see RFC 9112 section 9.6
 
+* http: Shut down the application service of a connection if its control service
+  cannot be created
+
+* http: Hide `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`
+  values in the `Debug` output of requests and responses
+
+* http: Show the stream error in the message of `PayloadError::Http2Payload`
+
+* http: Add `Response::Locked`, deprecate the misspelled `Response::Locaked`
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit

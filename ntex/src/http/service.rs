@@ -1,6 +1,7 @@
 use crate::error::{Error, IntoFailure};
 use crate::io::{Filter, Io, types};
-use crate::service::{IntoServiceFactory, RequestState, pipeline::PipelineFactory};
+use crate::service::pipeline::{Pipeline, PipelineFactory};
+use crate::service::{IntoServiceFactory, RequestState};
 use crate::{Ctx, Service, ServiceFactory};
 
 use super::error::{DispatchError, H2Error, ResponseError};
@@ -179,10 +180,7 @@ where
                 io.tag(),
                 io.query::<types::PeerAddr>().get(),
             );
-            let ctl = match &self.h2_ctl {
-                Some(ctl) => Some(ctl.create(st).await?),
-                None => None,
-            };
+            let ctl = create_control(self.h2_ctl.as_ref(), st, &svc).await?;
 
             h2::handle(id, io.into(), svc, ctl).await
         } else {
@@ -191,10 +189,7 @@ where
                 io.tag(),
                 io.query::<types::PeerAddr>().get(),
             );
-            let ctl = match &self.h1_ctl {
-                Some(ctl) => Some(ctl.create(st).await?),
-                None => None,
-            };
+            let ctl = create_control(self.h1_ctl.as_ref(), st, &svc).await?;
 
             h1::handle_io(id, io, svc, ctl, self.config.clone()).await
         }
@@ -213,5 +208,120 @@ where
             self.config.wait_shutdown().await;
             log::trace!("Shutting down is complected");
         }
+    }
+}
+
+/// Creates the control service of a connection.
+///
+/// If that fails, shuts down `svc`, the application service already created for
+/// the connection.
+pub(super) async fn create_control<St, Req, Res, Err: 'static>(
+    ctl: Option<&PipelineFactory<St, Req, Res, DispatchError, DispatchError>>,
+    st: St,
+    svc: &Pipeline<Request, Response, Err>,
+) -> Result<Option<Pipeline<Req, Res, DispatchError>>, DispatchError> {
+    let Some(ctl) = ctl else {
+        return Ok(None);
+    };
+    match ctl.create(st).await {
+        Ok(ctl) => Ok(Some(ctl)),
+        Err(err) => {
+            svc.shutdown().await;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{any, cell::Cell, io, rc::Rc};
+
+    use super::*;
+    use crate::io::{FilterBuf, FilterLayer, testing::IoTest};
+    use crate::service::{fn_factory, fn_service};
+
+    /// Application service that counts its shutdowns.
+    struct App(Rc<Cell<usize>>);
+
+    impl<St> Service<St, Request> for App {
+        type Res = Response;
+        type Error = io::Error;
+
+        async fn call(&self, _: Request, _: Ctx<'_, Self, St>) -> Result<Response, io::Error> {
+            Ok(Response::Ok().build())
+        }
+
+        async fn shutdown(&self, _: Ctx<'_, Self, St>) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// Filter that reports HTTP/2 as the negotiated protocol.
+    #[derive(Debug)]
+    struct Http2;
+
+    impl FilterLayer for Http2 {
+        fn query(&self, id: any::TypeId) -> Option<Box<dyn any::Any>> {
+            (id == any::TypeId::of::<types::HttpProtocol>())
+                .then(|| Box::new(types::HttpProtocol::Http2) as Box<dyn any::Any>)
+        }
+
+        fn process_read_buf(&self, _: &FilterBuf<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn process_write_buf(&self, _: &FilterBuf<'_>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// STATEMENT: The application service of a connection is shut down if its control service
+    /// cannot be created.
+    ///
+    /// HOW:
+    /// - Configure `HttpService::h1`, `HttpService::h2` and `HttpService::new` with a control
+    ///   factory that fails, and an application service that counts its shutdowns.
+    /// - Call each with a connection, `HttpService::new` with an HTTP/1 and an HTTP/2 one.
+    /// - Check each call returns the control factory's error, and shuts down one service.
+    #[crate::rt_test]
+    async fn control_factory_error_shuts_down_app() {
+        async fn check<F: Filter, S>(io: Io<F>, count: &Cell<usize>, svc: S)
+        where
+            S: Service<(), Io<F>, Res = (), Error = DispatchError> + 'static,
+        {
+            count.set(0);
+            let err = Pipeline::new((), svc).call(io).await.unwrap_err();
+            assert!(format!("{err:?}").contains("control init"), "{err:?}");
+            assert_eq!(count.get(), 1);
+        }
+
+        let io = || Io::from(IoTest::create().1);
+        let count = Rc::new(Cell::new(0));
+        let app = || {
+            let count = count.clone();
+            fn_factory(async move |(): &()| Ok::<_, io::Error>(App(count.clone())))
+        };
+        macro_rules! ctl {
+            ($ty:ty) => {
+                fn_factory(async |(): &()| {
+                    if true {
+                        return Err(io::Error::other("control init"));
+                    }
+                    Ok(fn_service(async |msg: $ty| Ok::<_, io::Error>(msg.ack())))
+                })
+            };
+        }
+
+        let svc = HttpService::h1(app()).control(ctl!(h1::Control<_, _>));
+        check(io(), &count, svc).await;
+
+        let svc = HttpService::h2(app()).control(ctl!(h2::Control<_>));
+        check(io(), &count, svc).await;
+
+        let svc = HttpService::new(app()).h1_control(ctl!(h1::Control<_, _>));
+        check(io(), &count, svc).await;
+
+        let svc = HttpService::new(app()).h2_control(ctl!(h2::Control<_>));
+        check(io().add_filter(Http2), &count, svc).await;
     }
 }
