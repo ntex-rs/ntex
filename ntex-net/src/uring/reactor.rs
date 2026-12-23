@@ -637,6 +637,10 @@ impl Reactor {
     /// sockets hot in the cache between read completion and write, about
     /// 15% faster than handling the whole queue at once.
     const CQES_PER_POLL: usize = 16;
+    /// Completions handled before the runtime turn ends. Submissions made
+    /// during a turn can post completions faster than it handles them, timers
+    /// and the stop of the runtime are only checked between turns.
+    const CQES_PER_TURN: usize = 256;
 
     /// Default submission queue size, the completion queue is twice as large.
     ///
@@ -1393,6 +1397,10 @@ impl ntex_rt::Driver for Reactor {
                     rt.run_ready();
                     writes.flush();
 
+                    if events >= Self::CQES_PER_TURN {
+                        // the next turn handles the remaining completions
+                        break true;
+                    }
                     if sq.len() >= 96 {
                         // flush the full queue without ending the turn; consumed
                         // entries are published first, the enter posts completions
@@ -3073,6 +3081,77 @@ mod tests {
             ticks[1],
             (2, 1),
             "second chunk tick after SQ flush: {ticks:?}"
+        );
+    }
+
+    /// STATEMENT: Completions that never stop arriving do not delay timers or the
+    /// stop of the runtime.
+    ///
+    /// HOW:
+    /// - Queue a new `Nop` for each completed one, so the completion queue never
+    ///   gets empty. The handler gives up after 5 seconds.
+    /// - Block on a 5 ms timer and expect `block_on` to return before the handler
+    ///   gives up.
+    #[test]
+    fn endless_completions_do_not_delay_timers() {
+        use std::future::poll_fn;
+
+        struct Endless {
+            api: ReactorApi,
+            deadline: Instant,
+            gave_up: Rc<Cell<bool>>,
+        }
+
+        impl Handler for Endless {
+            fn completed(&mut self, id: usize, _: u32, _: io::Result<usize>) {
+                if Instant::now() < self.deadline {
+                    // SAFETY: `Nop` entries reference no memory or descriptors.
+                    unsafe {
+                        self.api.submit(id as u32, |en| {
+                            Nop::new(en);
+                        });
+                    }
+                } else {
+                    self.gave_up.set(true);
+                }
+            }
+            fn canceled(&mut self, _: usize) {}
+            fn tick(&mut self) {}
+            fn cleanup(&mut self) {}
+        }
+
+        let Ok(reactor) = Reactor::new(Reactor::DEFAULT_ENTRIES) else {
+            return;
+        };
+        let gave_up = Rc::new(Cell::new(false));
+        reactor.register(|api| {
+            // more than the submissions that are flushed in the middle of a turn
+            for i in 0..200 {
+                // SAFETY: `Nop` entries reference no memory or descriptors.
+                unsafe {
+                    api.submit(i, |en| {
+                        Nop::new(en);
+                    });
+                }
+            }
+            Box::new(Endless {
+                api,
+                deadline: Instant::now() + Duration::from_secs(5),
+                gave_up: gave_up.clone(),
+            })
+        });
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        rt.block_on(
+            async {
+                let timer = ntex_rt::time::TimerHandle::precise(5);
+                poll_fn(|cx| timer.poll_elapsed(cx)).await;
+            },
+            &reactor,
+        );
+        assert!(
+            !gave_up.get(),
+            "the timer waited for the completions to stop"
         );
     }
 
