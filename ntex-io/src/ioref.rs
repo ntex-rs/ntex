@@ -129,6 +129,19 @@ impl IoRef {
         self.0.flags.is_wr_backpressure()
     }
 
+    #[inline]
+    /// Checks whether a receive can decode input right away.
+    ///
+    /// Returns `true` while the connection is active, no dispatcher timeout is
+    /// pending and write backpressure is off. Otherwise a receive such as
+    /// [`Io::poll_recv_decode`](crate::Io::poll_recv_decode) may have to report
+    /// one of these first. A pending timeout is not consumed.
+    ///
+    /// It does not tell whether input is buffered.
+    pub fn is_recv_ready(&self) -> bool {
+        self.0.flags.is_recv_ready()
+    }
+
     /// Reports why the connection is closing.
     ///
     /// Only the first reported reason is kept. It is counted in

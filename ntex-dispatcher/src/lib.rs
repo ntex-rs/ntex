@@ -1004,9 +1004,8 @@ where
     /// The next receive would find no input, this arms the read wake-up and
     /// the read timers as it would. Returns `false` if that receive has more
     /// to do: the dispatcher stopped, frames are queued or the service is
-    /// not ready, the connection is closing, write backpressure is on, or
-    /// input or eof arrived. A dispatcher timeout cannot be pending,
-    /// receiving the frames cleared it.
+    /// not ready, the connection is closing, write backpressure is on, a
+    /// service call reported a timeout, or input or eof arrived.
     fn wait_input(&mut self, cx: &mut Context<'_>) -> bool {
         let io = &self.shared.io;
         // `call_items()` stops the dispatcher on a call error and leaves
@@ -1015,8 +1014,7 @@ where
         if matches!(self.st, DispatcherState::Processing)
             && self.shared.inflight.get() < self.max_inflight
             && self.shared.service.is_ready()
-            && io.is_active()
-            && !io.is_wr_backpressure()
+            && io.is_recv_ready()
             && io.poll_read_more(cx).is_pending()
         {
             self.update_timer(DecodedItems::default());

@@ -1,6 +1,8 @@
 # Changes
 
-## [4.10.6] - 2026-12-22
+## [4.10.6] - 2026-12-25
+
+* Add `IoRef::is_recv_ready()`
 
 * `Io::send` and a full `Io::flush` return an error if the connection is
   terminated before all output is written. Previously they could report success

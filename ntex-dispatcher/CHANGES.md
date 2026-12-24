@@ -1,6 +1,6 @@
 # Changes
 
-## [4.6.1] - unreleased
+## [4.6.1] - 2026-12-25
 
 * Fix a stall when the stop call outlives the shutdown timeout while other
   calls are in flight: the task that finished the stop call took over the
@@ -20,6 +20,10 @@
 
 * Stop at once when a call or response encoding fails while the service is
   paused. The dispatcher waited until the service was ready again
+
+* Fix a lost timeout when a service calls `IoRef::notify_timeout()` before its
+  call first waits. Keep-alive did not work until the next frame arrived. This
+  was broken in 4.6.0
 
 ## [4.6.0] - 2026-11-30
 
