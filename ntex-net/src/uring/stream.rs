@@ -156,6 +156,8 @@ const ZC_MAX_SIZE: u32 = 128 * 1024;
 /// Limits for the pages gathered into one send
 const SEND_MAX_PAGES: usize = 16;
 const SEND_MAX_SIZE: usize = 256 * 1024;
+/// Unused `SendBuf`s kept for the next sends, about 53 KiB
+const SEND_BUFS: usize = 64;
 /// Largest length of one send, the kernel rejects a longer one and sends at
 /// most `MAX_RW_COUNT` bytes at once anyway
 const SEND_MAX_LEN: usize = i32::MAX as usize;
@@ -246,6 +248,12 @@ struct SendBuf {
     iov: [libc::iovec; SEND_MAX_PAGES],
     msg: libc::msghdr,
 }
+
+/// Unused `SendBuf`s without pages.
+///
+/// The buffers stay boxed, they move in and out of operations.
+#[allow(clippy::vec_box)]
+struct SendBufPool(Vec<Box<SendBuf>>);
 
 #[derive(Debug)]
 struct SendState {
@@ -340,7 +348,12 @@ fn shared_tail(page: &BytePage, offset: usize) -> BytePage {
 impl SendData {
     /// Takes output for one send, gathering up to `max_pages` pages and
     /// `max_size` bytes.
-    fn take(dst: &mut BytePages, max_pages: usize, max_size: usize) -> Option<Self> {
+    fn take(
+        dst: &mut BytePages,
+        max_pages: usize,
+        max_size: usize,
+        pool: &mut SendBufPool,
+    ) -> Option<Self> {
         let first = dst.take()?;
         let second = if max_pages > 1 { dst.take() } else { None };
         let second = match second {
@@ -354,13 +367,13 @@ impl SendData {
                 if !first.is_inline() {
                     return Some(SendData::Page(first));
                 }
-                let mut buf = SendBuf::new();
+                let mut buf = pool.get();
                 buf.pages[0] = Some(first);
                 return Some(SendData::Pages(buf));
             }
         };
         let mut size = first.len() + second.len();
-        let mut buf = SendBuf::new();
+        let mut buf = pool.get();
         buf.pages[0] = Some(first);
         buf.pages[1] = Some(second);
         for slot in &mut buf.pages[2..max_pages] {
@@ -391,7 +404,7 @@ impl SendData {
 
     /// Returns output past `sent` to the write buffer, the kernel is done
     /// with the pages.
-    fn release(self, ctx: &IoContext, sent: usize) {
+    fn release(self, ctx: &IoContext, sent: usize, pool: &mut SendBufPool) {
         match self {
             SendData::Page(mut page) => {
                 if sent < page.len() {
@@ -399,7 +412,17 @@ impl SendData {
                     ctx.with_write_dst(|dst| dst.prepend(page));
                 }
             }
-            SendData::Pages(buf) => buf.release(ctx, sent),
+            SendData::Pages(mut buf) => {
+                buf.release(ctx, sent);
+                pool.put(buf);
+            }
+        }
+    }
+
+    /// Drops the output, the kernel is done with the pages.
+    fn discard(self, pool: &mut SendBufPool) {
+        if let SendData::Pages(buf) = self {
+            pool.put(buf);
         }
     }
 
@@ -460,7 +483,7 @@ impl SendBuf {
 
     /// Returns output past `sent` to the write buffer, the kernel is done
     /// with the pages.
-    fn release(mut self: Box<Self>, ctx: &IoContext, sent: usize) {
+    fn release(&mut self, ctx: &IoContext, sent: usize) {
         if let Some((idx, offset)) = self.unsent(sent) {
             ctx.with_write_dst(|dst| {
                 for i in (idx..SEND_MAX_PAGES).rev() {
@@ -491,6 +514,24 @@ impl SendBuf {
     }
 }
 
+impl SendBufPool {
+    fn get(&mut self) -> Box<SendBuf> {
+        self.0.pop().unwrap_or_else(SendBuf::new)
+    }
+
+    /// Drops the pages of `buf` and keeps it, the kernel is done with it.
+    fn put(&mut self, mut buf: Box<SendBuf>) {
+        for page in &mut buf.pages {
+            if page.take().is_none() {
+                break;
+            }
+        }
+        if self.0.len() < SEND_BUFS {
+            self.0.push(buf);
+        }
+    }
+}
+
 struct StreamOpsHandler {
     inner: Rc<StreamOpsInner>,
 }
@@ -505,6 +546,7 @@ struct StreamOpsInner {
 struct StreamOpsStorage {
     ops: Slab<Option<Operation>>,
     streams: Streams,
+    send_bufs: SendBufPool,
     /// Provided buffers for receives that wait for input
     bufs: Option<BufRings>,
     /// Registered file table of the ring
@@ -679,6 +721,7 @@ impl StreamOps {
                     storage: Cell::new(Some(Box::new(StreamOpsStorage {
                         ops,
                         streams: Streams::new(),
+                        send_bufs: SendBufPool(Vec::new()),
                         bufs,
                         files,
                         zc_report: true,
@@ -752,7 +795,7 @@ impl Handler for StreamOpsHandler {
                     if let Some(item) = st.streams.get_mut(id) {
                         #[cfg(feature = "trace")]
                         log::trace!("{}: Send canceled: {:?}", item.tag(), item.fd());
-                        buf.release(&item.ctx, 0);
+                        buf.release(&item.ctx, 0, &mut st.send_bufs);
                         item.wr_op.take();
                         item.flags.remove(Flags::WR_CANCELING);
 
@@ -761,6 +804,8 @@ impl Handler for StreamOpsHandler {
                             item.flags.remove(Flags::WR_REISSUE);
                             st.send(id, &self.inner.api);
                         }
+                    } else {
+                        buf.discard(&mut st.send_bufs);
                     }
                 }
                 Operation::Nop | Operation::Close { .. } => {}
@@ -804,6 +849,7 @@ impl Handler for StreamOpsHandler {
                                 item.flags.insert(Flags::NO_ZC);
                             }
                             if state.accounted {
+                                buf.discard(&mut st.send_bufs);
                                 let _ = st.ops.remove(user_data);
                                 return;
                             }
@@ -812,7 +858,7 @@ impl Handler for StreamOpsHandler {
                             if matches!(res, Err(ref e) if e.raw_os_error() == Some(libc::ECANCELED)) {
                                 #[cfg(feature = "trace")]
                                 log::trace!("{}: Send canceled: {:?}", item.tag(), item.fd());
-                                buf.release(&item.ctx, 0);
+                                buf.release(&item.ctx, 0, &mut st.send_bufs);
                                 item.flags.remove(Flags::WR_CANCELING);
 
                                 let res = item.ctx.update_write_status(Ok(0));
@@ -823,7 +869,7 @@ impl Handler for StreamOpsHandler {
                                 let _ = st.ops.remove(user_data);
                                 return;
                             }
-                            let res = complete_send(&item.ctx, buf, res);
+                            let res = complete_send(&item.ctx, buf, res, &mut st.send_bufs);
                             if item.ctx.update_write_status(res) == IoTaskStatus::Io {
                                 st.send(id, &self.inner.api);
                             }
@@ -864,14 +910,14 @@ impl Handler for StreamOpsHandler {
                             // resend without the failed zero-copy feature
                             if let Some(retry) = ZcRetry::check(&state, &res) {
                                 retry.apply(item, &mut st.zc_report);
-                                buf.release(&item.ctx, 0);
+                                buf.release(&item.ctx, 0, &mut st.send_bufs);
                                 st.send(id, &self.inner.api);
                                 let _ = st.ops.remove(user_data);
                                 return;
                             }
 
                             // release buffer and try to send next chunk
-                            let res = complete_send(&item.ctx, buf, res);
+                            let res = complete_send(&item.ctx, buf, res, &mut st.send_bufs);
                             if item.ctx.update_write_status(res) == IoTaskStatus::Io {
                                 st.send(id, &self.inner.api);
                             }
@@ -881,6 +927,8 @@ impl Handler for StreamOpsHandler {
                         // until the zero-copy notification arrives
                         st.ops[user_data] = Some(buf.into_op(id, state));
                         return;
+                    } else {
+                        buf.discard(&mut st.send_bufs);
                     }
                 }
                 Operation::Close { id } => {
@@ -1000,11 +1048,16 @@ fn write_status(n: usize) -> io::Result<usize> {
 /// The pages were taken out of the write buffer when the send was submitted,
 /// so they are counted as in-flight output. Whatever the kernel did not accept
 /// has to go back, otherwise it is both lost and left counted as outstanding.
-fn complete_send(ctx: &IoContext, buf: SendData, res: io::Result<usize>) -> io::Result<usize> {
-    if let Ok(n) = res
-        && n < buf.len()
-    {
-        buf.release(ctx, n);
+/// An error stops the stream, its output is dropped.
+fn complete_send(
+    ctx: &IoContext,
+    buf: SendData,
+    res: io::Result<usize>,
+    pool: &mut SendBufPool,
+) -> io::Result<usize> {
+    match res {
+        Ok(n) => buf.release(ctx, n, pool),
+        Err(_) => buf.discard(pool),
     }
     res.and_then(write_status)
 }
@@ -1407,9 +1460,10 @@ impl StreamOpsStorage {
                 let zc = !item.flags.contains(Flags::NO_ZC);
                 // a zero-copy send is limited to `ZC_MAX_SIZE`
                 let max_size = if zc { ZC_MAX_SIZE as usize } else { SEND_MAX_SIZE };
+                let pool = &mut self.send_bufs;
                 let buf = item
                     .ctx
-                    .with_write_dst(|dst| SendData::take(dst, SEND_MAX_PAGES, max_size));
+                    .with_write_dst(|dst| SendData::take(dst, SEND_MAX_PAGES, max_size, pool));
                 let Some(buf) = buf else {
                     return;
                 };
@@ -3307,15 +3361,16 @@ mod tests {
 
     /// STATEMENT: The first completion of a zero-copy send reports the accepted output as
     /// written and returns the rest for the next send, the notification that follows
-    /// does not count it again.
+    /// does not count it again. The `SendBuf` is reused only after the notification.
     ///
     /// HOW:
     /// - Register a stream, buffer two 16 KiB pages and store them as a zero-copy send
     ///   that is not submitted.
     /// - Complete it with 20,000 bytes and check only the rest is outstanding.
     /// - Dispatch until the rest is written and check the peer received exactly it.
-    /// - Deliver the notification and check the operation is released and the number of
-    ///   written bytes did not change.
+    /// - Check the pool is empty, the operation still holds its `SendBuf`.
+    /// - Deliver the notification and check the operation is released, its `SendBuf` is
+    ///   in the pool and the number of written bytes did not change.
     #[ntex::test]
     async fn zero_copy_send_is_accounted_once() {
         const PAGE: usize = 16 * 1024;
@@ -3344,7 +3399,9 @@ mod tests {
         let op = ops.0.with(|st| {
             let buf = st.streams[ctl.id]
                 .ctx
-                .with_write_dst(|dst| SendData::take(dst, SEND_MAX_PAGES, SEND_MAX_SIZE))
+                .with_write_dst(|dst| {
+                    SendData::take(dst, SEND_MAX_PAGES, SEND_MAX_SIZE, &mut st.send_bufs)
+                })
                 .unwrap();
             let state = SendState {
                 result: None,
@@ -3368,10 +3425,74 @@ mod tests {
         assert_eq!(rest, data[SENT..]);
 
         assert!(ops.0.with(|st| st.ops.contains(op)));
+        assert_eq!(pooled(&ops), 0);
         handler.completed(op, NOTIF, Ok(0));
         assert!(!ops.0.with(|st| st.ops.contains(op)));
+        assert_eq!(pooled(&ops), 1);
         assert_eq!(metrics.snapshot().bytes_written, data.len() as u64);
         assert!(io.is_active());
+    }
+
+    /// Number of pooled `SendBuf`s, checks that they hold no pages.
+    fn pooled(ops: &StreamOps) -> usize {
+        let (len, empty) = ops.0.with(|st| {
+            let bufs = &st.send_bufs.0;
+            let mut pages = bufs.iter().flat_map(|buf| &buf.pages);
+            (bufs.len(), pages.all(Option::is_none))
+        });
+        assert!(empty, "pooled buffer holds pages");
+        len
+    }
+
+    /// STATEMENT: A send reuses the `SendBuf` of a finished send, and does not send pages
+    /// of that send again.
+    ///
+    /// HOW:
+    /// - Register a stream, send three pages and dispatch until they are written.
+    /// - Check the pool holds one `SendBuf` without pages.
+    /// - Send two pages the same way and check the pool still holds one `SendBuf`.
+    /// - Check the peer received exactly the five pages in order.
+    #[ntex::test]
+    async fn send_buf_is_reused() {
+        const PAGE: usize = 8 * 1024;
+
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let (io, ctl, mut peer) = register(&ops);
+
+        let data: Vec<u8> = (0..5 * PAGE).map(|i| (i / PAGE) as u8).collect();
+        for part in [&data[..3 * PAGE], &data[3 * PAGE..]] {
+            for page in part.chunks(PAGE) {
+                io.encode_bytes(Bytes::copy_from_slice(page)).unwrap();
+            }
+            ctl.resume_write();
+            assert_eq!(pooled(&ops), 0);
+            dispatch_until(&reactor, || pooled(&ops) == 1);
+        }
+
+        peer.set_nonblocking(true).unwrap();
+        let mut received = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut peer, &mut received);
+        assert!(received == data, "received {} bytes", received.len());
+    }
+
+    /// STATEMENT: The pool keeps a limited number of `SendBuf`s and drops their pages.
+    ///
+    /// HOW:
+    /// - Return one `SendBuf` more than the limit, each with a page.
+    /// - Check the pool holds as many as the limit, all without pages.
+    #[test]
+    fn send_buf_pool_is_limited() {
+        let mut pool = SendBufPool(Vec::new());
+        for _ in 0..=SEND_BUFS {
+            let mut buf = SendBuf::new();
+            buf.pages[0] = Some(BytePage::from(Bytes::from_static(b"hello")));
+            pool.put(buf);
+        }
+        assert_eq!(pool.0.len(), SEND_BUFS);
+        assert!(pool.0.iter().all(|buf| buf.pages().next().is_none()));
     }
 
     /// STATEMENT: A write buffer page of 4 GiB is sent in parts instead of failing the

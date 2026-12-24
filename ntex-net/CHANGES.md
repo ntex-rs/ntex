@@ -21,6 +21,9 @@
 * io-uring: Report the cause when a worker ends because the kernel dropped
   completions. The panic said only "Invalid request descriptor"
 
+* io-uring: Reuse the buffers that describe sends of several pages instead of
+  allocating one for each send
+
 * polling: A filter that panics during a write closes only its own connection
   if the application catches the panic. Previously all connections of the
   worker were closed and the worker stopped
