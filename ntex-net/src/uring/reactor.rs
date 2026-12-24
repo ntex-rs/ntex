@@ -269,6 +269,9 @@ pub struct Reactor {
     spin_max: Duration,
     /// The reactor has shut down, see [`Reactor::check_running()`]
     stopped: Cell<bool>,
+    /// Error returned by the next wait of the run loop instead of waiting.
+    #[cfg(test)]
+    run_wait_error: Cell<Option<i32>>,
     /// Error returned by the next shutdown wait instead of waiting.
     #[cfg(test)]
     wait_error: Cell<Option<i32>>,
@@ -765,6 +768,8 @@ impl Reactor {
             spin_max,
             stopped: Cell::new(false),
             #[cfg(test)]
+            run_wait_error: Cell::new(None),
+            #[cfg(test)]
             wait_error: Cell::new(None),
             #[cfg(test)]
             spin_hits: Cell::new(0),
@@ -1052,6 +1057,10 @@ impl Reactor {
         events: usize,
         timeout: Option<Duration>,
     ) -> (io::Result<usize>, bool) {
+        #[cfg(test)]
+        if let Some(code) = self.run_wait_error.take() {
+            return (Err(io::Error::from_raw_os_error(code)), true);
+        }
         if !spin.is_enabled() {
             return (
                 wait_for_events(submitter, timeout, self.inner.no_iowait),
@@ -1454,6 +1463,16 @@ impl ntex_rt::Driver for Reactor {
                     match e.raw_os_error() {
                         Some(libc::ETIME | libc::EBUSY | libc::EAGAIN | libc::EINTR) => {
                             log::debug!("Ring submit interrupted, {e:?}");
+                        }
+                        // The kernel does not tell which completions it dropped.
+                        // Their operations never finish, received data is lost
+                        // and a lost wakeup stops later ones, so the reactor
+                        // cannot continue with this ring.
+                        Some(libc::EBADR) => {
+                            break Err(io::Error::other(format!(
+                                "the kernel could not allocate memory and dropped \
+                                 io-uring completions: {e}"
+                            )));
                         }
                         _ => break Err(e),
                     }
@@ -2196,6 +2215,40 @@ mod tests {
         assert_eq!(Rc::strong_count(&events), 1);
         drop(buf);
         assert_pipe_unread(&rd, &wr);
+    }
+
+    /// STATEMENT: Dropped completions (`EBADR`) end the reactor, and the error names
+    /// the cause.
+    ///
+    /// HOW:
+    /// - Make the first wait of the run loop fail with `EBADR`.
+    /// - Block on a 100 ms timer and check `block_on` panics, so the reactor did not
+    ///   continue until the timer.
+    /// - Check the panic message says the kernel dropped completions.
+    #[test]
+    fn dropped_completions_end_reactor() {
+        use std::future::poll_fn;
+
+        let Ok(reactor) = Reactor::new(8) else {
+            return;
+        };
+        reactor.run_wait_error.set(Some(libc::EBADR));
+
+        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            rt.block_on(
+                async {
+                    let timer = ntex_rt::time::TimerHandle::precise(100);
+                    poll_fn(|cx| timer.poll_elapsed(cx)).await;
+                },
+                &reactor,
+            );
+        }))
+        .unwrap_err();
+
+        assert_eq!(reactor.run_wait_error.get(), None);
+        let msg = err.downcast_ref::<String>().unwrap();
+        assert!(msg.contains("dropped io-uring completions"), "{msg}");
     }
 
     /// STATEMENT: A shutdown wait error other than a timeout, an interruption or dropped

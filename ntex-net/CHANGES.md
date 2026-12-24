@@ -18,6 +18,9 @@
   per round trip, a full flush waited for the peer, and closing the connection
   could reset it before a slow peer received everything
 
+* io-uring: Report the cause when a worker ends because the kernel dropped
+  completions. The panic said only "Invalid request descriptor"
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
