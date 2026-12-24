@@ -336,6 +336,10 @@ pub enum Reason<U: Encoder + Decoder> {
 /// complete before service shutdown, and errors reported after handoff are not
 /// returned by it.
 ///
+/// This timeout ends once the service receives the stop. A running stop call has
+/// no deadline, even if it keeps the service from becoming ready, for example by
+/// taking the last slot of an in-flight limit.
+///
 /// Only service errors are returned as `Err`; other stop reasons are reported
 /// as events, so `Ok(())` may follow a codec, I/O, or timeout failure. Keep an
 /// [`IoRef`](ntex_io::IoRef) and inspect
@@ -459,6 +463,8 @@ enum DispatcherState<U: Encoder + Decoder, Err> {
 #[derive(Debug)]
 struct StopCall<U: Encoder + Decoder, Err> {
     fut: Call<U, Err>,
+    // the service has received the stop item
+    delivered: bool,
     // started while the stop call waits for service readiness
     timeout: Option<Sleep>,
 }
@@ -821,7 +827,13 @@ where
                         inner.st = DispatcherState::Shutdown;
                         continue;
                     }
-                    if ready.is_ready() {
+                    // The call was polled with valid readiness, so the service has
+                    // the stop item. From now on the stop call itself can hold
+                    // readiness back, for example with the last in-flight slot.
+                    if matches!(ready, Poll::Ready(Ok(()))) {
+                        stop.delivered = true;
+                    }
+                    if stop.delivered {
                         return Poll::Pending;
                     }
 
@@ -919,6 +931,7 @@ where
         });
         DispatcherState::Stop(StopCall {
             fut: self.shared.call(DispatchItem::Stop(reason)),
+            delivered: false,
             timeout: None,
         })
     }

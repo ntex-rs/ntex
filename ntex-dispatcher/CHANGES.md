@@ -25,6 +25,11 @@
   call first waits. Keep-alive did not work until the next frame arrived. This
   was broken in 4.6.0
 
+* Do not cut off a running stop call after the shutdown timeout when it takes
+  the service's last in-flight slot. Its response or error was lost, and a
+  request still in progress was dropped. The timeout now applies only until the
+  service receives the stop
+
 ## [4.6.0] - 2026-11-30
 
 * Use valid pipeline readiness without `Pipeline::poll_ready()`, which

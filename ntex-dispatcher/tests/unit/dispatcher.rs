@@ -2017,6 +2017,89 @@ async fn failed_control_call_stops_dispatcher_at_max_inflight() {
     );
 }
 
+/// Stops a service limited to `limit` calls with a malformed frame at the end of `input`.
+///
+/// The shutdown timeout is one second, the stop call takes longer and returns `stop`. Frames
+/// before the malformed one take `request`. Returns the dispatcher result and the output.
+async fn run_slow_stop(
+    limit: usize,
+    input: &'static str,
+    request: Millis,
+    stop: Result<&'static str, &'static str>,
+) -> (Result<(), &'static str>, Bytes) {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write(input);
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(
+            IoConfig::new()
+                .set_keepalive_timeout(Seconds::ZERO)
+                .set_shutdown_timeout(Seconds(1)),
+        ),
+    );
+    let service = ntex_util::services::inflight::InFlightService::new(
+        limit,
+        ntex_service::fn_service(async move |msg: DispatchItem<XCodec>| match msg {
+            DispatchItem::Item(_) => {
+                sleep(request).await;
+                Ok(Some(Bytes::from_static(b"response ")))
+            }
+            DispatchItem::Stop(_) => {
+                sleep(Millis(1700)).await;
+                stop.map(|res| Some(Bytes::from_static(res.as_bytes())))
+            }
+            DispatchItem::Control(_) => Ok(None),
+        }),
+    );
+    let disp = Dispatcher::new(io, XCodec, Pipeline::new((), service));
+    let res = timeout(Millis(5000), disp).await.unwrap();
+    (res, client.read_any())
+}
+
+/// STATEMENT: A stop call that takes the last in-flight slot is not cut off by the shutdown
+/// timeout, and neither is a request that runs next to it.
+///
+/// HOW:
+/// - Stop a service limited to one call with a malformed frame, the stop call outlives the
+///   shutdown timeout. Check its response is sent.
+/// - Repeat with a limit of two and a request that also outlives the timeout. Check both
+///   responses are sent.
+#[ntex::test]
+async fn running_stop_call_is_not_cut_off() {
+    let (res, output) = run_slow_stop(1, "x", Millis::ZERO, Ok("stopped")).await;
+    assert_eq!((res, &output[..]), (Ok(()), &b"stopped"[..]));
+
+    let (res, output) = run_slow_stop(2, "ax", Millis(1400), Ok("stopped")).await;
+    assert_eq!((res, &output[..]), (Ok(()), &b"response stopped"[..]));
+}
+
+/// STATEMENT: The shutdown timeout started while a stop waits for readiness ends when the
+/// service receives the stop.
+///
+/// HOW:
+/// - Limit the service to one call and stop it while a request holds the slot for less than
+///   the shutdown timeout, so the timeout expires while the stop call runs.
+/// - Check the responses of the request and of the stop call are sent.
+#[ntex::test]
+async fn stop_timeout_ends_with_delivery() {
+    let (res, output) = run_slow_stop(1, "ax", Millis(400), Ok("stopped")).await;
+    assert_eq!((res, &output[..]), (Ok(()), &b"response stopped"[..]));
+}
+
+/// STATEMENT: The dispatcher returns the error of a stop call that takes the last in-flight
+/// slot and outlives the shutdown timeout.
+///
+/// HOW:
+/// - Stop a service limited to one call with a malformed frame, the stop call fails after the
+///   shutdown timeout.
+/// - Check the dispatcher result is that error.
+#[ntex::test]
+async fn slow_stop_call_error_is_returned() {
+    let (res, _) = run_slow_stop(1, "x", Millis::ZERO, Err("stop")).await;
+    assert_eq!(res, Err("stop"));
+}
+
 /// STATEMENT: A service error while handling the stop event becomes the dispatcher result.
 ///
 /// HOW:
