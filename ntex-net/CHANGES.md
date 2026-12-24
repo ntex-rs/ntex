@@ -21,6 +21,10 @@
 * io-uring: Report the cause when a worker ends because the kernel dropped
   completions. The panic said only "Invalid request descriptor"
 
+* polling: A filter that panics during a write closes only its own connection
+  if the application catches the panic. Previously all connections of the
+  worker were closed and the worker stopped
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
