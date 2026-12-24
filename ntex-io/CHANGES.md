@@ -16,7 +16,7 @@
 
 * A filter or transport that panics during a write terminates its own
   connection. Previously other connections with scheduled writes could stop
-  sending
+  sending. With io-uring and IOCP the panic can still abort the process
 
 ## [4.10.5] - 2026-12-18
 

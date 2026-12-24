@@ -113,6 +113,9 @@ pub(super) struct StreamItem {
     generation: u16,
 }
 
+/// The slab of all streams, `None` while it is in use or after cleanup.
+type Streams = Option<Box<Slab<StreamItem>>>;
+
 pub(crate) struct StreamOps(Rc<StreamOpsInner>);
 
 struct StreamOpsHandler {
@@ -125,7 +128,7 @@ struct StreamOpsInner {
     /// `DELETE_ON_EOF`, tests enable it on every poller
     delete_on_eof: Cell<bool>,
     delayed_feed: Queue<IdType>,
-    streams: Cell<Option<Box<Slab<StreamItem>>>>,
+    streams: Cell<Streams>,
     /// Generation of the next registered stream
     generation: Cell<u16>,
 }
@@ -386,6 +389,16 @@ impl Handler for StreamOpsHandler {
     }
 }
 
+/// Puts the slab back when dropped, unwinding included. A filter that panics
+/// would otherwise close all streams.
+struct PutBack<'a>(&'a Cell<Streams>, Streams);
+
+impl Drop for PutBack<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1.take());
+    }
+}
+
 impl StreamOpsInner {
     fn with<F, R>(&self, f: F) -> R
     where
@@ -401,20 +414,18 @@ impl StreamOpsInner {
     where
         F: FnOnce(&mut Slab<StreamItem>) -> R,
     {
-        let mut streams = self.streams.take()?;
-        let result = f(&mut streams);
-        self.streams.set(Some(streams));
-        Some(result)
+        let mut taken = PutBack(&self.streams, self.streams.take());
+        taken.1.as_deref_mut().map(f)
     }
 
     /// Initiate write operation for the stream
     fn write_stream(&self, id: u32) {
-        if let Some(mut streams) = self.streams.take() {
+        let written = self.try_with(|streams| {
             if let Some(item) = streams.get_mut(id as usize) {
                 self.write_item(id, item);
             }
-            self.streams.set(Some(streams));
-        } else {
+        });
+        if written.is_none() {
             // Write is initiated while `StreamOps` is handling an event
             // (e.g. a filter generated data during read processing).
             // Delay the write until the streams slab is released,
@@ -541,21 +552,20 @@ impl StreamOpsInner {
     }
 
     fn check_delayed_feed(&self) {
-        if !self.delayed_feed.is_empty()
-            && let Some(mut streams) = self.streams.take()
-        {
-            while let Some(id) = self.delayed_feed.pop() {
-                match id {
-                    IdType::Stream(id) => self.drop_stream(id, &mut streams),
-                    IdType::Weak(id) => StreamOpsInner::drop_weak_stream(id, &mut streams),
-                    IdType::Write(id) => {
-                        if let Some(item) = streams.get_mut(id as usize) {
-                            self.write_item(id, item);
+        if !self.delayed_feed.is_empty() {
+            self.try_with(|streams| {
+                while let Some(id) = self.delayed_feed.pop() {
+                    match id {
+                        IdType::Stream(id) => self.drop_stream(id, streams),
+                        IdType::Weak(id) => StreamOpsInner::drop_weak_stream(id, streams),
+                        IdType::Write(id) => {
+                            if let Some(item) = streams.get_mut(id as usize) {
+                                self.write_item(id, item);
+                            }
                         }
                     }
                 }
-            }
-            self.streams.set(Some(streams));
+            });
         }
     }
 
@@ -669,10 +679,10 @@ impl StreamCtl {
 
 impl Drop for StreamCtl {
     fn drop(&mut self) {
-        if let Some(mut streams) = self.inner.streams.take() {
-            self.inner.drop_stream(self.id, &mut streams);
-            self.inner.streams.set(Some(streams));
-        } else {
+        let dropped = self
+            .inner
+            .try_with(|streams| self.inner.drop_stream(self.id, streams));
+        if dropped.is_none() {
             self.inner.delayed_feed.push(IdType::Stream(self.id));
         }
     }
@@ -698,10 +708,10 @@ impl WeakStreamCtl {
 
 impl Drop for WeakStreamCtl {
     fn drop(&mut self) {
-        if let Some(mut streams) = self.inner.streams.take() {
-            StreamOpsInner::drop_weak_stream(self.id, &mut streams);
-            self.inner.streams.set(Some(streams));
-        } else {
+        let dropped = self
+            .inner
+            .try_with(|streams| StreamOpsInner::drop_weak_stream(self.id, streams));
+        if dropped.is_none() {
             self.inner.delayed_feed.push(IdType::Weak(self.id));
         }
     }
@@ -904,10 +914,11 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
     use std::os::{fd::FromRawFd, unix::net::UnixStream};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{io::Read, mem, time::Duration};
 
-    use ntex_io::{Handle, Io, IoStream};
+    use ntex_io::{FilterBuf, FilterLayer, Handle, Io, IoStream};
     use ntex_service::cfg::SharedCfg;
 
     use super::*;
@@ -962,6 +973,64 @@ mod tests {
             io.query::<ntex_io::types::PeerAddr>().get().map(|a| a.0),
             Some(peer.local_addr().unwrap())
         );
+    }
+
+    /// Panics on output.
+    #[derive(Debug)]
+    struct PanicOnWrite;
+
+    impl FilterLayer for PanicOnWrite {
+        fn process_read_buf(&self, _: &FilterBuf<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_write_buffers(|src, _| assert!(src.is_empty(), "filter failed"));
+            Ok(())
+        }
+    }
+
+    /// STATEMENT: A filter that panics during a write closes its own connection only, the
+    /// other streams of the reactor stay usable.
+    ///
+    /// HOW:
+    /// - Open two connections, the first one with a filter that panics on output, and wait
+    ///   until their write tasks are paused.
+    /// - Write as much as the write buffer threshold to the first one, so its filter runs
+    ///   while the reactor holds the stream slab, and catch the panic.
+    /// - Expect the peer of the second one to read a write made afterwards.
+    /// - Expect the peer of the first one to read EOF, and its writes to fail.
+    #[ntex::test]
+    async fn filter_panic_keeps_other_streams() {
+        let reactor = Reactor::new().unwrap();
+        let ops = StreamOps::get(&reactor);
+        let connection = || {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let stream =
+                super::super::UnixStream(Socket::from(socket), ops.clone(), Origin::Prepared);
+            (Io::new(stream, SharedCfg::default()), peer)
+        };
+        let (failed, mut failed_peer) = connection();
+        let failed = failed.add_filter(PanicOnWrite);
+        let (io, mut peer) = connection();
+        ntex_util::time::sleep(ntex_util::time::Millis(25)).await;
+
+        let data = vec![1; failed.cfg().write_buf_threshold()];
+        let write = AssertUnwindSafe(|| failed.encode_slice(&data));
+        assert!(catch_unwind(write).is_err());
+
+        io.encode_slice(&data).unwrap();
+        let mut buf = vec![0; data.len()];
+        peer.read_exact(&mut buf).expect("output not delivered");
+        assert_eq!(buf, data);
+
+        ntex_util::time::sleep(ntex_util::time::Millis(25)).await;
+        let eof = failed_peer.read(&mut [0; 1]);
+        assert_eq!(eof.expect("connection is not closed"), 0);
+        let err = failed.encode_slice(b"more").unwrap_err();
+        assert_eq!(err.to_string(), "write panicked");
     }
 
     /// STATEMENT: Reactor cleanup closes a socket whose primary handle was dropped while the
