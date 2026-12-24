@@ -2843,6 +2843,94 @@ async fn notify_timeout_during_idle_pause() {
     assert!(client.is_closed());
 }
 
+/// Dispatcher with a service that reports a timeout when it is called for a
+/// frame, before the call waits for `delay`.
+fn timeout_in_call(server: IoTest, keepalive: Seconds, delay: Millis) -> (IoRef, Events) {
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(IoConfig::new().set_keepalive_timeout(keepalive)),
+    );
+    let ioref = io.get_ref();
+    let events: Events = Rc::new(RefCell::new(Vec::new()));
+    let (io2, ev) = (ioref.clone(), events.clone());
+    let disp = Dispatcher::new(
+        io,
+        BCodec(1),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let is_item = matches!(msg, DispatchItem::Item(_));
+                if is_item {
+                    io2.notify_timeout();
+                }
+                ev.borrow_mut().push(match msg {
+                    DispatchItem::Item(_) => "item",
+                    DispatchItem::Stop(Reason::KeepAlive) => "keepalive",
+                    DispatchItem::Stop(_) => "stop",
+                    DispatchItem::Control(_) => "control",
+                });
+                async move {
+                    if is_item && !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    Ok::<_, ()>(None)
+                }
+            }),
+        ),
+    );
+    spawn(async move {
+        let _ = disp.await;
+    });
+    (ioref, events)
+}
+
+/// STATEMENT: A timeout reported by a call that completes at once is not lost and does not
+/// disable keep-alive.
+///
+/// HOW:
+/// - Call `IoRef::notify_timeout` from a service call that completes at once, with keep-alive
+///   disabled and with a one-second keep-alive.
+/// - Send one frame, leave the connection idle and verify a keep-alive stop follows in both cases.
+#[ntex::test]
+async fn timeout_reported_by_completed_call_is_not_lost() {
+    for keepalive in [Seconds::ZERO, Seconds(1)] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let (_io, events) = timeout_in_call(server, keepalive, Millis::ZERO);
+
+        client.write("1");
+        wait_until(Millis(3000), || events.borrow().len() == 2).await;
+        assert_eq!(
+            *events.borrow(),
+            ["item", "keepalive"],
+            "keep-alive {keepalive:?}"
+        );
+    }
+}
+
+/// STATEMENT: A timeout reported at the start of a call is ignored while the call runs and does
+/// not block later timeouts.
+///
+/// HOW:
+/// - Disable keep-alive and call `IoRef::notify_timeout` at the start of a 200-millisecond call.
+/// - Wait until the call has completed and verify the connection stays active without a stop.
+/// - Report a timeout from outside the service and verify a keep-alive stop.
+#[ntex::test]
+async fn timeout_reported_by_running_call_is_ignored() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let (io, events) = timeout_in_call(server, Seconds::ZERO, Millis(200));
+
+    client.write("1");
+    sleep(Millis(500)).await;
+    assert_eq!(*events.borrow(), ["item"]);
+    assert!(io.is_active());
+
+    io.notify_timeout();
+    wait_until(Millis(1000), || events.borrow().len() == 2).await;
+    assert_eq!(*events.borrow(), ["item", "keepalive"]);
+}
+
 fn keepalive_dispatcher(
     server: IoTest,
     delay: Millis,
