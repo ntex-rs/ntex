@@ -284,6 +284,11 @@ keep-alive bounds any remaining output. Set a write timeout for untrusted
 peers: without one, a peer that stops reading can hold a backpressured
 connection and its output forever.
 
+If the dispatcher stops during write backpressure, the service receives
+`DispatchItem::Stop` but no `Control::WBackPressureDisabled`. A handler that
+waits only for that event never finishes and keeps the dispatcher running. To
+pause a handler until more output fits, await `IoRef::write_ready()` instead.
+
 When you use `Io` directly, the write timeout also bounds each wait in
 `send()`, `flush()`, and `write_ready()`. If it expires, the wait fails with
 `TimedOut` and leaves the connection open for you to close.

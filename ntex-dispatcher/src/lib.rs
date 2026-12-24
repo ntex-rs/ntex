@@ -169,6 +169,9 @@ pub enum DispatchItem<U: Encoder + Decoder> {
     /// shutting down the service. Delivery waits for service readiness and
     /// may be handed to a background task if that wait exceeds the shutdown
     /// timeout. A readiness error can prevent the service from receiving it.
+    ///
+    /// A stop also ends write backpressure: no
+    /// [`Control::WBackPressureDisabled`] is produced for it.
     Stop(Reason<U>),
 }
 
@@ -186,11 +189,21 @@ pub enum Control {
     /// Normal frame decoding pauses while outstanding output is above the
     /// transport's release threshold. Already-started service calls continue
     /// and can produce additional output.
+    ///
+    /// Followed by either [`Self::WBackPressureDisabled`] or a stop, see
+    /// [`DispatchItem::Stop`].
     WBackPressureEnabled,
     /// Write backpressure has been disabled.
     ///
     /// Enough output has drained to resume normal frame processing. Some
     /// bytes may still be buffered; this is not a full-flush notification.
+    ///
+    /// Not produced if the dispatcher stops first, because the output has not
+    /// drained. A call that waits only for this event then never completes, and
+    /// the dispatcher waits for it without a deadline. Treat
+    /// [`DispatchItem::Stop`] as the end of the wait too, or wait with
+    /// [`IoRef::write_ready()`](ntex_io::IoRef::write_ready), which fails once
+    /// the connection ends or the write timeout expires.
     WBackPressureDisabled,
 }
 
@@ -300,6 +313,10 @@ pub enum Reason<U: Encoder + Decoder> {
 /// completes, the dispatcher drains all remaining service calls, waits for
 /// service shutdown, and then finishes transport shutdown. This drain also
 /// applies to transport failures; it has no general service-call deadline.
+///
+/// No backpressure events are produced after a stop. A call that waits for
+/// [`Control::WBackPressureDisabled`] must also end on [`DispatchItem::Stop`],
+/// otherwise the drain never completes.
 ///
 /// A failed service call or response encoding stops the dispatcher even while
 /// it is paused for readiness or in-flight capacity. If the connection ends
