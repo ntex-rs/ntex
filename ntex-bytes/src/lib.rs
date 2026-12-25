@@ -106,7 +106,7 @@ pub use crate::write::{PageWriter, SpareWriter};
 pub use crate::stvec::METADATA_SIZE;
 
 #[doc(hidden)]
-#[deprecated]
+#[deprecated(since = "1.10.0")]
 pub type BytesVec = BytesMut;
 
 #[doc(hidden)]

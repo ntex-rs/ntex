@@ -594,7 +594,10 @@ impl WsConnection<Sealed> {
                     }
                     if close {
                         let io = io.clone();
-                        rt::spawn_detached(async move { io.close() });
+                        rt::spawn_detached(async move {
+                            io.set_close_reason(crate::io::CloseReason::PeerGone);
+                            io.close();
+                        });
                     }
                     result
                 }

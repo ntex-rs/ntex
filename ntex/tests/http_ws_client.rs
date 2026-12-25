@@ -3,7 +3,7 @@ use std::io;
 use ntex::codec::BytesCodec;
 use ntex::http::test::server as test_server;
 use ntex::http::{HttpService, Response, body::BodySize, h1};
-use ntex::io::{DispatchItem, Dispatcher};
+use ntex::io::{CloseReason, DispatchItem, Dispatcher};
 use ntex::service::{Pipeline, cfg::SharedCfg};
 use ntex::web::{self, App, HttpRequest};
 use ntex::ws::{self, handshake_response};
@@ -358,14 +358,18 @@ async fn close_handshake_client(
 /// HOW:
 /// - Use `close_handshake_server(true)` to send an Away close first.
 /// - Assert the receiver yields that close then EOF, and the server records exactly one echoed Away close.
+/// - Verify the client connection is recorded as closed by the peer.
 #[ntex::test]
 async fn test_receiver_answers_peer_close() {
     let (srv, frames) = close_handshake_server(true);
-    let rx = close_handshake_client(&srv).await.receiver();
+    let con = close_handshake_client(&srv).await;
+    let sink = con.sink();
+    let rx = con.receiver();
 
     let item = rx.recv().await.unwrap().unwrap();
     assert_eq!(item, ws::Frame::Close(Some(ws::CloseCode::Away.into())));
     assert!(rx.recv().await.is_none());
+    assert_eq!(sink.io().close_reason(), Some(CloseReason::PeerGone));
 
     // the client echoed the close code
     assert_eq!(

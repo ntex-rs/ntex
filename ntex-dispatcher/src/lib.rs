@@ -54,7 +54,7 @@
 //! | Stop reason | Recorded [`CloseReason`] | Typical meaning |
 //! |-------------|--------------------------|-----------------|
 //! | [`Reason::Service`] | [`CloseReason::Service`] | service failure or service-initiated stop |
-//! | [`Reason::Io`] with `None` | [`CloseReason::PeerGone`] | clean peer disconnect |
+//! | [`Reason::Io`] with `None` | [`CloseReason::PeerGone`], none after a local close | clean peer disconnect or local close |
 //! | [`Reason::Io`] with `Some` | [`CloseReason::Io`] | transport failure or truncated frame |
 //! | [`Reason::Encoder`] | [`CloseReason::Encoder`] | encoding failure |
 //! | [`Reason::Decoder`] | [`CloseReason::Decoder`] | malformed peer input |
@@ -64,7 +64,10 @@
 //!
 //! Only the first reported close reason is kept, so a reason set earlier by the
 //! application, a filter, or the transport (for example
-//! [`CloseReason::Shutdown`]) is not overwritten by the dispatcher.
+//! [`CloseReason::Shutdown`]) is not overwritten by the dispatcher. No reason is
+//! recorded if the application closes the connection with
+//! [`IoRef::close`](ntex_io::IoRef::close) or
+//! [`IoRef::terminate`](ntex_io::IoRef::terminate) without setting one.
 //!
 //! ```
 //! use std::convert::Infallible;
@@ -227,10 +230,10 @@ pub enum Reason<U: Encoder + Decoder> {
     Service,
     /// The transport closed or failed.
     ///
-    /// `None` indicates closure without an underlying I/O error, including
-    /// clean peer EOF. `Some(error)` contains a transport error or an
-    /// [`io::ErrorKind::UnexpectedEof`] synthesized when peer EOF leaves
-    /// undecodable bytes in the read buffer.
+    /// `None` indicates closure without an underlying I/O error: clean peer EOF
+    /// or a local [`IoRef::close`](ntex_io::IoRef::close). `Some(error)`
+    /// contains a transport error or an [`io::ErrorKind::UnexpectedEof`]
+    /// synthesized when peer EOF leaves undecodable bytes in the read buffer.
     Io(Option<io::Error>),
     /// A service response could not be encoded.
     ///

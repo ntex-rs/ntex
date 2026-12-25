@@ -288,7 +288,7 @@ pub enum CloseReason {
     Decoder,
     /// Outgoing data could not be encoded.
     Encoder,
-    /// The service failed or closed the connection.
+    /// The service failed.
     Service,
     /// The server is shutting down.
     Shutdown,
@@ -357,14 +357,15 @@ pub struct CloseStats {
     pub decoder: u64,
     /// Closed because outgoing data could not be encoded.
     pub encoder: u64,
-    /// Closed by the service.
+    /// Closed because the service failed.
     pub service: u64,
     /// Closed by server shutdown.
     pub shutdown: u64,
     /// Closed by application-defined reasons, `custom[0]` counts
     /// [`CloseReason::Custom1`] and so on.
     pub custom: [u64; 8],
-    /// Closed without a reported reason, e.g. by the application.
+    /// Closed without a reported reason, e.g. by the application with
+    /// [`IoRef::close`](crate::IoRef::close).
     pub other: u64,
 }
 

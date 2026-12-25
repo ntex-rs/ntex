@@ -3,7 +3,7 @@ use std::{cell::Cell, cell::Ref, cell::RefCell, fmt, io, iter, mem, task::Poll};
 use ntex_bytes::{BytePageSize, BytePages, BytesMut};
 use ntex_codec::Encoder;
 
-use crate::IoRef;
+use crate::{IoRef, io::Close};
 
 /// Buffers of the filter chain, ordered from the application toward the
 /// transport.
@@ -407,7 +407,7 @@ impl Stack {
             st: FilterUpdates { wants_write: false },
         };
         io.with_callbacks(|cb| cb.before_processing(io));
-        let result = io.filter().process_read_buf(&mut ctx);
+        let result = read_filter(io, &mut ctx);
         io.with_callbacks(|cb| cb.after_processing(io));
 
         result.map(|()| ctx.st)
@@ -424,7 +424,7 @@ impl Stack {
             layers: &layers,
             st: FilterUpdates { wants_write: false },
         };
-        io.filter().process_read_buf(&mut ctx).map(|()| ctx.st)
+        read_filter(io, &mut ctx).map(|()| ctx.st)
     }
 
     pub(crate) fn process_write_buf(&self, io: &IoRef) -> io::Result<()> {
@@ -723,6 +723,19 @@ impl Buffer {
         }
         result.map(|()| wb.len())
     }
+}
+
+/// Runs the filter chain on received input.
+///
+/// A filter that closes the connection here reacts to its peer, for example to
+/// a TLS `close_notify`, so this is not a local close.
+fn read_filter(io: &IoRef, ctx: &mut FilterCtx<'_>) -> io::Result<()> {
+    let before = io.0.close.get();
+    let result = io.filter().process_read_buf(ctx);
+    if let (Close::Unset, Close::Local) = (before, io.0.close.get()) {
+        io.0.close.set(Close::Unset);
+    }
+    result
 }
 
 /// Returns the size of `rb` and the size of the allocation it keeps, a whole

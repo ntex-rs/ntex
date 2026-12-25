@@ -1,7 +1,7 @@
 use std::io;
 
 use ntex::http::{StatusCode, header};
-use ntex::io::IoConfig;
+use ntex::io::{CloseReason, IoConfig};
 use ntex::time::{Millis, Seconds, sleep};
 use ntex::web::{self, App, HttpRequest, HttpResponse, test, ws};
 use ntex::ws::{
@@ -26,14 +26,19 @@ async fn ws_service(msg: ws::Frame) -> Result<Option<ws::Message>, io::Error> {
 /// HOW:
 /// - Start `ws_service` through `ws::start` and verify text and binary echoes plus ping/pong.
 /// - Send a Normal close and assert the handler replies with Away.
+/// - Verify the server connection is recorded as closed by the peer.
 #[ntex::test]
 async fn web_ws() {
     let _ = env_logger::try_init();
 
-    let srv = test::server(async |_| {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let srv = test::server(async move |_| {
+        let tx = tx.clone();
         App::new().service(
             web::resource("/").route(web::to(async move |req: HttpRequest| {
+                let io = req.io().unwrap().clone();
                 let _ = ws::start(&req, None, ws_service).await;
+                let _ = tx.send(io.close_reason());
             })),
         )
     });
@@ -67,6 +72,9 @@ async fn web_ws() {
 
     let item = io.recv(&codec).await.unwrap().unwrap();
     assert_eq!(item, ws::Frame::Close(Some(ws::CloseCode::Away.into())));
+
+    let reason = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(reason, Some(CloseReason::PeerGone));
 }
 
 /// STATEMENT: A WebSocket upgrade keeps the server's I/O configuration but disables keep-alive and the first-frame timeout.
