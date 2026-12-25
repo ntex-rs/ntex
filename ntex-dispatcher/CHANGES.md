@@ -30,6 +30,11 @@
   request still in progress was dropped. The timeout now applies only until the
   service receives the stop
 
+* Deliver write backpressure events in order and never after `DispatchItem::Stop`.
+  A service that was not ready could get `Control::WBackPressureDisabled` first,
+  or `Control::WBackPressureEnabled` after the stop. It now gets only the current
+  state once it is ready; backpressure that ended before that may not be reported
+
 ## [4.6.0] - 2026-11-30
 
 * Use valid pipeline readiness without `Pipeline::poll_ready()`, which
