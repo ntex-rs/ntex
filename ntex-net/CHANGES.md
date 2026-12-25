@@ -1,5 +1,11 @@
 # Changes
 
+## [4.15.3] - 2026-12-25
+
+* io-uring: Wait for completions with `IORING_ENTER_NO_IOWAIT` where the
+  kernel supports it (Linux 6.15+), so an idle reactor is not accounted as
+  iowait and IO pressure; older kernels wait as before
+
 ## [4.15.2] - 2026-12-17
 
 * io-uring: Batch provided buffer ring tail updates once per reactor tick
