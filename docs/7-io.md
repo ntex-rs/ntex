@@ -284,6 +284,10 @@ keep-alive bounds any remaining output. Set a write timeout for untrusted
 peers: without one, a peer that stops reading can hold a backpressured
 connection and its output forever.
 
+The service receives `Control::WBackPressureEnabled` and
+`Control::WBackPressureDisabled` once it is ready. Backpressure that starts and
+ends while the service is not ready may not be reported.
+
 If the dispatcher stops during write backpressure, the service receives
 `DispatchItem::Stop` but no `Control::WBackPressureDisabled`. A handler that
 waits only for that event never finishes and keeps the dispatcher running. To

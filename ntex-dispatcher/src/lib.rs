@@ -186,6 +186,11 @@ pub enum DispatchItem<U: Encoder + Decoder> {
 /// [`IoConfig::set_write_backpressure`](ntex_io::IoConfig::set_write_backpressure).
 /// These notifications do not themselves acknowledge delivery of a response
 /// to the peer.
+///
+/// A notification is delivered once the service is ready and always reports a
+/// change: the two alternate, starting with [`Self::WBackPressureEnabled`].
+/// Backpressure that starts and ends while the service is not ready may not be
+/// reported.
 pub enum Control {
     /// Write backpressure has been enabled.
     ///
@@ -301,7 +306,9 @@ pub enum Reason<U: Encoder + Decoder> {
 /// processing. Pending calls continue during backpressure and may add more
 /// output.
 /// Control and stop events use the same readiness-aware pipeline as frames,
-/// but are not constrained by the normal frame-admission limit.
+/// but are not constrained by the normal frame-admission limit. A service that
+/// is not ready gets only the current backpressure state when it becomes ready,
+/// see [`Control`].
 ///
 /// Pauses for service readiness or in-flight capacity suspend keep-alive and
 /// frame-read timers and reset the frame-read budget. A write-backpressure
@@ -430,6 +437,8 @@ where
     queued_stop: Option<Reason<U>>,
     // set while a paused service has frames left from a peer that is gone
     leftover: Option<Leftover>,
+    // write backpressure state last delivered to the service
+    reported_backpressure: bool,
 }
 
 /// Input left when the peer is gone while the service is paused.
@@ -586,6 +595,7 @@ where
                 items: Vec::new(),
                 queued_stop: None,
                 leftover: None,
+                reported_backpressure: false,
             },
         }
     }
@@ -597,7 +607,7 @@ where
     /// frame dispatch. It resumes when the count falls below `max` and the
     /// service is ready. Set this to `1` to serialize normal frame handling.
     ///
-    /// Pending control and stop calls contribute to the count, but their
+    /// Running control and stop calls contribute to the count, but their
     /// delivery can exceed this threshold so that shutdown and flow-control
     /// processing can proceed. This is not a strict cap on all event calls or
     /// on the transport's input and output buffers.
@@ -725,7 +735,10 @@ where
         loop {
             match inner.st {
                 DispatcherState::Processing => {
-                    let item = match ready!(inner.poll_service(cx)) {
+                    match ready!(inner.poll_service(cx)) {
+                        PollService::Ready if inner.reported_backpressure => {
+                            inner.report_backpressure(false, cx);
+                        }
                         PollService::Ready => {
                             let next = if inner.items.is_empty() {
                                 let next = inner.recv_items(cx);
@@ -747,35 +760,29 @@ where
                             let queued = !inner.items.is_empty();
                             match next {
                                 Recv::Drained if inner.wait_input(cx) => return Poll::Pending,
-                                Recv::Continue | Recv::Drained => continue,
                                 Recv::Pending => return Poll::Pending,
-                                Recv::Backpressure => {
-                                    DispatchItem::Control(Control::WBackPressureEnabled)
-                                }
+                                Recv::Continue | Recv::Drained | Recv::Backpressure => {}
                                 Recv::Stop(reason) if queued => {
                                     inner.queued_stop = Some(reason);
-                                    continue;
                                 }
                                 Recv::Stop(reason) => {
                                     // a call that failed at once has stopped the dispatcher
                                     if matches!(inner.st, DispatcherState::Processing) {
                                         inner.st = inner.stop(reason);
                                     }
-                                    continue;
                                 }
                             }
                         }
-                        PollService::Backpressure => {
-                            DispatchItem::Control(Control::WBackPressureEnabled)
-                        }
-                        PollService::Continue => continue,
-                    };
-
-                    inner.call_service(cx, item);
+                        PollService::Backpressure | PollService::Continue => {}
+                    }
                 }
                 // handle write back-pressure
                 DispatcherState::Backpressure => {
                     match inner.poll_service(cx) {
+                        Poll::Ready(PollService::Ready) if !inner.reported_backpressure => {
+                            inner.report_backpressure(true, cx);
+                            continue;
+                        }
                         Poll::Ready(PollService::Ready | PollService::Backpressure) => {}
                         Poll::Ready(PollService::Continue) => continue,
                         // a paused service, at the in-flight limit or not ready,
@@ -784,8 +791,6 @@ where
                         Poll::Pending if !inner.shared.io.is_wr_backpressure() => {
                             inner.stop_timer();
                             inner.st = DispatcherState::Processing;
-                            let item = DispatchItem::Control(Control::WBackPressureDisabled);
-                            inner.call_service(cx, item);
                             continue;
                         }
                         Poll::Pending => return Poll::Pending,
@@ -802,16 +807,13 @@ where
                     // suspends or resumes the write timeout on a filter pause
                     inner.start_write_timer();
 
-                    let item = if let Err(err) = ready!(inner.shared.io.poll_flush(cx, false)) {
+                    if let Err(err) = ready!(inner.shared.io.poll_flush(cx, false)) {
                         inner.st = inner.stop(Reason::Io(Some(err)));
-                        continue;
                     } else {
                         // Stops the write timeout when write backpressure is disabled.
                         inner.stop_timer();
                         inner.st = DispatcherState::Processing;
-                        DispatchItem::Control(Control::WBackPressureDisabled)
-                    };
-                    inner.call_service(cx, item);
+                    }
                 }
                 // deliver stop to service
                 DispatcherState::Stop(ref mut stop) => {
@@ -939,12 +941,30 @@ where
         })
     }
 
+    /// Delivers a write backpressure change, the service must be ready.
+    #[cold]
+    fn report_backpressure(&mut self, enabled: bool, cx: &mut Context<'_>) {
+        self.reported_backpressure = enabled;
+        let event = if enabled {
+            Control::WBackPressureEnabled
+        } else {
+            Control::WBackPressureDisabled
+        };
+        self.call_service(cx, DispatchItem::Control(event));
+    }
+
+    /// Returns `true` if the service does not know the current write
+    /// backpressure state.
+    fn is_backpressure_unreported(&self) -> bool {
+        self.reported_backpressure != matches!(self.st, DispatcherState::Backpressure)
+    }
+
     fn call_service(&mut self, cx: &mut Context<'_>, item: DispatchItem<U>) {
         let mut fut = self.shared.service.call_static(item);
 
-        // frame calls are made with valid pipeline readiness and dispatched
-        // here, control calls may wait for readiness. A call that completes
-        // at once is not counted as in flight.
+        // calls are made with valid pipeline readiness, so the service gets
+        // the item here. A call that completes at once is not counted as in
+        // flight.
         if let Poll::Ready(result) = Pin::new(&mut fut).poll(cx) {
             self.shared.handle_result(result);
             return;
@@ -1138,8 +1158,11 @@ where
 
     #[inline(never)]
     fn poll_service_slow(&mut self, cx: &mut Context<'_>) -> Poll<PollService> {
-        // wait until an in-flight call completes and the service becomes ready
-        let ready = if self.shared.inflight.get() >= self.max_inflight {
+        // wait until an in-flight call completes and the service becomes ready,
+        // the in-flight limit does not hold back a backpressure change
+        let ready = if self.shared.inflight.get() >= self.max_inflight
+            && !self.is_backpressure_unreported()
+        {
             Poll::Pending
         } else {
             self.shared.service.poll_ready(cx)

@@ -1072,8 +1072,8 @@ async fn queued_frames_wait_for_inflight_slot() {
     client.write("abc");
     sleep(Millis(50)).await;
     assert_eq!(&items.borrow()[..], b"a");
-    // the backpressure-enabled call waits for readiness
-    assert_eq!(shared.inflight.get(), 1);
+    // the backpressure change is not delivered to a paused service
+    assert_eq!(shared.inflight.get(), 0);
 
     let _ = open.send(());
     client.remote_buffer_cap(65536);
@@ -2210,7 +2210,9 @@ async fn peer_eof_after_whole_frame_is_clean() {
 ///
 /// HOW:
 /// - Use a one-shot readiness gate and a two-byte write watermark while sending nine-byte requests.
-/// - Release the gate and output capacity, then check the echoed bytes and two backpressure-enabled events.
+/// - Release the gate and output capacity, then check the echoed bytes and one
+///   `WBackPressureEnabled` event: the period that ended while the service was paused is not
+///   reported.
 #[ntex::test]
 async fn service_is_not_ready_and_backpressure() {
     struct Srv(
@@ -2288,7 +2290,7 @@ async fn service_is_not_ready_and_backpressure() {
     assert_eq!(res.unwrap(), Bytes::from_static(b"123456789"));
     client.close().await;
     let _ = rx.await;
-    assert_eq!(cnt.get(), 2);
+    assert_eq!(cnt.get(), 1);
 }
 
 /// STATEMENT: Completing a frame stops its read timer rather than timing out the subsequent idle connection.
@@ -3798,11 +3800,20 @@ async fn keepalive_after_write_backpressure() {
     );
 }
 
+/// Where `hold_slot_dispatcher()` limits calls in flight to one.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Limit {
+    /// `Dispatcher::max_inflight()`, the service stays ready
+    Dispatcher,
+    /// `InFlightService`, the service is not ready during a call
+    Service,
+}
+
 /// Starts a dispatcher limited to one in-flight call. The frame handler
 /// queues 8,192 bytes itself and then awaits `hold`, so its call keeps the
 /// only slot while the output enables write backpressure. `hold` gets a
 /// receiver that resolves once `WBackPressureDisabled` is delivered.
-fn hold_slot_dispatcher<F, Fut>(server: IoTest, cfg: IoConfig, hold: F) -> Events
+fn hold_slot_dispatcher<F, Fut>(server: IoTest, cfg: IoConfig, limit: Limit, hold: F) -> Events
 where
     F: Fn(IoRef, oneshot::Receiver<()>) -> Fut + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
@@ -3817,56 +3828,184 @@ where
     let (tx, rx) = oneshot::channel();
     let tx = RefCell::new(Some(tx));
     let rx = RefCell::new(Some(rx));
-    let disp = Dispatcher::new(
-        io,
-        BCodec(8),
-        Pipeline::new(
-            (),
-            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
-                let waiting = match msg {
-                    DispatchItem::Item(_) => {
-                        ev.borrow_mut().push("item");
-                        ioref
-                            .encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
-                            .unwrap();
-                        rx.borrow_mut().take().map(|rx| hold(ioref.clone(), rx))
+    let srv = ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+        let waiting = match msg {
+            DispatchItem::Item(_) => {
+                ev.borrow_mut().push("item");
+                ioref
+                    .encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
+                    .unwrap();
+                rx.borrow_mut().take().map(|rx| hold(ioref.clone(), rx))
+            }
+            DispatchItem::Control(ctl) => {
+                if matches!(ctl, Control::WBackPressureEnabled) {
+                    ev.borrow_mut().push("bp-on");
+                } else {
+                    ev.borrow_mut().push("bp-off");
+                    if let Some(tx) = tx.borrow_mut().take() {
+                        let _ = tx.send(());
                     }
-                    DispatchItem::Control(ctl) => {
-                        if matches!(ctl, Control::WBackPressureEnabled) {
-                            ev.borrow_mut().push("bp-on");
-                        } else {
-                            ev.borrow_mut().push("bp-off");
-                            if let Some(tx) = tx.borrow_mut().take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                        None
-                    }
-                    DispatchItem::Stop(Reason::WriteTimeout) => {
-                        ev.borrow_mut().push("write-timeout");
-                        None
-                    }
-                    DispatchItem::Stop(_) => {
-                        ev.borrow_mut().push("stop");
-                        None
-                    }
-                };
-                let ev = ev.clone();
-                async move {
-                    if let Some(fut) = waiting {
-                        fut.await;
-                        ev.borrow_mut().push("done");
-                    }
-                    Ok::<_, ()>(None)
                 }
-            }),
+                None
+            }
+            DispatchItem::Stop(Reason::WriteTimeout) => {
+                ev.borrow_mut().push("write-timeout");
+                None
+            }
+            DispatchItem::Stop(_) => {
+                ev.borrow_mut().push("stop");
+                None
+            }
+        };
+        let ev = ev.clone();
+        async move {
+            if let Some(fut) = waiting {
+                fut.await;
+                ev.borrow_mut().push("done");
+            }
+            Ok::<_, ()>(None)
+        }
+    });
+    let disp = match limit {
+        Limit::Dispatcher => Dispatcher::new(io, BCodec(8), Pipeline::new((), srv)).max_inflight(1),
+        Limit::Service => Dispatcher::new(
+            io,
+            BCodec(8),
+            Pipeline::new(
+                (),
+                ntex_util::services::inflight::InFlightService::new(1, srv),
+            ),
         ),
-    )
-    .max_inflight(1);
+    };
     spawn(async move {
         let _ = disp.await;
     });
     events
+}
+
+/// STATEMENT: `WBackPressureDisabled` is never delivered before the `WBackPressureEnabled` it
+/// ends, even if readiness returns together with the release.
+///
+/// HOW:
+/// - Behind `InFlightService` with one slot, the frame handler queues output above the watermark
+///   and awaits `write_ready()`, so the release also makes the service ready.
+/// - For three frames, block the peer, send the frame, then let the peer drain the output.
+/// - Verify the delivered backpressure events alternate, starting with `WBackPressureEnabled`,
+///   and that every frame is handled.
+#[ntex::test]
+async fn write_backpressure_events_in_order_on_release() {
+    let (client, server) = IoTest::create();
+    let events = hold_slot_dispatcher(
+        server,
+        IoConfig::new(),
+        Limit::Service,
+        |io, _| async move {
+            let _ = io.write_ready().await;
+        },
+    );
+    let count = |name| events.borrow().iter().filter(|ev| **ev == name).count();
+
+    for num in 1..=3 {
+        client.remote_buffer_cap(0);
+        client.write("12345678");
+        wait_until(Millis(1000), || count("item") == num).await;
+        sleep(Millis(50)).await;
+        client.remote_buffer_cap(65536);
+        sleep(Millis(100)).await;
+        assert_eq!(client.read_any().len(), 8192);
+        assert_eq!(count("item"), num);
+    }
+
+    let events = events.borrow();
+    for (idx, ev) in events.iter().filter(|ev| ev.starts_with("bp-")).enumerate() {
+        assert_eq!(*ev, ["bp-on", "bp-off"][idx % 2], "{events:?}");
+    }
+}
+
+/// STATEMENT: Write backpressure enabled while the service is paused is not reported after
+/// `DispatchItem::Stop`.
+///
+/// HOW:
+/// - Behind `InFlightService` with one slot, the frame handler queues output above the watermark
+///   against a blocked peer and awaits `write_ready()`.
+/// - Terminate the connection, which ends the handler and stops the dispatcher.
+/// - Verify the stop is the last event the service receives, and no release is reported.
+#[ntex::test]
+async fn write_backpressure_not_reported_after_stop() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let io = Rc::new(RefCell::new(None));
+    let io2 = io.clone();
+    let events = hold_slot_dispatcher(server, IoConfig::new(), Limit::Service, move |io, _| {
+        *io2.borrow_mut() = Some(io.clone());
+        async move {
+            let _ = io.write_ready().await;
+        }
+    });
+
+    client.write("12345678");
+    wait_until(Millis(1000), || io.borrow().is_some()).await;
+    sleep(Millis(50)).await;
+    io.borrow().as_ref().unwrap().terminate();
+    wait_until(Millis(1000), || events.borrow().contains(&"stop")).await;
+    sleep(Millis(100)).await;
+
+    // the change may be reported before the stop, the slot is free by then
+    let events = events.borrow();
+    assert_eq!(events.last(), Some(&"stop"), "{events:?}");
+    assert!(!events.contains(&"bp-off"), "{events:?}");
+}
+
+/// STATEMENT: A paused service gets only the current write-backpressure state once it is ready,
+/// and changes during the pause do not accumulate calls.
+///
+/// HOW:
+/// - Close the readiness gate, then three times queue output above the watermark and let the peer
+///   drain it. Verify no event is delivered and no call is in flight.
+/// - Queue output once more, open the gate, and verify a single `WBackPressureEnabled`.
+/// - Drain the output, send a frame, and verify `WBackPressureDisabled` and then the frame.
+#[ntex::test]
+async fn paused_service_gets_current_write_backpressure() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let (disp, gate, events) = write_dispatcher(server, IoConfig::new(), 8);
+    let shared = disp.inner.shared.clone();
+    let (open, rx) = oneshot::channel::<()>();
+    gate.close(rx);
+    spawn(async move {
+        let _ = disp.await;
+    });
+    sleep(Millis(50)).await;
+
+    let fill = || {
+        shared
+            .io
+            .encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
+            .unwrap();
+    };
+    for _ in 0..3 {
+        fill();
+        sleep(Millis(50)).await;
+        assert!(shared.io.is_wr_backpressure());
+        client.remote_buffer_cap(65536);
+        sleep(Millis(50)).await;
+        assert!(!shared.io.is_wr_backpressure());
+        assert_eq!(client.read_any().len(), 8192);
+        client.remote_buffer_cap(0);
+    }
+    assert!(events.borrow().is_empty());
+    assert_eq!(shared.inflight.get(), 0);
+
+    fill();
+    sleep(Millis(50)).await;
+    drop(open);
+    sleep(Millis(100)).await;
+    assert_eq!(&events.borrow()[..], &["bp-on"]);
+
+    client.remote_buffer_cap(65536);
+    client.write("12345678");
+    wait_until(Millis(1000), || events.borrow().len() == 3).await;
+    assert_eq!(&events.borrow()[..], &["bp-on", "bp-off", "item"]);
 }
 
 /// STATEMENT: Write backpressure release is delivered while the in-flight limit is reached.
@@ -3879,9 +4018,14 @@ where
 async fn write_backpressure_release_at_max_inflight() {
     let (client, server) = IoTest::create();
     client.remote_buffer_cap(0);
-    let events = hold_slot_dispatcher(server, IoConfig::new(), |_, released| async move {
-        let _ = released.await;
-    });
+    let events = hold_slot_dispatcher(
+        server,
+        IoConfig::new(),
+        Limit::Dispatcher,
+        |_, released| async move {
+            let _ = released.await;
+        },
+    );
 
     client.write("12345678");
     wait_until(Millis(1000), || events.borrow().len() == 2).await;
@@ -3909,6 +4053,7 @@ async fn write_timeout_restarts_after_release_at_max_inflight() {
     let events = hold_slot_dispatcher(
         server,
         IoConfig::new().set_write_timeout(Seconds(3)),
+        Limit::Dispatcher,
         |io, _| async move {
             sleep(Millis(2500)).await;
             io.encode(Bytes::from(vec![b'x'; 8192]), &BCodec(8))
