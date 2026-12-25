@@ -545,6 +545,9 @@ struct ReactorInner {
     next_bgid: Cell<u16>,
     /// Recycled internal buffer group ids freed after `unregister_buf_ring`.
     free_bgids: RefCell<Vec<u16>>,
+    /// The kernel can wait for completions without accounting the wait as
+    /// iowait (`IORING_FEAT_NO_IOWAIT`, Linux 6.15).
+    no_iowait: bool,
     #[cfg(debug_assertions)]
     pushing: Cell<bool>,
 }
@@ -715,6 +718,7 @@ impl Reactor {
         if !params.is_feature_skip_cqe_on_success() {
             return Err(unsupported("IORING_FEAT_CQE_SKIP"));
         }
+        let no_iowait = params.is_feature_no_iowait();
 
         let mut probe = Probe::new();
         ring.submitter().register_probe(&mut probe)?;
@@ -740,6 +744,7 @@ impl Reactor {
             saturated_gen: Cell::new(0),
             next_bgid: Cell::new(u16::MAX),
             free_bgids: RefCell::new(Vec::new()),
+            no_iowait,
             #[cfg(debug_assertions)]
             pushing: Cell::new(false),
         });
@@ -1034,7 +1039,6 @@ impl Reactor {
     /// on `sq.taskrun()` before blocking in `io_uring_enter`.
     ///
     /// Returns the submit result and whether the kernel was entered.
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn wait_or_spin(
         &self,
         sq: SubmissionQueue<'_, SEntry>,
@@ -1045,7 +1049,10 @@ impl Reactor {
         timeout: Option<Duration>,
     ) -> (io::Result<usize>, bool) {
         if !spin.is_enabled() {
-            return (wait_for_events(submitter, timeout), true);
+            return (
+                wait_for_events(submitter, timeout, self.inner.no_iowait),
+                true,
+            );
         }
 
         sq.sync();
@@ -1057,7 +1064,7 @@ impl Reactor {
             let res = if sq.is_empty() && (sq.taskrun() || sq.cq_overflow()) {
                 submit_getevents(sq, submitter)
             } else {
-                wait_for_events(submitter, timeout)
+                wait_for_events(submitter, timeout, self.inner.no_iowait)
             };
             spin.mark_wake(Instant::now());
             return (res, true);
@@ -1093,7 +1100,10 @@ impl Reactor {
             let out = if entered {
                 (Ok(0), true)
             } else {
-                (wait_for_events(submitter, timeout), true)
+                (
+                    wait_for_events(submitter, timeout, self.inner.no_iowait),
+                    true,
+                )
             };
             spin.mark_wake(Instant::now());
             return out;
@@ -1124,7 +1134,7 @@ impl Reactor {
                 #[cfg(test)]
                 self.spin_misses.set(self.spin_misses.get() + 1);
                 let remaining = timeout.map(|t| t.saturating_sub(elapsed));
-                let res = wait_for_events(submitter, remaining);
+                let res = wait_for_events(submitter, remaining, self.inner.no_iowait);
                 spin.mark_wake(Instant::now());
                 return (res, true);
             }
@@ -1160,11 +1170,27 @@ fn submit_only(sq: SubmissionQueue<'_, SEntry>, submitter: &Submitter<'_>) -> io
     res
 }
 
-fn wait_for_events(submitter: &Submitter<'_>, timeout: Option<Duration>) -> io::Result<usize> {
-    if let Some(timeout) = timeout {
-        // wake up for the next batch of runtime timers
-        let ts = Timespec::from(timeout);
-        submitter.submit_with_args(1, &SubmitArgs::new().timespec(&ts))
+/// Waits for one completion, or until `timeout` (the next batch of runtime
+/// timers).
+///
+/// An idle reactor with operations in flight (accepts, reads) is parked here.
+/// The kernel accounts that wait as iowait, and in the IO pressure of the task's
+/// cgroup, although no IO is pending; with `no_iowait` it does not.
+fn wait_for_events(
+    submitter: &Submitter<'_>,
+    timeout: Option<Duration>,
+    no_iowait: bool,
+) -> io::Result<usize> {
+    let ts = timeout.map(Timespec::from);
+    if no_iowait {
+        let args = SubmitArgs::new();
+        let args = match &ts {
+            Some(ts) => args.timespec(ts),
+            None => args,
+        };
+        submitter.submit_with_args_and_flags(1, &args, EnterFlags::NO_IOWAIT)
+    } else if let Some(ts) = &ts {
+        submitter.submit_with_args(1, &SubmitArgs::new().timespec(ts))
     } else {
         submitter.submit_and_wait(1)
     }
