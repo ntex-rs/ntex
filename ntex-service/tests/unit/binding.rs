@@ -739,7 +739,7 @@ fn raw_and_mixed_aggregates_reject_invalidated_sibling_success() {
         };
         let service = crate::and_then::AndThen::new(a.clone(), second);
         service.bind(BindCtx::new(waiters.scope()));
-        let mut ready = Box::pin(ctx.ready(&service));
+        let mut ready = pin!(ctx.ready(&service));
         let counter = Arc::new(Counter::default());
         let waker = Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
@@ -864,11 +864,11 @@ fn waiting_child_calls_observe_cache_success_before_an_unrelated_check_finishes(
         ));
         pair.bind(BindCtx::new(waiters.scope()));
         erased.bind(BindCtx::new(waiters.scope()));
-        let mut owner = Box::pin(owner_ctx.ready(&pair));
+        let mut owner = pin!(owner_ctx.ready(&pair));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(owner.as_mut().poll(&mut cx).is_pending());
         b.0.changed.notify();
-        let mut call = Box::pin(async {
+        let mut call = pin!(async {
             match path {
                 0 => caller_ctx.call(&pair.b, 1).await,
                 1 => pair.b.call(1, caller_ctx.cast()).await,
@@ -967,7 +967,7 @@ fn aggregate_rechecks_completed_children_without_restarting_pending_siblings() {
             pending.0.available.set(false);
             let parent = ReadyBinding::new(compose_probes(a.clone(), b.clone(), use_then));
             parent.bind(BindCtx::new(waiters.scope()));
-            let mut ready = Box::pin(ctx.ready(&parent));
+            let mut ready = pin!(ctx.ready(&parent));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(ready.as_mut().poll(&mut cx).is_pending());
             assert_eq!((completed.0.starts.get(), pending.0.starts.get()), (1, 1));
@@ -1014,7 +1014,7 @@ fn aggregate_success_revalidates_a_child_changed_by_a_later_poll() {
         }));
         let parent = ReadyBinding::new(compose_probes(a.clone(), b.clone(), use_then));
         parent.bind(BindCtx::new(waiters.scope()));
-        let mut ready = Box::pin(ctx.ready(&parent));
+        let mut ready = pin!(ctx.ready(&parent));
         let counter = Arc::new(Counter::default());
         let waker = Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
@@ -1056,7 +1056,7 @@ fn aggregate_cancellation_and_errors_release_each_child_checker() {
         service.bind(BindCtx::new(waiters.scope()));
         service.bind(BindCtx::new(other_waiters.scope()));
         let mut first = Box::pin(ctx.ready(&service));
-        let mut second = Box::pin(other_ctx.ready(&service));
+        let mut second = pin!(other_ctx.ready(&service));
         let counter = Arc::new(Counter::default());
         let waker = Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
@@ -1114,7 +1114,7 @@ fn combinators_recheck_second_child_errors_after_awaiting_the_first_call() {
         };
         let pl = Pipeline::new(State(10), service);
         let (tx, rx) = oneshot::channel();
-        let mut call = Box::pin(pl.call((1, rx)));
+        let mut call = pin!(pl.call((1, rx)));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(call.as_mut().poll(&mut cx).is_pending());
         assert_eq!(b.0.starts.get(), 1);
@@ -1199,7 +1199,7 @@ fn apply_calls_reuse_readiness_until_the_inner_service_notifies() {
     assert_eq!(probe.0.starts.get(), 1);
     assert_eq!(probe.0.calls.get(), 3);
     probe.0.invalidate_call.set(true);
-    let mut next = Box::pin(pl.call(2));
+    let mut next = pin!(pl.call(2));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     assert_eq!(probe.0.calls.get(), 4);
@@ -1235,8 +1235,8 @@ fn pipeline_raw_roots_cache_all_call_entry_points_until_notification() {
         "root dispatch must not raw-check again"
     );
 
-    let mut owned = Box::pin(pl.call_static(6));
-    let mut bound_owned = Box::pin(binding.call_static(7));
+    let mut owned = pin!(pl.call_static(6));
+    let mut bound_owned = pin!(binding.call_static(7));
     probe.0.invalidate_call.set(true);
     assert_eq!(run(pl.call(8)), Ok(18));
     let mut cx = Context::from_waker(Waker::noop());
@@ -1312,7 +1312,7 @@ fn service_call_task_wakers_still_support_remote_wakes() {
     let pl = Pipeline::new((), service);
     let counter = Arc::new(Counter::default());
     let waker = Waker::from(counter.clone());
-    let mut call = Box::pin(pl.call(()));
+    let mut call = pin!(pl.call(()));
     assert!(
         call.as_mut()
             .poll(&mut Context::from_waker(&waker))
@@ -1335,7 +1335,7 @@ fn pipeline_callers_cancel_and_restart_one_checker_with_independent_observers() 
     let pl = Pipeline::new(State(0), probe.clone());
     let binding = pl.bind();
     let mut first = Box::pin(pl.ready());
-    let mut second = Box::pin(pl.ready());
+    let mut second = pin!(pl.ready());
     let mut cancelled = Box::pin(binding.ready());
     let counters = std::array::from_fn::<_, 4, _>(|_| Arc::new(Counter::default()));
     let wakers = counters
@@ -1434,7 +1434,7 @@ fn retained_pipeline_check_survives_poller_and_joiner_loss() {
     drop(abandoned);
     drop(pl);
     assert_eq!(probe.0.drops.get(), 0);
-    let mut call = Box::pin(binding.call_static(1));
+    let mut call = pin!(binding.call_static(1));
     assert!(call.as_mut().poll(&mut cx).is_pending());
     assert_eq!(probe.0.starts.get(), 1);
     probe.0.changed.notify();
@@ -1460,7 +1460,7 @@ fn retained_checker_wakes_every_live_observer_on_its_owning_thread() {
     let probe = Probe::new();
     probe.0.available.set(false);
     let pl = Pipeline::new(State(0), probe.clone());
-    let mut first = Box::pin(pl.ready());
+    let mut first = pin!(pl.ready());
     let mut second = Box::pin(pl.ready());
     let counters = std::array::from_fn::<_, 3, _>(|_| Arc::new(Counter::default()));
     let wakers = counters
@@ -1545,7 +1545,7 @@ fn pipeline_handoff_invalidation_prevents_stale_dispatch() {
     let probe = Probe::new();
     probe.0.available.set(false);
     let pl = Pipeline::new(State(0), probe.clone());
-    let mut call = Box::pin(pl.call(1));
+    let mut call = pin!(pl.call(1));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(call.as_mut().poll(&mut cx).is_pending());
     let counter = Arc::new(Counter::default());
@@ -1584,7 +1584,7 @@ fn state_pipeline_aliases_share_cache_and_retained_checker_but_not_call_state() 
     assert_eq!(run(pl.call(3, &State(40))), Ok(43));
     assert_eq!(&*probe.0.states.borrow(), &[10]);
 
-    let mut owned = Box::pin(bound.call_static(4));
+    let mut owned = pin!(bound.call_static(4));
     probe.0.available.set(false);
     probe.0.changed.notify();
     let mut cx = Context::from_waker(Waker::noop());
@@ -1614,7 +1614,7 @@ fn state_pipeline_cancellation_hands_off_to_the_waiting_calls_state() {
     let pl = PipelineState::new(probe.clone());
     let bound = pl.bind_state(State(20));
     let mut owner = Box::pin(pl.ready(&State(10)));
-    let mut waiting = Box::pin(bound.call_static(1));
+    let mut waiting = pin!(bound.call_static(1));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(owner.as_mut().poll(&mut cx).is_pending());
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
@@ -1647,7 +1647,7 @@ fn shutdown_cancels_retained_checks_without_bypassing_bound_call_readiness() {
     let binding = pl.bind();
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pl.poll_ready(&mut cx).is_pending());
-    let mut main = Box::pin(pl.ready());
+    let mut main = pin!(pl.ready());
     let mut bound = Box::pin(binding.ready());
     assert!(main.as_mut().poll(&mut cx).is_pending());
     assert!(bound.as_mut().poll(&mut cx).is_pending());
@@ -1966,7 +1966,7 @@ fn shared_checker_retains_restarts_and_hands_off_pending_work() {
     forward.bind(BindCtx::new(other_waiters.scope()));
     forward.bind(BindCtx::new(cancelled_waiters.scope()));
     let mut first = Box::pin(ctx.ready(&forward));
-    let mut second = Box::pin(other_ctx.ready(&forward));
+    let mut second = pin!(other_ctx.ready(&forward));
     let mut cancelled = Box::pin(cancelled_ctx.ready(&forward));
     let counter = Arc::new(Counter::default());
     let waker = Waker::from(counter.clone());
@@ -2025,7 +2025,7 @@ fn raw_pending_checks_observe_notifications_without_caching() {
     let probe = Probe::new();
     probe.0.available.set(false);
     probe.bind(BindCtx::new(waiters.scope()));
-    let mut ready = Box::pin(ctx.ready(&probe));
+    let mut ready = pin!(ctx.ready(&probe));
     let counter = Arc::new(Counter::default());
     let waker = Waker::from(counter.clone());
     let mut cx = Context::from_waker(&waker);
@@ -2124,7 +2124,7 @@ fn ancestor_invalidation_preserves_pending_siblings_and_rechecks_success() {
         starts: Cell::new(0),
     });
     parent.bind(BindCtx::new(waiters.scope()));
-    let mut ready = Box::pin(ctx.ready(&parent));
+    let mut ready = pin!(ctx.ready(&parent));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(ready.as_mut().poll(&mut cx).is_pending());
     assert_eq!(a.0.starts.get(), 1);
@@ -2200,7 +2200,7 @@ fn call_notifications_gate_the_next_call() {
     probe.0.invalidate_call.set(true);
     assert_eq!(run(ctx.call(&bound, 1)), Ok(1));
     assert!(!bound.scope.is_ready());
-    let mut next = Box::pin(ctx.call(&bound, 2));
+    let mut next = pin!(ctx.call(&bound, 2));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     assert_eq!(probe.0.calls.get(), 1);
@@ -2318,7 +2318,7 @@ fn erased_aliases_handoff_cancelled_checks_and_preserve_mapped_errors() {
     erased.bind(BindCtx::new(waiters.scope()));
     alias.bind(BindCtx::new(other_waiters.scope()));
     let mut first = Box::pin(ctx.ready(&erased));
-    let mut second = Box::pin(other_ctx.call(&alias, 1));
+    let mut second = pin!(other_ctx.call(&alias, 1));
     let counter = Arc::new(Counter::default());
     let waker = Waker::from(counter.clone());
     let mut cx = Context::from_waker(&waker);

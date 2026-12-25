@@ -102,13 +102,9 @@ where
     Req: Clone,
 {
     async fn retry(&mut self, _: &Req, res: &Result<S::Res, S::Error>) -> bool {
-        if res.is_err() {
-            if self.0 == 0 {
-                false
-            } else {
-                self.0 -= 1;
-                true
-            }
+        if res.is_err() && self.0 > 0 {
+            self.0 -= 1;
+            true
         } else {
             false
         }

@@ -24,7 +24,7 @@ pub use self::extensions::Extensions;
 mod tests {
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
     use std::task::{Context, Poll, Wake};
-    use std::{cell::Cell, future::Future, future::poll_fn, rc::Rc};
+    use std::{cell::Cell, future::Future, future::poll_fn, pin::pin, rc::Rc};
     use std::{panic::AssertUnwindSafe, panic::catch_unwind};
 
     use ntex_service::{BindCtx, Ctx, Pipeline, ReadyCallback, ReadyNotifier, Service};
@@ -244,7 +244,7 @@ mod tests {
 
             let mut active = Box::pin(first.call(()));
             assert!(active.as_mut().poll(&mut cx1).is_pending());
-            let mut waiting = Box::pin(second.call(()));
+            let mut waiting = pin!(second.call(()));
             assert!(waiting.as_mut().poll(&mut cx2).is_pending());
             assert_eq!(probe.active.get(), 1);
             assert!(first.poll_ready(&mut cx1).is_pending());
@@ -290,7 +290,7 @@ mod tests {
             assert!(active.as_mut().poll(&mut cx).is_pending());
             assert_eq!(probe.checks.get(), 1);
             assert_eq!(probe.active.get(), 0);
-            let mut waiting = Box::pin(second.call(()));
+            let mut waiting = pin!(second.call(()));
             assert!(waiting.as_mut().poll(&mut cx).is_pending());
             drop(active);
 
@@ -353,7 +353,7 @@ mod tests {
             let mut cx = Context::from_waker(&waker);
             let mut active = Box::pin(first.call(()));
             assert!(active.as_mut().poll(&mut cx).is_pending());
-            let mut waiting = Box::pin(second.call(()));
+            let mut waiting = pin!(second.call(()));
             assert!(waiting.as_mut().poll(&mut cx).is_pending());
             let before = wakes.0.load(Ordering::Relaxed);
 

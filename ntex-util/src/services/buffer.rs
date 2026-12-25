@@ -924,7 +924,7 @@ mod tests {
         second.ready().await.unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
-        let mut active = Box::pin(first.call(()));
+        let mut active = pin::pin!(first.call(()));
         assert!(active.as_mut().poll(&mut cx).is_pending());
         let mut queued = Box::pin(second.call(()));
         assert!(queued.as_mut().poll(&mut cx).is_pending());
@@ -967,7 +967,7 @@ mod tests {
         assert!(buffer.shared.buf.borrow().is_empty());
         assert_eq!(srv.poll_ready(&mut cx), Poll::Ready(Ok(())));
 
-        let mut queued = Box::pin(srv.call(()));
+        let mut queued = pin::pin!(srv.call(()));
         assert!(queued.as_mut().poll(&mut cx).is_pending());
         panic_once.set(true);
         assert!(catch_unwind(AssertUnwindSafe(|| drop(active))).is_err());
@@ -994,9 +994,9 @@ mod tests {
         );
         let srv = Pipeline::new((), buffer.clone());
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut active = Box::pin(srv.call(()));
+        let mut active = pin::pin!(srv.call(()));
         assert!(active.as_mut().poll(&mut cx).is_pending());
-        let mut queued = Box::pin(srv.call(()));
+        let mut queued = pin::pin!(srv.call(()));
         assert!(queued.as_mut().poll(&mut cx).is_pending());
         srv.on_notify(&ReadyCallback::new(|_| panic!("shutdown notification")));
 
