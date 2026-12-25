@@ -537,10 +537,10 @@ async fn test_ready_after_panic() {
 
     // the panicked check must not keep ownership of later checks
     changed.notify();
-    let mut fut = Box::pin(b.ready());
+    let mut fut = std::pin::pin!(b.ready());
     assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     changed.notify();
-    let mut fut = Box::pin(srv.ready());
+    let mut fut = std::pin::pin!(srv.ready());
     assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     assert_eq!(b.call("ok").await, Ok("ok"));
 }
@@ -941,14 +941,14 @@ async fn call_check_yields_when_waking_owner_invalidates_it() {
     let mut noop = Context::from_waker(Waker::noop());
 
     let caller = pl.bind();
-    let mut call = Box::pin(caller.call(()));
+    let mut call = std::pin::pin!(caller.call(()));
     assert!(call.as_mut().poll(&mut noop).is_pending());
 
     // The owner's waker invalidates the call's nested check on every wake.
     gate_h.close();
     WAKE_NOTIFIER.with(|n| *n.borrow_mut() = Some(inner_h.0.2.clone()));
     let owner = pl.bind();
-    let mut ready = Box::pin(owner.ready());
+    let mut ready = std::pin::pin!(owner.ready());
     let wakes = Arc::new(NotifyingWaker(AtomicUsize::new(0)));
     let waker = Waker::from(wakes.clone());
     assert!(

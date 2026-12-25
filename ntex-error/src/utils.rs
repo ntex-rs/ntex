@@ -245,7 +245,7 @@ fn module_root_from_file(mod_sep: &str, file_path: &str) -> (String, path::PathB
     let m = path
         .parent()
         .and_then(|p| p.file_name())
-        .map_or_else(|| Cow::Borrowed("crate"), |p| p.to_string_lossy());
+        .map_or(Cow::Borrowed("crate"), |p| p.to_string_lossy());
 
     (format!("{m}{mod_sep}"), path)
 }
