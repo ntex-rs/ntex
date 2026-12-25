@@ -192,6 +192,19 @@ impl IoState {
         self.flags.is_closed() || self.flags.is_force_closing()
     }
 
+    /// Records that the local side closes the connection.
+    ///
+    /// Does nothing if the connection is already closing or the peer closed it
+    /// first.
+    pub(crate) fn set_closed_locally(&self) {
+        if matches!(self.close.get(), Close::Unset)
+            && self.flags.is_active()
+            && !self.flags.is_read_eof()
+        {
+            self.close.set(Close::Local);
+        }
+    }
+
     /// Starts a graceful shutdown with the filter chain and wakes the read
     /// and write tasks.
     ///
@@ -613,7 +626,7 @@ impl Drop for IoState {
         self.metrics()
             .update_write_buffered(self.wr_buffered.get(), 0);
         match self.close.get() {
-            Close::Unset => {
+            Close::Unset | Close::Local => {
                 let io_error = self.error.get_mut().is_some();
                 self.metrics().closed(None, io_error);
             }

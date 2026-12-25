@@ -1,6 +1,6 @@
 # Changes
 
-## [4.10.6] - 2026-12-25
+## [4.11.0] - 2026-12-25
 
 * Add `IoRef::is_recv_ready()`
 
@@ -17,6 +17,9 @@
 * A filter or transport that panics during a write terminates its own
   connection. Previously other connections with scheduled writes could stop
   sending. With io-uring and IOCP the panic can still abort the process
+
+* A connection closed with `IoRef::close()` or `IoRef::terminate()` and no close
+  reason counts as `other`. Previously it counted as `peer_gone`
 
 ## [4.10.5] - 2026-12-18
 

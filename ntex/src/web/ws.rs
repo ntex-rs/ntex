@@ -259,7 +259,10 @@ where
                     .map_err(WsError::Service);
                 if close {
                     let s = sink.clone();
-                    rt::spawn_detached(async move { s.io().close() });
+                    rt::spawn_detached(async move {
+                        s.io().set_close_reason(crate::io::CloseReason::PeerGone);
+                        s.io().close();
+                    });
                 }
                 result
             }

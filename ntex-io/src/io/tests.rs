@@ -1437,6 +1437,101 @@ async fn close_reason_metrics() {
     assert_eq!(c.io, 1);
 }
 
+/// STATEMENT: A connection closed locally without a reason is not counted as closed by the peer.
+///
+/// HOW:
+/// - Call `close()` or `terminate()`, then report `PeerGone` as a dispatcher does, and verify
+///   that no reason is recorded.
+/// - Report `Decoder` after a local close and verify it is recorded.
+/// - Set `Custom1` before a local close, and close a connection the peer has already closed,
+///   and verify that `Custom1` and `PeerGone` are recorded.
+/// - Verify the close counters.
+#[ntex::test]
+async fn local_close_is_not_peer_gone() {
+    IoMetricsGroup::set_current(IoMetricsGroup::new());
+    let metrics = SharedCfg::default().get::<IoConfig>().metrics();
+
+    for close in [IoRef::close, IoRef::terminate] {
+        let (_client, server) = IoTest::create();
+        let io = Io::from(server);
+        close(&io);
+        io.set_close_reason(CloseReason::PeerGone);
+        assert_eq!(io.close_reason(), None);
+    }
+
+    let (_client, server) = IoTest::create();
+    let io = Io::from(server);
+    io.close();
+    io.set_close_reason(CloseReason::Decoder);
+    assert_eq!(io.close_reason(), Some(CloseReason::Decoder));
+    drop(io);
+
+    let (_client, server) = IoTest::create();
+    let io = Io::from(server);
+    io.set_close_reason(CloseReason::Custom1);
+    io.close();
+    io.set_close_reason(CloseReason::PeerGone);
+    assert_eq!(io.close_reason(), Some(CloseReason::Custom1));
+    drop(io);
+
+    let (client, server) = IoTest::create();
+    let io = Io::from(server);
+    client.close().await;
+    assert!(io.recv(&BytesCodec).await.unwrap().is_none());
+    io.close();
+    io.set_close_reason(CloseReason::PeerGone);
+    assert_eq!(io.close_reason(), Some(CloseReason::PeerGone));
+    drop(io);
+
+    sleep(Millis(10)).await;
+    let c = metrics.snapshot().closed;
+    assert_eq!(c.total, 5);
+    assert_eq!(c.other, 2);
+    assert_eq!(c.decoder, 1);
+    assert_eq!(c.custom[0], 1);
+    assert_eq!(c.peer_gone, 1);
+}
+
+/// STATEMENT: A filter that closes the connection while it processes input reports a close by
+/// the peer.
+///
+/// HOW:
+/// - Install a filter that closes the connection on any input, like a TLS filter does on
+///   `close_notify`, and send input while the peer keeps its connection open.
+/// - Report `PeerGone` after the connection stops and verify it is recorded.
+#[ntex::test]
+async fn filter_close_on_input_is_peer_gone() {
+    #[derive(Debug)]
+    struct CloseOnInput;
+
+    impl FilterLayer for CloseOnInput {
+        fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            if buf.with_read_buffers(|src, _| src.take()).is_some() {
+                buf.io().close();
+            }
+            Ok(())
+        }
+
+        fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+            buf.with_write_buffers(BytePages::move_to);
+            Ok(())
+        }
+
+        fn shutdown(&self, _: &FilterBuf<'_>) -> io::Result<Poll<()>> {
+            Ok(Poll::Ready(()))
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    let io = Io::from(server).add_filter(CloseOnInput);
+    client.write("close");
+    assert!(io.recv(&BytesCodec).await.unwrap().is_none());
+    assert!(!io.is_read_eof());
+
+    io.set_close_reason(CloseReason::PeerGone);
+    assert_eq!(io.close_reason(), Some(CloseReason::PeerGone));
+}
+
 /// STATEMENT: Metrics groups isolate dedicated configurations and refresh cached fallback mappings.
 ///
 /// HOW:

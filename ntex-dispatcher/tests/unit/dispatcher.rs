@@ -2145,6 +2145,44 @@ async fn earlier_service_error_is_kept() {
     assert_eq!(disp.await, Err("item"));
 }
 
+/// STATEMENT: A connection closed by a handler stops the service like a clean disconnect, but
+/// is not recorded as closed by the peer.
+///
+/// HOW:
+/// - Close the connection with `IoRef::close()` from the handler of the first frame while the
+///   peer keeps its side open.
+/// - Verify the service gets `Reason::Io(None)` and no close reason is recorded.
+#[ntex::test]
+async fn local_close_records_no_reason() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("12345678");
+
+    let io = Io::from(server);
+    let io_ref = io.get_ref();
+    let io_ref2 = io.get_ref();
+    let clean = Rc::new(Cell::new(None));
+    let clean2 = clean.clone();
+    let (disp, _) = Dispatcher::debug(
+        io,
+        BCodec(8),
+        ntex_service::fn_service(async move |msg: DispatchItem<BCodec>| {
+            match msg {
+                DispatchItem::Item(_) => io_ref2.close(),
+                DispatchItem::Stop(reason) => {
+                    clean2.set(Some(matches!(reason, Reason::Io(None))));
+                }
+                DispatchItem::Control(_) => (),
+            }
+            Ok::<_, ()>(None)
+        }),
+    );
+    timeout(Millis(1000), disp).await.unwrap().unwrap();
+
+    assert_eq!(clean.get(), Some(true));
+    assert_eq!(io_ref.close_reason(), None);
+}
+
 /// STATEMENT: Peer EOF with a partial frame reports truncation rather than a clean disconnect.
 ///
 /// HOW:

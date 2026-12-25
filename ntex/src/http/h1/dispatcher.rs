@@ -2429,6 +2429,25 @@ mod tests {
         assert_eq!(h1.inner.io.close_reason(), Some(nio::CloseReason::PeerGone));
     }
 
+    /// STATEMENT: An HTTP/1 connection closed by its handler is not recorded as closed by the peer.
+    ///
+    /// HOW:
+    /// - Close the connection from the handler while the peer keeps its side open.
+    /// - Drive the dispatcher to completion and verify no close reason is recorded.
+    #[crate::rt_test]
+    async fn test_handler_close_records_no_reason() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(4096);
+
+        let mut h1 = h1(server, async |req: Request| {
+            req.io().unwrap().close();
+            Ok::<_, io::Error>(Response::Ok().build())
+        });
+        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
+        assert_eq!(h1.inner.io.close_reason(), None);
+    }
+
     /// STATEMENT: Keepalive expiry terminates an idle connection with the keepalive close reason.
     ///
     /// HOW:

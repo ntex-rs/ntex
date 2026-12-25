@@ -117,8 +117,10 @@ pub(crate) struct IoState {
 
 /// Close reason of a connection, counted in `metrics` on drop.
 #[derive(Copy, Clone, Debug)]
-pub(super) enum Close {
+pub(crate) enum Close {
     Unset,
+    /// Closed by the local side without a reason, a later `PeerGone` is ignored.
+    Local,
     Reason(CloseReason),
     /// Placeholder state of a taken `Io`, not a connection.
     Uncounted,

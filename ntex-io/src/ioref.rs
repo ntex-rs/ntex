@@ -148,13 +148,21 @@ impl IoRef {
     /// [`IoMetrics`](crate::IoMetrics) when the connection state is released.
     /// A connection closed without a reason counts as an I/O error if it ended
     /// with an error, and as `other` otherwise.
+    ///
+    /// [`CloseReason::PeerGone`] is ignored after a local [`close`](Self::close)
+    /// or [`terminate`](Self::terminate), unless the peer closed the connection
+    /// first.
     pub fn set_close_reason(&self, reason: CloseReason) {
-        if let Close::Unset = self.0.close.get() {
-            self.0.close.set(Close::Reason(reason));
+        match self.0.close.get() {
+            Close::Local if reason == CloseReason::PeerGone => (),
+            Close::Unset | Close::Local => self.0.close.set(Close::Reason(reason)),
+            Close::Reason(_) | Close::Uncounted => (),
         }
     }
 
     /// Returns the reason reported with [`set_close_reason`](Self::set_close_reason).
+    ///
+    /// Returns `None` if the connection was closed locally without a reason.
     pub fn close_reason(&self) -> Option<CloseReason> {
         if let Close::Reason(reason) = self.0.close.get() {
             Some(reason)
@@ -199,7 +207,11 @@ impl IoRef {
     /// Gracefully closes the connection.
     ///
     /// Starts the shutdown of the filter chain and then the transport.
+    ///
+    /// To count the close under a specific reason, call
+    /// [`set_close_reason`](Self::set_close_reason) first.
     pub fn close(&self) {
+        self.0.set_closed_locally();
         self.0.start_shutdown();
     }
 
@@ -214,6 +226,7 @@ impl IoRef {
     /// Do not use it to end a connection normally; use [`close`](Self::close).
     pub fn terminate(&self) {
         log::trace!("{}: Terminate io stream object", self.tag());
+        self.0.set_closed_locally();
         self.0.force_close_connection();
     }
 

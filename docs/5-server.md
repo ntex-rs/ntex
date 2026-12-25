@@ -1112,7 +1112,7 @@ reported reason:
 | `io` | The transport failed with an I/O error. |
 | `decoder` | Incoming data could not be decoded, for example a malformed request. |
 | `encoder` | Outgoing data could not be encoded. |
-| `service` | The service failed or closed the connection. |
+| `service` | The service failed. |
 | `shutdown` | The server was shutting down. |
 | `custom` | Application-defined reasons `Custom1` to `Custom8`, counted in `custom[0]` to `custom[7]`. |
 | `other` | No reason was reported, for example the application closed the connection or the response had no keep-alive. |
