@@ -12,6 +12,8 @@
 
 * `DefaultRetryPolicy` does not clone a request when no retry is left
 
+* A zero duration disables `KeepAlive`, it used to fail every call
+
 ## [4.12.1] - 2026-12-08
 
 * Avoid a queue allocation when a `bstream` receiver buffers just one byte chunk
