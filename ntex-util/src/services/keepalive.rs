@@ -12,6 +12,8 @@ use crate::time::{CallbackTimer, Millis, now};
 /// A timer callback invalidates cached readiness on expiration, even when
 /// readiness is not being polled. Extended deadlines are rearmed without
 /// notifying readiness; active calls only update the activity timestamp.
+///
+/// A zero duration disables the idle limit, so readiness never fails.
 pub struct KeepAlive<F, E>
 where
     F: Fn() -> E + Clone,
@@ -26,8 +28,8 @@ where
 {
     /// Creates keep-alive middleware.
     ///
-    /// `ka` is the maximum idle time between calls, and `f` creates the error
-    /// returned once it is exceeded.
+    /// `ka` is the maximum idle time between calls, zero for no limit, and `f`
+    /// creates the error returned once it is exceeded.
     pub fn new(ka: Millis, f: F) -> Self {
         KeepAlive { f, ka }
     }
@@ -94,6 +96,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn is_expired(&self, now: time::Instant) -> bool {
+        !self.dur.is_zero() && self.expire.get() + self.dur <= now
+    }
+
     fn on_timeout(&self) {
         let now = now();
         let expire = self.expire.get() + self.dur;
@@ -111,29 +117,31 @@ impl<F, E> KeepAliveService<F, E>
 where
     F: Fn() -> E,
 {
-    /// Creates a keep-alive service with the maximum idle time `dur`.
+    /// Creates a keep-alive service with the maximum idle time `dur`, zero for
+    /// no limit.
     ///
     /// `f` creates the error returned once the service has been idle longer
     /// than `dur`. The callback timer is canceled on shutdown or drop.
     pub fn new(dur: Millis, f: F) -> Self {
-        KeepAliveService {
-            f,
-            shared: Rc::new_cyclic(|weak: &Weak<Shared>| {
-                let weak = weak.clone();
-                Shared {
-                    dur: time::Duration::from(dur),
-                    expire: Cell::new(now()),
-                    expired: Cell::new(false),
-                    stopped: Cell::new(false),
-                    changed: ReadyNotifier::new(),
-                    timer: CallbackTimer::new(dur, move || {
-                        if let Some(shared) = weak.upgrade() {
-                            shared.on_timeout();
-                        }
-                    }),
-                }
-            }),
+        let shared = Rc::new_cyclic(|weak: &Weak<Shared>| {
+            let weak = weak.clone();
+            Shared {
+                dur: time::Duration::from(dur),
+                expire: Cell::new(now()),
+                expired: Cell::new(false),
+                stopped: Cell::new(false),
+                changed: ReadyNotifier::new(),
+                timer: CallbackTimer::new(dur, move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.on_timeout();
+                    }
+                }),
+            }
+        });
+        if dur.is_zero() {
+            shared.timer.cancel();
         }
+        KeepAliveService { f, shared }
     }
 }
 
@@ -162,7 +170,7 @@ where
     }
 
     async fn ready(&self, _: Ctx<'_, Self, St>) -> Result<(), Self::Error> {
-        if self.shared.expire.get() + self.shared.dur <= now() {
+        if self.shared.is_expired(now()) {
             Err((self.f)())
         } else {
             Ok(())
@@ -173,9 +181,9 @@ where
     async fn call(&self, req: Req, _: Ctx<'_, Self, St>) -> Result<Req, E> {
         let shared = &self.shared;
         let now = now();
-        let previous = shared.expire.replace(now);
-        let expired = shared.expired.replace(false);
-        if expired || previous + shared.dur <= now {
+        let expired = shared.is_expired(now);
+        shared.expire.set(now);
+        if shared.expired.replace(false) || expired {
             if !shared.stopped.get() {
                 shared.timer.reset(shared.dur.into());
             }
@@ -423,17 +431,28 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A zero keep-alive duration rejects readiness and calls immediately.
+    /// STATEMENT: A zero keep-alive duration disables the idle limit.
     ///
     /// HOW:
-    /// - Construct a zero-duration service and assert its configured error from both operations.
+    /// - Create a service with a zero duration, prime its readiness and make a call.
+    /// - Check the timer is never armed and cached readiness is never invalidated.
+    /// - Stay idle, then check readiness and another call still succeed.
     #[ntex::test]
     async fn test_ka_zero() {
-        let p = Pipeline::<usize, usize, TestErr>::new(
-            (),
-            KeepAliveService::new(Millis::ZERO, || TestErr),
-        );
-        assert_eq!(p.ready().await, Err(TestErr));
-        assert_eq!(p.call(1).await, Err(TestErr));
+        let svc = Rc::new(KeepAliveService::new(Millis::ZERO, || TestErr));
+        let p = Pipeline::<usize, usize, TestErr>::new((), svc.clone());
+        let notifications = Rc::new(Cell::new(0));
+        let count = notifications.clone();
+        p.on_notify(&ReadyCallback::new(move |_| count.set(count.get() + 1)));
+
+        assert!(svc.shared.timer.is_elapsed());
+        assert_eq!(p.ready().await, Ok(()));
+        assert_eq!(p.call(1).await, Ok(1));
+        assert!(svc.shared.timer.is_elapsed());
+
+        sleep(Millis(50)).await;
+        assert_eq!(notifications.get(), 0);
+        assert_eq!(p.ready().await, Ok(()));
+        assert_eq!(p.call(2).await, Ok(2));
     }
 }
