@@ -1,6 +1,5 @@
-use std::{
-    cell::Cell, cell::OnceCell, cell::RefCell, future::poll_fn, rc::Rc, task::Context, task::Poll,
-};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::{collections::BTreeMap, future::poll_fn, pin::Pin, rc::Rc, task::Context, task::Poll};
 
 use ntex_service::{BindCtx, ReadyNotifier};
 
@@ -9,7 +8,8 @@ use crate::{future::OnDropFn, task::LocalWaker};
 /// A shared count with an asynchronous capacity notification.
 ///
 /// Clones use the same count and capacity, but each clone registers its own
-/// waiting task.
+/// task waiting in [`available`](Self::available) or
+/// [`unavailable`](Self::unavailable).
 #[derive(Debug)]
 pub struct Counter(usize, Rc<CounterInner>);
 
@@ -18,6 +18,12 @@ struct CounterInner {
     count: Cell<usize>,
     capacity: Cell<usize>,
     tasks: RefCell<slab::Slab<LocalWaker>>,
+    /// Queued `acquire` calls by ticket, oldest first.
+    ///
+    /// Not empty only while no slot is free. A call whose ticket is removed by
+    /// someone else owns a slot, which `count` already includes.
+    waiters: RefCell<BTreeMap<u64, ntex_rt::LocalWaker>>,
+    next_ticket: Cell<u64>,
     changed: OnceCell<ReadyNotifier>,
 }
 
@@ -33,6 +39,8 @@ impl Counter {
                 count: Cell::new(0),
                 capacity: Cell::new(capacity),
                 tasks: RefCell::new(tasks),
+                waiters: RefCell::default(),
+                next_ticket: Cell::new(0),
                 changed: OnceCell::new(),
             }),
         )
@@ -58,24 +66,27 @@ impl Counter {
 
     /// Waits until the counter has free capacity and acquires one count.
     ///
-    /// The count is taken in the same poll that observes free capacity, so
-    /// tasks acquiring concurrently never exceed the capacity. Concurrent
-    /// waiters must use separate clones, each clone wakes only its most recent
-    /// waiting task. Cancelling the future acquires nothing.
+    /// Tasks acquiring concurrently never exceed the capacity and are served in
+    /// the order they started waiting. A released slot goes directly to the
+    /// first waiter, so later calls to `acquire` or [`try_get`](Self::try_get)
+    /// cannot take it. Cancelling the future passes such a slot on.
     pub async fn acquire(&self) -> CounterGuard {
-        poll_fn(|cx| {
-            if self.poll_available(cx) {
-                Poll::Ready(self.get())
-            } else {
-                Poll::Pending
-            }
-        })
+        Acquire {
+            counter: self,
+            ticket: None,
+        }
         .await
     }
 
     /// Changes the capacity and wakes waiting tasks.
     pub fn set_capacity(&self, cap: usize) {
         self.1.capacity.set(cap);
+        while self.is_available()
+            && let Some(waker) = self.1.pop_waiter()
+        {
+            self.1.count.set(self.1.count.get() + 1);
+            waker.wake();
+        }
         self.1.notify();
     }
 
@@ -88,6 +99,7 @@ impl Counter {
     ///
     /// Returns immediately if there is capacity available. Otherwise,
     /// registers the current task for wakeup and waits until a slot is freed.
+    /// Tasks waiting in [`acquire`](Self::acquire) are served first.
     ///
     /// This does not reserve the slot: another task may take it before a
     /// later [`get`](Self::get), unless `get` is called without awaiting in
@@ -128,7 +140,10 @@ impl Counter {
         }
     }
 
-    /// Returns the number of currently held guards.
+    /// Returns the number of slots in use.
+    ///
+    /// This includes slots passed to [`acquire`](Self::acquire) calls that have
+    /// not returned yet.
     pub fn total(&self) -> usize {
         self.1.count.get()
     }
@@ -152,14 +167,74 @@ impl Clone for Counter {
 
 impl Drop for Counter {
     fn drop(&mut self) {
-        self.1.tasks.borrow_mut().remove(self.0);
+        // dropped after the borrow ends, a waker may run code that uses the counter
+        let _task = self.1.tasks.borrow_mut().remove(self.0);
+    }
+}
+
+/// Future of [`Counter::acquire`].
+struct Acquire<'a> {
+    counter: &'a Counter,
+    ticket: Option<u64>,
+}
+
+impl Acquire<'_> {
+    fn try_take(&mut self) -> Option<CounterGuard> {
+        let inner = &self.counter.1;
+        match self.ticket {
+            None => self.counter.try_get(),
+            Some(ticket) if inner.waiters.borrow().contains_key(&ticket) => None,
+            Some(_) => {
+                self.ticket = None;
+                Some(CounterGuard(inner.clone()))
+            }
+        }
+    }
+}
+
+impl Future for Acquire<'_> {
+    type Output = CounterGuard;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(guard) = self.try_take() {
+            return Poll::Ready(guard);
+        }
+        // cloning a waker may run code that uses the counter, so check again
+        let waker = ntex_rt::LocalWaker::from_waker(cx.waker());
+        if let Some(guard) = self.try_take() {
+            return Poll::Ready(guard);
+        }
+
+        let inner = &self.counter.1;
+        let ticket = self.ticket.unwrap_or_else(|| {
+            let ticket = inner.next_ticket.get();
+            inner.next_ticket.set(ticket + 1);
+            ticket
+        });
+        let _prev = inner.waiters.borrow_mut().insert(ticket, waker);
+        self.ticket = Some(ticket);
+        Poll::Pending
+    }
+}
+
+impl Drop for Acquire<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket {
+            let inner = &self.counter.1;
+            let waiter = inner.waiters.borrow_mut().remove(&ticket);
+            if waiter.is_none() {
+                // cancelled after a slot was passed to this call
+                inner.dec();
+            }
+        }
     }
 }
 
 #[derive(Debug)]
 /// An acquired counter slot.
 ///
-/// Dropping the guard releases the slot and wakes availability waiters.
+/// Dropping the guard passes the slot to the first task waiting in
+/// [`Counter::acquire`], or frees it and wakes availability waiters.
 pub struct CounterGuard(Rc<CounterInner>);
 
 impl CounterGuard {
@@ -189,17 +264,36 @@ impl CounterInner {
 
     fn dec(&self) {
         let num = self.count.get();
+        let full = num == self.capacity.get();
+        if full && let Some(waker) = self.pop_waiter() {
+            // the slot changes its owner, the count stays the same
+            waker.wake();
+            return;
+        }
         self.count.set(num - 1);
-        if num == self.capacity.get() {
+        if full {
             self.notify();
         }
     }
 
+    fn pop_waiter(&self) -> Option<ntex_rt::LocalWaker> {
+        let waiter = self.waiters.borrow_mut().pop_first();
+        waiter.map(|(_, waker)| waker)
+    }
+
     fn notify(&self) {
         let _wake = OnDropFn::new(|| {
-            let tasks = self.tasks.borrow();
-            for (_, task) in &*tasks {
-                task.wake();
+            // a waker may run code that clones or drops counters
+            let end = self.tasks.borrow().capacity();
+            for idx in 0..end {
+                let waker = self
+                    .tasks
+                    .borrow()
+                    .get(idx)
+                    .and_then(LocalWaker::take_local);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             }
         });
         if let Some(changed) = self.changed.get() {
@@ -213,7 +307,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::time::sleep;
+    use crate::task::hooks::{ON_WAKE, counted_waker, hook_waker};
+    use crate::{future::lazy, time::sleep};
 
     /// STATEMENT: Unavailability waiters wake only when the counter reaches capacity.
     ///
@@ -337,5 +432,141 @@ mod tests {
         assert_eq!(counter.total(), 1);
         drop(guard);
         assert_eq!(counter.total(), 0);
+    }
+
+    /// STATEMENT: Waiting `acquire` calls get slots in order, and later calls cannot overtake them.
+    ///
+    /// HOW:
+    /// - Fill a one-slot counter and queue two `acquire` calls that share one handle, then an
+    ///   `available` call.
+    /// - Release the slot repeatedly and check `try_get` and a new `acquire` never take it first.
+    /// - Check only the next waiter is woken each time, and `available` only after the last one.
+    #[ntex::test]
+    async fn acquire_is_served_in_order() {
+        let counter = Counter::new(1);
+        let guard = counter.get();
+
+        let (wakes1, waker1) = counted_waker();
+        let (wakes2, waker2) = counted_waker();
+        let (wakes3, waker3) = counted_waker();
+        let mut first = Box::pin(counter.acquire());
+        let mut second = Box::pin(counter.acquire());
+        let mut available = Box::pin(counter.available());
+        let (mut cx1, mut cx2) = (Context::from_waker(&waker1), Context::from_waker(&waker2));
+        assert!(first.as_mut().poll(&mut cx1).is_pending());
+        assert!(second.as_mut().poll(&mut cx2).is_pending());
+        let mut cx3 = Context::from_waker(&waker3);
+        assert!(available.as_mut().poll(&mut cx3).is_pending());
+
+        drop(guard);
+        assert_eq!((wakes1.get(), wakes2.get(), wakes3.get()), (1, 0, 0));
+        assert!(counter.try_get().is_none());
+        let mut late = Box::pin(counter.acquire());
+        assert!(lazy(|cx| late.as_mut().poll(cx)).await.is_pending());
+        assert!(second.as_mut().poll(&mut cx2).is_pending());
+        let Poll::Ready(guard) = first.as_mut().poll(&mut cx1) else {
+            panic!("first waiter is not served")
+        };
+        assert_eq!(counter.total(), 1);
+
+        drop(guard);
+        assert_eq!((wakes2.get(), wakes3.get()), (1, 0));
+        assert!(lazy(|cx| late.as_mut().poll(cx)).await.is_pending());
+        let Poll::Ready(guard) = second.as_mut().poll(&mut cx2) else {
+            panic!("second waiter is not served")
+        };
+
+        drop(guard);
+        let guard = late.await;
+        assert!(available.as_mut().poll(&mut cx3).is_pending());
+        drop(guard);
+        assert_eq!(wakes3.get(), 1);
+        assert!(available.as_mut().poll(&mut cx3).is_ready());
+        assert_eq!(counter.total(), 0);
+    }
+
+    /// STATEMENT: A cancelled `acquire` neither keeps a slot nor blocks later waiters.
+    ///
+    /// HOW:
+    /// - Queue three `acquire` calls on a full counter and cancel the second while it waits.
+    /// - Release the slot, cancel the first after the slot was passed to it, and check the third
+    ///   gets it.
+    /// - Cancel a last call that owns a slot and check the counter is free again.
+    #[ntex::test]
+    async fn cancelled_acquire_passes_slot_on() {
+        let counter = Counter::new(1);
+        let guard = counter.get();
+
+        let mut first = Box::pin(counter.acquire());
+        let mut second = Box::pin(counter.acquire());
+        let mut third = Box::pin(counter.acquire());
+        assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
+        let (wakes, waker) = counted_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(third.as_mut().poll(&mut cx).is_pending());
+
+        drop(second);
+        drop(guard);
+        assert_eq!(wakes.get(), 0);
+        drop(first);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(counter.total(), 1);
+        let Poll::Ready(guard) = third.as_mut().poll(&mut cx) else {
+            panic!("the slot is lost")
+        };
+
+        let mut last = Box::pin(counter.acquire());
+        assert!(lazy(|cx| last.as_mut().poll(cx)).await.is_pending());
+        drop(guard);
+        assert_eq!(counter.total(), 1);
+        drop(last);
+        assert_eq!(counter.total(), 0);
+        assert!(counter.is_available());
+    }
+
+    /// STATEMENT: Raising the capacity serves as many waiting `acquire` calls as there are new slots.
+    ///
+    /// HOW:
+    /// - Queue three `acquire` calls on a counter without capacity.
+    /// - Raise the capacity to two and check only the first two calls complete.
+    #[ntex::test]
+    async fn set_capacity_serves_waiters() {
+        let counter = Counter::new(0);
+        let mut calls = [0, 1, 2].map(|_| Box::pin(counter.acquire()));
+        for call in &mut calls {
+            assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
+        }
+
+        counter.set_capacity(2);
+        assert_eq!(counter.total(), 2);
+        let mut guards = Vec::new();
+        for call in &mut calls {
+            guards.push(lazy(|cx| call.as_mut().poll(cx)).await);
+        }
+        assert!(guards[0].is_ready() && guards[1].is_ready());
+        assert!(guards[2].is_pending());
+    }
+
+    /// STATEMENT: A waker may drop a counter handle while a released slot is announced.
+    ///
+    /// HOW:
+    /// - Register an `available` call with a waker that drops another handle when it is woken.
+    /// - Release the slot and check the handle is dropped and the call completes.
+    #[test]
+    fn waker_may_drop_counter() {
+        let counter = Counter::new(1);
+        let guard = counter.get();
+        let other = counter.clone();
+        let waker = hook_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut available = Box::pin(counter.available());
+        assert!(available.as_mut().poll(&mut cx).is_pending());
+
+        ON_WAKE.set(Some(Box::new(move || drop(other))));
+        drop(guard);
+        assert!(ON_WAKE.take().is_none());
+        assert_eq!(counter.1.tasks.borrow().len(), 1);
+        assert!(available.as_mut().poll(&mut cx).is_ready());
     }
 }

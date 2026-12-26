@@ -1,5 +1,17 @@
 # Changes
 
+## [4.12.2] - 2026-12-26
+
+* `Counter::acquire()` serves waiting tasks in order, later calls could overtake
+  them for as long as the counter was busy; a released slot wakes only the next
+  waiter
+
+* Fix a panic in `Counter` when a waker drops a counter while it is woken
+
+* Fix a stalled `bstream` when the high watermark is set to zero
+
+* `DefaultRetryPolicy` does not clone a request when no retry is left
+
 ## [4.12.1] - 2026-12-08
 
 * Avoid a queue allocation when a `bstream` receiver buffers just one byte chunk
