@@ -913,8 +913,8 @@ mod tests {
     /// HOW:
     /// - Set capacity to one, start a handshake with a silent peer and check it holds the slot.
     /// - Poll a second handshake and check it stays pending without taking a slot.
-    /// - Close the first peer and check its handshake fails and the second takes the slot.
-    ///   Then drop the second and check the slot is released.
+    /// - Close the first peer and check its handshake fails and its slot goes directly to the
+    ///   second. Then drop the second and check the slot is released.
     #[ntex::test]
     async fn accept_waits_for_slot() {
         use std::future::Future;
@@ -937,7 +937,7 @@ mod tests {
 
         client.close().await;
         assert!(first.await.is_err());
-        assert_eq!(total(), 0);
+        assert_eq!(total(), 1);
         assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
         assert_eq!(total(), 1);
         drop(second);
@@ -952,8 +952,8 @@ mod tests {
     /// - Set capacity to one, hold the slot, and call the acceptor through a wrapper that skips
     ///   its readiness.
     /// - Check a call with a short timeout fails without taking a slot.
-    /// - Check a call without timeout stays pending, takes the slot once it is released, and
-    ///   releases it when dropped.
+    /// - Check a call without timeout stays pending, gets the slot directly when it is released,
+    ///   and releases it when dropped.
     #[ntex::test]
     async fn acceptor_call_waits_for_slot() {
         use std::future::Future;
@@ -979,7 +979,7 @@ mod tests {
         assert_eq!(total(), 1);
 
         drop(held);
-        assert_eq!(total(), 0);
+        assert_eq!(total(), 1);
         assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
         assert_eq!(total(), 1);
         drop(call);

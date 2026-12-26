@@ -304,7 +304,10 @@ impl CounterInner {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{pin::pin, time::Duration};
+
+    use ntex_service::{Ctx, Pipeline, ReadyCallback, Service};
 
     use super::*;
     use crate::task::hooks::{ON_WAKE, counted_waker, hook_waker};
@@ -449,9 +452,9 @@ mod tests {
         let (wakes1, waker1) = counted_waker();
         let (wakes2, waker2) = counted_waker();
         let (wakes3, waker3) = counted_waker();
-        let mut first = Box::pin(counter.acquire());
-        let mut second = Box::pin(counter.acquire());
-        let mut available = Box::pin(counter.available());
+        let mut first = pin!(counter.acquire());
+        let mut second = pin!(counter.acquire());
+        let mut available = pin!(counter.available());
         let (mut cx1, mut cx2) = (Context::from_waker(&waker1), Context::from_waker(&waker2));
         assert!(first.as_mut().poll(&mut cx1).is_pending());
         assert!(second.as_mut().poll(&mut cx2).is_pending());
@@ -499,7 +502,7 @@ mod tests {
 
         let mut first = Box::pin(counter.acquire());
         let mut second = Box::pin(counter.acquire());
-        let mut third = Box::pin(counter.acquire());
+        let mut third = pin!(counter.acquire());
         assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
         assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
         let (wakes, waker) = counted_waker();
@@ -560,13 +563,52 @@ mod tests {
         let other = counter.clone();
         let waker = hook_waker();
         let mut cx = Context::from_waker(&waker);
-        let mut available = Box::pin(counter.available());
+        let mut available = pin!(counter.available());
         assert!(available.as_mut().poll(&mut cx).is_pending());
 
         ON_WAKE.set(Some(Box::new(move || drop(other))));
         drop(guard);
         assert!(ON_WAKE.take().is_none());
         assert_eq!(counter.1.tasks.borrow().len(), 1);
+        assert!(available.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// STATEMENT: A panicking readiness callback cannot strand a task waiting for a free slot.
+    ///
+    /// HOW:
+    /// - Bind a one-slot counter to a pipeline whose notification callback panics.
+    /// - Release the slot while an `available` call waits and check the callback panicked.
+    /// - Check the call was woken and completes.
+    #[test]
+    fn callback_panic_does_not_strand_waiter() {
+        struct Limited(Counter, ReadyCallback);
+
+        impl Service<(), ()> for Limited {
+            type Res = ();
+            type Error = ();
+
+            fn bind(&self, ctx: BindCtx<'_>) {
+                ctx.on_notify(&self.1);
+                self.0.bind(&ctx);
+            }
+
+            async fn call(&self, (): (), _: Ctx<'_, Self>) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+
+        let counter = Counter::new(1);
+        let guard = counter.get();
+        let callback = ReadyCallback::new(|_| panic!("notification panic"));
+        let _pipeline = Pipeline::new((), Limited(counter.clone(), callback));
+
+        let (count, waker) = counted_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut available = pin!(counter.available());
+        assert!(available.as_mut().poll(&mut cx).is_pending());
+
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(guard))).is_err());
+        assert_eq!(count.get(), 1);
         assert!(available.as_mut().poll(&mut cx).is_ready());
     }
 }
