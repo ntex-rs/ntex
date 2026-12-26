@@ -322,7 +322,8 @@ mod tests {
     /// HOW:
     /// - Share each limiter through one owning pipeline linked to two outer roots.
     /// - Catch entry-notification and call panics for both limiters and verify later calls succeed.
-    /// - Panic during active-call cancellation with skipped readiness and verify release and waiter wakeup.
+    /// - Panic during active-call cancellation and verify release and wakeup of a readiness waiter.
+    /// - Repeat with a waiting call. The in-flight limiter passes it the slot without a notification.
     #[ntex::test]
     async fn panicking_notification_or_inner_call_releases_permit() {
         for (probe, [first, second]) in limiters(false) {
@@ -346,7 +347,25 @@ mod tests {
             second.call(()).await.unwrap();
         }
 
-        for (probe, [first, second]) in limiters(true) {
+        for (probe, [first, second]) in limiters(false) {
+            probe.call.set(Outcome::Pending);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = wakes.clone().into();
+            let mut cx = Context::from_waker(&waker);
+            let mut active = Box::pin(first.call(()));
+            assert!(active.as_mut().poll(&mut cx).is_pending());
+            let mut waiting = pin!(second.ready());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            let before = wakes.0.load(Ordering::Relaxed);
+
+            probe.panic_on_notify.set(true);
+            assert!(catch_unwind(AssertUnwindSafe(|| drop(active))).is_err());
+            assert_eq!(probe.active.get(), 0);
+            assert!(wakes.0.load(Ordering::Relaxed) > before);
+            assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+
+        for ((probe, [first, second]), notifies) in limiters(true).into_iter().zip([false, true]) {
             probe.call.set(Outcome::Pending);
             let wakes = Arc::new(WakeCount::default());
             let waker = wakes.clone().into();
@@ -358,7 +377,9 @@ mod tests {
             let before = wakes.0.load(Ordering::Relaxed);
 
             probe.panic_on_notify.set(true);
-            assert!(catch_unwind(AssertUnwindSafe(|| drop(active))).is_err());
+            let panicked = catch_unwind(AssertUnwindSafe(|| drop(active))).is_err();
+            assert_eq!(panicked, notifies);
+            probe.panic_on_notify.set(false);
             assert_eq!(probe.active.get(), 0);
             assert!(wakes.0.load(Ordering::Relaxed) > before);
             probe.call.set(Outcome::Ok);

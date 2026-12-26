@@ -111,7 +111,7 @@ where
     }
 
     fn clone_request(&self, req: &Req) -> Option<Req> {
-        Some(req.clone())
+        (self.0 > 0).then(|| req.clone())
     }
 }
 
@@ -120,7 +120,7 @@ mod tests {
     #![allow(clippy::unused_async_trait_impl)]
     use std::{cell::Cell, rc::Rc};
 
-    use ntex_service::{Pipeline, apply, fn_factory};
+    use ntex_service::{Pipeline, apply, fn_factory, fn_service};
 
     use super::*;
 
@@ -206,5 +206,38 @@ mod tests {
         assert_eq!(svc.call(()).await, Err(()));
         assert_eq!(cnt.get(), 3);
         assert_eq!(clones.get(), 2);
+    }
+
+    struct CountClones(Rc<Cell<usize>>);
+
+    impl Clone for CountClones {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0.clone())
+        }
+    }
+
+    /// STATEMENT: The default policy clones a request only while a retry is left.
+    ///
+    /// HOW:
+    /// - Call an always failing service with budgets of zero and two retries.
+    /// - Check the number of service calls, and that requests are cloned once per retry.
+    #[ntex::test]
+    async fn default_policy_clones_per_retry() {
+        for retries in [0, 2] {
+            let calls = Rc::new(Cell::new(0));
+            let calls2 = calls.clone();
+            let svc = fn_service(async move |_: CountClones| {
+                calls2.set(calls2.get() + 1);
+                Err::<(), ()>(())
+            });
+            let policy = DefaultRetryPolicy::new(retries);
+            let svc = Pipeline::new((), RetryService::new(policy, svc));
+
+            let clones = Rc::new(Cell::new(0));
+            assert_eq!(svc.call(CountClones(clones.clone())).await, Err(()));
+            assert_eq!(calls.get(), usize::from(retries) + 1);
+            assert_eq!(clones.get(), usize::from(retries));
+        }
     }
 }
