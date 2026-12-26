@@ -1,5 +1,11 @@
 # Changes
 
+## [4.7.0] - 2026-12-27
+
+* Add `Dispatcher::read_during_backpressure()`. It keeps dispatching frames during
+  write backpressure until a limit of additional output is reached, so two peers
+  that send to each other do not stall
+
 ## [4.6.1] - 2026-12-25
 
 * Fix a stall when the stop call outlives the shutdown timeout while other

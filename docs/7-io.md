@@ -284,6 +284,11 @@ keep-alive bounds any remaining output. Set a write timeout for untrusted
 peers: without one, a peer that stops reading can hold a backpressured
 connection and its output forever.
 
+By default, new frames wait during write backpressure. If both peers send to
+each other at once, both can stop reading and the connection stalls. For such a
+protocol, use [`Dispatcher::read_during_backpressure`] to keep dispatching
+frames until a limit of additional output is reached.
+
 The service receives `Control::WBackPressureEnabled` and
 `Control::WBackPressureDisabled` once it is ready. Backpressure that starts and
 ends while the service is not ready may not be reported.
@@ -347,6 +352,7 @@ during the call or used after it.
 
 [`Dispatcher::keepalive_timeout`]: https://docs.ntex.rs/api/ntex/io/struct.Dispatcher.html#method.keepalive_timeout
 [`Dispatcher::skip_first_frame_timeout`]: https://docs.ntex.rs/api/ntex/io/struct.Dispatcher.html#method.skip_first_frame_timeout
+[`Dispatcher::read_during_backpressure`]: https://docs.ntex.rs/api/ntex/io/struct.Dispatcher.html#method.read_during_backpressure
 [`Io::set_config`]: https://docs.ntex.rs/api/ntex/io/struct.Io.html#method.set_config
 [`IoRef::cfg`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.cfg
 [`SharedCfg`]: https://docs.ntex.rs/api/ntex/struct.SharedCfg.html

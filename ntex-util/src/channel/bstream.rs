@@ -90,7 +90,8 @@ impl<E> Receiver<E> {
     /// Once buffered data reaches `high` bytes, [`Sender::poll_ready`] stops
     /// reporting [`Status::Ready`] until the receiver drains the buffer to
     /// `low` bytes or less, so the sender is not woken for every consumed
-    /// chunk. `low` is capped below `high`.
+    /// chunk. `low` is capped below `high`. A `high` of zero is treated as one,
+    /// so an empty stream always accepts data.
     ///
     /// Sending does not enforce the watermarks, so producers must cooperate
     /// by waiting for readiness. Changing the watermarks immediately updates
@@ -375,8 +376,9 @@ impl<E> Inner<E> {
     }
 
     fn set_watermarks(&self, high: u32, low: u32) {
+        let high = high.max(1);
         self.high_watermark.set(high);
-        self.low_watermark.set(low.min(high.saturating_sub(1)));
+        self.low_watermark.set(low.min(high - 1));
 
         let flags = self.flags.get();
         if flags.intersects(Flags::EOF | Flags::ERROR | Flags::SENDER_GONE) {
@@ -723,6 +725,29 @@ mod tests {
 
         rx.set_watermarks(4, 2);
         assert!(lazy(|cx| tx.poll_ready(cx)).await.is_pending());
+    }
+
+    /// STATEMENT: An empty stream accepts data even with zero watermarks.
+    ///
+    /// HOW:
+    /// - Set both watermarks to zero and check the sender is ready.
+    /// - Feed one byte and check the sender blocks until the receiver reads it.
+    #[ntex::test]
+    async fn zero_watermarks_do_not_stall() {
+        let (tx, rx) = channel::<()>();
+        rx.set_watermarks(0, 0);
+        assert_eq!(
+            lazy(|cx| tx.poll_ready(cx)).await,
+            Poll::Ready(Status::Ready)
+        );
+
+        tx.feed_data(Bytes::from_static(b"1"));
+        assert!(lazy(|cx| tx.poll_ready(cx)).await.is_pending());
+        assert_eq!(rx.read().await.unwrap().unwrap(), "1");
+        assert_eq!(
+            lazy(|cx| tx.poll_ready(cx)).await,
+            Poll::Ready(Status::Ready)
+        );
     }
 
     /// STATEMENT: A blocked sender resumes at the low watermark, which is capped below the high one.

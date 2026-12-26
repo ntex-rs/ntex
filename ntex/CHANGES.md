@@ -1,6 +1,6 @@
 # Changes
 
-## [4.13.5] - unreleased
+## [4.13.5] - 2026-12-26
 
 * http: Send a streaming response that rejects an HTTP/1 upgrade or `CONNECT`
   request with chunked framing, and with `Connection: close` for `CONNECT`, see
