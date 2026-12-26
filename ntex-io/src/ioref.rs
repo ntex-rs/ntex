@@ -129,6 +129,15 @@ impl IoRef {
         self.0.flags.is_wr_backpressure()
     }
 
+    /// Returns the size of outstanding output in bytes.
+    ///
+    /// Outstanding output is buffered data plus data the transport took but has
+    /// not written to the peer yet. Write backpressure compares this size with
+    /// its watermark, see [`is_wr_backpressure`](Self::is_wr_backpressure).
+    pub fn write_outstanding(&self) -> usize {
+        self.0.write_outstanding()
+    }
+
     #[inline]
     /// Checks whether a receive can decode input right away.
     ///

@@ -1086,73 +1086,238 @@ async fn queued_frames_wait_for_inflight_slot() {
     assert_eq!(&items.borrow()[..], b"abc");
 }
 
+/// Service that answers the frame `a` with 4 KiB and echoes the others.
+///
+/// Records the first byte of a frame, `E` and `D` for write backpressure
+/// enabled and disabled, and `!` for a stop.
+struct LargeSrv(Rc<RefCell<Vec<u8>>>);
+
+impl<C> Service<(), DispatchItem<C>> for LargeSrv
+where
+    C: Decoder<Item = Bytes> + Encoder<Item = Bytes> + 'static,
+{
+    type Res = Option<Bytes>;
+    type Error = ();
+
+    async fn call(
+        &self,
+        msg: DispatchItem<C>,
+        _: Ctx<'_, Self>,
+    ) -> Result<Option<Bytes>, Self::Error> {
+        let (ev, res) = match msg {
+            DispatchItem::Item(bytes) if bytes[0] == b'a' => {
+                (b'a', Some(Bytes::from(vec![b'x'; 4096])))
+            }
+            DispatchItem::Item(bytes) => (bytes[0], Some(bytes)),
+            DispatchItem::Control(Control::WBackPressureEnabled) => (b'E', None),
+            DispatchItem::Control(Control::WBackPressureDisabled) => (b'D', None),
+            DispatchItem::Stop(_) => (b'!', None),
+        };
+        self.0.borrow_mut().push(ev);
+        Ok(res)
+    }
+}
+
+/// Starts a `LargeSrv` dispatcher with a 1 KiB write-backpressure mark and
+/// `extra` bytes of `read_during_backpressure()`.
+fn large_dispatcher<C>(
+    server: IoTest,
+    cfg: IoConfig,
+    codec: C,
+    extra: usize,
+) -> (IoRef, Rc<RefCell<Vec<u8>>>)
+where
+    C: Decoder<Item = Bytes> + Encoder<Item = Bytes> + 'static,
+{
+    let items = Rc::new(RefCell::new(Vec::new()));
+    let io = Io::new(
+        server,
+        SharedCfg::new("TEST").add(cfg.set_write_backpressure(1024)),
+    );
+    let ioref = io.get_ref();
+    let disp = Dispatcher::new(io, codec, Pipeline::new((), LargeSrv(items.clone())))
+        .read_during_backpressure(extra);
+    spawn(async move {
+        let _ = disp.await;
+    });
+    (ioref, items)
+}
+
 /// STATEMENT: Write backpressure enabled by a call in a batch stops the batch, and the queued
-/// frames are called in decode order only after the output drains.
+/// frames are called in decode order only after backpressure is released.
 ///
 /// HOW:
 /// - With a 1 KiB write-backpressure mark and a peer that accepts nothing, send three frames at
 ///   once to a ready service that answers the first frame with 4 KiB and echoes the others.
 /// - Verify the read buffer is drained, only the first frame is called, and
 ///   `WBackPressureEnabled` follows it.
-/// - Let the peer accept output and verify `WBackPressureDisabled` comes before the queued
+/// - Let the peer accept a part of the output that does not release backpressure, send another
+///   frame, and verify no frame is called.
+/// - Let the peer accept the rest and verify `WBackPressureDisabled` comes before the queued
 ///   frames, which are called and echoed in order.
 #[ntex::test]
 async fn write_backpressure_stops_batch() {
-    struct Srv(Rc<RefCell<Vec<u8>>>);
-
-    impl Service<(), DispatchItem<BCodec>> for Srv {
-        type Res = Option<Bytes>;
-        type Error = ();
-
-        async fn call(
-            &self,
-            msg: DispatchItem<BCodec>,
-            _: Ctx<'_, Self>,
-        ) -> Result<Option<Bytes>, Self::Error> {
-            match msg {
-                DispatchItem::Item(bytes) => {
-                    self.0.borrow_mut().push(bytes[0]);
-                    if bytes[0] == b'a' {
-                        return Ok(Some(Bytes::from(vec![b'x'; 4096])));
-                    }
-                    Ok(Some(bytes))
-                }
-                DispatchItem::Control(Control::WBackPressureEnabled) => {
-                    self.0.borrow_mut().push(b'E');
-                    Ok(None)
-                }
-                DispatchItem::Control(Control::WBackPressureDisabled) => {
-                    self.0.borrow_mut().push(b'D');
-                    Ok(None)
-                }
-                _ => Ok(None),
-            }
-        }
-    }
-
     let (client, server) = IoTest::create();
     client.remote_buffer_cap(0);
-    let items = Rc::new(RefCell::new(Vec::new()));
-    let io = Io::new(
-        server,
-        SharedCfg::new("TEST").add(IoConfig::new().set_write_backpressure(1024)),
-    );
-    let ioref = io.get_ref();
-    let disp = Dispatcher::new(io, BCodec(1), Pipeline::new((), Srv(items.clone())));
-    spawn(async move {
-        let _ = disp.await;
-    });
+    let (io, items) = large_dispatcher(server, IoConfig::new(), BCodec(1), 0);
 
     client.write("abc");
     sleep(Millis(50)).await;
-    assert_eq!(ioref.read_dst_size(), 0);
+    assert_eq!(io.read_dst_size(), 0);
+    assert_eq!(&items.borrow()[..], b"aE");
+
+    client.remote_buffer_cap(1024);
+    client.write("d");
+    sleep(Millis(50)).await;
+    assert_eq!(io.write_outstanding(), 3072);
     assert_eq!(&items.borrow()[..], b"aE");
 
     client.remote_buffer_cap(65536);
     let mut expected = vec![b'x'; 4096];
-    expected.extend_from_slice(b"bc");
+    expected.extend_from_slice(b"bcd");
     assert_eq!(read_n(&client, expected.len()).await, expected);
-    assert_eq!(&items.borrow()[..], b"aEDbc");
+    assert_eq!(&items.borrow()[..], b"aEDbcd");
+}
+
+/// STATEMENT: With `read_during_backpressure()`, queued and new frames are called during write
+/// backpressure until the allowed output is added, the other frames wait for the release.
+///
+/// HOW:
+/// - Allow two extra bytes, block the peer, and send two frames at once. The first is answered
+///   with 4 KiB, four times the write-backpressure mark, the others are echoed.
+/// - Verify the second frame is called after `WBackPressureEnabled`.
+/// - Send two more frames, verify only the first of them is called, and that a fifth frame stays
+///   in the read buffer.
+/// - Let the peer read and verify `WBackPressureDisabled` comes before the waiting frames, and
+///   all frames are answered in order.
+#[ntex::test]
+async fn frames_are_called_during_write_backpressure() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let (io, items) = large_dispatcher(server, IoConfig::new(), BCodec(1), 2);
+
+    client.write("ab");
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aEb");
+
+    client.write("cd");
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aEbc");
+    assert_eq!(io.write_outstanding(), 4098);
+    assert_eq!(io.read_dst_size(), 0);
+
+    client.write("e");
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aEbc");
+    assert_eq!(io.read_dst_size(), 1);
+
+    client.remote_buffer_cap(65536);
+    let mut expected = vec![b'x'; 4096];
+    expected.extend_from_slice(b"bcde");
+    assert_eq!(read_n(&client, expected.len()).await, expected);
+    assert_eq!(&items.borrow()[..], b"aEbcDde");
+}
+
+/// STATEMENT: With `read_during_backpressure()`, a service that is not ready gets no frames during
+/// write backpressure. Reading resumes once it is ready, up to the same output limit.
+///
+/// HOW:
+/// - Use 8 KiB responses and allow 24 KiB more output, three responses, during backpressure.
+/// - Block the peer, enable backpressure with the first response and verify the second frame is
+///   called.
+/// - Close the readiness gate, send a third frame and the first half of a fourth one, and verify
+///   no call is started.
+/// - Open the gate and verify the third frame is called, then the fourth one once the rest of it
+///   arrives.
+/// - Send a fifth frame and verify it waits: the pause did not raise the limit.
+#[ntex::test]
+async fn service_pause_during_write_backpressure() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let (disp, gate, events) = write_dispatcher(server, IoConfig::new(), 8192);
+    let disp = disp.read_during_backpressure(3 * 8192);
+    let shared = disp.inner.shared.clone();
+    spawn(async move {
+        let _ = disp.await;
+    });
+
+    client.write("12345678");
+    sleep(Millis(50)).await;
+    assert_eq!(&events.borrow()[..], &["item", "bp-on"]);
+    client.write("12345678");
+    sleep(Millis(50)).await;
+    assert_eq!(&events.borrow()[..], &["item", "bp-on", "item"]);
+
+    let (open, rx) = oneshot::channel::<()>();
+    gate.close(rx);
+    client.write("123456781234");
+    sleep(Millis(50)).await;
+    assert_eq!(shared.inflight.get(), 0);
+    assert_eq!(events.borrow().len(), 3);
+
+    drop(open);
+    sleep(Millis(50)).await;
+    assert_eq!(&events.borrow()[3..], &["item"]);
+
+    client.write("5678");
+    sleep(Millis(50)).await;
+    assert_eq!(&events.borrow()[3..], &["item", "item"]);
+
+    client.write("12345678");
+    sleep(Millis(50)).await;
+    assert_eq!(events.borrow().len(), 5);
+}
+
+/// STATEMENT: With `read_during_backpressure()`, a frame larger than the read-backpressure mark
+/// is read completely during write backpressure.
+///
+/// HOW:
+/// - Set a 4 KiB read-backpressure mark and use 64 KiB frames.
+/// - Block the peer and enable write backpressure with the response to the first frame.
+/// - Send another frame and verify it is called while the peer is still blocked.
+#[ntex::test]
+async fn large_frame_during_write_backpressure() {
+    const SIZE: usize = 65536;
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let cfg = IoConfig::new()
+        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+        .set_read_backpressure(BytePageSize::Size4.capacity());
+    let (_, items) = large_dispatcher(server, cfg, BCodec(SIZE), SIZE);
+
+    client.write(vec![b'a'; SIZE]);
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aE");
+
+    client.write(vec![b'b'; SIZE]);
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aEb");
+}
+
+/// STATEMENT: A decoder error found during write backpressure stops the dispatcher after the
+/// frames decoded before it are called, without waiting for the release.
+///
+/// HOW:
+/// - With `read_during_backpressure()`, block the peer and enable backpressure with the first
+///   frame.
+/// - Send two frames and a rejected byte at once through `XCodec`.
+/// - Verify both frames and then the stop are delivered while the peer is still blocked, and the
+///   close reason is `CloseReason::Decoder`.
+#[ntex::test]
+async fn decoder_error_during_write_backpressure() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let (io, items) = large_dispatcher(server, IoConfig::new(), XCodec, 1024);
+
+    client.write("a");
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aE");
+
+    client.write("bcx");
+    sleep(Millis(50)).await;
+    assert_eq!(&items.borrow()[..], b"aEbc!");
+    assert_eq!(io.close_reason(), Some(CloseReason::Decoder));
 }
 
 /// STATEMENT: A decoder error found behind queued frames stops the dispatcher only after those
@@ -4223,6 +4388,54 @@ async fn read_rate_stopped_during_write_backpressure() {
         client.write("1");
     }
     assert_eq!(&events.borrow()[..], &["item", "bp-on"]);
+}
+
+/// STATEMENT: Frame-read progress follows the frames decoded during write backpressure, while
+/// the write timeout keeps the dispatcher timer.
+///
+/// HOW:
+/// - With `read_during_backpressure()` and a frame read rate, block the peer and send a frame and
+///   the first half of the next one. The response to the first frame enables backpressure.
+/// - Complete the second frame and verify it is called and no partial frame is tracked.
+/// - Send two bytes of a third frame and verify they are tracked as a new frame.
+/// - After each step, verify the write timer is still armed.
+#[ntex::test]
+async fn frame_read_progress_during_write_backpressure() {
+    async fn run(disp: &mut Dispatcher<BCodec, ()>) -> timer::ReadPhase {
+        for _ in 0..3 {
+            sleep(Millis(25)).await;
+            assert!(lazy(|cx| Pin::new(&mut *disp).poll(cx)).await.is_pending());
+        }
+        assert_eq!(disp.inner.timers.active, Timer::Write);
+        disp.inner.timers.read
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let cfg = IoConfig::new()
+        .set_write_timeout(Seconds(10))
+        .set_frame_read_rate(Seconds(1), Seconds(5), 1);
+    let (disp, _, events) = write_dispatcher(server, cfg, 8192);
+    let mut disp = disp.read_during_backpressure(65536);
+    let reading = |bytes| {
+        timer::ReadPhase::ReadingFrame(timer::ReadProgress {
+            remains: bytes,
+            consumed: bytes,
+            max_timeout: Seconds(5),
+        })
+    };
+
+    client.write("123456781234");
+    assert_eq!(run(&mut disp).await, reading(4));
+    assert_eq!(&events.borrow()[..], &["item", "bp-on"]);
+
+    client.write("5678");
+    assert_eq!(run(&mut disp).await, timer::ReadPhase::Idle);
+    assert_eq!(&events.borrow()[..], &["item", "bp-on", "item"]);
+
+    client.write("12");
+    assert_eq!(run(&mut disp).await, reading(2));
+    assert_eq!(&events.borrow()[..], &["item", "bp-on", "item"]);
 }
 
 /// Codec that fails to encode, and to decode input containing `!`.

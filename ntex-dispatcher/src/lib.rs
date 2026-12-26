@@ -113,7 +113,8 @@
 //!   still count as progress. [`Dispatcher::skip_first_frame_timeout`] lets
 //!   the peer stay silent until it starts the first frame.
 //! - [`set_write_backpressure`](ntex_io::IoConfig::set_write_backpressure)
-//!   sets the output watermark that pauses normal frame dispatch.
+//!   sets the output watermark that pauses normal frame dispatch, see also
+//!   [`Dispatcher::read_during_backpressure`].
 //!   [`set_write_timeout`](ntex_io::IoConfig::set_write_timeout) limits how
 //!   long each backpressure period may last, not how long an individual
 //!   response may take.
@@ -195,8 +196,9 @@ pub enum Control {
     /// Write backpressure has been enabled.
     ///
     /// Normal frame decoding pauses while outstanding output is above the
-    /// transport's release threshold. Already-started service calls continue
-    /// and can produce additional output.
+    /// transport's release threshold, unless
+    /// [`Dispatcher::read_during_backpressure`] is set. Already-started service
+    /// calls continue and can produce additional output.
     ///
     /// Followed by either [`Self::WBackPressureDisabled`] or a stop, see
     /// [`DispatchItem::Stop`].
@@ -304,7 +306,8 @@ pub enum Reason<U: Encoder + Decoder> {
 /// produces [`Control::WBackPressureEnabled`]. When enough output drains, the
 /// dispatcher produces [`Control::WBackPressureDisabled`] and resumes normal
 /// processing. Pending calls continue during backpressure and may add more
-/// output.
+/// output. [`Self::read_during_backpressure`] lets a protocol dispatch frames
+/// during backpressure too.
 /// Control and stop events use the same readiness-aware pipeline as frames,
 /// but are not constrained by the normal frame-admission limit. A service that
 /// is not ready gets only the current backpressure state when it becomes ready,
@@ -439,6 +442,11 @@ where
     leftover: Option<Leftover>,
     // write backpressure state last delivered to the service
     reported_backpressure: bool,
+    // output that may be added during write backpressure before frames wait
+    backpressure_extra: usize,
+    // outstanding output at which frames wait in the current write
+    // backpressure period, zero if they always wait
+    backpressure_limit: usize,
 }
 
 /// Input left when the peer is gone while the service is paused.
@@ -596,6 +604,8 @@ where
                 queued_stop: None,
                 leftover: None,
                 reported_backpressure: false,
+                backpressure_extra: 0,
+                backpressure_limit: 0,
             },
         }
     }
@@ -621,6 +631,31 @@ where
     pub fn max_inflight(mut self, max: u32) -> Self {
         assert!(max > 0, "max_inflight must be greater than zero");
         self.inner.max_inflight = max;
+        self
+    }
+
+    #[must_use]
+    /// Keeps dispatching frames during write backpressure until `extra` more
+    /// bytes of output are outstanding.
+    ///
+    /// By default frames wait until the output drains. If both peers do that
+    /// while they send to each other, neither reads what the other one sends
+    /// and the connection stalls. Set this for a protocol where a peer must
+    /// keep reading while it sends, for example to receive flow-control updates.
+    ///
+    /// `extra` is counted from the output outstanding when backpressure starts.
+    /// Once it is used up, frames wait until backpressure is released. This
+    /// bounds the replies buffered for a peer that sends requests but does not
+    /// read. Bulk data should not use up this allowance: its producers should
+    /// stop at [`Control::WBackPressureEnabled`] or wait for
+    /// [`IoRef::write_ready()`](ntex_io::IoRef::write_ready).
+    ///
+    /// Read-side timers do not run during backpressure, the write timeout does.
+    ///
+    /// The default is zero, frames always wait. Call this before the dispatcher
+    /// is first polled.
+    pub fn read_during_backpressure(mut self, extra: usize) -> Self {
+        self.inner.backpressure_extra = extra;
         self
     }
 
@@ -747,8 +782,7 @@ where
                                 next
                             } else if inner.shared.io.is_wr_backpressure() {
                                 // queued frames wait until the output drains
-                                inner.start_write_timer();
-                                inner.st = DispatcherState::Backpressure;
+                                inner.start_backpressure();
                                 Recv::Backpressure
                             } else {
                                 // frames queued by an earlier batch go first
@@ -778,12 +812,13 @@ where
                 }
                 // handle write back-pressure
                 DispatcherState::Backpressure => {
-                    match inner.poll_service(cx) {
+                    let ready = match inner.poll_service(cx) {
                         Poll::Ready(PollService::Ready) if !inner.reported_backpressure => {
                             inner.report_backpressure(true, cx);
                             continue;
                         }
-                        Poll::Ready(PollService::Ready | PollService::Backpressure) => {}
+                        Poll::Ready(PollService::Ready) => true,
+                        Poll::Ready(PollService::Backpressure) => false,
                         Poll::Ready(PollService::Continue) => continue,
                         // a paused service, at the in-flight limit or not ready,
                         // polls the io status, which releases backpressure
@@ -794,7 +829,7 @@ where
                             continue;
                         }
                         Poll::Pending => return Poll::Pending,
-                    }
+                    };
 
                     // check write timeout
                     if let Poll::Ready(IoStatusUpdate::Timeout) =
@@ -807,12 +842,17 @@ where
                     // suspends or resumes the write timeout on a filter pause
                     inner.start_write_timer();
 
-                    if let Err(err) = ready!(inner.shared.io.poll_flush(cx, false)) {
-                        inner.st = inner.stop(Reason::Io(Some(err)));
-                    } else {
-                        // Stops the write timeout when write backpressure is disabled.
-                        inner.stop_timer();
-                        inner.st = DispatcherState::Processing;
+                    match inner.shared.io.poll_flush(cx, false) {
+                        Poll::Ready(Ok(())) => {
+                            // Stops the write timeout when write backpressure is disabled.
+                            inner.stop_timer();
+                            inner.st = DispatcherState::Processing;
+                        }
+                        Poll::Ready(Err(err)) => {
+                            inner.st = inner.stop(Reason::Io(Some(err)));
+                        }
+                        Poll::Pending if ready && inner.recv_during_backpressure(cx) => {}
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
                 // deliver stop to service
@@ -1036,8 +1076,7 @@ where
             },
             Err(RecvError::WriteBackpressure) => {
                 // instruct write task to notify dispatcher when data is flushed
-                self.start_write_timer();
-                self.st = DispatcherState::Backpressure;
+                self.start_backpressure();
                 Recv::Backpressure
             }
             Err(RecvError::Decoder(err)) => self.decoder_error(err),
@@ -1050,6 +1089,75 @@ where
                 Recv::Stop(Reason::Io(err))
             }
         }
+    }
+
+    fn start_backpressure(&mut self) {
+        self.start_write_timer();
+        self.st = DispatcherState::Backpressure;
+        // counted from the current output, one large write can exceed the
+        // watermark by more than the allowance
+        self.backpressure_limit = if self.backpressure_extra == 0 {
+            0
+        } else {
+            let outstanding = self.shared.io.write_outstanding();
+            outstanding.saturating_add(self.backpressure_extra)
+        };
+    }
+
+    /// Returns `true` if frames wait until the output drains.
+    #[inline]
+    fn is_output_full(&self) -> bool {
+        let io = &self.shared.io;
+        io.is_wr_backpressure()
+            && (!matches!(self.st, DispatcherState::Backpressure)
+                || io.write_outstanding() >= self.backpressure_limit)
+    }
+
+    /// Dispatches a batch of frames during write backpressure, see
+    /// [`Dispatcher::read_during_backpressure`]. The service must be ready.
+    ///
+    /// Returns `false` if there is nothing to do until the dispatcher is woken,
+    /// by input or by the release of backpressure. A clean end of input is
+    /// handled after the release, the output can still drain.
+    #[inline(never)]
+    fn recv_during_backpressure(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.is_output_full() {
+            return false;
+        }
+
+        // frames queued by an earlier batch go first
+        if self.items.is_empty() && self.queued_stop.is_none() {
+            // `poll_service()` admits a batch only below `max_inflight`
+            let max = self
+                .max_inflight
+                .saturating_sub(self.shared.inflight.get())
+                .min(MAX_BATCH) as usize;
+            match self
+                .shared
+                .io
+                .decode_items(&self.shared.codec, &mut self.items, max)
+            {
+                Ok(decoded) => {
+                    self.update_read(decoded);
+                    if decoded.items == 0 {
+                        let input = self.shared.io.poll_read_more(cx);
+                        return matches!(input, Poll::Ready(Ok(Some(()))));
+                    }
+                }
+                Err(err) => self.queued_stop = Some(Reason::Decoder(err)),
+            }
+            // calls take frames from the end
+            self.items.reverse();
+        }
+
+        self.call_items(cx);
+        if self.items.is_empty()
+            && matches!(self.st, DispatcherState::Backpressure)
+            && let Some(reason) = self.queued_stop.take()
+        {
+            self.st = self.stop(reason);
+        }
+        true
     }
 
     /// Waits for input after the dispatched frames emptied the read buffer.
@@ -1090,7 +1198,7 @@ where
     ///
     /// The first call uses the readiness checked by `poll_service()`. Later
     /// calls are made while the pipeline readiness stays valid, an in-flight
-    /// slot is free and write backpressure is off, the other frames stay
+    /// slot is free and the output is not full, the other frames stay
     /// queued for the next readiness check or until the output drains. A
     /// call that fails at once stops the dispatcher and drops the queued
     /// frames.
@@ -1104,7 +1212,7 @@ where
             if !self.items.is_empty()
                 && (self.shared.inflight.get() >= self.max_inflight
                     || !self.shared.service.is_ready()
-                    || self.shared.io.is_wr_backpressure())
+                    || self.is_output_full())
             {
                 break;
             }
@@ -1207,9 +1315,8 @@ where
                     }
                     IoStatusUpdate::WriteBackpressure => {
                         if !matches!(self.st, DispatcherState::Backpressure) {
-                            self.start_write_timer();
+                            self.start_backpressure();
                         }
-                        self.st = DispatcherState::Backpressure;
                         Poll::Ready(PollService::Backpressure)
                     }
                 }
@@ -1261,8 +1368,8 @@ where
 
     /// Starts the write timeout when write backpressure is enabled.
     ///
-    /// Frames are not decoded during backpressure, so read-side timers are
-    /// stopped when no write timeout is configured. The timeout does not run
+    /// Read-side timers do not apply during backpressure, they are stopped
+    /// when no write timeout is configured. The timeout does not run
     /// while the filter chain is paused, it holds output back and the peer is
     /// not charged for it. The timeout starts over once the chain resumes.
     fn start_write_timer(&mut self) {
@@ -1287,8 +1394,9 @@ where
         }
     }
 
-    #[inline(never)]
-    fn update_timer_slow(&mut self, decoded: DecodedItems) {
+    /// Updates the read phase after a decode attempt. Returns `true` if the
+    /// attempt ended with a complete frame.
+    fn update_read(&mut self, decoded: DecodedItems) -> bool {
         let cfg = self.shared.io.cfg();
         if decoded.items != 0 {
             self.timers.update_read(cfg, true, 0, 0);
@@ -1300,6 +1408,12 @@ where
             self.timers
                 .update_read(cfg, false, decoded.remains as u32, decoded.consumed as u32);
         }
+        item
+    }
+
+    #[inline(never)]
+    fn update_timer_slow(&mut self, decoded: DecodedItems) {
+        let item = self.update_read(decoded);
 
         // the filter chain pauses reading, the peer is not charged for it
         if !item && self.shared.io.is_filter_paused() {
