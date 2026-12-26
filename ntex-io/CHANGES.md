@@ -1,5 +1,9 @@
 # Changes
 
+## [4.11.1] - unreleased
+
+* Add `IoRef::write_outstanding()`
+
 ## [4.11.0] - 2026-12-25
 
 * Add `IoRef::is_recv_ready()`
