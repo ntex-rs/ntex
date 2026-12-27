@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.2] - 2026-12-26
+## [4.12.2] - 2026-12-28
 
 * `Counter::acquire()` serves waiting tasks in order, later calls could overtake
   them for as long as the counter was busy; a released slot wakes only the next
