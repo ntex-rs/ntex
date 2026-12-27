@@ -382,9 +382,7 @@ mod tests {
         hello.resize(hello.len() + 24 * 1024, 0);
 
         for (protos, expected) in [(&[b"h2".to_vec()][..], false), (&[b"mqtt".to_vec()], true)] {
-            let (client, server) = IoTest::create();
-            client.remote_buffer_cap(64 * 1024);
-            server.remote_buffer_cap(64 * 1024);
+            let (client, server) = IoTest::pair();
             client.write(&hello);
             let io = Io::new(server, SharedCfg::new("SRV"));
             assert_eq!(offers_alpn(&io, protos).await.unwrap(), expected);

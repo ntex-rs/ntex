@@ -7,6 +7,13 @@
 * Add `IoRef::write_total()` and `IoRef::is_write_blocked()`. They show whether a
   slow peer still reads queued output
 
+* Add `IoTest::pair()`, `read_exact()`, `read_until()`, `closed()` and
+  `consumed()`
+
+* `IoTest` behaves more like a socket. `read()` reports a closed peer and read
+  errors, an aborted connection fails with `ConnectionReset`, and dropping a
+  clone no longer closes the endpoint
+
 ## [4.11.0] - 2026-12-25
 
 * Add `IoRef::is_recv_ready()`

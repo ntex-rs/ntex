@@ -156,9 +156,7 @@ mod tests {
         let run = |acceptor: SslAcceptor| {
             let connector = connector.clone();
             async move {
-                let (c, s) = IoTest::create();
-                c.remote_buffer_cap(1 << 20);
-                s.remote_buffer_cap(1 << 20);
+                let (c, s) = IoTest::pair();
                 let c_io = Io::new(c, SharedCfg::new("CLI"));
                 let s_io = Io::new(s, SharedCfg::new("SRV"));
                 let (cr, _sr) = join(

@@ -159,13 +159,6 @@ mod tests {
         Arc::new(cfg)
     }
 
-    fn pair() -> (IoTest, IoTest) {
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(1 << 20);
-        server.remote_buffer_cap(1 << 20);
-        (client, server)
-    }
-
     fn page_activity() -> (u64, u64) {
         let s = ntex_bytes::PageCacheMetrics::current().snapshot().total();
         (s.hits, s.misses)
@@ -182,7 +175,7 @@ mod tests {
     type ServerIo = Io<Layer<TlsServerFilter>>;
 
     async fn handshake_pair(alpn: bool, host: &str) -> (ClientIo, ServerIo) {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             TlsClientFilter::create(
                 Io::new(client, SharedCfg::new("CLI")),
@@ -265,7 +258,7 @@ mod tests {
     async fn handshake_callbacks_query_own_io() {
         use crate::utils::testing;
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let client = Io::new(client, SharedCfg::new("CLI"));
         let server = Io::new(server, SharedCfg::new("SRV"));
         let cli = testing::callback_io(client.get_ref());
@@ -346,7 +339,7 @@ mod tests {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify))
         .with_no_client_auth();
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             TlsClientFilter::create(
                 Io::new(client, SharedCfg::new("CLI")),
@@ -379,7 +372,7 @@ mod tests {
     ///   Check a reply, then verify that client shutdown gives the server EOF.
     #[ntex::test]
     async fn acceptor_and_connector() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let client = Rc::new(RefCell::new(Some(Io::new(client, SharedCfg::new("CLI")))));
 
         let acceptor = TlsAcceptor::from(Arc::unwrap_or_clone(server_config(true)));
@@ -494,6 +487,8 @@ mod tests {
     #[ntex::test]
     async fn shutdown_after_peer_disconnect() {
         let (client, server) = handshake_pair(false, "localhost").await;
+        // an io dropped with unsent session tickets resets the connection
+        server.flush(true).await.unwrap();
         client.close();
         // the peer goes away without sending its own close_notify
         drop(server);
@@ -528,7 +523,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         // Mid-record truncation: an incomplete TLS record followed by transport EOF.
-        let (c, s) = pair();
+        let (c, s) = IoTest::pair();
         let raw_server = s.clone();
         let (client, server) = join(
             TlsClientFilter::create(
@@ -544,6 +539,8 @@ mod tests {
         )
         .await;
         let (client, server) = (client.unwrap(), server.unwrap());
+        // an io dropped with unsent session tickets resets the connection
+        server.flush(true).await.unwrap();
         // Incomplete TLS 1.2 application_data record: the header claims 16 bytes, only 4 follow.
         raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
         drop(server);
@@ -727,7 +724,7 @@ mod tests {
     /// - Check a bounded client receive returns `InvalidData` instead of plaintext or EOF.
     #[ntex::test]
     async fn invalid_data_after_handshake() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let peer = server.clone();
         let (client, server) = join(
             TlsClientFilter::create(
@@ -765,7 +762,7 @@ mod tests {
     async fn connector_handshake_timeout() {
         use ntex_error::ErrorDiagnostic;
 
-        let (client, _server) = pair();
+        let (client, _server) = IoTest::pair();
         let client = Rc::new(RefCell::new(Some(Io::new(
             client,
             SharedCfg::new("IO")
@@ -803,7 +800,7 @@ mod tests {
     /// - Call the acceptor and check for `TimedOut` and released handshake capacity.
     #[ntex::test]
     async fn handshake_timeout() {
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(50))));
         let err = Pipeline::new((), TlsAcceptor::new(server_config(false)))
             .call(io)
@@ -820,7 +817,7 @@ mod tests {
     /// - Close the server during a connector call and check the call returns an error.
     #[ntex::test]
     async fn handshake_disconnect() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV"));
         let (res, ()) = join(
             TlsServerFilter::create(io, server_config(false), Millis::ZERO),
@@ -830,7 +827,7 @@ mod tests {
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 
         // client side, the error is reported by the connector
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let client = Rc::new(RefCell::new(Some(Io::new(client, SharedCfg::new("CLI")))));
         let connector =
             TlsConnector::<Connector<&str>>::new(Arc::unwrap_or_clone(client_config(false)))
@@ -852,7 +849,7 @@ mod tests {
     /// - Attempt the TLS handshake and check for `InvalidData`.
     #[ntex::test]
     async fn handshake_invalid_data() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV"));
         client.write(b"GET / HTTP/1.1\r\n\r\n");
         let err = TlsServerFilter::create(io, server_config(false), Millis::ZERO)
@@ -876,7 +873,7 @@ mod tests {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
         let acceptor = Pipeline::new((), TlsAcceptor::new(server_config(false)));
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(30_000))));
         let acceptor2 = acceptor.bind();
         let hnd = ntex::rt::spawn(async move { acceptor2.call(io).await });
@@ -895,7 +892,7 @@ mod tests {
         assert!(hnd.await.unwrap().is_err());
         assert!(lazy(|cx| acceptor.poll_ready(cx)).await.is_ready());
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
         let mut call = Box::pin(acceptor.call(io));
         assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
@@ -925,12 +922,12 @@ mod tests {
         MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
         let cfg = server_config(false);
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let mut first = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), cfg.clone()));
         assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
         assert_eq!(total(), 1);
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let mut second = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), cfg));
         assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
         assert_eq!(total(), 1);
@@ -967,12 +964,12 @@ mod tests {
         let held = MAX_SSL_ACCEPT_COUNTER.with(Counter::get);
         let svc = Pipeline::new((), NoReady(TlsAcceptor::new(server_config(false))));
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(20))));
         assert!(svc.call(io).await.is_err());
         assert_eq!(total(), 1);
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
         let mut call = Box::pin(svc.call(io));
         assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());

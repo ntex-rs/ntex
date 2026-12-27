@@ -16,6 +16,14 @@ const BIN: &[u8] = b"GET /test HTTP/1\r\n\r\n";
 const TEXT: &str = "GET /test HTTP/1\r\n\r\n";
 const BIN2: &[u8] = b"12345678901234561234567890123456";
 
+/// Writes `data` and waits until the peer's transport read it.
+async fn send(client: &IoTest, data: impl AsRef<[u8]>) {
+    client.write(data);
+    timeout(Millis(5_000), client.consumed())
+        .await
+        .expect("Input is not read");
+}
+
 /// STATEMENT: Connections and their references compare equal to themselves.
 ///
 /// HOW:
@@ -1068,8 +1076,7 @@ async fn read_more() {
     let item = io.with_read_dst(BytesMut::take);
     assert_eq!(item, Bytes::from_static(BIN));
 
-    client.write(TEXT);
-    sleep(Millis(50)).await;
+    send(&client, TEXT).await;
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_ready());
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_ready());
 }
@@ -1093,16 +1100,14 @@ async fn read_backpressure() {
     );
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
-    client.write(vec![b'x'; BytePageSize::Size4.capacity()]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_ready());
     assert!(io.flags().is_rd_backpressure());
     let _item = io.recv(&BytesCodec).await.ok().unwrap().unwrap();
     assert!(!io.flags().is_read_ready());
     assert!(!io.flags().is_rd_backpressure());
 
-    client.write(vec![b'x'; BytePageSize::Size4.capacity()]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_ready());
     assert!(io.flags().is_rd_backpressure());
     assert_eq!(io.read_more().await.unwrap(), Some(()));
@@ -1130,8 +1135,7 @@ async fn read_backpressure_metrics() {
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
     let size = BytePageSize::Size4.capacity();
-    client.write(vec![b'x'; size]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; size]).await;
     assert!(io.flags().is_rd_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure, 1);
@@ -1150,14 +1154,14 @@ async fn read_backpressure_metrics() {
     let time = m.read_backpressure_time;
 
     // drop under backpressure closes the period and clears gauges
-    client.write(vec![b'x'; size]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; size]).await;
     assert!(io.flags().is_rd_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure, 2);
     assert_eq!(m.read_backpressure_active, 1);
     assert_eq!(m.read_buffered, size);
 
+    sleep(Millis(50)).await;
     drop(io);
     sleep(Millis(10)).await;
     let m = metrics.snapshot();
@@ -1204,11 +1208,9 @@ async fn read_buffer_capacity_metrics() {
     assert_eq!(held(&m1), (0, 0, 0));
 
     // unconsumed input keeps a whole page
-    client.write(b"partial");
-    sleep(Millis(50)).await;
+    send(&client, b"partial").await;
     assert_eq!(held(&m1), (1, page, 7));
-    client.write(b"more");
-    sleep(Millis(50)).await;
+    send(&client, b"more").await;
     assert_eq!(held(&m1), (1, page, 11));
 
     // consumed input releases the buffer
@@ -1666,8 +1668,7 @@ async fn read_src_releases_read_backpressure() {
     );
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
-    client.write(vec![b'x'; BytePageSize::Size4.capacity()]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_rd_backpressure());
 
     // On a filterless Io the transport-facing source aliases the
@@ -1682,8 +1683,7 @@ async fn read_src_releases_read_backpressure() {
     assert!(!io.flags().is_read_paused());
 
     // reads resume
-    client.write(BIN2);
-    sleep(Millis(50)).await;
+    send(&client, BIN2).await;
     assert!(io.flags().is_read_ready());
 }
 
@@ -1706,8 +1706,7 @@ async fn with_buf_releases_read_backpressure() {
     );
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
-    client.write(vec![b'x'; BytePageSize::Size4.capacity()]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_rd_backpressure());
 
     let len = io
@@ -1725,8 +1724,7 @@ async fn with_buf_releases_read_backpressure() {
     assert!(!io.flags().is_read_paused());
 
     // reads resume
-    client.write(BIN2);
-    sleep(Millis(50)).await;
+    send(&client, BIN2).await;
     assert!(io.flags().is_read_ready());
 }
 
@@ -2802,8 +2800,7 @@ async fn shutdown_flushes_write_buf_with_read_backpressure() {
 
     // peer keeps sending, crossing the read high watermark,
     // read task gets paused with back-pressure enabled
-    client.write(vec![b'x'; BytePageSize::Size4.capacity()]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_paused());
     assert!(io.flags().is_rd_backpressure());
     assert_eq!(io.st().buffer.write_buf_size(), 13);
@@ -3215,8 +3212,8 @@ async fn intermediate_filter_output_reaches_transport() {
 
     client.write("ping");
     let _ = io.recv(&BytesCodec).await.unwrap();
-    sleep(Millis(50)).await;
-    assert!(client.read_any().starts_with(b"pong"));
+    let reply = timeout(Millis(5_000), client.read_exact(4)).await.unwrap();
+    assert_eq!(reply.unwrap(), "pong");
 }
 
 /// STATEMENT: Read-generated output pauses reads until written down to the release threshold.
@@ -4903,8 +4900,7 @@ async fn recv_item_waits_out_write_backpressure() {
     io.encode_slice(BIN2).unwrap();
     assert!(io.flags().is_wr_backpressure());
 
-    client.write("1234");
-    sleep(Millis(25)).await;
+    send(&client, "1234").await;
 
     let mut fut = io.recv_item(&codec);
     assert!(lazy(|cx| Pin::new(&mut fut).poll(cx)).await.is_pending());
@@ -4933,11 +4929,11 @@ async fn recv_item_wakes_itself_after_clearing_backpressure() {
         SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(16)),
     );
     io.encode_slice(BIN2).unwrap();
-    client.write("1234");
     client.remote_buffer_cap(1024);
-    sleep(Millis(25)).await;
+    send(&client, "1234").await;
 
-    assert_eq!(client.read_any(), Bytes::from_static(BIN2));
+    let output = timeout(Millis(5_000), client.read_exact(BIN2.len())).await;
+    assert_eq!(output.unwrap().unwrap(), BIN2);
     assert!(io.flags().is_wr_backpressure());
 
     let wake = std::sync::Arc::new(WakeCounter::default());
@@ -5016,8 +5012,7 @@ async fn recv_batch_decodes_up_to_max_items() {
     let io = Io::new(server, SharedCfg::new("SRV"));
     let codec = FixedSize(4);
 
-    client.write("0000111122223333444455");
-    sleep(Millis(25)).await;
+    send(&client, "0000111122223333444455").await;
 
     let mut items = Vec::new();
     assert_eq!(io.recv_batch(&codec, &mut items, 3).await.unwrap(), 3);
@@ -5042,8 +5037,7 @@ async fn recv_batch_waits_for_a_complete_item() {
 
     let mut fut = io.recv_batch(&codec, &mut items, 8);
     assert!(lazy(|cx| Pin::new(&mut fut).poll(cx)).await.is_pending());
-    client.write("12");
-    sleep(Millis(25)).await;
+    send(&client, "12").await;
     assert!(lazy(|cx| Pin::new(&mut fut).poll(cx)).await.is_pending());
 
     client.write("345678");
@@ -5065,8 +5059,7 @@ async fn recv_batch_keeps_items_decoded_before_codec_error() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("aabbxx");
-    sleep(Millis(25)).await;
+    send(&client, "aabbxx").await;
 
     let mut items = Vec::new();
     let res = io.recv_batch(&FailsAtX, &mut items, 8).await;
@@ -5087,8 +5080,7 @@ async fn recv_batch_decodes_eof_input_then_ends() {
     let io = Io::new(server, SharedCfg::new("SRV"));
     let codec = FixedSizeEof(4, Cell::new(0));
 
-    client.write("123456");
-    sleep(Millis(25)).await;
+    send(&client, "123456").await;
     client.close().await;
     sleep(Millis(25)).await;
 
@@ -5115,8 +5107,7 @@ async fn recv_batch_reports_truncated_stream() {
     let io = Io::new(server, SharedCfg::new("SRV"));
     let codec = FixedSize(4);
 
-    client.write("123456");
-    sleep(Millis(25)).await;
+    send(&client, "123456").await;
     client.close().await;
 
     let mut items = Vec::new();
@@ -5144,8 +5135,7 @@ async fn recv_batch_reports_timeout_before_decoding() {
     let io = Io::new(server, SharedCfg::new("SRV"));
     let codec = FixedSize(4);
 
-    client.write("12345678");
-    sleep(Millis(25)).await;
+    send(&client, "12345678").await;
     io.st().notify_timeout();
 
     let mut items = Vec::new();
@@ -5176,8 +5166,7 @@ async fn recv_batch_waits_out_write_backpressure() {
     io.encode_slice(BIN2).unwrap();
     assert!(io.flags().is_wr_backpressure());
 
-    client.write("12345678");
-    sleep(Millis(25)).await;
+    send(&client, "12345678").await;
 
     let mut items = Vec::new();
     let mut fut = io.recv_batch(&codec, &mut items, 8);
@@ -5217,8 +5206,7 @@ async fn decode_items_updates_read_state() {
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
     let size = BytePageSize::Size4.capacity();
-    client.write(vec![b'x'; size]);
-    sleep(Millis(50)).await;
+    send(&client, vec![b'x'; size]).await;
     assert!(io.flags().is_read_ready());
     assert!(io.flags().is_rd_backpressure());
 
@@ -5325,8 +5313,7 @@ async fn recv_reports_truncated_stream() {
     let io = Io::new(server, SharedCfg::new("SRV"));
 
     // a partial item, then the peer goes away
-    client.write("123");
-    sleep(Millis(25)).await;
+    send(&client, "123").await;
     client.close().await;
 
     let err = io.recv(&FixedSize(8)).await.err().unwrap();
@@ -5351,8 +5338,7 @@ async fn poll_recv_reports_truncated_stream() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("123");
-    sleep(Millis(25)).await;
+    send(&client, "123").await;
     client.close().await;
 
     let res = poll_fn(|cx| io.poll_recv(&FixedSize(8), cx)).await;
@@ -5383,8 +5369,7 @@ async fn poll_recv_reports_clean_eof_without_error() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("1234");
-    sleep(Millis(25)).await;
+    send(&client, "1234").await;
     client.close().await;
 
     let item = poll_fn(|cx| io.poll_recv(&FixedSize(4), cx)).await;
@@ -5405,8 +5390,7 @@ async fn recv_reports_clean_eof() {
     let io = Io::new(server, SharedCfg::new("SRV"));
 
     // a whole item, then the peer goes away
-    client.write("12345678");
-    sleep(Millis(25)).await;
+    send(&client, "12345678").await;
     client.close().await;
 
     assert_eq!(io.recv(&FixedSize(8)).await.unwrap().unwrap(), "12345678");
@@ -5447,15 +5431,13 @@ async fn recv_uses_decode_eof_after_eof() {
     let io = Io::new(server, SharedCfg::new("SRV"));
     let codec = FixedSizeEof(8, std::cell::Cell::new(0));
 
-    client.write("12345678");
-    sleep(Millis(25)).await;
+    send(&client, "12345678").await;
     assert_eq!(io.recv(&codec).await.unwrap().unwrap(), "12345678");
     // not at eof yet
     assert_eq!(codec.1.get(), 0);
 
     // a partial frame, then the peer goes away
-    client.write("123");
-    sleep(Millis(25)).await;
+    send(&client, "123").await;
     client.close().await;
 
     assert_eq!(io.recv(&codec).await.unwrap().unwrap(), "123");
@@ -5514,8 +5496,7 @@ async fn empty_read_buffer_is_not_decoded() {
     assert_eq!(io.decode_items(&codec, &mut items, 4).unwrap().items, 0);
     assert_eq!(codec.1.get(), 0);
 
-    client.write("12345678");
-    sleep(Millis(25)).await;
+    send(&client, "12345678").await;
     assert_eq!(io.recv_batch(&codec, &mut items, 4).await.unwrap(), 2);
     assert_eq!(items, ["1234", "5678"]);
     assert!(lazy(|cx| io.poll_recv(&codec, cx)).await.is_pending());
@@ -5610,8 +5591,7 @@ async fn recv_local_shutdown_is_not_truncation() {
 
     // undecodable input is left buffered, but the peer never closed and
     // the shutdown is started locally, so this is not a truncated stream
-    client.write("123");
-    sleep(Millis(25)).await;
+    send(&client, "123").await;
     io.close();
     sleep(Millis(25)).await;
 
@@ -5941,8 +5921,8 @@ async fn added_filter_output_for_buffered_input_is_written() {
     assert_eq!(io.read_dst_size(), 0);
     assert!(!io.flags().is_read_ready());
 
-    sleep(Millis(25)).await;
-    assert_eq!(client.read_any(), b"ping".as_ref());
+    let reply = timeout(Millis(5_000), client.read_exact(4)).await.unwrap();
+    assert_eq!(reply.unwrap(), "ping");
 }
 
 /// STATEMENT: Read backpressure enabled for buffered input is released when an added filter
@@ -6170,8 +6150,7 @@ async fn poll_recv_decode_reports_timeout_before_decoding() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("data");
-    sleep(Millis(25)).await;
+    send(&client, "data").await;
     io.st().notify_timeout();
 
     let res = lazy(|cx| io.poll_recv_decode(&BytesCodec, cx)).await;
@@ -6196,8 +6175,7 @@ async fn poll_recv_decode_reports_write_backpressure_before_decoding() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("data");
-    sleep(Millis(25)).await;
+    send(&client, "data").await;
     io.st().set_wr_backpressure();
 
     let res = lazy(|cx| io.poll_recv_decode(&BytesCodec, cx)).await;
@@ -6222,8 +6200,7 @@ async fn poll_recv_decode_closing_decodes_buffered_input() {
     client.remote_buffer_cap(1024);
     let io = Io::new(server, SharedCfg::new("SRV"));
 
-    client.write("data");
-    sleep(Millis(25)).await;
+    send(&client, "data").await;
     io.close();
     sleep(Millis(25)).await;
     io.st().notify_timeout();
@@ -6565,8 +6542,7 @@ async fn held_input_is_processed_on_resume() {
     // the input reaches the filter before it pauses, it is held in an
     // intermediate buffer
     gate.hold();
-    client.write(TEXT);
-    sleep(Millis(50)).await;
+    send(&client, TEXT).await;
     assert_eq!(io.with_read_dst(|buf| buf.len()), 0);
     gate.set(true);
     sleep(Millis(10)).await;

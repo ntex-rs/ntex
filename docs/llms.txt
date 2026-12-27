@@ -424,12 +424,11 @@ use ntex::io::testing::IoTest;
 
 #[ntex::test]
 async fn echo_in_memory() {
-    let (client, server) = IoTest::create();
-    client.remote_buffer_cap(1024);
+    let (client, server) = IoTest::pair();
     let _task = ntex::rt::spawn(echo(Io::from(server)));
 
     client.write(b"ping");
-    assert_eq!(client.read().await.unwrap(), b"ping"[..]);
+    assert_eq!(client.read_exact(4).await.unwrap(), b"ping"[..]);
 }
 ```
 

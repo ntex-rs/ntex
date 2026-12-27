@@ -119,9 +119,7 @@ mod tests {
         client: ClientConfig,
         host: &str,
     ) -> (io::Result<SchannelIo>, io::Result<SchannelIo>) {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         join(
             connect(Io::new(cli, SharedCfg::new("CLI")), host, client),
             accept_io(Io::new(srv, SharedCfg::new("SRV")), server),
@@ -328,9 +326,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         // Mid-record truncation (incomplete TLS record + transport EOF).
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let raw_server = srv.clone();
         let (client, server) = join(
             connect(
@@ -342,6 +338,8 @@ mod tests {
         )
         .await;
         let (client, server) = (client.unwrap(), server.unwrap());
+        // an io dropped with unsent session tickets resets the connection
+        server.flush(true).await.unwrap();
         raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
         drop(server);
         drop(raw_server);
@@ -350,6 +348,7 @@ mod tests {
 
         // Locally initiated shutdown succeeds even if peer drops without close_notify.
         let (client, server) = connected(&config, client_config(), "localhost").await;
+        server.flush(true).await.unwrap();
         client.close();
         drop(server);
         client.shutdown().await.unwrap();
@@ -825,9 +824,7 @@ mod tests {
             .add_extra_chain_cert(intermediate.0.clone())
             .unwrap();
         let acceptor = Pipeline::new((), crate::openssl::SslAcceptor::from(acceptor.build()));
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (client, server) = join(
             connect(
                 Io::new(cli, SharedCfg::new("CLI")),
@@ -859,9 +856,7 @@ mod tests {
             .unwrap()
             .into_ssl("localhost")
             .unwrap();
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (client, server) = join(
             crate::openssl::connect(Io::new(cli, SharedCfg::new("CLI")), ssl),
             accept_io(Io::new(srv, SharedCfg::new("SRV")), &config),
@@ -997,9 +992,7 @@ mod tests {
     #[ntex::test]
     async fn test_accept_split_client_hello() {
         let config = ServerConfig::new(identity()).unwrap();
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (mut conn, hello) = rustls_client();
 
         let client = async {
@@ -1024,9 +1017,7 @@ mod tests {
     #[ntex::test]
     async fn test_accept_buffered_client_hello() {
         let config = ServerConfig::new(identity()).unwrap();
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (mut conn, hello) = rustls_client();
 
         cli.write(&hello);
@@ -1054,9 +1045,7 @@ mod tests {
     #[ntex::test]
     async fn test_accept_key_update() {
         let config = ServerConfig::new(identity()).unwrap();
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (mut conn, hello) = rustls_client();
         cli.write(&hello);
 
@@ -1410,9 +1399,7 @@ mod tests {
         chunk: usize,
         tamper: Tamper,
     ) -> (io::Result<SchannelIo>, ClientEnd, Vec<Vec<u8>>) {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut conn = tls_rustls::ClientConnection::new(
             Arc::new(cfg),
             ServerName::try_from("localhost").unwrap(),
@@ -1457,7 +1444,8 @@ mod tests {
 
                 // the server's next flight
                 loop {
-                    let data = cli.read().await.unwrap();
+                    // a reset closes the connection too
+                    let data = cli.read().await.unwrap_or_default();
                     if data.is_empty() {
                         return (ClientEnd::ServerClosed, flights);
                     }
@@ -1849,9 +1837,7 @@ mod tests {
         server: bool,
         version: &'static tls_rustls::SupportedProtocolVersion,
     ) -> (SchannelIo, Peer) {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let (io, mut peer) = if server {
             let conn = tls_rustls::ClientConnection::new(
                 Arc::new(h2_config(version)),
@@ -1993,9 +1979,7 @@ mod tests {
     ///   handshake fails because `TLS_PARAMETERS` disables TLS 1.2.
     #[ntex::test]
     async fn test_client_min_version_enforced() {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut peer = Peer::new(srv, rustls_server(&tls_rustls::version::TLS12));
         let cfg = client_config().set_min_version(TlsVersion::Tls12);
         let (io, ()) = timeout(
@@ -2010,9 +1994,7 @@ mod tests {
         let io = io.unwrap();
         assert_eq!(io.query::<TlsVersion>().as_ref(), Some(&TlsVersion::Tls12));
 
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut srv_conn = rustls_server(&tls_rustls::version::TLS12);
         let cfg = client_config().set_min_version(TlsVersion::Tls13);
         let (cli_res, srv_res) = timeout(
@@ -2357,9 +2339,7 @@ mod tests {
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_close_notify_during_renegotiation() {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut peer = SslPeer::new(srv);
         let io = Io::new(cli, SharedCfg::new("SCHANNEL"));
         let (io, ()) = timeout(
@@ -2420,9 +2400,7 @@ mod tests {
     #[cfg(feature = "openssl")]
     #[ntex::test]
     async fn test_closed_rejects_tls12_renegotiation() {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut peer = SslPeer::new(srv);
         let io = Io::new(cli, SharedCfg::new("SCHANNEL"));
         let (io, ()) = timeout(
@@ -2630,9 +2608,7 @@ mod tests {
     #[cfg(feature = "openssl")]
     async fn order_renegotiation(during: bool) {
         let case = format!("during {during}");
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 22);
-        srv.remote_buffer_cap(1 << 22);
+        let (cli, srv) = IoTest::pair();
         let mut peer = SslPeer::new(srv);
         let io = Io::new(cli, SharedCfg::new("SCHANNEL"));
         let (io, ()) = timeout(
@@ -2698,9 +2674,7 @@ mod tests {
     /// Connects a schannel client to an OpenSSL TLS 1.2 server.
     #[cfg(feature = "openssl")]
     async fn openssl_pair() -> (SchannelIo, SslPeer) {
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let mut peer = SslPeer::new(srv);
         let io = Io::new(cli, SharedCfg::new("SCHANNEL"));
         let (io, ()) = timeout(
@@ -2913,9 +2887,7 @@ mod tests {
                 .unwrap()
                 .into_ssl("localhost")
                 .unwrap();
-            let (cli, srv) = IoTest::create();
-            cli.remote_buffer_cap(1 << 20);
-            srv.remote_buffer_cap(1 << 20);
+            let (cli, srv) = IoTest::pair();
             let mut peer = SslPeer::client(cli, ssl);
             let (server, ()) = timeout(
                 Millis(5_000),
@@ -3044,9 +3016,7 @@ mod tests {
                     .unwrap()
                     .into_ssl("localhost")
                     .unwrap();
-                let (cli, srv) = IoTest::create();
-                cli.remote_buffer_cap(1 << 20);
-                srv.remote_buffer_cap(1 << 20);
+                let (cli, srv) = IoTest::pair();
                 let mut peer = SslPeer::client(cli, ssl);
                 let (server, client) = timeout(
                     Millis(5_000),
@@ -3180,9 +3150,7 @@ mod tests {
         ];
 
         for (case, config, replace) in cases {
-            let (cli, srv) = IoTest::create();
-            cli.remote_buffer_cap(1 << 20);
-            srv.remote_buffer_cap(1 << 20);
+            let (cli, srv) = IoTest::pair();
             let mut peer = SslPeer::server(srv, |builder| {
                 builder.set_options(SslOptions::NO_SESSION_RESUMPTION_ON_RENEGOTIATION);
             });

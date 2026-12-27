@@ -82,9 +82,7 @@ async fn openssl_uses_global_allocator() {
         .into_ssl("localhost")
         .unwrap();
 
-    let (client, server) = IoTest::create();
-    client.remote_buffer_cap(1 << 20);
-    server.remote_buffer_cap(1 << 20);
+    let (client, server) = IoTest::pair();
     let (client, server) = join(
         connect(Io::new(client, SharedCfg::new("CLI")), ssl),
         acceptor.call(Io::new(server, SharedCfg::new("SRV"))),

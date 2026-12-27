@@ -778,13 +778,6 @@ pub(crate) mod tests {
         [leaf, intermediate, root]
     }
 
-    fn pair() -> (IoTest, IoTest) {
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(1 << 20);
-        server.remote_buffer_cap(1 << 20);
-        (client, server)
-    }
-
     fn tls_cfg(timeout: Millis) -> crate::TlsConfig {
         crate::TlsConfig {
             handshake_timeout: timeout,
@@ -809,7 +802,7 @@ pub(crate) mod tests {
     }
 
     async fn handshake_pair() -> (Io<Layer<SslFilter>>, Io<Layer<SslFilter>>) {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             connect(
                 Io::new(client, SharedCfg::new("CLI")),
@@ -841,7 +834,7 @@ pub(crate) mod tests {
     async fn handshake_callbacks_query_own_io() {
         use crate::utils::testing;
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let client = Io::new(client, SharedCfg::new("CLI"));
         let server = Io::new(server, SharedCfg::new("SRV"));
         let cli = testing::callback_io(client.get_ref());
@@ -959,7 +952,7 @@ pub(crate) mod tests {
             .into_ssl("localhost")
             .unwrap();
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             connect(Io::new(client, SharedCfg::new("CLI")), ssl),
             handshake(
@@ -1005,7 +998,7 @@ pub(crate) mod tests {
             .into_ssl("localhost")
             .unwrap();
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             connect(Io::new(client, SharedCfg::new("CLI")), ssl),
             accept(
@@ -1082,7 +1075,7 @@ pub(crate) mod tests {
         use ntex_net::connect::{Connect, ConnectError, Connector};
         use ntex_service::{Pipeline, fn_service};
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let client = Rc::new(RefCell::new(Some(Io::new(client, SharedCfg::new("CLI")))));
 
         let acceptor = SslAcceptor::from(acceptor(true)).clone();
@@ -1173,7 +1166,7 @@ pub(crate) mod tests {
             builder.build()
         };
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             connect(
                 Io::new(client, SharedCfg::new("CLI")),
@@ -1211,7 +1204,7 @@ pub(crate) mod tests {
     /// - Check the client's HTTP protocol and the absence of the server's `Servername`.
     #[ntex::test]
     async fn without_alpn_and_sni() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = join(
             connect(
                 Io::new(client, SharedCfg::new("CLI")),
@@ -1241,6 +1234,8 @@ pub(crate) mod tests {
     #[ntex::test]
     async fn shutdown_after_peer_disconnect() {
         let (client, server) = handshake_pair().await;
+        // an io dropped with unsent session tickets resets the connection
+        server.flush(true).await.unwrap();
         client.close();
         // the peer goes away without sending its own close_notify
         drop(server);
@@ -1277,7 +1272,7 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         // Mid-record truncation (incomplete TLS record + transport EOF).
-        let (c, s) = pair();
+        let (c, s) = IoTest::pair();
         let raw_server = s.clone();
         let (client, server) = join(
             connect(
@@ -1292,6 +1287,8 @@ pub(crate) mod tests {
         )
         .await;
         let (client, server) = (client.unwrap(), server.unwrap());
+        // an io dropped with unsent session tickets resets the connection
+        server.flush(true).await.unwrap();
         // Incomplete TLS 1.2 application_data record header claiming 16 bytes, only 4 sent.
         raw_server.write([23, 3, 3, 0, 16, 1, 2, 3, 4]);
         drop(server);
@@ -1300,7 +1297,7 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         // Truncation in the read that completes the client handshake.
-        let (c, s) = pair();
+        let (c, s) = IoTest::pair();
         let mut ssl = ssl::Ssl::new(acceptor(false).context()).unwrap();
         ssl.set_accept_state();
         let mut server = raw_stream(ssl);
@@ -1376,7 +1373,7 @@ pub(crate) mod tests {
         ssl.set_accept_state();
         let mut server = raw_stream(ssl);
 
-        let (c, s) = pair();
+        let (c, s) = IoTest::pair();
         let (client, tickets) = join(
             connect(
                 Io::new(c, SharedCfg::new("CLI")),
@@ -1406,7 +1403,7 @@ pub(crate) mod tests {
     /// - Check that receiving on the TLS client returns an error.
     #[ntex::test]
     async fn invalid_data_after_handshake() {
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let peer = server.clone();
         let (client, server) = join(
             connect(
@@ -1441,7 +1438,7 @@ pub(crate) mod tests {
         use ntex_net::connect::{Connect, ConnectError, Connector};
         use ntex_service::{Pipeline, fn_service};
 
-        let (client, _server) = pair();
+        let (client, _server) = IoTest::pair();
         let client = Rc::new(RefCell::new(Some(Io::new(
             client,
             SharedCfg::new("IO")
@@ -1487,7 +1484,7 @@ pub(crate) mod tests {
         use ntex_service::Pipeline;
 
         // timeout
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(50))));
         let err = Pipeline::new((), SslAcceptor::new(acceptor(false)))
             .call(io)
@@ -1497,21 +1494,21 @@ pub(crate) mod tests {
         crate::MAX_SSL_ACCEPT_COUNTER.with(|c| assert_eq!(c.total(), 0));
 
         // peer disconnects
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV"));
         let ssl = ssl::Ssl::new(acceptor(false).context()).unwrap();
         let (res, ()) = join(handshake(io, ssl, true), client.close()).await;
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 
         // invalid data
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV"));
         client.write(b"GET / HTTP/1.1\r\n\r\n");
         let ssl = ssl::Ssl::new(acceptor(false).context()).unwrap();
         assert!(handshake(io, ssl, true).await.is_err());
 
         // the error is reported by the connector
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(client, SharedCfg::new("CLI"));
         let cfg = SharedCfg::new("CLI").build();
         let (res, ()) = join(
@@ -1526,7 +1523,7 @@ pub(crate) mod tests {
         assert!(res.is_err());
 
         // a client handshake error flushes its TLS alert to the server
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let mut verifying = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
         verifying.set_verify(SslVerifyMode::PEER);
         let cli_ssl = verifying
@@ -1554,7 +1551,7 @@ pub(crate) mod tests {
         );
 
         // a session OpenSSL can't start fails without waiting for the peer
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let mut no_versions = ssl::SslConnector::builder(SslMethod::tls()).unwrap();
         no_versions
             .set_min_proto_version(Some(ssl::SslVersion::TLS1_3))
@@ -1595,7 +1592,7 @@ pub(crate) mod tests {
         crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
         let acceptor = Pipeline::new((), SslAcceptor::new(acceptor(false)));
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(30_000))));
         let acceptor2 = acceptor.bind();
         let hnd = ntex::rt::spawn(async move { acceptor2.call(io).await });
@@ -1614,7 +1611,7 @@ pub(crate) mod tests {
         assert!(hnd.await.unwrap().is_err());
         assert!(lazy(|cx| acceptor.poll_ready(cx)).await.is_ready());
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
         let mut call = Box::pin(acceptor.call(io));
         assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
@@ -1644,13 +1641,13 @@ pub(crate) mod tests {
         crate::MAX_SSL_ACCEPT_COUNTER.with(|c| c.set_capacity(1));
         let acceptor = acceptor(false);
 
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let ssl = ssl::Ssl::new(acceptor.context()).unwrap();
         let mut first = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), ssl));
         assert!(lazy(|cx| first.as_mut().poll(cx)).await.is_pending());
         assert_eq!(total(), 1);
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let ssl = ssl::Ssl::new(acceptor.context()).unwrap();
         let mut second = Box::pin(accept(Io::new(server, SharedCfg::new("SRV")), ssl));
         assert!(lazy(|cx| second.as_mut().poll(cx)).await.is_pending());
@@ -1689,12 +1686,12 @@ pub(crate) mod tests {
         let held = crate::MAX_SSL_ACCEPT_COUNTER.with(Counter::get);
         let svc = Pipeline::new((), NoReady(SslAcceptor::new(acceptor(false))));
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis(20))));
         assert!(svc.call(io).await.is_err());
         assert_eq!(total(), 1);
 
-        let (_client, server) = pair();
+        let (_client, server) = IoTest::pair();
         let io = Io::new(server, SharedCfg::new("SRV").add(tls_cfg(Millis::ZERO)));
         let mut call = Box::pin(svc.call(io));
         assert!(lazy(|cx| call.as_mut().poll(cx)).await.is_pending());
@@ -1729,9 +1726,7 @@ pub(crate) mod tests {
         connector.set_verify(SslVerifyMode::NONE);
         let connector = connector.build();
 
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(1 << 20);
-        server.remote_buffer_cap(1 << 20);
+        let (client, server) = IoTest::pair();
         let server = Io::new(server, SharedCfg::new("SRV"));
         let client = Io::new(client, SharedCfg::new("CLI"));
 
@@ -1817,9 +1812,7 @@ pub(crate) mod tests {
         connector.set_verify(SslVerifyMode::NONE);
         let connector = connector.build();
 
-        let (client, server) = IoTest::create();
-        client.remote_buffer_cap(1 << 20);
-        server.remote_buffer_cap(1 << 20);
+        let (client, server) = IoTest::pair();
         let peer = client.clone();
 
         let server = Io::new(

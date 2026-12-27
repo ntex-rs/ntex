@@ -152,9 +152,7 @@ mod tests {
             .danger_accept_invalid_certs(true)
             .set_alpn_protocols(&[b"h2"]);
 
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let connector = io_connector(
             TlsConnector::with_config(client),
             Io::new(cli, SharedCfg::new("CLI")),
@@ -202,9 +200,7 @@ mod tests {
         }
 
         let config = ServerConfig::new(Certificate::from_pkcs12(PFX, "ntex").unwrap()).unwrap();
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let connector = io_connector(
             TlsConnector::with_config(ClientConfig::new().danger_accept_invalid_certs(true)),
             Io::new(cli, SharedCfg::new("CLI")).add_filter(Passthrough),
@@ -241,9 +237,7 @@ mod tests {
     async fn test_schannel_connector_untrusted() {
         let config = ServerConfig::new(Certificate::from_pkcs12(PFX, "ntex").unwrap()).unwrap();
 
-        let (cli, srv) = IoTest::create();
-        cli.remote_buffer_cap(1 << 20);
-        srv.remote_buffer_cap(1 << 20);
+        let (cli, srv) = IoTest::pair();
         let connector = io_connector(TlsConnector::default(), Io::new(cli, SharedCfg::new("CLI")));
         let connector = Pipeline::new(SharedCfg::new("CLI").build(), connector);
         let (client, server) = join(
