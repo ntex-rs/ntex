@@ -291,13 +291,6 @@ fn sig_client(ecdsa: bool, tls12: bool) -> TlsClientConfig {
     })
 }
 
-fn pair() -> (IoTest, IoTest) {
-    let (client, server) = IoTest::create();
-    client.remote_buffer_cap(1 << 20);
-    server.remote_buffer_cap(1 << 20);
-    (client, server)
-}
-
 /// Runs the client handshake over `client` and the acceptor's handshake over `server`.
 async fn handshake_io<B: Backend, F: Filter>(
     acceptor: &TlsServerAcceptor<B>,
@@ -325,7 +318,7 @@ async fn handshake<B: Backend>(
     acceptor: &TlsServerAcceptor<B>,
     connector: &TlsConnector,
 ) -> (ClientResult, io::Result<ServerIo<B>>) {
-    let (client, server) = pair();
+    let (client, server) = IoTest::pair();
     handshake_io(
         acceptor,
         connector,
@@ -340,11 +333,10 @@ async fn handshake<B: Backend>(
 /// With `split`, the client's first chunk (its `ClientHello`) reaches the server in
 /// two parts, 20 ms apart. Returns the client and server ends.
 fn relay(split: bool) -> (IoTest, IoTest, Rc<Cell<usize>>) {
-    let (client, near) = pair();
-    let (far, server) = pair();
+    let (client, near) = IoTest::pair();
+    let (far, server) = IoTest::pair();
     let sent = Rc::new(Cell::new(0));
 
-    // each task keeps a clone of the other's endpoint: dropping any clone closes it
     let (from_client, to_server) = (near.clone(), far.clone());
     ntex::rt::spawn_detached(async move {
         let mut split = split;
@@ -432,7 +424,7 @@ fn client_hello(version: [u8; 2]) -> Vec<u8> {
 /// Sends [`client_hello`] for `version` and returns the server's first reply. The reply
 /// is empty if the server closes without sending one.
 async fn hello_reply<B: Backend>(acceptor: &TlsServerAcceptor<B>, version: [u8; 2]) -> Bytes {
-    let (client, server) = pair();
+    let (client, server) = IoTest::pair();
     client.write(client_hello(version));
     let (_, reply) = timeout(
         Millis(5_000),
@@ -566,7 +558,7 @@ async fn handshake_round_trip<B: Backend>() {
     round_trip(&client, &server).await;
 
     let pipeline: Pipeline<Io, ServerIo<B>, io::Error> = Pipeline::new((), acceptor.clone());
-    let (client, server) = pair();
+    let (client, server) = IoTest::pair();
     let (client, server) = timeout(
         Millis(5_000),
         join(
@@ -700,7 +692,7 @@ async fn accept_bad_hello<B: Backend>() {
             .alpn_mismatch(mismatch);
         let acceptor = acceptor::<B>(&cfg);
         for truncated in [false, true] {
-            let (client, server) = pair();
+            let (client, server) = IoTest::pair();
             if truncated {
                 client.write(&client_hello([3, 3])[..20]);
                 client.close().await;
@@ -1086,7 +1078,7 @@ async fn client_auth_issuer_hints<B: Backend>() {
         let mut client_config = (*built).clone();
         client_config.client_auth_cert_resolver = hints.clone();
         let client_config = std::sync::Arc::new(client_config);
-        let (client, server) = pair();
+        let (client, server) = IoTest::pair();
         let (client, server) = timeout(
             Millis(5_000),
             join(
@@ -1141,7 +1133,7 @@ fn empty_client_roots<B: Backend>() {
 /// - The accept fails with `TimedOut` within 3 s.
 async fn handshake_timeout<B: Backend>() {
     let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
-    let (_client, server) = pair();
+    let (_client, server) = IoTest::pair();
     let io = Io::new(
         server,
         SharedCfg::new("SRV")
@@ -1202,7 +1194,7 @@ async fn typed_layers<B: Backend>() {
 async fn tls_over_filter<B: Backend>() {
     let acceptor = acceptor::<B>(&TlsServerConfig::new(identity()));
     let reads = Rc::new(Cell::new(0));
-    let (client, server) = pair();
+    let (client, server) = IoTest::pair();
     let server = Io::new(server, SharedCfg::new("SRV")).map_filter(|inner| Passthrough {
         inner,
         reads: reads.clone(),
@@ -1850,7 +1842,7 @@ mod openssl {
     use std::time::{Duration, SystemTime};
 
     use foreign_types_shared::ForeignType;
-    use ntex_io::Io;
+    use ntex_io::{Io, testing::IoTest};
     use ntex_service::cfg::SharedCfg;
     use ntex_tls::server::{TlsServerAcceptor, TlsServerConfig};
     use ntex_tls::x509::{Certificate, KeyType};
@@ -1866,7 +1858,7 @@ mod openssl {
 
     use super::{
         ClientAuth, San, ServerIo, TwoCerts, acceptor, build_error, cipher_name, client_cfg,
-        client_pki, connector, handshake, identity, pair, round_trip, testgen, tls12_client,
+        client_pki, connector, handshake, identity, round_trip, testgen, tls12_client,
         x25519_client,
     };
     #[cfg(feature = "rustls")]
@@ -2115,7 +2107,7 @@ mod openssl {
                 // SAFETY: the session comes from a connection of the same context.
                 unsafe { ssl.set_session(&session).unwrap() };
             }
-            let (client, server) = pair();
+            let (client, server) = IoTest::pair();
             let (client, server) = timeout(
                 Millis(5_000),
                 join(
@@ -2847,7 +2839,7 @@ fn readiness_across_threads() {
             pipeline.ready().await.unwrap();
             assert!(pipeline.is_ready());
 
-            let (_client, server) = pair();
+            let (_client, server) = IoTest::pair();
             let mut accept = Box::pin(acceptor.accept(Io::new(server, SharedCfg::new("SRV"))));
             assert!(lazy(|cx| accept.as_mut().poll(cx)).await.is_pending());
             assert!(!pipeline.is_ready());

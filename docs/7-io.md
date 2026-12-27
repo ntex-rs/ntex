@@ -718,8 +718,8 @@ Use [`IoTest`] to test a codec, filter, or protocol service without opening
 sockets. It creates two connected in-memory transports. Each endpoint
 implements `IoStream`, so you can wrap it in `Io`.
 
-Writing to one endpoint supplies input to the other. The `read()` method
-collects bytes written back by the peer:
+Writing to one endpoint supplies input to the other. `read()` takes the bytes
+that have arrived from the peer, and `read_exact()` waits for a whole reply:
 
 ```rust
 use ntex::codec::BytesCodec;
@@ -728,11 +728,7 @@ use ntex::util::Bytes;
 
 #[ntex::test]
 async fn protocol_io() {
-    let (client, server) = IoTest::create();
-
-    // Allow the server transport to write to the client.
-    client.remote_buffer_cap(1024);
-
+    let (client, server) = IoTest::pair();
     let io = Io::from(server);
 
     client.write(b"request");
@@ -742,12 +738,21 @@ async fn protocol_io() {
     io.send(Bytes::from_static(b"response"), &BytesCodec)
         .await
         .unwrap();
-    assert_eq!(client.read().await.unwrap(), b"response"[..]);
+    assert_eq!(client.read_exact(8).await.unwrap(), b"response"[..]);
 }
 ```
 
-You can also force pending reads or inject read and write errors. Close either
-side, or constrain write capacity to exercise backpressure. For
-transport-query tests, set a peer address with `set_peer_addr()`.
+Wait for a condition instead of sleeping:
+
+- `read_exact()` and `read_until()` wait for a number of bytes or a pattern.
+- `consumed()` waits until the peer's transport read everything you wrote.
+- `closed()` waits until the peer has shut down.
+
+You can also close either side with `close()`, or inject errors with
+`read_error()`, `write_error()`, and `write_zero()`. To exercise backpressure,
+limit how much the peer may write with `remote_buffer_cap()`. If the peer aborts
+the connection, for example with [`IoRef::terminate`], reads fail with
+`ConnectionReset`. For transport-query tests, set a peer address with
+`set_peer_addr()`.
 
 [`IoTest`]: https://docs.ntex.rs/api/ntex/io/testing/struct.IoTest.html

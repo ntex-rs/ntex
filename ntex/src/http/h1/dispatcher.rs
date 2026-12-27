@@ -1646,6 +1646,30 @@ mod tests {
         nio::IoConfig::new().set_write_backpressure(64 * 1024)
     }
 
+    /// Writes `data` and waits until the peer's transport read it.
+    async fn send(client: &IoTest, data: impl AsRef<[u8]>) {
+        client.write(data);
+        timeout(Millis(5_000), client.consumed())
+            .await
+            .expect("Input is not read");
+    }
+
+    /// Reads a response with a body of `size` bytes.
+    async fn read_response(client: &IoTest, size: usize) -> Bytes {
+        let read = async {
+            let mut buf = BytesMut::from(client.read_until("\r\n\r\n").await.unwrap());
+            buf.extend_from_slice(&client.read_exact(size).await.unwrap());
+            buf.freeze()
+        };
+        timeout(Millis(5_000), read).await.expect("No response")
+    }
+
+    /// Reads a response without a body and checks that its status is 200.
+    async fn read_ok(client: &IoTest) {
+        let res = read_response(client, 0).await;
+        assert!(res.starts_with(b"HTTP/1.1 200 OK\r\n"), "{res:?}");
+    }
+
     /// Polls `f` until it returns `true` or `max` elapses.
     async fn wait_until(max: Millis, f: impl Fn() -> bool) {
         let mut left = max.0;
@@ -1757,8 +1781,7 @@ mod tests {
         let service = Rc::new(ReadinessService::default());
         service.available.set(true);
         let mut h1 = h1(server, service.clone());
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.codec.is_reading_hdrs());
         assert_eq!(h1.inner.timers.active, Timer::Headers);
@@ -1809,8 +1832,11 @@ mod tests {
         let service = Rc::new(ReadinessService::default());
         service.available.set(true);
         let mut h1 = h1(server, service.clone());
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(service.calls.get(), 1);
         assert!(!service.available.get());
@@ -1969,8 +1995,7 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(matches!(h1.st, State::CallPublish { .. }));
         assert_eq!(calls.get(), 1);
@@ -2132,8 +2157,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\npart");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\npart",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         sleep(Millis(50)).await;
         assert!(result.borrow().is_none());
@@ -2157,8 +2185,7 @@ mod tests {
         let (client, server) = IoTest::create();
         let (mut h1, mut rx) = exhausted_payload_h1(server, 1);
 
-        client.write("test");
-        sleep(Millis(50)).await;
+        send(&client, "test").await;
         let res = lazy(|cx| h1.inner.poll_request_payload_inner(cx)).await;
         assert!(matches!(res, Poll::Ready(Ok(()))));
         assert!(h1.inner.payload.is_none());
@@ -2171,8 +2198,7 @@ mod tests {
         let (client, server) = IoTest::create();
         let (mut h1, mut rx) = exhausted_payload_h1(server, 1);
 
-        client.write("te");
-        sleep(Millis(50)).await;
+        send(&client, "te").await;
         let res = lazy(|cx| h1.inner.poll_request_payload_inner(cx)).await;
         assert!(matches!(
             res,
@@ -2285,8 +2311,7 @@ mod tests {
         h1.inner.timers.progress.period = Seconds(3);
         h1.inner.timers.progress.max_timeout = Seconds(2);
 
-        client.write("te");
-        sleep(Millis(50)).await;
+        send(&client, "te").await;
         let res = lazy(|cx| h1.inner.poll_request_payload_inner(cx)).await;
         assert!(matches!(res, Poll::Ready(Ok(()))));
         assert!(h1.inner.payload.is_some());
@@ -2306,8 +2331,7 @@ mod tests {
         let (mut h1, mut rx) = exhausted_payload_h1(server, 1000);
         h1.inner.timers.progress.max_timeout = Seconds(4);
 
-        client.write("te");
-        sleep(Millis(50)).await;
+        send(&client, "te").await;
         let res = lazy(|cx| h1.inner.poll_request_payload_inner(cx)).await;
         assert!(matches!(
             res,
@@ -2325,8 +2349,7 @@ mod tests {
         let (mut h1, _rx) = exhausted_payload_h1(server, 1);
         h1.inner.timers.progress.max_timeout = Seconds(4);
 
-        client.write("te");
-        sleep(Millis(50)).await;
+        send(&client, "te").await;
         let res = lazy(|cx| h1.inner.poll_request_payload_inner(cx)).await;
         assert!(matches!(res, Poll::Ready(Ok(()))));
         assert!(h1.inner.payload.is_some());
@@ -2367,8 +2390,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n",
+        )
+        .await;
         h1.inner.io.notify_timeout();
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
@@ -2409,20 +2435,21 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\n",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
-        client.write("body");
-        sleep(Millis(50)).await;
+        send(&client, "body").await;
         h1.inner.io.notify_timeout();
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
         assert!(h1.inner.io.is_active());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         client.close().await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
@@ -2467,13 +2494,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         h1.inner.io.notify_timeout();
         let res = timeout(Millis(3000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
@@ -2512,16 +2537,13 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET /first HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET /first HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         let partial = "GET /next HTTP/1.1\r\nhost: example.com";
-        client.write(partial);
-        sleep(Millis(50)).await;
+        send(&client, partial).await;
         h1.inner.io.notify_timeout();
 
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
@@ -2530,11 +2552,9 @@ mod tests {
         assert_eq!(h1.inner.timers.progress.consumed, partial.len() as u32);
         assert!(h1.inner.io.is_active());
 
-        client.write("\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         client.close().await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
@@ -2578,17 +2598,14 @@ mod tests {
                     DispatcherConfig::default(),
                 );
 
-                client.write(format!("{POST}{first}"));
-                sleep(Millis(50)).await;
+                send(&client, format!("{POST}{first}")).await;
                 assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-                sleep(Millis(50)).await;
-                assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+                read_ok(&client).await;
                 assert_eq!(h1.inner.timers.active, Timer::KeepAlive, "{first:?}");
                 let hnd = h1.inner.io.timer_handle();
 
                 for line in lines {
-                    client.write(*line);
-                    sleep(Millis(50)).await;
+                    send(&client, *line).await;
                     assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
                     assert_eq!(h1.inner.timers.active, Timer::KeepAlive, "{lines:?}");
                     assert_eq!(h1.inner.io.timer_handle(), hnd, "{lines:?}");
@@ -2604,16 +2621,13 @@ mod tests {
                         Some(nio::CloseReason::KeepAlive)
                     );
                 } else {
-                    client.write("\nGET / HTTP/1.1\r\n");
-                    sleep(Millis(50)).await;
+                    send(&client, "\nGET / HTTP/1.1\r\n").await;
                     assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
                     assert_eq!(h1.inner.timers.active, Timer::Headers, "{lines:?}");
 
-                    client.write("host: a\r\n\r\n");
-                    sleep(Millis(50)).await;
+                    send(&client, "host: a\r\n\r\n").await;
                     assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-                    sleep(Millis(50)).await;
-                    assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+                    read_ok(&client).await;
                 }
             }
         }
@@ -2652,27 +2666,25 @@ mod tests {
         // the decoder consumes the start line of the next request before
         // write backpressure is reported
         let partial = "GET /next HTTP/1.1\r\nhost: example.com";
-        client.write(format!(
-            "GET /first HTTP/1.1\r\nhost: localhost\r\n\r\n{partial}"
-        ));
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            format!("GET /first HTTP/1.1\r\nhost: localhost\r\n\r\n{partial}"),
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
         assert_ne!(h1.inner.timers.active, Timer::Headers);
 
         client.remote_buffer_cap(1024);
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(!h1.inner.io.is_wr_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Headers);
         assert_eq!(h1.inner.timers.progress.consumed, partial.len() as u32);
 
-        client.write("\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         client.close().await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
@@ -2731,15 +2743,12 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
 
-        client.write("GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET /slow HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Idle);
 
@@ -2757,11 +2766,9 @@ mod tests {
         assert!(h1.inner.io.is_active());
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         client.close().await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
@@ -2787,8 +2794,7 @@ mod tests {
         assert!(!h1.inner.io.timer_handle().is_set());
         assert!(h1.inner.io.is_active());
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::ClientTimeout);
         assert!(!h1.inner.io.timer_handle().is_set());
@@ -2797,11 +2803,9 @@ mod tests {
         assert!(!h1.inner.io.timer_handle().is_set());
         assert!(h1.inner.io.is_active());
 
-        client.write("\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
 
         client.close().await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
@@ -2818,15 +2822,12 @@ mod tests {
         client.remote_buffer_cap(1024);
         let mut h1 = keepalive_h1(server);
 
-        client.write("GET /first HTTP/1.1\r\nhost: localhost\r\n\r\nGET /next HTTP/1.1\r\nhost: localhost\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET /first HTTP/1.1\r\nhost: localhost\r\n\r\nGET /next HTTP/1.1\r\nhost: localhost\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
 
-        client.write("host: example.com");
-        sleep(Millis(50)).await;
+        send(&client, "host: example.com").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::KeepAlive);
 
@@ -2896,25 +2897,21 @@ mod tests {
         let mut h1 = client_timeout_h1(server);
 
         for data in ["", "\r\n"] {
-            client.write(data);
-            sleep(Millis(50)).await;
+            send(&client, data).await;
             assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
             assert_eq!(h1.inner.timers.active, Timer::ClientTimeout);
         }
 
         let partial = "GET / HTTP/1.1\r\nhost: localhost\r\n";
-        client.write(partial);
-        sleep(Millis(50)).await;
+        send(&client, partial).await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Headers);
         assert_eq!(h1.inner.timers.progress.consumed, partial.len() as u32);
         assert_eq!(h1.inner.timers.progress.max_timeout, Seconds(4));
 
-        client.write("\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        sleep(Millis(50)).await;
-        assert!(client.read_any().starts_with(b"HTTP/1.1 200 OK\r\n"));
+        read_ok(&client).await;
     }
 
     /// STATEMENT: First request bytes take precedence over a simultaneous initial client timeout.
@@ -2928,8 +2925,7 @@ mod tests {
         let mut h1 = client_timeout_h1(server);
 
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n").await;
         h1.inner.io.notify_timeout();
 
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
@@ -2968,8 +2964,7 @@ mod tests {
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_active());
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(poll_fn(|cx| Pin::new(&mut h1).poll(cx)).await.is_ok());
 
         let buf = client.read_any();
@@ -3289,8 +3284,11 @@ mod tests {
             async { Ok::<_, io::Error>(Response::Ok().body("x".repeat(4096))) }
         });
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n".repeat(REQUESTS));
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n".repeat(REQUESTS),
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
         assert!(calls.get() < REQUESTS, "{}", calls.get());
@@ -3557,9 +3555,8 @@ mod tests {
             "POST /spec HTTP/1.1\r\nhost: a\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\
              sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n",
         );
-        sleep(Millis(100)).await;
 
-        let buf = client.read_any();
+        let buf = read_response(&client, 0).await;
         assert!(buf.starts_with(b"HTTP/1.1 400 Bad Request\r\n"), "{buf:?}");
         assert_eq!(calls.get(), 0);
         client.close().await;
@@ -3651,9 +3648,8 @@ mod tests {
             ));
 
             client.write(req);
-            sleep(Millis(100)).await;
 
-            let buf = client.read_any();
+            let buf = read_response(&client, 0).await;
             assert!(
                 buf.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
                 "{req:?} {buf:?}"
@@ -4000,8 +3996,7 @@ mod tests {
             Rc::default(),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);
@@ -4026,8 +4021,7 @@ mod tests {
         client.remote_buffer_cap(0);
         let mut h1 = write_timeout_h1(server, HttpServiceConfig::new(), Rc::default());
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);
@@ -4100,8 +4094,7 @@ mod tests {
             Rc::default(),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Stopped);
 
@@ -4131,8 +4124,11 @@ mod tests {
             payload.clone(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::WriteWithPayload);
@@ -4167,8 +4163,11 @@ mod tests {
             payload.clone(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Payload);
         assert!(h1.inner.io.is_wr_backpressure());
@@ -4184,8 +4183,7 @@ mod tests {
         assert_eq!(h1.inner.timers.active, Timer::Payload);
         assert_ne!(h1.inner.timers.active, Timer::PayloadPaused);
 
-        client.write("ody");
-        sleep(Millis(50)).await;
+        send(&client, "ody").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         payload.borrow_mut().take();
@@ -4225,13 +4223,15 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\n\r\nb",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
 
-        client.write("ody");
-        sleep(Millis(50)).await;
+        send(&client, "ody").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         sleep(Millis(50)).await;
         assert!(h1.inner.io.is_wr_backpressure());
@@ -4283,8 +4283,7 @@ mod tests {
 
         // do not allow to write to socket
         client.remote_buffer_cap(0);
-        client.write("GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         // buf must be consumed
@@ -4341,8 +4340,7 @@ mod tests {
             Ok::<_, io::Error>(Response::Ok().message_body(Stream(false)))
         });
 
-        client.write("GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         // http message must be consumed
@@ -4401,8 +4399,7 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET /test HTTP/1.1\r\nHost: example.com");
-        sleep(Millis(50)).await;
+        send(&client, "GET /test HTTP/1.1\r\nHost: example.com").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.close().await;
@@ -4456,8 +4453,7 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("GET /test HTTP/1.1\r\nHost: example.com");
-        sleep(Millis(50)).await;
+        send(&client, "GET /test HTTP/1.1\r\nHost: example.com").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.read_error(io::Error::new(
@@ -4536,8 +4532,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         // Chunk framing is consumed without producing a payload item.
@@ -4661,8 +4660,7 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\nexpect: 100-continue\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 4\r\nexpect: 100-continue\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         sleep(Millis(50)).await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
@@ -4827,8 +4825,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.close().await;
@@ -4860,8 +4861,11 @@ mod tests {
             }
         });
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.close().await;
@@ -4901,8 +4905,11 @@ mod tests {
             }
         });
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.read_error(io::Error::new(
@@ -4941,8 +4948,11 @@ mod tests {
             DispatcherConfig::default(),
         );
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 10\r\n\r\nbody",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Payload);
         assert_eq!(h1.inner.timers.progress.consumed, 4);
@@ -4972,8 +4982,11 @@ mod tests {
             }
         });
 
-        client.write("POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(
+            &client,
+            "POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
+        )
+        .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
 
         client.write("invalid\r\n");
@@ -5455,9 +5468,11 @@ mod tests {
         });
 
         client.write("GET /test HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
-        let buf = client.read_any();
-        assert!(buf.ends_with(b"\r\n\r\n4\r\ndata\r\n0\r\n\r\n"), "{buf:?}");
+        let body = timeout(Millis(5_000), async {
+            client.read_until("\r\n\r\n").await.unwrap();
+            client.read_until("\r\n\r\n").await.unwrap()
+        });
+        assert_eq!(body.await.unwrap(), "4\r\ndata\r\n0\r\n\r\n");
     }
 
     /// STATEMENT: Write backpressure on the last chunk of a sized response delays transport shutdown.
@@ -7222,8 +7237,7 @@ mod tests {
             |msg| Ok(msg.ack()),
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: a\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(started.get());
 
@@ -7707,19 +7721,6 @@ mod tests {
         (gate, io)
     }
 
-    /// Reads a response with a body of `size` bytes.
-    async fn read_response(client: &IoTest, size: usize) -> Bytes {
-        let mut buf = BytesMut::new();
-        loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                && buf.len() - pos - 4 >= size
-            {
-                return buf.freeze();
-            }
-            buf.extend_from_slice(&client.read().await.unwrap());
-        }
-    }
-
     /// STATEMENT: Filter readiness pauses suspend keepalive timing until reading resumes.
     ///
     /// HOW:
@@ -7961,8 +7962,7 @@ mod tests {
             128 * 1024,
         );
 
-        client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        sleep(Millis(50)).await;
+        send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert!(h1.inner.io.is_wr_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);

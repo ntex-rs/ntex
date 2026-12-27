@@ -358,20 +358,13 @@ fn build_error<B: Backend>(cfg: &TlsClientConfig) -> io::Error {
     }
 }
 
-fn pair() -> (IoTest, IoTest) {
-    let (client, server) = IoTest::create();
-    client.remote_buffer_cap(1 << 20);
-    server.remote_buffer_cap(1 << 20);
-    (client, server)
-}
-
 /// Runs the connector's client handshake against `server` over an in-memory pair.
 async fn handshake<B: Backend>(
     connector: &TlsConnector<B>,
     host: &str,
     server: &Server,
 ) -> (ClientResult<B>, io::Result<Io<Sealed>>) {
-    let (client, srv) = pair();
+    let (client, srv) = IoTest::pair();
     timeout(
         Millis(5_000),
         join(
@@ -604,7 +597,7 @@ async fn service_call_normalizes_host<B: Backend>() {
     let pki = pki();
     let server = Server::plain(&pki);
     let cfg = TlsClientConfig::new().roots([pki.ca.clone()]);
-    let (client, srv) = pair();
+    let (client, srv) = IoTest::pair();
     let connector =
         connector::<B>(&cfg).connector(prepared(Io::new(client, SharedCfg::new("CLI"))));
     let pipeline = Pipeline::new(SharedCfg::new("CLI").build(), connector);
@@ -662,7 +655,7 @@ async fn readiness_forwarded<B: Backend>() {
 /// - Check that the call fails with `TimedOut`, tagged with the service's diagnostic
 ///   identity.
 async fn handshake_timeout<B: Backend>() {
-    let (client, _server) = pair();
+    let (client, _server) = IoTest::pair();
     let io = Io::new(
         client,
         SharedCfg::new("IO")
@@ -700,7 +693,7 @@ async fn invalid_host<B: Backend>(extra: &[&str]) {
     let connector = connector::<B>(&TlsClientConfig::new().danger_accept_invalid_certs(true));
     let long = "a".repeat(256);
     for host in [&["", long.as_str(), "a\0b"], extra].concat() {
-        let (client, _server) = pair();
+        let (client, _server) = IoTest::pair();
         let io = Io::new(client, SharedCfg::new("CLI"));
         let err = timeout(
             Millis(5_000),
@@ -1672,7 +1665,7 @@ mod schannel {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use ntex_io::Io;
+        use ntex_io::{Io, testing::IoTest};
         use ntex_service::cfg::SharedCfg;
         use ntex_util::future::join;
         use ntex_util::time::{Millis, timeout};
@@ -1783,7 +1776,7 @@ mod schannel {
                     .roots([other.ca.clone()])
                     .identity(client_id.clone()),
             );
-            let (cli_io, srv_io) = super::pair();
+            let (cli_io, srv_io) = IoTest::pair();
             let cli_cfg = SharedCfg::new("CLI").build();
             let (cli_res, srv_res) = timeout(
                 Millis(5_000),
@@ -1815,7 +1808,7 @@ mod schannel {
                     .roots([pki.ca.clone()])
                     .identity(client_id.clone()),
             );
-            let (cli_io, srv_io) = super::pair();
+            let (cli_io, srv_io) = IoTest::pair();
             let (cli_res, srv_res) = timeout(
                 Millis(5_000),
                 join(

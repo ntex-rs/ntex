@@ -345,7 +345,7 @@ request assertions alone do not cover those hooks.
 
 ## Test protocols with in-memory I/O
 
-`IoTest::create()` returns a connected pair of in-memory transports. Wrap the
+`IoTest::pair()` returns a connected pair of in-memory transports. Wrap the
 server end in `Io`, and use the client end to supply bytes and read replies.
 This exercises your protocol's real receive/send code without involving TCP.
 
@@ -361,22 +361,25 @@ async fn echo_once(io: Io) {
 
 #[ntex::test]
 async fn byte_protocol_echoes_in_memory() {
-    let (client, server) = IoTest::create();
-    client.remote_buffer_cap(1024);
+    let (client, server) = IoTest::pair();
     let task = ntex::rt::spawn(echo_once(Io::from(server)));
 
     client.write(b"ping");
-    assert_eq!(client.read().await.unwrap(), Bytes::from_static(b"ping"));
+    assert_eq!(client.read_exact(4).await.unwrap(), Bytes::from_static(b"ping"));
     task.await.unwrap();
 }
 ```
 
-Set `remote_buffer_cap` on the client to allow the server transport to write
-back. The default capacity is zero, so omitting it can leave an otherwise
-correct reply waiting for write capacity. `write` makes input available to
-the peer and wakes its reader; `read().await` waits for output. No sleep is
-needed to give the server task a chance to run. Retaining and awaiting the task
-also lets a panic in the protocol handler fail the test.
+`write` makes input available to the peer and wakes its reader. `read_exact`
+waits for a number of bytes, `read_until` for a pattern such as `\r\n\r\n`, and
+both fail if the server closes first. No sleep is needed to give the server task
+a chance to run. Retaining and awaiting the task also lets a panic in the
+protocol handler fail the test.
+
+To check state inside the server instead of a reply, use `consumed` to wait
+until its transport read your input, and `closed` to wait until it has shut
+down. `consumed` never completes while the server has paused reading, so put it
+in a `timeout`.
 
 `BytesCodec` passes through available byte chunks. It does not impose message
 boundaries, and neither TCP nor `IoTest::read` promises one read per application
@@ -385,9 +388,11 @@ feed an incomplete frame and then its remainder, and test several frames
 arriving together. Keep small decoder-only tests for invalid and truncated
 frames as well; those do not need an I/O task at all.
 
-`IoTest` can also inject transport failures with `read_error` and `write_error`,
-or constrain write capacity to exercise backpressure. Add those cases when
-your protocol handles them differently. The
+`IoTest` can also inject transport failures with `read_error` and `write_error`.
+To exercise backpressure, limit how much the server may write with
+`client.remote_buffer_cap(size)`. If the server aborts the connection, `read`
+returns `ConnectionReset`; after a normal close it returns empty bytes. Add those
+cases when your protocol handles them differently. The
 [I/O Abstraction Layer](./7-io.md#testing) chapter covers the transport and
 filter APIs used by these tests.
 

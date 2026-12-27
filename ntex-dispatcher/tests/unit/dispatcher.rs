@@ -23,7 +23,7 @@ async fn wait_until(max: Millis, f: impl Fn() -> bool) {
 
 /// Waits until the peer is closed, up to `max`.
 async fn wait_closed(client: &IoTest, max: Millis) {
-    wait_until(max, || client.is_closed()).await;
+    let _ = timeout(max, client.closed()).await;
 }
 
 pub(crate) struct State(IoRef);
@@ -929,21 +929,10 @@ where
     }
 }
 
-/// Reads until `n` bytes arrive or the peer closes.
-async fn read_n(client: &IoTest, n: usize) -> Vec<u8> {
-    let read = async {
-        let mut buf = Vec::new();
-        while buf.len() < n {
-            // a closed peer reads nothing
-            let chunk = client.read().await.unwrap();
-            if chunk.is_empty() {
-                break;
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        buf
-    };
-    timeout(Millis(1000), read).await.unwrap()
+/// Reads `n` bytes.
+async fn read_n(client: &IoTest, n: usize) -> Bytes {
+    let read = timeout(Millis(5_000), client.read_exact(n));
+    read.await.expect("No output").unwrap()
 }
 
 /// STATEMENT: Frames left in a batch when the service becomes unready are not called until it
