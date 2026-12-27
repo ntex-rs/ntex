@@ -78,6 +78,9 @@
 * client: Return `ClientError::H2` with the reason if an HTTP/2 stream is reset before
   the response, instead of "Unexpected h2 message"
 
+* client: A failed connect fails all requests waiting for the host if it has no
+  other connection, instead of each request trying to connect in turn
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit

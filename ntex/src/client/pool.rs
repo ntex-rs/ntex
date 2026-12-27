@@ -74,6 +74,8 @@ pub(super) struct Inner {
     stopped: bool,
     /// http/1 connections in use and connections being opened
     acquired: usize,
+    /// http/1 connections in use per host
+    in_use: HashMap<Key, usize>,
     available: HashMap<Key, VecDeque<AvailableConnection>>,
     h2: HashMap<Key, Vec<H2Client>>,
     connecting: HashSet<Key>,
@@ -92,6 +94,7 @@ impl ConnectionPool {
             cfg,
             stopped: false,
             acquired: 0,
+            in_use: HashMap::default(),
             available: HashMap::default(),
             h2: HashMap::default(),
             connecting: HashSet::default(),
@@ -389,6 +392,36 @@ impl Inner {
         }
     }
 
+    fn add_in_use(&mut self, key: &Key) {
+        *self.in_use.entry(key.clone()).or_default() += 1;
+    }
+
+    fn remove_in_use(&mut self, key: &Key) {
+        if let Some(num) = self.in_use.get_mut(key) {
+            *num -= 1;
+            if *num == 0 {
+                self.in_use.remove(key);
+            }
+        }
+    }
+
+    /// Removes the waiters that cannot be served after a failed connect, none
+    /// if the host has a connection that can become available to them.
+    fn take_unserved(&mut self, key: &Key) -> VecDeque<(Connect, Waiter)> {
+        if self.in_use.contains_key(key)
+            || self.available.contains_key(key)
+            || self.h2.contains_key(key)
+        {
+            VecDeque::new()
+        } else {
+            self.waiters
+                .borrow_mut()
+                .waiters
+                .remove(key)
+                .unwrap_or_default()
+        }
+    }
+
     /// Cleans up dropped waiters and wakes the pool task if waiters are left.
     fn check_availability(&mut self) {
         let mut waiters = self.waiters.borrow_mut();
@@ -545,7 +578,11 @@ fn open_connection(
                     key.authority,
                     err
                 );
-                let _ = tx.send(Err(err));
+                let waiters = inner.borrow_mut().take_unserved(&key);
+                let _ = tx.send(Err(err.clone()));
+                for (_, tx) in waiters {
+                    let _ = tx.send(Err(err.clone()));
+                }
             }
             Ok(io) => {
                 if inner.borrow().stopped {
@@ -660,7 +697,11 @@ impl OpenGuard {
     /// Keeps counting the established http/1 connection.
     fn consume(mut self) -> Acquired {
         let inner = self.inner.take().unwrap();
-        inner.borrow_mut().connecting.remove(&self.key);
+        {
+            let mut pool = inner.borrow_mut();
+            pool.connecting.remove(&self.key);
+            pool.add_in_use(&self.key);
+        }
         Acquired(self.key.clone(), inner)
     }
 }
@@ -681,7 +722,11 @@ pub(super) struct Acquired(Key, Rc<RefCell<Inner>>);
 
 impl Acquired {
     fn new(key: Key, inner: Rc<RefCell<Inner>>) -> Self {
-        inner.borrow_mut().acquired += 1;
+        {
+            let mut pool = inner.borrow_mut();
+            pool.acquired += 1;
+            pool.add_in_use(&key);
+        }
         Acquired(key, inner)
     }
 
@@ -719,6 +764,7 @@ impl Drop for Acquired {
     fn drop(&mut self) {
         let mut inner = self.1.borrow_mut();
         inner.acquired -= 1;
+        inner.remove_in_use(&self.0);
         // a key without idle connections is not kept
         if inner.available.get(&self.0).is_some_and(VecDeque::is_empty) {
             inner.available.remove(&self.0);
@@ -945,6 +991,231 @@ mod tests {
         assert_eq!(pool.0.inner.borrow().acquired, 3);
         drop((c3, c4, c5));
         assert_eq!(pool.0.inner.borrow().acquired, 0);
+    }
+
+    /// Pool with a connector that counts connects and, once `gate` is released,
+    /// fails them while `down` is set.
+    fn gated_pool(
+        cfg: ClientConfig,
+    ) -> (
+        Pipeline<Connect, Connection, Error<ConnectError>>,
+        ConnectionPool,
+        Rc<Gated>,
+    ) {
+        let state = Rc::new(Gated::default());
+        let state2 = state.clone();
+        let cfg = SharedCfg::new("C").add(cfg).build();
+        let pool = ConnectionPool::new(
+            ConnectorPipeline::new(boxed::service(fn_service(move |_| {
+                let state = state2.clone();
+                state.connects.set(state.connects.get() + 1);
+                let gate = state.gate.wait();
+                Box::pin(async move {
+                    let _ = gate.await;
+                    if state.down.get() {
+                        return Err(Error::from(ConnectError::Unresolved));
+                    }
+                    let (client, server) = IoTest::create();
+                    state.servers.borrow_mut().push(server);
+                    Ok(IoBoxed::from(nio::Io::new(client, SharedCfg::default())))
+                })
+            }))),
+            cfg.get(),
+        );
+        (Pipeline::new(cfg, pool.clone()), pool, state)
+    }
+
+    #[derive(Default)]
+    struct Gated {
+        gate: Condition,
+        down: Cell<bool>,
+        connects: Cell<usize>,
+        servers: RefCell<Vec<IoTest>>,
+    }
+
+    fn connect_to(uri: &str) -> Connect {
+        Connect {
+            uri: Url::try_from(uri).unwrap(),
+            addr: None,
+        }
+    }
+
+    async fn connected<F, T>(fut: F) -> T
+    where
+        F: Future<Output = Result<T, Error<ConnectError>>>,
+    {
+        crate::time::timeout(Millis(1000), fut)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// STATEMENT: A failed connect fails every request waiting for the host if the host has no connection, and does not affect other hosts or later requests.
+    ///
+    /// HOW:
+    /// - Queue three requests to one host behind a held connect, and one request to another address of the same host.
+    /// - Fail both connects and verify that all four requests fail after one connect per address.
+    /// - Let connects succeed and verify that the next request to the host connects.
+    #[crate::rt_test]
+    async fn failed_connect_fails_waiting_requests() {
+        let (pipe, pool, state) = gated_pool(ClientConfig::new());
+        let req = connect_to("http://localhost/test");
+        let other = Connect {
+            addr: Some("127.0.0.1:1".parse().unwrap()),
+            ..req.clone()
+        };
+
+        let mut reqs = [&req, &req, &req, &other].map(|req| Box::pin(pipe.call(req.clone())));
+        for fut in &mut reqs {
+            assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        }
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 2);
+
+        state.down.set(true);
+        state.gate.notify(());
+        for fut in reqs {
+            let res = crate::time::timeout(Millis(1000), fut).await.unwrap();
+            assert!(matches!(
+                res.err().as_deref(),
+                Some(ConnectError::Unresolved)
+            ));
+        }
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 2);
+        assert_eq!(pool.0.inner.borrow().acquired, 0);
+        assert!(pool.0.waiters.borrow().waiters.is_empty());
+
+        // the failure is not remembered
+        state.down.set(false);
+        state.gate.notify_and_lock(());
+        connected(pipe.call(req)).await;
+        assert_eq!(state.connects.get(), 3);
+    }
+
+    /// STATEMENT: A failed connect fails only its own request while another request uses an HTTP/1 connection to the host.
+    ///
+    /// HOW:
+    /// - Hold a new connection, then the same connection after reuse, and queue two requests behind a held connect.
+    /// - Fail the connect and verify that the second request stays pending and starts its own connect, which then succeeds.
+    /// - Close both connections, fail another connect, and verify that all requests waiting for it fail.
+    #[crate::rt_test]
+    async fn failed_connect_keeps_waiting_requests_of_h1_host() {
+        for reuse in [false, true] {
+            let (pipe, pool, state) = gated_pool(ClientConfig::new());
+            let req = connect_to("http://localhost/test");
+            let call = || Box::pin(pipe.call(req.clone()));
+
+            let mut fut = call();
+            assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+            sleep(Millis(10)).await;
+            state.gate.notify(());
+            let mut conn = connected(fut).await;
+            if reuse {
+                conn.release(false);
+                conn = connected(call()).await;
+            }
+            assert_eq!(state.connects.get(), 1);
+
+            let (mut f1, mut f2) = (call(), call());
+            assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+            assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+            sleep(Millis(10)).await;
+            assert_eq!(state.connects.get(), 2);
+
+            state.down.set(true);
+            state.gate.notify(());
+            let res = crate::time::timeout(Millis(1000), f1).await.unwrap();
+            assert!(res.is_err());
+            sleep(Millis(10)).await;
+            assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+            assert_eq!(state.connects.get(), 3);
+
+            state.down.set(false);
+            state.gate.notify(());
+            let conn2 = connected(f2).await;
+
+            // the host has no connections left once both are closed
+            conn.release(true);
+            assert_eq!(pool.0.inner.borrow().in_use.values().sum::<usize>(), 1);
+            conn2.release(true);
+            assert!(pool.0.inner.borrow().in_use.is_empty());
+            let (mut f1, mut f2) = (call(), call());
+            assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+            assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+            sleep(Millis(10)).await;
+            state.down.set(true);
+            state.gate.notify(());
+            for fut in [f1, f2] {
+                let res = crate::time::timeout(Millis(1000), fut).await.unwrap();
+                assert!(res.is_err());
+            }
+            assert_eq!(state.connects.get(), 4);
+        }
+    }
+
+    /// STATEMENT: A request waiting for a host gets the connection released to the pool at the same time as a connect to the host fails.
+    ///
+    /// HOW:
+    /// - Hold a connection and queue two requests behind a held connect.
+    /// - Fail the connect and release the connection before the pool runs.
+    /// - Verify that the first request fails and the second one gets the released connection without another connect.
+    #[crate::rt_test]
+    async fn failed_connect_keeps_waiting_requests_with_idle_connection() {
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new());
+        let req = connect_to("http://localhost/test");
+
+        let mut fut = Box::pin(pipe.call(req.clone()));
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        state.gate.notify(());
+        let conn = connected(fut).await;
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+
+        state.down.set(true);
+        state.gate.notify(());
+        conn.release(false);
+        let res = crate::time::timeout(Millis(1000), f1).await.unwrap();
+        assert!(res.is_err());
+        connected(f2).await;
+        assert_eq!(state.connects.get(), 2);
+    }
+
+    /// STATEMENT: A failed connect fails only its own request while the host has a busy HTTP/2 connection.
+    ///
+    /// HOW:
+    /// - Fill the only stream of an HTTP/2 connection and queue two requests behind a held connect.
+    /// - Fail the connect and verify that the first request fails and the second one stays pending.
+    /// - Free the stream and verify that a new request uses the HTTP/2 connection.
+    #[crate::rt_test]
+    async fn failed_connect_keeps_waiting_requests_of_h2_host() {
+        let (pipe, pool, state) = gated_pool(ClientConfig::new().set_h2_max_streams(1));
+        let (_h2, _server) = h2_conn(&pool);
+        let req = connect_to("http://localhost/test");
+        let busy = acquire_h2(&pool).unwrap();
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req.clone()));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 1);
+
+        state.down.set(true);
+        state.gate.notify(());
+        let res = crate::time::timeout(Millis(1000), f1).await.unwrap();
+        assert!(res.is_err());
+        sleep(Millis(10)).await;
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+
+        drop(busy);
+        let conn = connected(pipe.call(req)).await;
+        assert_eq!(conn.protocol(), HttpProtocol::Http2);
     }
 
     fn h2_pool(
