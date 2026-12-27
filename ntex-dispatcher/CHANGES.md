@@ -1,10 +1,13 @@
 # Changes
 
-## [4.7.0] - 2026-12-27
+## [4.7.0] - 2026-12-28
 
 * Add `Dispatcher::read_during_backpressure()`. It keeps dispatching frames during
   write backpressure until a limit of additional output is reached, so two peers
   that send to each other do not stall
+
+* Add `Dispatcher::stop_on_notify_timeout()`. `IoRef::notify_timeout()` then stops
+  the dispatcher at any time, not only when no service call is in flight
 
 ## [4.6.1] - 2026-12-25
 

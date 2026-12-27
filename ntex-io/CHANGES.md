@@ -1,8 +1,11 @@
 # Changes
 
-## [4.11.1] - unreleased
+## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
+
+* Add `IoRef::write_total()` and `IoRef::is_write_blocked()`. They show whether a
+  slow peer still reads queued output
 
 ## [4.11.0] - 2026-12-25
 

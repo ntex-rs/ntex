@@ -2588,6 +2588,44 @@ async fn full_flush_waits_for_inflight_write() {
     ));
 }
 
+/// STATEMENT: `write_total` counts written bytes, and `is_write_blocked` reports only output the
+/// transport did not take, not output that is queued for the next write.
+///
+/// HOW:
+/// - Queue eight bytes and check the output is not blocked and nothing is written.
+/// - Take them into an in-flight write, report three bytes and then five as written, and check
+///   the output is blocked until the last report and the total follows each one.
+/// - Send eight bytes to a peer that accepts four, and check four are written and the output is
+///   blocked until the peer accepts the rest.
+#[ntex::test]
+async fn write_progress() {
+    let io = Io::new(
+        IoTest::create().0,
+        SharedCfg::new("SRV").add(IoConfig::default()),
+    );
+    let ctx = IoContext::new(io.get_ref());
+    io.encode_slice(b"12345678").unwrap();
+    assert_eq!((io.write_total(), io.is_write_blocked()), (0, false));
+
+    let page = ctx.with_write_dst(BytePages::take).unwrap();
+    assert_eq!(page.len(), 8);
+    assert_eq!((io.write_total(), io.is_write_blocked()), (0, true));
+    let _ = ctx.update_write_status(Ok(3));
+    assert_eq!((io.write_total(), io.is_write_blocked()), (3, true));
+    let _ = ctx.update_write_status(Ok(5));
+    assert_eq!((io.write_total(), io.is_write_blocked()), (8, false));
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(4);
+    let io = Io::new(server, SharedCfg::new("SRV").add(IoConfig::default()));
+    io.encode_slice(b"12345678").unwrap();
+    sleep(Millis(50)).await;
+    assert_eq!((io.write_total(), io.is_write_blocked()), (4, true));
+    client.remote_buffer_cap(1024);
+    sleep(Millis(50)).await;
+    assert_eq!((io.write_total(), io.is_write_blocked()), (8, false));
+}
+
 /// STATEMENT: A pending or cancelled full flush fails once the connection ends and its output is discarded.
 ///
 /// HOW:

@@ -380,6 +380,20 @@ impl IoState {
         self.buffer.write_buf_size() + self.wr_inflight.get() as usize
     }
 
+    /// Returns the number of bytes written by the transport.
+    pub(crate) fn write_total(&self) -> u64 {
+        self.wr_total.get()
+    }
+
+    /// Checks whether output waits for the transport.
+    ///
+    /// The write task is paused until the transport leaves output behind, so
+    /// output that is only scheduled to be written is excluded.
+    pub(crate) fn is_write_blocked(&self) -> bool {
+        self.wr_inflight.get() != 0
+            || (!self.flags.is_write_paused() && self.buffer.write_buf_size() != 0)
+    }
+
     /// Returns the output in the transport-facing buffer or in flight.
     ///
     /// Output a filter holds back, for example application data during a TLS
@@ -413,6 +427,8 @@ impl IoState {
 
     /// Records output that reached the peer.
     pub(crate) fn wr_inflight_written(&self, written: usize) {
+        self.wr_total
+            .set(self.wr_total.get().wrapping_add(written as u64));
         self.wr_inflight
             .set(self.wr_inflight.get().saturating_sub(as_u32(written)));
     }

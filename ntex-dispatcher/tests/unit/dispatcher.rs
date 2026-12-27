@@ -3609,6 +3609,81 @@ async fn notify_timeout_during_frame_read() {
     assert_eq!(&data.borrow()[..], &[1]);
 }
 
+/// STATEMENT: With `stop_on_notify_timeout()`, an external timeout stops the dispatcher while a
+/// call runs, a frame is read or write backpressure is enabled, and its own timers keep their
+/// meaning.
+///
+/// HOW:
+/// - With a one-second keep-alive, frame read rate and write timeout, start a call that never
+///   completes, send a partial frame, or answer a frame with 4 KiB to a peer that accepts nothing.
+/// - Call `IoRef::notify_timeout` before any of the timers can expire, and verify the service
+///   gets a keep-alive stop within half a second.
+/// - Start a call again without the notification, and verify the dispatcher is still active after
+///   the suspended keep-alive timer expired.
+#[ntex::test]
+async fn stop_on_notify_timeout() {
+    for (name, notify) in [
+        ("call", true),
+        ("frame", true),
+        ("backpressure", true),
+        ("call", false),
+    ] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(if name == "backpressure" { 0 } else { 1024 });
+        let io = Io::new(
+            server,
+            SharedCfg::new("TEST").add(
+                IoConfig::new()
+                    .set_keepalive_timeout(Seconds(1))
+                    .set_frame_read_rate(Seconds(1), Seconds(10), 1)
+                    .set_write_timeout(Seconds(1))
+                    .set_write_backpressure(1024)
+                    .set_shutdown_timeout(Seconds(1)),
+            ),
+        );
+        let ioref = io.get_ref();
+        let stops = Rc::new(RefCell::new(Vec::new()));
+        let stops2 = stops.clone();
+        let disp = Dispatcher::new(
+            io,
+            BCodec(2),
+            Pipeline::new(
+                (),
+                ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                    let is_item = matches!(msg, DispatchItem::Item(_));
+                    if let DispatchItem::Stop(reason) = msg {
+                        stops2.borrow_mut().push(format!("{reason:?}"));
+                    }
+                    async move {
+                        if is_item && name == "call" {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok::<_, ()>(is_item.then(|| Bytes::from(vec![b'x'; 4096])))
+                    }
+                }),
+            ),
+        )
+        .stop_on_notify_timeout();
+        spawn(async move {
+            let _ = disp.await;
+        });
+
+        client.write(if name == "frame" { "1" } else { "12" });
+        sleep(Millis(100)).await;
+        assert_eq!(ioref.is_wr_backpressure(), name == "backpressure");
+
+        if notify {
+            ioref.notify_timeout();
+            wait_until(Millis(500), || !stops.borrow().is_empty()).await;
+            assert_eq!(*stops.borrow(), ["Reason::KeepAlive"], "{name}");
+        } else {
+            sleep(Millis(2500)).await;
+            assert!(ioref.is_active());
+            assert!(stops.borrow().is_empty(), "{:?}", stops.borrow());
+        }
+    }
+}
+
 /// One-byte frames, the byte `x` is rejected.
 #[derive(Copy, Clone)]
 struct XCodec;

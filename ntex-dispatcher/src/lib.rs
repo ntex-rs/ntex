@@ -254,7 +254,8 @@ pub enum Reason<U: Encoder + Decoder> {
     ///
     /// Usually caused by the configured keep-alive timeout. An external
     /// [`ntex_io::IoRef::notify_timeout`] notification can also produce this
-    /// reason when no service call is in flight, even if keep-alive is disabled.
+    /// reason when no service call is in flight, or at any time with
+    /// [`Dispatcher::stop_on_notify_timeout`], even if keep-alive is disabled.
     KeepAlive,
     /// Frame-read progress was insufficient or its cumulative budget expired.
     ///
@@ -447,6 +448,8 @@ where
     // outstanding output at which frames wait in the current write
     // backpressure period, zero if they always wait
     backpressure_limit: usize,
+    // an external timeout stops the dispatcher whatever it is doing
+    stop_on_timeout: bool,
 }
 
 /// Input left when the peer is gone while the service is paused.
@@ -606,6 +609,7 @@ where
                 reported_backpressure: false,
                 backpressure_extra: 0,
                 backpressure_limit: 0,
+                stop_on_timeout: false,
             },
         }
     }
@@ -656,6 +660,27 @@ where
     /// is first polled.
     pub fn read_during_backpressure(mut self, extra: usize) -> Self {
         self.inner.backpressure_extra = extra;
+        self
+    }
+
+    #[must_use]
+    /// Stops the dispatcher on every
+    /// [`IoRef::notify_timeout`](ntex_io::IoRef::notify_timeout) notification.
+    ///
+    /// By default a notification stops only an idle dispatcher: it is ignored
+    /// while a service call is in flight, and counts as an expiry of the
+    /// read-rate or write timer if one is running. Set this for a protocol that
+    /// tracks the peer itself, for example with pings, and reports it as gone.
+    /// The stop reason is [`Reason::KeepAlive`].
+    ///
+    /// Input received before the notification is decoded first, and a decoded
+    /// frame discards the notification. It can also be lost if a dispatcher
+    /// timer stops or expires at the same time. Repeat it until the dispatcher
+    /// stops.
+    ///
+    /// Call this before the dispatcher is first polled.
+    pub fn stop_on_notify_timeout(mut self) -> Self {
+        self.inner.stop_on_timeout = true;
         self
     }
 
@@ -1477,6 +1502,16 @@ where
     }
 
     fn handle_timeout(&mut self) -> Result<(), Reason<U>> {
+        if self.stop_on_timeout
+            && (self.timers.active == Timer::Stopped || !self.shared.io.is_timer_expired())
+        {
+            log::trace!(
+                "{}: External timeout, stopping dispatcher",
+                self.shared.io.tag()
+            );
+            return Err(Reason::KeepAlive);
+        }
+
         match self.timers.active {
             Timer::FrameRead => {
                 let (Some(params), Some(p)) = (
