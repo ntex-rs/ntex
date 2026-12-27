@@ -220,6 +220,8 @@ impl ClientConfig {
     /// connecting, sending the request body, or reading the response body;
     /// the last is bounded separately by
     /// [`set_response_payload_timeout`](Self::set_response_payload_timeout).
+    /// An HTTP/2 request that is sent again, because the server did not
+    /// process it, uses the rest of the timeout.
     /// A zero duration disables the timeout. The default is 5 seconds.
     pub fn set_response_timeout<T: Into<Millis>>(mut self, timeout: T) -> Self {
         self.timeout = timeout.into();

@@ -192,7 +192,8 @@ them, and turning one off leaves the others in place:
    `IoConfig::set_write_timeout`, off by default, bounds each wait for the
    socket to accept more data, but not a slow body stream.
 5. **Waiting for the response head**: `ClientConfig::set_response_timeout`,
-   5 seconds, or `timeout()` on an individual request.
+   5 seconds, or `timeout()` on an individual request. An
+   [automatic retry](#automatic-retries) gets the time that is left.
 6. **Reading the body** with `body()` or `json()`:
    `ClientConfig::set_response_payload_timeout`, 10 seconds, or `timeout()`
    on the body future. Reading the response as a stream has no timeout.
@@ -524,6 +525,25 @@ async fn fetch(client: &Client) {
 A 404 or a 500 is not an error here. The server received the request and
 answered it. Check `response.status()` to decide what that answer means for
 your application.
+
+### Automatic retries
+
+An HTTP/2 server can say that it did not process a request, for example when
+it restarts or has too many open streams. The client then sends the request
+again, up to two times, on a new connection if needed. This is safe for every
+method, including `POST`, and happens when:
+
+- the server refuses the stream with `REFUSED_STREAM`;
+- the server closes the connection with a `GOAWAY` that excludes the stream,
+  unless the reason is `ENHANCE_YOUR_CALM`;
+- the connection closes before the request is sent.
+
+A streaming body can't be sent twice, so such a request is only retried if it
+was never sent. If the last attempt fails too, you get its error.
+
+The client doesn't retry anything else. After a timeout or a lost connection,
+the server may already have done the work, so your application has to decide
+whether to repeat the request.
 
 ## Reading responses
 
