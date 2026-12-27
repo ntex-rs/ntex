@@ -23,6 +23,15 @@ impl fmt::Debug for ConnectionType {
     }
 }
 
+/// Request that the server did not process, it can be sent again.
+#[derive(Debug)]
+pub(super) struct Unprocessed {
+    pub(super) req: ClientRawRequest,
+    pub(super) body: Body,
+    /// Rest of the response timeout
+    pub(super) timeout: Millis,
+}
+
 pub(crate) struct Connection {
     io: Option<ConnectionType>,
     created: time::Instant,
@@ -65,11 +74,15 @@ impl Connection {
         }
     }
 
+    /// Sends a request and waits for the response head.
+    ///
+    /// On error, `unprocessed` is set if the request can be sent again.
     pub(super) fn send_request(
         mut self,
         mut req: ClientRawRequest,
         body: Body,
         timeout: Millis,
+        unprocessed: &mut Option<Unprocessed>,
     ) -> impl Future<Output = Result<(ResponseHead, Payload), Error<ClientError>>> {
         match self.io.take().unwrap() {
             ConnectionType::H1(io) => {
@@ -90,7 +103,7 @@ impl Connection {
             ConnectionType::H2(io) => {
                 // h2 connections are not pooled, `self.pool` is always `None`
                 req.head.version = Version::HTTP_2;
-                Either::Right(h2proto::send_request(io, req, body, timeout))
+                Either::Right(h2proto::send_request(io, req, body, timeout, unprocessed))
             }
         }
     }

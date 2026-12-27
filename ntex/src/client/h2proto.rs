@@ -10,17 +10,18 @@ use crate::http::{Method, Payload, ResponseHead, Version, h2::Payload as H2Paylo
 use crate::time::{Millis, now, timeout_checked};
 use crate::util::{ByteString, Bytes, Either, select};
 
-use super::{ClientRawRequest, error::ClientError, error::ConnectError};
+use super::{ClientRawRequest, connection::Unprocessed, error::ClientError, error::ConnectError};
 
 pub(super) fn send_request(
     client: H2Client,
     req: ClientRawRequest,
     body: Body,
     timeout: Millis,
+    unprocessed: &mut Option<Unprocessed>,
 ) -> impl Future<Output = Result<(ResponseHead, Payload), Error<ClientError>>> {
     with_service(
         client.service(),
-        send_request_inner(client, req, body, timeout),
+        send_request_inner(client, req, body, timeout, unprocessed),
     )
 }
 
@@ -29,6 +30,7 @@ async fn send_request_inner(
     req: ClientRawRequest,
     body: Body,
     timeout: Millis,
+    unprocessed: &mut Option<Unprocessed>,
 ) -> Result<(ResponseHead, Payload), Error<ClientError>> {
     #[cfg(feature = "trace")]
     log::trace!(
@@ -69,10 +71,26 @@ async fn send_request_inner(
         let (method, path, hdrs) = h2_request(&req, length);
         client.client.send(method, path, hdrs, eof).await
     };
-    let (snd_stream, rcv_stream) = res.into_error()?;
+    let (snd_stream, rcv_stream) = match res {
+        Ok(streams) => streams,
+        Err(err) => {
+            // the request is not sent, too large headers fail again
+            if !matches!(*err, h2::OperationError::HeaderListTooLarge { .. }) {
+                *unprocessed = Some(Unprocessed { req, body, timeout });
+            }
+            return Err(err.map(ClientError::H2));
+        }
+    };
 
     // send body
-    if !eof {
+    let body = if eof {
+        Some(body)
+    } else {
+        // a streaming body can be sent only once
+        let copy = match &body {
+            Body::Bytes(data) => Some(Body::Bytes(data.clone())),
+            _ => None,
+        };
         // sending body is async process, we can handle upload and download
         // at the same time
         let activity = client.activity.clone();
@@ -83,12 +101,35 @@ async fn send_request_inner(
                 snd_stream.reset(frame::Reason::INTERNAL_ERROR);
             }
         });
-    }
+        copy
+    };
 
-    timeout_checked(timeout, get_response(rcv_stream, client.activity.clone()))
-        .await
-        .map_err(|()| Error::from(ClientError::Timeout))
-        .and_then(|res| res)
+    let start = now();
+    let mut processed = true;
+    let res = timeout_checked(
+        timeout,
+        get_response(rcv_stream, client.activity.clone(), &mut processed),
+    )
+    .await
+    .map_err(|()| Error::from(ClientError::Timeout))
+    .and_then(|res| res);
+
+    if !processed && let Some(body) = body {
+        let timeout = remaining_timeout(timeout, start);
+        *unprocessed = Some(Unprocessed { req, body, timeout });
+    }
+    res
+}
+
+/// Returns the rest of a timeout that started at `start`.
+fn remaining_timeout(timeout: Millis, start: Instant) -> Millis {
+    // zero means no timeout
+    if timeout.is_zero() {
+        timeout
+    } else {
+        let elapsed = Millis::from(now().saturating_duration_since(start));
+        Millis(timeout.0.saturating_sub(elapsed.0).max(1))
+    }
 }
 
 static TRAILERS: HeaderValue = HeaderValue::from_static("trailers");
@@ -145,9 +186,13 @@ fn is_h2_header(name: &header::HeaderName, value: &HeaderValue) -> bool {
     }
 }
 
+/// Waits for the final response head.
+///
+/// On error, `processed` is set to `false` if the server did not process the request.
 async fn get_response(
     rcv_stream: RecvStream,
     activity: Option<H2Activity>,
+    processed: &mut bool,
 ) -> Result<(ResponseHead, Payload), Error<ClientError>> {
     let h2::Message { stream, kind } = loop {
         let msg = rcv_stream
@@ -276,7 +321,22 @@ async fn get_response(
                 )))),
             }
         }
-        h2::MessageKind::Disconnect(err) => Err(err.map(ClientError::H2)),
+        h2::MessageKind::Disconnect(err) => {
+            // the stream is above the last stream ID of `GOAWAY` (RFC 9113 §6.8),
+            // other disconnects fail the stream
+            *processed = stream.is_failed()
+                || !matches!(
+                    *err,
+                    h2::OperationError::Connection(h2::ConnectionError::GoAway(reason))
+                        if reason != frame::Reason::ENHANCE_YOUR_CALM
+                );
+            Err(err.map(ClientError::H2))
+        }
+        h2::MessageKind::Eof(h2::StreamEof::Error(err)) => {
+            // RFC 9113 §8.7
+            *processed = !matches!(*err, h2::StreamError::Reset(frame::Reason::REFUSED_STREAM));
+            Err(err.map(|err| ClientError::H2(err.into())))
+        }
         _ => Err(Error::from(ClientError::Error(Rc::new(io::Error::new(
             io::ErrorKind::Unsupported,
             "Unexpected h2 message",
@@ -563,7 +623,9 @@ mod tests {
             headers: None,
             size: BodySize::None,
         };
-        let fut = crate::rt::spawn(send_request_inner(client, req, Body::None, Millis(5_000)));
+        let fut = crate::rt::spawn(async move {
+            send_request_inner(client, req, Body::None, Millis(5_000), &mut None).await
+        });
         sleep(Millis(50)).await;
 
         // 103 and 100 interim responses, then 200 with END_STREAM
@@ -596,10 +658,11 @@ mod tests {
             .await
             .unwrap();
         server.write([0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]);
-        let (head, mut payload) = crate::time::timeout(Millis(5_000), get_response(recv, None))
-            .await
-            .unwrap()
-            .unwrap();
+        let (head, mut payload) =
+            crate::time::timeout(Millis(5_000), get_response(recv, None, &mut true))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(head.status, StatusCode::OK);
         assert!(payload.trailers().is_none());
 
@@ -645,10 +708,11 @@ mod tests {
                 .await
                 .unwrap();
             server.write([0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]);
-            let (_, mut payload) = crate::time::timeout(Millis(5_000), get_response(recv, None))
-                .await
-                .unwrap()
-                .unwrap();
+            let (_, mut payload) =
+                crate::time::timeout(Millis(5_000), get_response(recv, None, &mut true))
+                    .await
+                    .unwrap()
+                    .unwrap();
             if reset {
                 // RST_STREAM with CANCEL.
                 server.write([0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8]);
@@ -691,7 +755,7 @@ mod tests {
         };
         let err = crate::time::timeout(
             Millis(5_000),
-            send_request_inner(client, req, Body::None, Millis(50)),
+            send_request_inner(client, req, Body::None, Millis(50), &mut None),
         )
         .await
         .expect("request timeout did not fire")
@@ -728,12 +792,10 @@ mod tests {
             headers: None,
             size: BodySize::Stream,
         };
-        let fut = crate::rt::spawn(send_request_inner(
-            client,
-            req,
-            Body::Message(Box::new(FailingBody)),
-            Millis(5_000),
-        ));
+        let fut = crate::rt::spawn(async move {
+            let body = Body::Message(Box::new(FailingBody));
+            send_request_inner(client, req, body, Millis(5_000), &mut None).await
+        });
 
         // client preface, then frames: 24-bit length, type, flags, stream id
         let mut buf = BytesMut::new();
@@ -837,7 +899,9 @@ mod tests {
                 headers: None,
                 size: BodySize::None,
             };
-            crate::rt::spawn(send_request_inner(client, req, Body::None, Millis(5_000)))
+            crate::rt::spawn(async move {
+                send_request_inner(client, req, Body::None, Millis(5_000), &mut None).await
+            })
         };
         let first = request(first);
         let second = request(second);
@@ -858,5 +922,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(head.status, StatusCode::OK);
+    }
+
+    /// STATEMENT: A request that is never sent can be sent again, even with a streaming body,
+    /// unless its headers are too large for the peer.
+    ///
+    /// HOW:
+    /// - Reserve a stream with `begin`, then receive `GOAWAY`, or SETTINGS with a
+    ///   `MAX_HEADER_LIST_SIZE` of 10 bytes.
+    /// - Send a POST with a streaming body and check no `HEADERS` frame is written.
+    /// - Check only the request stopped by `GOAWAY` is handed back, with its body and full timeout.
+    #[crate::rt_test]
+    async fn test_request_not_sent() {
+        let goaway: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let settings: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 10];
+        for (frame, returned) in [(goaway, true), (settings, false)] {
+            let (client, server) = h2_client();
+            let req = client.begin().unwrap();
+            server.write(frame);
+            sleep(Millis(50)).await;
+
+            let mut head = Message::<crate::http::RequestHead>::new();
+            head.method = Method::POST;
+            let raw = ClientRawRequest {
+                head,
+                headers: None,
+                size: BodySize::Stream,
+            };
+            let body = Body::from_message(crate::http::body::BodyStream::new(
+                futures_util::stream::pending::<Result<Bytes, io::Error>>(),
+            ));
+            let mut unprocessed = None;
+            let res = send_request_inner(req, raw, body, Millis(5_000), &mut unprocessed).await;
+            assert!(matches!(
+                *res.unwrap_err(),
+                ClientError::H2(
+                    h2::OperationError::Connection(h2::ConnectionError::GoAway(_))
+                        | h2::OperationError::HeaderListTooLarge { .. }
+                )
+            ));
+            assert_eq!(client_headers(&server), [] as [u32; 0]);
+            assert_eq!(unprocessed.is_some(), returned);
+            if let Some(req) = unprocessed {
+                assert!(matches!(req.body, Body::Message(_)));
+                assert_eq!(req.timeout, Millis(5_000));
+            }
+        }
     }
 }

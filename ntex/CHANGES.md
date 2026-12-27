@@ -71,6 +71,13 @@
 
 * http: Add `Response::Locked`, deprecate the misspelled `Response::Locaked`
 
+* client: Send an HTTP/2 request again, up to two times, if the server did not
+  process it: the stream is refused or excluded by `GOAWAY`, or the request was never
+  sent. A streaming body is not sent twice, see RFC 9113 sections 6.8 and 8.7
+
+* client: Return `ClientError::H2` with the reason if an HTTP/2 stream is reset before
+  the response, instead of "Unexpected h2 message"
+
 ## [4.13.4] - 2026-12-21
 
 * client: Wait for a free HTTP/2 stream when the server lowers its stream limit
