@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 use std::{cmp, future::Future, future::poll_fn, hash, io, pin::Pin, rc::Rc};
 
 use async_channel::{Receiver, Sender, TryRecvError, unbounded};
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 
 use ntex_rt::{Arbiter, spawn};
 use ntex_service::{Pipeline, pipeline::PipelineCall};
@@ -62,10 +62,17 @@ pub struct Worker {
 /// Future returned when stopping a worker.
 ///
 /// Resolves to `true` if the worker's services shut down within the
-/// timeout, or if the worker was already gone. Resolves to `false` if the
-/// timeout expired, or if the worker was stopped before its services were
-/// created.
-pub struct WorkerStop(oneshot::AsyncReceiver<bool>);
+/// timeout, or if the worker is gone: it had already stopped, or it panicked
+/// or finished another stop before it handled this one. Resolves to `false`
+/// if the timeout expired, or if the worker was stopped before its services
+/// were created.
+pub struct WorkerStop {
+    reply: oneshot::AsyncReceiver<bool>,
+    /// A failed worker does not reply, its queued commands are kept as long
+    /// as a `Worker` handle exists.
+    worker: Arc<Inner>,
+    listener: Option<EventListener>,
+}
 
 impl Worker {
     /// Starts a worker for the endpoints of `pool` on a new arbiter thread.
@@ -281,7 +288,7 @@ impl Worker {
     pub fn stop(&self, timeout: Millis) -> WorkerStop {
         let (result, rx) = oneshot::async_channel();
         let _ = self.stop.try_send(Shutdown { timeout, result });
-        WorkerStop(rx)
+        WorkerStop::new(rx, self.avail.inner.clone())
     }
 }
 
@@ -325,13 +332,36 @@ impl Clone for Worker {
     }
 }
 
+impl WorkerStop {
+    fn new(reply: oneshot::AsyncReceiver<bool>, worker: Arc<Inner>) -> Self {
+        WorkerStop {
+            reply,
+            worker,
+            listener: None,
+        }
+    }
+}
+
 impl Future for WorkerStop {
     type Output = bool;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match ready!(Pin::new(&mut self.0).poll(cx)) {
-            Ok(res) => Poll::Ready(res),
-            Err(_) => Poll::Ready(true),
+        loop {
+            // read before the reply, the worker replies before it fails
+            let failed = self.worker.status() == WorkerStatus::Failed;
+            if let Poll::Ready(res) = Pin::new(&mut self.reply).poll(cx) {
+                return Poll::Ready(res.unwrap_or(true));
+            }
+            if failed {
+                return Poll::Ready(true);
+            }
+            // the status is checked again once the listener is registered
+            if let Some(ref mut listener) = self.listener {
+                ready!(Pin::new(listener).poll(cx));
+                self.listener = None;
+            } else {
+                self.listener = Some(self.worker.event.listen());
+            }
         }
     }
 }
@@ -1137,6 +1167,36 @@ pub(crate) mod tests {
         let endpoints = pool.endpoints.iter().map(|ep| ep.clone_box()).collect();
         let wrk = Worker::start_with("test".into(), None, endpoints, placement, metrics);
         (wrk, handles)
+    }
+
+    /// STATEMENT: `WorkerStop` completes when the worker fails without a reply, and a reply
+    /// takes precedence over the failure.
+    ///
+    /// HOW:
+    /// - Wait for a stop whose reply is never sent; change the status to `Available` and
+    ///   expect it to stay pending.
+    /// - Drop the status sender; expect the wait woken and `true`.
+    /// - Expect `false` from a stop of the failed worker that was replied with `false`.
+    #[test]
+    fn stop_completes_when_worker_fails() {
+        let (avail, tx) = WorkerAvailability::create(1);
+        let wake = Arc::new(WakeCount::default());
+
+        let (_reply, rx) = oneshot::async_channel();
+        let mut stop = std::pin::pin!(WorkerStop::new(rx, avail.inner.clone()));
+        assert!(poll(stop.as_mut(), &wake).is_pending());
+        tx.set(true);
+        assert!(poll(stop.as_mut(), &wake).is_pending());
+
+        let woken = wake.0.load(Ordering::SeqCst);
+        drop(tx);
+        assert_eq!(wake.0.load(Ordering::SeqCst), woken + 1);
+        assert_eq!(poll(stop.as_mut(), &wake), Poll::Ready(true));
+
+        let (reply, rx) = oneshot::async_channel();
+        reply.send(false).unwrap();
+        let stop = std::pin::pin!(WorkerStop::new(rx, avail.inner.clone()));
+        assert_eq!(poll(stop, &wake), Poll::Ready(false));
     }
 
     /// STATEMENT: A worker reports its CPUs only when its placement is applied.

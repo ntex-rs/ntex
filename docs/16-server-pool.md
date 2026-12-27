@@ -576,8 +576,12 @@ the supervisor restarts it.
 
 `Worker::stop(timeout)` sends a stop command and returns a `WorkerStop`
 future. It resolves to `true` if the services shut down in time or the worker
-was already gone, and to `false` on timeout or if the worker was stopped
-before its services were created. A zero timeout means the default of 3 s.
+is gone, and to `false` on timeout or if the worker was stopped before its
+services were created. A zero timeout means the default of 3 s.
+
+A worker can end without handling a stop command, if it panics or handles
+another stop first. `WorkerStop` therefore also watches the worker's status
+and resolves to `true` once it is `Failed`.
 
 On the stop command the worker:
 
