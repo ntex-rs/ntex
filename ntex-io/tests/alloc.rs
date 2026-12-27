@@ -77,7 +77,7 @@ impl FilterLayer for Pass {
 /// HOW:
 /// - Warm thread-local state and count allocations around opening a connection and converting its filters.
 /// - Check one allocation for the state, two for the first layer and its buffers, one for mapping, and none for sealing or boxing.
-/// - Check that the untracked plain allocation fits the 256-byte size class on 64-bit Linux.
+/// - Check that the untracked plain allocation fits the 256-byte size class on 64-bit targets.
 #[ntex::test]
 async fn filter_chain_conversions_allocate_only_the_new_filter() {
     let cfg: SharedCfg = SharedCfg::new("SRV").into();
@@ -92,11 +92,7 @@ async fn filter_chain_conversions_allocate_only_the_new_filter() {
 
     let (io, n, bytes) = allocs(|| Io::new(Transport, cfg.clone()));
     assert_eq!(n, 1, "plain transport");
-    if cfg!(all(
-        target_os = "linux",
-        target_pointer_width = "64",
-        not(feature = "tracker")
-    )) {
+    if cfg!(all(target_pointer_width = "64", not(feature = "tracker"))) {
         assert!(bytes <= 256, "plain transport allocated {bytes} bytes");
     }
     let (io, n, _) = allocs(|| io.boxed());

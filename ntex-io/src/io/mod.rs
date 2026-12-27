@@ -63,7 +63,8 @@ pub struct Io<F = Base>(UnsafeCell<IoRef>, marker::PhantomData<F>);
 pub struct IoRef(pub(super) Rc<IoState>);
 
 // `repr(C)` keeps `flags`, `wr_inflight`, and the head of `buffer` together
-// at the start; `filter_kind` fits in the alignment gap before `buffer`.
+// at the start. The four one-byte fields fill the alignment gap before `buffer`,
+// so the state and its `Rc` counters fit the 256-byte allocation size class.
 #[repr(C)]
 pub(crate) struct IoState {
     pub(super) flags: Flags,
@@ -76,6 +77,14 @@ pub(crate) struct IoState {
     /// The count saturates at `u32::MAX`, see [`Io::poll_flush`].
     pub(super) wr_inflight: Cell<u32>,
     pub(super) filter_kind: Cell<FilterKind>,
+    /// Page size of new read buffers.
+    ///
+    /// It adapts to the input between the configured min and max read sizes,
+    /// see [`IoState::track_read`].
+    rd_size: Cell<BytePageSize>,
+    /// Consecutive read batches small enough for a smaller page.
+    rd_small: Cell<u8>,
+    pub(super) close: Cell<Close>,
     pub(super) buffer: Stack,
     pub(super) read_task: LocalWaker,
     pub(super) write_task: LocalWaker,
@@ -96,8 +105,8 @@ pub(crate) struct IoState {
     #[cfg(feature = "tracker")]
     rd_tracker: UnsafeCell<Option<ntex_bytes::BytesTracker>>,
     pub(super) timeout: Cell<TimerHandle>,
-    /// Bytes written by the transport, see [`IoRef::write_total`].
-    wr_total: Cell<u64>,
+    /// Bytes written by the transport, wraps around, see [`IoRef::write_total`].
+    wr_total: Cell<u32>,
     /// Input read since the last read that did not fill its buffer.
     rd_batch: Cell<u32>,
     /// Read buffer size last reported to `metrics`, saturated at `u32::MAX`.
@@ -107,14 +116,6 @@ pub(crate) struct IoState {
     rd_capacity: Cell<u32>,
     /// Write buffer size last reported to `metrics`, saturated at `u32::MAX`.
     wr_buffered: Cell<u32>,
-    /// Page size of new read buffers.
-    ///
-    /// It adapts to the input between the configured min and max read sizes,
-    /// see [`IoState::track_read`].
-    rd_size: Cell<BytePageSize>,
-    /// Consecutive read batches small enough for a smaller page.
-    rd_small: Cell<u8>,
-    pub(super) close: Cell<Close>,
 }
 
 /// Close reason of a connection, counted in `metrics` on drop.
