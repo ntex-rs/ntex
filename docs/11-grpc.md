@@ -1330,7 +1330,7 @@ pub fn server_cfg() -> SharedCfg {
             h2::ServiceConfig::new()
                 // parallel calls per connection
                 .set_max_concurrent_streams(256)
-                // per-call and per-connection receive windows
+                // fixed per-call window, and the window shared by all calls
                 .set_initial_window_size(256 * 1024)
                 .set_initial_connection_window_size(1024 * 1024)
                 // close connections that stop answering pings
@@ -1351,7 +1351,7 @@ Start with the defaults and adjust them for your traffic:
 | Setting | Default | Why change it |
 | --- | --- | --- |
 | `set_max_concurrent_streams` | 256 | the number of calls a client can run in parallel on one connection |
-| `set_initial_window_size` | 65,535 | larger windows speed up large messages and streams |
+| `set_initial_window_size` | 65,535, grows up to 1 MiB | a fixed receive window for each call; a small one slows down large messages and streams |
 | `set_initial_connection_window_size` | 4 MiB | the receive window shared by all calls on a connection |
 | `set_ping_timeout` | 10 seconds | detect dead connections; zero disables pings |
 | `set_handshake_timeout` | 5 seconds | how long a new connection has to complete the HTTP/2 handshake |
