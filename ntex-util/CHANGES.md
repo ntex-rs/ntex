@@ -14,6 +14,12 @@
 
 * A zero duration disables `KeepAlive`, it used to fail every call
 
+* `Condition::notify()` and `OneRequest` no longer stay slow after a burst of
+  waiters
+
+* `Condition::notify_and_lock()` wakes a waiter that registers again while it is
+  being woken
+
 ## [4.12.1] - 2026-12-08
 
 * Avoid a queue allocation when a `bstream` receiver buffers just one byte chunk

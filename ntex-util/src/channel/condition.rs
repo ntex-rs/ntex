@@ -50,6 +50,9 @@ struct Item<T> {
     waker: LocalWaker,
 }
 
+/// Largest waiter list that is kept once it is empty.
+const MAX_IDLE_CAPACITY: usize = 32;
+
 /// Delivers a result from `make` to every registered waiter.
 ///
 /// `make`, value drops and waker callbacks may reenter the condition, adding
@@ -145,8 +148,13 @@ impl<T: Clone> Condition<T> {
     /// [`ConditionResult::Locked`], and later calls to [`notify`](Self::notify)
     /// do not deliver another value.
     pub fn notify_and_lock(&self, val: T) {
-        self.notify(val);
-        self.inner.get_mut().state = State::Locked;
+        if self.inner.get_ref().state == State::Normal {
+            self.notify(val);
+            self.inner.get_mut().state = State::Locked;
+            // a waiter polled by a waker callback above may have registered
+            // again, no later notification would wake it
+            deliver(&self.inner, || ConditionResult::Locked);
+        }
     }
 }
 
@@ -255,7 +263,16 @@ impl<T> fmt::Debug for Waiter<T> {
 
 impl<T> Drop for Waiter<T> {
     fn drop(&mut self) {
-        let item = self.inner.get_mut().data.remove(self.token);
+        let item = {
+            let data = &mut self.inner.get_mut().data;
+            let item = data.remove(self.token);
+            // delivery scans the whole capacity, so a past peak of waiters
+            // must not slow down later notifications
+            if data.is_empty() && data.capacity() > MAX_IDLE_CAPACITY {
+                *data = Slab::new();
+            }
+            item
+        };
         drop(item);
     }
 }
@@ -264,7 +281,7 @@ impl<T> Drop for Waiter<T> {
 mod tests {
     use super::*;
     use crate::future::lazy;
-    use crate::task::hooks::{ON_CLONE, ON_WAKE, hook_waker};
+    use crate::task::hooks::{ON_CLONE, ON_WAKE, counted_waker, hook_waker};
 
     /// STATEMENT: Condition waiters receive notifications and observe the condition's drop.
     ///
@@ -562,6 +579,81 @@ mod tests {
         assert_eq!(
             waiter.poll_ready(&mut cx),
             Poll::Ready(ConditionResult::Value(1))
+        );
+    }
+
+    /// STATEMENT: A waiter that registers again while `notify_and_lock` wakes it is woken once more to observe the lock.
+    ///
+    /// HOW:
+    /// - Register a waiter with `hook_waker`, its `ON_WAKE` hook takes the value and polls again with a counted waker.
+    /// - Call `notify_and_lock`, check the second poll was pending, and that the counted waker is woken once.
+    /// - Check the waiter reports `Locked`, and that locking again does not wake it.
+    #[test]
+    fn miri_notify_and_lock_with_reentrant_poll() {
+        let cond = Condition::<usize>::new();
+        let waiter = std::rc::Rc::new(cond.wait());
+        let waker = hook_waker();
+        assert!(
+            waiter
+                .poll_ready(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let (count, waker) = counted_waker();
+        let polls = std::rc::Rc::new(cell::RefCell::new(Vec::new()));
+        let (w, p, wk) = (waiter.clone(), polls.clone(), waker.clone());
+        ON_WAKE.set(Some(Box::new(move || {
+            let mut cx = Context::from_waker(&wk);
+            p.borrow_mut().push(w.poll_ready(&mut cx));
+            p.borrow_mut().push(w.poll_ready(&mut cx));
+        })));
+        cond.notify_and_lock(1);
+
+        assert_eq!(
+            *polls.borrow(),
+            [Poll::Ready(ConditionResult::Value(1)), Poll::Pending]
+        );
+        assert_eq!(count.get(), 1);
+        assert_eq!(
+            waiter.poll_ready(&mut Context::from_waker(&waker)),
+            Poll::Ready(ConditionResult::Locked)
+        );
+        cond.notify_and_lock(2);
+        assert_eq!(count.get(), 1);
+    }
+
+    /// STATEMENT: A large waiter list is released with its last waiter, also while a notification is being delivered.
+    ///
+    /// HOW:
+    /// - Register 64 waiters, the first one with an `ON_WAKE` hook that drops them all, then call `notify`.
+    /// - Check the list keeps at most `MAX_IDLE_CAPACITY` slots.
+    /// - Register a new waiter and check the next `notify` reaches it.
+    #[test]
+    fn miri_waiter_list_is_released_after_peak() {
+        let cond = Condition::<usize>::new();
+        let waiters: Vec<_> = (0..64).map(|_| cond.wait()).collect();
+        let waker = hook_waker();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            waiters[0]
+                .poll_ready(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        for waiter in &waiters[1..] {
+            assert!(waiter.poll_ready(&mut cx).is_pending());
+        }
+        assert!(cond.inner.get_ref().data.capacity() > MAX_IDLE_CAPACITY);
+
+        ON_WAKE.set(Some(Box::new(move || drop(waiters))));
+        cond.notify(1);
+        assert!(cond.inner.get_ref().data.capacity() <= MAX_IDLE_CAPACITY);
+
+        let waiter = cond.wait();
+        assert!(waiter.poll_ready(&mut cx).is_pending());
+        cond.notify(2);
+        assert_eq!(
+            waiter.poll_ready(&mut cx),
+            Poll::Ready(ConditionResult::Value(2))
         );
     }
 
