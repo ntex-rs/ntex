@@ -1,5 +1,13 @@
 # Changes
 
+## [4.10.1] - 2026-12-28
+
+* Fix a graceful server stop waiting for the whole `graceful_shutdown_timeout`,
+  30 seconds by default, when a worker panics or fails before it handles the
+  stop
+
+* `Worker::stop()` completes when another stop of the worker is in progress
+
 ## [4.10.0] - 2026-12-17
 
 * On Linux and Android, `LoadBalancing::Reuseport` attaches a classic BPF

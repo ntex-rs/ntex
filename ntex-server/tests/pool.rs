@@ -1392,6 +1392,49 @@ async fn worker_stop_waits_for_call() {
     assert_eq!(c.events(), ["call", "shutdown"]);
 }
 
+/// STATEMENT: A stop requested while a call blocks the worker completes if the call then
+/// panics, although the worker never handles the request.
+///
+/// HOW:
+/// - Start a worker that blocks its thread for 200 ms on item 1, then panics, and wait
+///   until it is `Available`.
+/// - Send item 1 and stop the worker with a 30 s timeout.
+/// - Expect `true` within 5 s, and no service shutdown.
+#[ntex::test]
+async fn worker_stop_during_panic() {
+    let c = Counters::default();
+    let mut cfg = Cfg::new(&c);
+    cfg.panic_on = Some(1);
+    cfg.block_on = Some((1, Duration::from_millis(200)));
+
+    let (mut wrk, h) = worker("wrk:panic", cfg);
+    assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+    assert!(h.send(&wrk, 1).is_ok());
+    let stopped = ntex::time::timeout(Millis(5000), wrk.stop(Millis(30_000))).await;
+    assert_eq!(stopped, Ok(true));
+    assert_eq!(c.shutdown.load(Relaxed), 0);
+}
+
+/// STATEMENT: A stop requested while another one is in progress completes as well.
+///
+/// HOW:
+/// - Start a worker whose shutdown takes 100 ms and wait until it is `Available`.
+/// - Stop it twice; expect `true` from both within 5 s, and one service shutdown.
+#[ntex::test]
+async fn worker_stop_twice() {
+    let c = Counters::default();
+    let mut cfg = Cfg::new(&c);
+    cfg.shutdown_delay = Millis(100);
+
+    let (mut wrk, _h) = worker("wrk:twice", cfg);
+    assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
+    for stop in [wrk.stop(Millis(5000)), wrk.stop(Millis(5000))] {
+        let stopped = ntex::time::timeout(Millis(5000), stop).await;
+        assert_eq!(stopped, Ok(true));
+    }
+    assert_eq!(c.shutdown.load(Relaxed), 1);
+}
+
 /// STATEMENT: A service creation failure is reported as the `Failed` worker status.
 ///
 /// HOW:
