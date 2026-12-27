@@ -152,6 +152,10 @@ Connection limits don't make requests fail. When every connection is busy,
 new requests wait their turn. The plain and TLS pools count connections
 separately.
 
+A pool opens one connection to a host at a time. Other requests to that host
+wait until that connection is open or another one is released. If the connect
+fails and the host has no other connection, they all fail with the same error.
+
 Use `set_header` to add a header to every request the client sends.
 `set_basic_auth` and `set_bearer_auth` set authentication headers the same
 way. If a request sets a header with the same name, the request wins.
@@ -183,8 +187,9 @@ fn client() -> Client {
 A request moves through several stages. Each timeout covers exactly one of
 them, and turning one off leaves the others in place:
 
-1. **Waiting for a pooled connection** when the connection limit is reached:
-   no timeout. Wrap `send()` in `ntex::time::timeout` if you need one.
+1. **Waiting for a pooled connection** when the connection limit is reached,
+   or while another request connects to the same host: no timeout. Wrap
+   `send()` in `ntex::time::timeout` if you need one.
 2. **Connecting**, including the DNS lookup:
    `IoConfig::set_connect_timeout`, off by default.
 3. **The TLS handshake**: `TlsConfig::set_handshake_timeout`, 5 seconds.
