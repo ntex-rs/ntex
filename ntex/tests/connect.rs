@@ -966,7 +966,8 @@ async fn test_rustls_uri() {
 ///
 /// HOW:
 /// - Assert empty and out-of-range-port destinations fail and a valid server address connects.
-/// - Supply an unavailable address followed by the server address and require success; also verify `connect_with` using explicit configuration.
+/// - Supply an address with port 0, which cannot accept connections, followed by the server address, and assert `PeerAddr` is the server.
+/// - Verify `connect_with` using explicit configuration.
 #[ntex::test]
 async fn basic_connect_service() {
     let server = ntex::server::test_server(async |_| service(async |_| Ok::<_, ()>(())));
@@ -985,14 +986,11 @@ async fn basic_connect_service() {
     let result = srv.connect(format!("{}", server.addr()), &cfg).await;
     assert!(result.is_ok());
 
-    let msg = Connect::new(format!("{}", server.addr())).set_addrs(vec![
-        format!("127.0.0.1:{}", server.addr().port() - 1)
-            .parse()
-            .unwrap(),
-        server.addr(),
-    ]);
-    let result = ntex_net::connect::connect(msg).await;
-    assert!(result.is_ok());
+    // any other port could belong to a server of a parallel test
+    let msg = Connect::new(format!("{}", server.addr()))
+        .set_addrs(["127.0.0.1:0".parse().unwrap(), server.addr()]);
+    let io = ntex_net::connect::connect(msg).await.unwrap();
+    assert_eq!(io.query::<PeerAddr>().get().unwrap(), server.addr().into());
 
     let msg = Connect::new(server.addr());
     let result = ntex_net::connect::connect_with(msg, &cfg).await;
