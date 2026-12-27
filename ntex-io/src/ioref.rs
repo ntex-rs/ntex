@@ -138,6 +138,30 @@ impl IoRef {
         self.0.write_outstanding()
     }
 
+    /// Returns the number of bytes the transport has written since the
+    /// connection was created.
+    ///
+    /// This is the output after filters, for example encrypted data and
+    /// handshake messages of a TLS connection. Written bytes were accepted by
+    /// the operating system, the peer may not have received them yet.
+    pub fn write_total(&self) -> u64 {
+        self.0.write_total()
+    }
+
+    /// Returns `true` while output waits for the transport.
+    ///
+    /// The operating system did not take all output, usually because the peer
+    /// reads slower than output is produced. [`write_total`](Self::write_total)
+    /// then grows only as the peer reads. Output that is queued but not passed
+    /// to the transport yet does not count.
+    ///
+    /// A transport that completes writes asynchronously, for example `io_uring`
+    /// or IOCP, also returns `true` between the start of a write and its
+    /// completion.
+    pub fn is_write_blocked(&self) -> bool {
+        self.0.is_write_blocked()
+    }
+
     #[inline]
     /// Checks whether a receive can decode input right away.
     ///

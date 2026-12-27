@@ -96,6 +96,8 @@ pub(crate) struct IoState {
     #[cfg(feature = "tracker")]
     rd_tracker: UnsafeCell<Option<ntex_bytes::BytesTracker>>,
     pub(super) timeout: Cell<TimerHandle>,
+    /// Bytes written by the transport, see [`IoRef::write_total`].
+    wr_total: Cell<u64>,
     /// Input read since the last read that did not fill its buffer.
     rd_batch: Cell<u32>,
     /// Read buffer size last reported to `metrics`, saturated at `u32::MAX`.
@@ -149,6 +151,7 @@ impl Io {
             timeout: Cell::new(TimerHandle::default()),
             shutdown_timeout: Cell::new(None),
             wr_inflight: Cell::new(0),
+            wr_total: Cell::new(0),
             rd_size: Cell::new(BytePageSize::Size4),
             rd_batch: Cell::new(0),
             rd_small: Cell::new(0),
@@ -200,6 +203,7 @@ impl IoRef {
             timeout: Cell::new(TimerHandle::default()),
             shutdown_timeout: Cell::new(None),
             wr_inflight: Cell::new(0),
+            wr_total: Cell::new(0),
             rd_size: Cell::new(BytePageSize::Size4),
             rd_batch: Cell::new(0),
             rd_small: Cell::new(0),
