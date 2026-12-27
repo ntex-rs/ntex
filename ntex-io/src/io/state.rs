@@ -380,8 +380,8 @@ impl IoState {
         self.buffer.write_buf_size() + self.wr_inflight.get() as usize
     }
 
-    /// Returns the number of bytes written by the transport.
-    pub(crate) fn write_total(&self) -> u64 {
+    /// Returns the number of bytes written by the transport, modulo 2^32.
+    pub(crate) fn write_total(&self) -> u32 {
         self.wr_total.get()
     }
 
@@ -427,8 +427,9 @@ impl IoState {
 
     /// Records output that reached the peer.
     pub(crate) fn wr_inflight_written(&self, written: usize) {
+        #[allow(clippy::cast_possible_truncation)]
         self.wr_total
-            .set(self.wr_total.get().wrapping_add(written as u64));
+            .set(self.wr_total.get().wrapping_add(written as u32));
         self.wr_inflight
             .set(self.wr_inflight.get().saturating_sub(as_u32(written)));
     }

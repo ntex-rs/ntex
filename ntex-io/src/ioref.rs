@@ -139,12 +139,15 @@ impl IoRef {
     }
 
     /// Returns the number of bytes the transport has written since the
-    /// connection was created.
+    /// connection was created, modulo 2<sup>32</sup>.
+    ///
+    /// The count wraps around. Compare two values to see whether output was
+    /// written in between, and use [`u32::wrapping_sub`] to get the amount.
     ///
     /// This is the output after filters, for example encrypted data and
     /// handshake messages of a TLS connection. Written bytes were accepted by
     /// the operating system, the peer may not have received them yet.
-    pub fn write_total(&self) -> u64 {
+    pub fn write_total(&self) -> u32 {
         self.0.write_total()
     }
 
@@ -1679,6 +1682,25 @@ mod tests {
         assert!(flag.0.load(Ordering::Relaxed));
         // a plain wakeup reports no status update
         assert!(lazy(|cx| io.poll_status_update(cx)).await.is_pending());
+    }
+
+    /// STATEMENT: `write_total` wraps around instead of saturating or panicking.
+    ///
+    /// HOW:
+    /// - Report `u32::MAX` bytes as written and check the total.
+    /// - Report three more and check the total wrapped to two, three past the earlier value.
+    #[ntex::test]
+    async fn write_total_wraps_around() {
+        let (_client, server) = IoTest::create();
+        let io = Io::from(server);
+        let ctx = crate::IoContext::new(io.get_ref());
+
+        let _ = ctx.update_write_status(Ok(u32::MAX as usize));
+        let before = io.write_total();
+        assert_eq!(before, u32::MAX);
+        let _ = ctx.update_write_status(Ok(3));
+        assert_eq!(io.write_total(), 2);
+        assert_eq!(io.write_total().wrapping_sub(before), 3);
     }
 
     /// STATEMENT: Connection and reference hashing distinguish identities while deduplicating the same connection.
