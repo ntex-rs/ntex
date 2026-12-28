@@ -216,52 +216,73 @@ impl Decoder for ClientPayloadCodec {
     }
 }
 
+impl ClientCodec {
+    fn encode_request(
+        &self,
+        req: &ClientRawRequest,
+        dst: &mut BytePages,
+    ) -> Result<(), EncodeError> {
+        let inner = &self.inner;
+        inner.version.set(req.head.version);
+        let mut flags = inner.flags.get();
+        flags.set(Flags::HEAD, req.head.method == Method::HEAD);
+        flags.set(Flags::CONNECT, req.head.method == Method::CONNECT);
+        inner.flags.set(flags);
+
+        // connection status
+        inner.ctype.set(match req.head.connection_type() {
+            ConnectionType::KeepAlive => {
+                if inner.flags.get().contains(Flags::KEEPALIVE_ENABLED) {
+                    ConnectionType::KeepAlive
+                } else {
+                    ConnectionType::Close
+                }
+            }
+            ConnectionType::Upgrade => ConnectionType::Upgrade,
+            ConnectionType::Close => ConnectionType::Close,
+        });
+
+        // a request without content declares its length if the method
+        // defines meaning for content, see RFC 9110 section 8.6
+        let size = if req.size == BodySize::None
+            && matches!(req.head.method, Method::POST | Method::PUT | Method::PATCH)
+        {
+            BodySize::Empty
+        } else {
+            req.size
+        };
+
+        inner.encoder.encode_request(
+            dst,
+            &req.head,
+            inner.version.get(),
+            size,
+            inner.ctype.get(),
+            req.headers.as_ref(),
+        )?;
+        Ok(())
+    }
+}
+
+/// Encodes a request head and keeps the request, so it can be sent again.
+pub(super) struct RequestCodec<'a>(pub(super) &'a ClientCodec);
+
+impl<'a> Encoder for RequestCodec<'a> {
+    type Item = &'a ClientRawRequest;
+    type Error = EncodeError;
+
+    fn encode(&self, req: Self::Item, dst: &mut BytePages) -> Result<(), Self::Error> {
+        self.0.encode_request(req, dst)
+    }
+}
+
 impl Encoder for ClientCodec {
     type Item = Message<ClientRawRequest>;
     type Error = EncodeError;
 
     fn encode(&self, item: Self::Item, dst: &mut BytePages) -> Result<(), Self::Error> {
         match item {
-            Message::Item(req) => {
-                let inner = &self.inner;
-                inner.version.set(req.head.version);
-                let mut flags = inner.flags.get();
-                flags.set(Flags::HEAD, req.head.method == Method::HEAD);
-                flags.set(Flags::CONNECT, req.head.method == Method::CONNECT);
-                inner.flags.set(flags);
-
-                // connection status
-                inner.ctype.set(match req.head.connection_type() {
-                    ConnectionType::KeepAlive => {
-                        if inner.flags.get().contains(Flags::KEEPALIVE_ENABLED) {
-                            ConnectionType::KeepAlive
-                        } else {
-                            ConnectionType::Close
-                        }
-                    }
-                    ConnectionType::Upgrade => ConnectionType::Upgrade,
-                    ConnectionType::Close => ConnectionType::Close,
-                });
-
-                // a request without content declares its length if the method
-                // defines meaning for content, see RFC 9110 section 8.6
-                let size = if req.size == BodySize::None
-                    && matches!(req.head.method, Method::POST | Method::PUT | Method::PATCH)
-                {
-                    BodySize::Empty
-                } else {
-                    req.size
-                };
-
-                inner.encoder.encode_request(
-                    dst,
-                    &req.head,
-                    inner.version.get(),
-                    size,
-                    inner.ctype.get(),
-                    req.headers.as_ref(),
-                )?;
-            }
+            Message::Item(req) => self.encode_request(&req, dst)?,
             Message::Chunk(Some(bytes)) => {
                 // a request body longer than its declared length would be cut
                 if self

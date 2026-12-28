@@ -5,7 +5,8 @@ use crate::{Ctx, Service, SharedCfg, error::Error, http::body::MessageBody};
 use super::{ClientConfig, ClientRawRequest, Connect, ServiceRequest, ServiceResponse};
 use super::{connection::Unprocessed, connector::Connector, error::ClientError};
 
-/// Number of times a request that the server did not process is sent again.
+/// Number of times a request that the server did not process is sent again, see
+/// also [`Unprocessed::stale`].
 const MAX_RETRIES: usize = 2;
 
 #[derive(Debug)]
@@ -49,6 +50,7 @@ impl Service<SharedCfg, ServiceRequest> for Sender {
                 size: body.size(),
             },
             body,
+            stale: false,
         };
 
         let mut retries = 0;
@@ -57,16 +59,20 @@ impl Service<SharedCfg, ServiceRequest> for Sender {
             let uri = request.req.head.uri.clone();
             let con = ctx.call(&self.connector, Connect { uri, addr }).await?;
 
-            let Unprocessed { req, body, timeout } = request;
+            let Unprocessed {
+                req, body, timeout, ..
+            } = request;
             let mut unprocessed = None;
             match con.send_request(req, body, timeout, &mut unprocessed).await {
                 Ok(res) => break res,
                 Err(err) => match unprocessed {
-                    Some(req) if retries < MAX_RETRIES => {
+                    Some(req) if req.stale || retries < MAX_RETRIES => {
                         log::debug!(
                             "Server did not process the request, sending it again: {err:?}"
                         );
-                        retries += 1;
+                        if !req.stale {
+                            retries += 1;
+                        }
                         request = req;
                     }
                     _ => return Err(err),
@@ -416,5 +422,164 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(log.borrow().len(), 2);
+    }
+
+    type Servers = Rc<RefCell<Vec<IoTest>>>;
+
+    /// Creates a client for a scripted HTTP/1 server, and returns the server side of each
+    /// connection.
+    ///
+    /// `setup` is called with a connection before it is used. The server logs each complete
+    /// request and calls `reply` with the number of earlier requests.
+    fn h1_client<F>(setup: impl Fn(&IoTest) + 'static, reply: F) -> (Client, Log, Servers)
+    where
+        F: AsyncFn(usize, &Log, &IoTest) + 'static,
+    {
+        let log = Log::default();
+        let servers = Servers::default();
+        let reply = Rc::new(reply);
+        let state = (log.clone(), servers.clone());
+        let connector = fn_service(async move |_: TcpConnect<crate::url::Url>| {
+            let (io, server) = IoTest::create();
+            server.remote_buffer_cap(64 * 1024);
+            setup(&server);
+            let connection = state.1.borrow().len();
+            state.1.borrow_mut().push(server.clone());
+            crate::rt::spawn_detached(h1_serve(connection, server, reply.clone(), state.0.clone()));
+            Ok::<_, Error<ConnectError>>(Io::new(io, SharedCfg::default()))
+        });
+        let client = Client::builder()
+            .connector(connector)
+            .build(SharedCfg::default());
+        (client, log, servers)
+    }
+
+    /// `200` response without content.
+    fn h1_ok(io: &IoTest) {
+        io.write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+    }
+
+    async fn h1_serve<F>(connection: usize, io: IoTest, reply: Rc<F>, log: Log)
+    where
+        F: AsyncFn(usize, &Log, &IoTest),
+    {
+        while let Ok(head) = io.read_until("\r\n\r\n").await {
+            let head = std::str::from_utf8(&head).unwrap().to_ascii_lowercase();
+            let body = if head.contains("transfer-encoding: chunked") {
+                io.read_until("0\r\n\r\n").await
+            } else if head.contains("content-length: 4") {
+                io.read_exact(4).await
+            } else {
+                Ok(Bytes::new())
+            };
+            let earlier = log.borrow().len();
+            log.borrow_mut().push(Received {
+                connection,
+                stream: 0,
+                body: body.unwrap(),
+            });
+            reply(earlier, &log, &io).await;
+        }
+    }
+
+    /// STATEMENT: The client sends an HTTP/1 request again if a pooled connection fails before
+    /// any of the request is written, whatever its method and body, and however many pooled
+    /// connections fail.
+    ///
+    /// HOW:
+    /// - Send `GET` requests that are answered together, so four connections are in the pool.
+    /// - Make the next write of each connection fail, and send a `POST` with a sized and with a
+    ///   streaming body.
+    /// - Check the response, and that the server received the `POST` once, on a fifth connection.
+    #[crate::rt_test]
+    async fn unwritten_http1_request_is_sent_again() {
+        for (streaming, body) in [(false, "body"), (true, "4\r\nbody\r\n0\r\n\r\n")] {
+            let (client, log, servers) = h1_client(
+                |_| (),
+                async |_, log, io| {
+                    while log.borrow().len() < 4 {
+                        sleep(Millis(5)).await;
+                    }
+                    h1_ok(io);
+                },
+            );
+            let warmup = (0..4).map(|_| send(&client, Method::GET, false, Millis(5_000)));
+            for res in futures_util::future::join_all(warmup).await {
+                assert_eq!(res.unwrap().status(), StatusCode::OK);
+            }
+            assert_eq!(servers.borrow().len(), 4);
+
+            for server in &*servers.borrow() {
+                server.write_error(io::ErrorKind::BrokenPipe.into());
+            }
+            let res = send(&client, Method::POST, streaming, Millis(5_000))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                log.borrow()[4..],
+                [Received {
+                    connection: 4,
+                    stream: 0,
+                    body: Bytes::from_static(body.as_bytes()),
+                }]
+            );
+        }
+    }
+
+    /// STATEMENT: The client sends an HTTP/1 request once if the server could have received a part
+    /// of it, or if the connection is new.
+    ///
+    /// HOW:
+    /// - Send a `POST` on a pooled connection that closes after the server received the request, and
+    ///   on one whose write fails after ten bytes.
+    /// - Send it on a new connection whose first write fails.
+    /// - Check each request fails, and the client opened no other connection.
+    #[crate::rt_test]
+    async fn written_http1_request_is_sent_once() {
+        let (client, log, servers) = h1_client(
+            |_| (),
+            async |earlier, _, io| {
+                if earlier == 0 {
+                    h1_ok(io);
+                } else {
+                    io.close().await;
+                }
+            },
+        );
+        send(&client, Method::GET, false, Millis(5_000))
+            .await
+            .unwrap();
+        let res = send(&client, Method::POST, false, Millis(5_000)).await;
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!((log.borrow().len(), servers.borrow().len()), (2, 1));
+
+        let (client, log, servers) = h1_client(|_| (), async |_, _, io| h1_ok(io));
+        send(&client, Method::GET, false, Millis(5_000))
+            .await
+            .unwrap();
+        let server = servers.borrow()[0].clone();
+        server.remote_buffer_cap(10);
+        let fail = async {
+            while server.local_buffer(|buf| buf.len()) < 10 {
+                sleep(Millis(5)).await;
+            }
+            server.write_error(io::ErrorKind::BrokenPipe.into());
+        };
+        let request = send(&client, Method::POST, false, Millis(5_000));
+        let (res, ()) = futures_util::future::join(request, fail).await;
+        let err = res.unwrap_err();
+        assert!(matches!(*err, ClientError::Send(_)), "{err:?}");
+        assert_eq!((log.borrow().len(), servers.borrow().len()), (1, 1));
+
+        let (client, log, servers) = h1_client(
+            |server| server.write_error(io::ErrorKind::BrokenPipe.into()),
+            async |_, _, io| h1_ok(io),
+        );
+        let err = send(&client, Method::POST, false, Millis(5_000))
+            .await
+            .unwrap_err();
+        assert!(matches!(*err, ClientError::Send(_)), "{err:?}");
+        assert_eq!((log.borrow().len(), servers.borrow().len()), (0, 1));
     }
 }

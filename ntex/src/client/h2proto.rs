@@ -76,7 +76,12 @@ async fn send_request_inner(
         Err(err) => {
             // the request is not sent, too large headers fail again
             if !matches!(*err, h2::OperationError::HeaderListTooLarge { .. }) {
-                *unprocessed = Some(Unprocessed { req, body, timeout });
+                *unprocessed = Some(Unprocessed {
+                    req,
+                    body,
+                    timeout,
+                    stale: false,
+                });
             }
             return Err(err.map(ClientError::H2));
         }
@@ -116,7 +121,12 @@ async fn send_request_inner(
 
     if !processed && let Some(body) = body {
         let timeout = remaining_timeout(timeout, start);
-        *unprocessed = Some(Unprocessed { req, body, timeout });
+        *unprocessed = Some(Unprocessed {
+            req,
+            body,
+            timeout,
+            stale: false,
+        });
     }
     res
 }

@@ -30,12 +30,18 @@ pub(super) struct Unprocessed {
     pub(super) body: Body,
     /// Rest of the response timeout
     pub(super) timeout: Millis,
+    /// A pooled HTTP/1 connection was closed before the request was written.
+    ///
+    /// Such a retry is not limited: it takes a connection from the pool, and a
+    /// request on a new connection is not retried.
+    pub(super) stale: bool,
 }
 
 pub(crate) struct Connection {
     io: Option<ConnectionType>,
     created: time::Instant,
     pool: Option<Acquired>,
+    reused: bool,
 }
 
 impl fmt::Debug for Connection {
@@ -54,7 +60,14 @@ impl Connection {
             pool,
             created,
             io: Some(io),
+            reused: false,
         }
+    }
+
+    /// Marks a connection that has served a request before.
+    pub(super) fn reused(mut self) -> Self {
+        self.reused = true;
+        self
     }
 
     pub(super) fn release(self, close: bool) {
@@ -98,6 +111,7 @@ impl Connection {
                     self.created,
                     timeout,
                     self.pool,
+                    self.reused.then_some(unprocessed),
                 ))
             }
             ConnectionType::H2(io) => {
