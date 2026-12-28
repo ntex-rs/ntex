@@ -572,7 +572,8 @@ impl IoContext {
         let (result, before, after) = st.buffer.with_write_dst_sizes(&self.0, f);
         if st.is_output_discarded() {
             // `f` stopped or aborted the connection, pages it took are gone
-            st.wr_inflight.set(0);
+            st.track_wr_inflight(before, after);
+            st.drop_inflight();
             st.sync_write_buffered();
         } else {
             st.track_wr_inflight(before, after);

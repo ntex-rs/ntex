@@ -147,6 +147,11 @@ impl IoRef {
     /// This is the output after filters, for example encrypted data and
     /// handshake messages of a TLS connection. Written bytes were accepted by
     /// the operating system, the peer may not have received them yet.
+    ///
+    /// If the connection fails during a write, the output of that write counts
+    /// as written, because the peer may have received it. So if the value has
+    /// not changed once the connection is [terminated](Self::terminate), the
+    /// peer received nothing in between.
     pub fn write_total(&self) -> u32 {
         self.0.write_total()
     }

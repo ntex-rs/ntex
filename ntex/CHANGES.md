@@ -75,6 +75,9 @@
   process it: the stream is refused or excluded by `GOAWAY`, or the request was never
   sent. A streaming body is not sent twice, see RFC 9113 sections 6.8 and 8.7
 
+* client: Send an HTTP/1 request on another connection if a pooled connection closes
+  before any of the request is written, see RFC 9110 section 9.2.2
+
 * client: Return `ClientError::H2` with the reason if an HTTP/2 stream is reset before
   the response, instead of "Unexpected h2 message"
 

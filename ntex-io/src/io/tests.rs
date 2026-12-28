@@ -2624,6 +2624,62 @@ async fn write_progress() {
     assert_eq!((io.write_total(), io.is_write_blocked()), (8, false));
 }
 
+/// STATEMENT: `write_total` counts output of a write that the end of the connection interrupts,
+/// because the peer may have received it, and does not count output that was never being written.
+///
+/// HOW:
+/// - Queue eight bytes and take them into an in-flight write, then end the connection with
+///   `terminate`, `stop`, or a write error, and check all eight count.
+/// - End the connection while the write buffer is in use, and check the page taken there counts.
+/// - End the connection with the bytes still queued, or put back after a write that did not
+///   start, and check none count.
+#[ntex::test]
+async fn interrupted_write_counts_as_written() {
+    type End = fn(&Io, &IoContext);
+
+    let queued = || {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        io.encode_slice(b"12345678").unwrap();
+        let ctx = IoContext::new(io.get_ref());
+        (io, ctx)
+    };
+    let ends: [(&str, End); 3] = [
+        ("terminate", |io, _| io.terminate()),
+        ("stop", |_, ctx| ctx.stop(None)),
+        ("error", |_, ctx| {
+            let _ = ctx.update_write_status(Err(io::ErrorKind::ConnectionReset.into()));
+        }),
+    ];
+    for (name, end) in ends {
+        let (io, ctx) = queued();
+        let _page = ctx.with_write_dst(BytePages::take);
+        end(&io, &ctx);
+        io.terminate();
+        assert_eq!(io.write_total(), 8, "in-flight, {name}");
+
+        let (io, ctx) = queued();
+        let _page = ctx.with_write_dst(|buf| {
+            let page = buf.take();
+            end(&io, &ctx);
+            page
+        });
+        io.terminate();
+        assert_eq!(io.write_total(), 8, "taken, {name}");
+
+        let (io, ctx) = queued();
+        end(&io, &ctx);
+        io.terminate();
+        assert_eq!(io.write_total(), 0, "queued, {name}");
+
+        let (io, ctx) = queued();
+        let page = ctx.with_write_dst(BytePages::take).unwrap();
+        ctx.with_write_dst(|buf| buf.prepend(page));
+        end(&io, &ctx);
+        io.terminate();
+        assert_eq!(io.write_total(), 0, "put back, {name}");
+    }
+}
+
 /// STATEMENT: A pending or cancelled full flush fails once the connection ends and its output is discarded.
 ///
 /// HOW:

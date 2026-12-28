@@ -181,9 +181,18 @@ impl IoState {
     /// cleared, otherwise `Io::poll_flush` takes the missing output for a
     /// flush that completed before the connection ended.
     fn discard_inflight(&self) {
-        if self.wr_inflight.replace(0) != 0 {
+        if self.drop_inflight() {
             self.flags.unset_write_flush();
         }
+    }
+
+    /// Clears the in-flight size, returns `false` if nothing was in flight.
+    ///
+    /// The peer may have received this output, so it counts as written.
+    pub(crate) fn drop_inflight(&self) -> bool {
+        let size = self.wr_inflight.replace(0);
+        self.wr_total.set(self.wr_total.get().wrapping_add(size));
+        size != 0
     }
 
     /// Checks whether output can no longer be delivered, because the

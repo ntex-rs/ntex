@@ -546,6 +546,14 @@ method, including `POST`, and happens when:
 A streaming body can't be sent twice, so such a request is only retried if it
 was never sent. If the last attempt fails too, you get its error.
 
+An HTTP/1.1 server can close a pooled connection just as the client is about to
+use it. If the connection closes before any of the request is written, the
+client sends the request on another connection. This is also safe for every
+method and body. Once a part of the request is written, the client can't know
+whether the server received it, and returns the error. With io-uring, with
+compio and on Windows, a request counts as written as soon as its write starts,
+even if the write fails.
+
 The client doesn't retry anything else. After a timeout or a lost connection,
 the server may already have done the work, so your application has to decide
 whether to repeat the request.

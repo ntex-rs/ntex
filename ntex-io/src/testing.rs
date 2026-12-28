@@ -639,9 +639,8 @@ fn write_io(
     while let Some(mut page) = buf.take() {
         log::debug!("{tag}: flushing framed transport: {}", page.len());
 
-        let result = io.write_buf(cx, &page)?;
-        match result {
-            Poll::Ready(0) => {
+        match io.write_buf(cx, &page) {
+            Poll::Ready(Ok(0)) => {
                 log::trace!("{tag}: disconnected during flush, written {written}");
                 buf.prepend(page);
                 return Err(io::Error::new(
@@ -649,10 +648,14 @@ fn write_io(
                     "failed to write frame to transport",
                 ));
             }
-            Poll::Ready(n) => {
+            Poll::Ready(Ok(n)) => {
                 written += n;
                 page.advance_to(n);
                 buf.prepend(page);
+            }
+            Poll::Ready(Err(err)) => {
+                buf.prepend(page);
+                return Err(err);
             }
             Poll::Pending => {
                 buf.prepend(page);

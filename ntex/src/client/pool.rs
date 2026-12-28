@@ -228,7 +228,7 @@ fn acquired(
     created: Instant,
 ) -> Connection {
     let pool = matches!(io, ConnectionType::H1(_)).then(|| Acquired::new(key, inner.clone()));
-    Connection::new(io, created, pool)
+    Connection::new(io, created, pool).reused()
 }
 
 /// Closes a connection that is not used anymore.
