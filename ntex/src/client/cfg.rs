@@ -21,6 +21,7 @@ pub struct ClientConfig {
     pub(super) h1_lifetime: Duration,
     pub(super) h1_keep_alive: Duration,
     pub(super) h1_limit: usize,
+    pub(super) h1_host_limit: usize,
     pub(super) h2_lifetime: Duration,
     pub(super) h2_keep_alive: Duration,
     pub(super) h2_limit: usize,
@@ -59,6 +60,7 @@ impl ClientConfig {
             h1_lifetime: Duration::from_secs(75),
             h1_keep_alive: Duration::from_secs(15),
             h1_limit: 8,
+            h1_host_limit: 0,
             h2_lifetime: Duration::from_hours(1),
             h2_keep_alive: Duration::from_mins(1),
             h2_limit: 16,
@@ -95,6 +97,14 @@ impl ClientConfig {
         self.h1_limit
     }
 
+    /// Returns the maximum number of HTTP/1 connections per host.
+    ///
+    /// A value of zero means that only
+    /// [`h1_connection_limit`](Self::h1_connection_limit) applies.
+    pub fn h1_connection_limit_per_host(&self) -> usize {
+        self.h1_host_limit
+    }
+
     /// Returns the maximum number of HTTP/2 connections per host.
     pub fn h2_connection_limit(&self) -> usize {
         self.h2_limit
@@ -124,8 +134,27 @@ impl ClientConfig {
     /// HTTP/2 connections are limited by
     /// [`set_h2_connection_limit`](Self::set_h2_connection_limit). A value of
     /// zero disables the limit. The default is 8.
+    ///
+    /// The pool starts with one connect to a host. Each HTTP/1 connection it
+    /// opens allows one more connect in parallel, up to half of the limit. A
+    /// failed connect starts over with one.
     pub fn set_h1_connection_limit(mut self, limit: usize) -> Self {
         self.h1_limit = limit;
+        self
+    }
+
+    #[must_use]
+    /// Sets the maximum number of HTTP/1 connections per host.
+    ///
+    /// Use it to protect a server that accepts few connections, or to keep one
+    /// slow host from using every connection that
+    /// [`set_h1_connection_limit`](Self::set_h1_connection_limit) allows; that
+    /// limit still applies. When the limit is reached, requests to the host wait
+    /// for a connection. Different ports of a host count as different hosts,
+    /// and so do plain and TLS connections. A value of zero disables the limit.
+    /// The default is 0.
+    pub fn set_h1_connection_limit_per_host(mut self, limit: usize) -> Self {
+        self.h1_host_limit = limit;
         self
     }
 
@@ -343,6 +372,7 @@ mod tests {
         assert_eq!(cfg.h2_lifetime(), Seconds(50));
         // http/1 settings are not affected
         assert_eq!(cfg.h1_connection_limit(), 8);
+        assert_eq!(cfg.h1_connection_limit_per_host(), 0);
         assert_eq!(cfg.h1_keep_alive, Duration::from_secs(15));
         assert_eq!(cfg.h1_lifetime, Duration::from_secs(75));
     }

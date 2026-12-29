@@ -1,5 +1,15 @@
 # Changes
 
+## [4.13.6] - unreleased
+
+* client: Open HTTP/1 connections to a host in parallel, starting with one and
+  growing up to half of the connection limit, instead of one at a time
+
+* client: Add `ClientConfig::set_h1_connection_limit_per_host()`
+
+* client: When the HTTP/1 connection limit is reached, serve the request that waits
+  longest first, so that a busy host does not block requests to other hosts
+
 ## [4.13.5] - 2026-12-28
 
 * http: Send a streaming response that rejects an HTTP/1 upgrade or `CONNECT`

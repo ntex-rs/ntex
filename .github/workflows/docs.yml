@@ -83,7 +83,7 @@ jobs:
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: nightly
+          toolchain: stable
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2.8.2
@@ -93,6 +93,8 @@ jobs:
       - name: Build docs.rs docs
         env:
           DOCS_RS: "1"
+          # Allows the unstable `rustdoc_internals` feature in `ntex` on stable
+          RUSTC_BOOTSTRAP: ntex
         run: >
           cargo rustdoc --lib -p ntex
           --features="tokio,openssl,rustls,compress,cookie,ws,tracker,sonic-rs,ntex-tls/rustls-ring"

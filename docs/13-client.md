@@ -141,6 +141,7 @@ control how the client shares and reuses connections:
 | `set_response_payload_limit` | 256 KiB | Largest body that `body()` and `json()` will buffer; 0 means no limit |
 | `set_response_payload_timeout` | 10 s | Time allowed for `body()` and `json()` to read the whole body; independent of the response timeout |
 | `set_h1_connection_limit` | 8 | HTTP/1.1 connections per pool, shared by all hosts |
+| `set_h1_connection_limit_per_host` | 0 | HTTP/1.1 connections per host; 0 means only the pool limit applies |
 | `set_h1_keepalive` | 15 s | How long an idle HTTP/1.1 connection may wait in the pool |
 | `set_h1_lifetime` | 75 s | Maximum age of a pooled HTTP/1.1 connection |
 | `set_h2_connection_limit` | 16 | HTTP/2 connections per host |
@@ -149,12 +150,21 @@ control how the client shares and reuses connections:
 | `set_h2_lifetime` | 1 h | Maximum age of an HTTP/2 connection |
 
 Connection limits don't make requests fail. When every connection is busy,
-new requests wait their turn. The plain and TLS pools count connections
+new requests wait their turn, and the request that has waited longest goes
+first, whichever host it is for. The plain and TLS pools count connections
 separately.
 
-A pool opens one connection to a host at a time. Other requests to that host
-wait until that connection is open or another one is released. If the connect
-fails and the host has no other connection, they all fail with the same error.
+A pool starts with one connect to a host. Each HTTP/1.1 connection it opens
+allows one more connect in parallel, up to half of `set_h1_connection_limit`,
+and a failed connect starts over with one. While a connect is running, a
+request can also take a connection that another request releases.
+
+A failed connect fails the request it was started for. If the host has no
+other connection, all requests waiting for it fail with the same error.
+
+One host can use every connection that `set_h1_connection_limit` allows. If a
+server accepts only a few connections, or slow requests to one host must not
+hold up the others, set `set_h1_connection_limit_per_host` as well.
 
 Use `set_header` to add a header to every request the client sends.
 `set_basic_auth` and `set_bearer_auth` set authentication headers the same
@@ -187,7 +197,7 @@ fn client() -> Client {
 A request moves through several stages. Each timeout covers exactly one of
 them, and turning one off leaves the others in place:
 
-1. **Waiting for a pooled connection** when the connection limit is reached,
+1. **Waiting for a pooled connection** when a connection limit is reached,
    or while another request connects to the same host: no timeout. Wrap
    `send()` in `ntex::time::timeout` if you need one.
 2. **Connecting**, including the DNS lookup:
