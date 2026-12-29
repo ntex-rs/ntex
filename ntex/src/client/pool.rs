@@ -1,4 +1,4 @@
-use std::{cell::Cell, cell::RefCell, collections::VecDeque, fmt, future, rc::Rc};
+use std::{cell::Cell, cell::RefCell, cmp::Reverse, collections::VecDeque, fmt, future, rc::Rc};
 use std::{net::SocketAddr, task::Poll, time::Instant};
 
 use ntex_h2::{self as h2};
@@ -9,7 +9,7 @@ use crate::io::{IoBoxed, types::HttpProtocol};
 use crate::service::pipeline::PipelineBinding;
 use crate::service::{Ctx, Service, cfg::Cfg, cfg::SharedCfg};
 use crate::time::{Millis, Sleep, now};
-use crate::util::{ByteString, Either, HashMap, HashSet, select};
+use crate::util::{ByteString, Either, HashMap, select};
 use crate::{channel::inplace, channel::oneshot, channel::pool, rt::spawn_detached};
 
 use super::connection::{Connection, ConnectionType};
@@ -34,7 +34,7 @@ impl Key {
     }
 }
 
-/// How often the pool task checks pooled connections while the pool holds any.
+/// How often the pool task checks pooled connections and hosts while the pool holds any.
 #[cfg(not(test))]
 const SWEEP_INTERVAL: Millis = Millis(15_000);
 #[cfg(test)]
@@ -68,17 +68,29 @@ struct ConnectionPoolInner {
     stop: Cell<Option<oneshot::Sender<()>>>,
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+struct Host {
+    /// http/1 connections in use
+    in_use: usize,
+    /// connections being opened
+    connecting: usize,
+    /// How many connects can run in addition to the first one.
+    ///
+    /// Grows with every http/1 connection that is opened, so a burst of requests
+    /// opens 1, 2, 4, ... connections at a time. A failed connect resets it.
+    extra_connects: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct Inner {
     cfg: Cfg<ClientConfig>,
     stopped: bool,
     /// http/1 connections in use and connections being opened
     acquired: usize,
-    /// http/1 connections in use per host
-    in_use: HashMap<Key, usize>,
+    /// removed by the pool task once the host has no connections in use
+    hosts: HashMap<Key, Host>,
     available: HashMap<Key, VecDeque<AvailableConnection>>,
     h2: HashMap<Key, Vec<H2Client>>,
-    connecting: HashSet<Key>,
     waker: Rc<inplace::Inplace<()>>,
     waiters: Rc<RefCell<Waiters>>,
 }
@@ -87,17 +99,17 @@ impl ConnectionPool {
     pub(super) fn new(svc: ConnectorPipeline, cfg: Cfg<ClientConfig>) -> Self {
         let shared = cfg.shared();
         let waiters = Rc::new(RefCell::new(Waiters {
-            waiters: HashMap::default(),
+            queues: HashMap::default(),
+            last_id: 0,
             pool: pool::new(),
         }));
         let inner = Rc::new(RefCell::new(Inner {
             cfg,
             stopped: false,
             acquired: 0,
-            in_use: HashMap::default(),
+            hosts: HashMap::default(),
             available: HashMap::default(),
             h2: HashMap::default(),
-            connecting: HashSet::default(),
             waker: Rc::new(inplace::channel()),
             waiters: waiters.clone(),
         }));
@@ -181,8 +193,13 @@ impl Service<SharedCfg, Connect> for ConnectionPool {
             return Err(ConnectError::Disconnected(None).into());
         }
 
-        // acquire connection
-        let result = inner.borrow_mut().acquire(&key);
+        // acquire connection, waiting requests are served first
+        let result = if waiters.borrow().is_ahead(&key, &inner.borrow()) {
+            let _ = inner.borrow().waker.send(());
+            Acquire::NotAvailable
+        } else {
+            inner.borrow_mut().acquire(&key)
+        };
         let rx = match result {
             // use existing connection
             Acquire::Acquired(io, created) => {
@@ -197,9 +214,11 @@ impl Service<SharedCfg, Connect> for ConnectionPool {
             // open new tcp connection
             Acquire::Available => {
                 log::trace!("{}: Connecting to {:?}", ctx.st().tag(), req.uri);
-                let (tx, rx) = waiters.borrow_mut().pool.channel();
+                let (id, rx) = waiters
+                    .borrow_mut()
+                    .wait_for(key.clone(), req.clone(), true);
                 let svc = self.0.svc.bind_state(self.0.cfg.clone());
-                open_connection(self.0.cfg.clone(), req, key, tx, inner, svc);
+                open_connection(self.0.cfg.clone(), req, key, id, inner, svc);
                 rx
             }
             // pool is full, wait
@@ -209,7 +228,7 @@ impl Service<SharedCfg, Connect> for ConnectionPool {
                     ctx.st().tag(),
                     req.uri
                 );
-                waiters.borrow_mut().wait_for(key, req)
+                waiters.borrow_mut().wait_for(key, req, false).1
             }
         };
 
@@ -261,34 +280,76 @@ fn keep_h2(cfg: &ClientConfig, conn: &H2Client, now: Instant) -> bool {
     !expired
 }
 
+/// Request that waits for a connection.
+///
+/// It can get another connection than the one opened for it, that one is then
+/// returned to the pool.
+#[derive(Debug)]
+struct Waiting {
+    id: u64,
+    req: Connect,
+    tx: Waiter,
+    /// a connect for this request is running
+    connecting: bool,
+}
+
+impl Waiting {
+    fn needs_connect(&self) -> bool {
+        !self.connecting && !self.tx.is_canceled()
+    }
+}
+
 #[derive(Debug)]
 struct Waiters {
-    waiters: HashMap<Key, VecDeque<(Connect, Waiter)>>,
+    /// waiting requests per host, ordered by id
+    queues: HashMap<Key, VecDeque<Waiting>>,
+    last_id: u64,
     pool: pool::Pool<Result<Connection, Error<ConnectError>>>,
 }
 
 impl Waiters {
     /// connection is not available, wait
-    fn wait_for(&mut self, key: Key, connect: Connect) -> WaiterReceiver {
+    fn wait_for(&mut self, key: Key, req: Connect, connecting: bool) -> (u64, WaiterReceiver) {
         let (tx, rx) = self.pool.channel();
-        self.waiters
-            .entry(key)
-            .or_default()
-            .push_back((connect, tx));
-        rx
+        self.last_id += 1;
+        let id = self.last_id;
+        self.queues.entry(key).or_default().push_back(Waiting {
+            id,
+            req,
+            tx,
+            connecting,
+        });
+        (id, rx)
+    }
+
+    /// Returns whether waiting requests need the connection that a new request would get.
+    fn is_ahead(&self, key: &Key, inner: &Inner) -> bool {
+        self.queues.contains_key(key) || (!self.queues.is_empty() && inner.is_last_slot())
+    }
+
+    /// Returns request `id` if it still waits.
+    fn get(&mut self, key: &Key, id: u64) -> Option<&mut Waiting> {
+        let queue = self.queues.get_mut(key)?;
+        let idx = queue.binary_search_by_key(&id, |w| w.id).ok()?;
+        queue.get_mut(idx)
+    }
+
+    /// Removes request `id` if it still waits.
+    fn take(&mut self, key: &Key, id: u64) -> Option<Waiting> {
+        let queue = self.queues.get_mut(key)?;
+        let idx = queue.binary_search_by_key(&id, |w| w.id).ok()?;
+        let waiting = queue.remove(idx);
+        if queue.is_empty() {
+            self.queues.remove(key);
+        }
+        waiting
     }
 
     /// cleanup dropped waiters
     fn cleanup(&mut self) {
-        self.waiters.retain(|_, waiters| {
-            while let Some((req, tx)) = waiters.front() {
-                if !tx.is_canceled() {
-                    break;
-                }
-                log::trace!("Waiter for {:?} is gone, remove waiter", req.uri);
-                waiters.pop_front();
-            }
-            !waiters.is_empty()
+        self.queues.retain(|_, waiting| {
+            remove_canceled(waiting);
+            !waiting.is_empty()
         });
     }
 }
@@ -300,7 +361,7 @@ impl Inner {
         let _ = self.waker.send(());
 
         // waiters receive `Disconnected` error
-        let waiters = std::mem::take(&mut self.waiters.borrow_mut().waiters);
+        let waiters = std::mem::take(&mut self.waiters.borrow_mut().queues);
         drop(waiters);
 
         for conn in self.available.drain().flat_map(|(_, conns)| conns) {
@@ -342,16 +403,20 @@ impl Inner {
             }
         }
 
+        let host = self.hosts.get(key).copied().unwrap_or_default();
+
         // all http/2 connections are busy
         if h2_saturated > 0
-            && ((self.cfg.h2_limit > 0 && h2_saturated >= self.cfg.h2_limit)
-                || self.connecting.contains(key))
+            && ((self.cfg.h2_limit > 0 && h2_saturated >= self.cfg.h2_limit) || host.connecting > 0)
         {
             return Acquire::NotAvailable;
         }
 
         // check limits
-        if self.cfg.h1_connection_limit() > 0 && self.acquired >= self.cfg.h1_connection_limit() {
+        if (self.cfg.h1_limit > 0 && self.acquired >= self.cfg.h1_limit)
+            || (self.cfg.h1_host_limit > 0
+                && host.in_use + host.connecting >= self.cfg.h1_host_limit)
+        {
             return Acquire::NotAvailable;
         }
 
@@ -385,41 +450,54 @@ impl Inner {
             self.available.remove(key);
         }
 
-        if self.connecting.contains(key) {
+        if host.connecting > host.extra_connects {
             Acquire::NotAvailable
         } else {
             Acquire::Available
         }
     }
 
-    fn add_in_use(&mut self, key: &Key) {
-        *self.in_use.entry(key.clone()).or_default() += 1;
+    /// Returns whether at most one more http/1 connection can be used.
+    fn is_last_slot(&self) -> bool {
+        self.cfg.h1_limit > 0 && self.acquired + 1 >= self.cfg.h1_limit
     }
 
-    fn remove_in_use(&mut self, key: &Key) {
-        if let Some(num) = self.in_use.get_mut(key) {
-            *num -= 1;
-            if *num == 0 {
-                self.in_use.remove(key);
+    fn host(&mut self, key: &Key) -> &mut Host {
+        self.hosts.entry(key.clone()).or_default()
+    }
+
+    /// Allows one more parallel connect to the host, up to half of the http/1
+    /// connection limit. The other half is left to hosts that accept connections.
+    fn allow_connect(&mut self, key: &Key) {
+        let max = match self.cfg.h1_limit {
+            0 => usize::MAX,
+            limit => (limit / 2).saturating_sub(1),
+        };
+        let host = self.host(key);
+        host.extra_connects = max.min(host.extra_connects + 1);
+    }
+
+    /// Removes the requests that fail together with the connect opened for request `id`.
+    ///
+    /// Every waiting request fails if the host has no other connection that can
+    /// become available, otherwise only request `id` fails.
+    fn connect_failed(&mut self, key: &Key, id: u64) -> VecDeque<Waiting> {
+        let host = *self.host(key);
+        let idle = self.available.get(key).is_some_and(|c| !c.is_empty());
+
+        let mut waiters = self.waiters.borrow_mut();
+        // the failed connect is still counted
+        if host.connecting == 1 && host.in_use == 0 && !idle && !self.h2.contains_key(key) {
+            return waiters.queues.remove(key).unwrap_or_default();
+        }
+        if idle {
+            // a connection has just been released, the pool task hands it out
+            if let Some(waiting) = waiters.get(key, id) {
+                waiting.connecting = false;
             }
+            return VecDeque::new();
         }
-    }
-
-    /// Removes the waiters that cannot be served after a failed connect, none
-    /// if the host has a connection that can become available to them.
-    fn take_unserved(&mut self, key: &Key) -> VecDeque<(Connect, Waiter)> {
-        if self.in_use.contains_key(key)
-            || self.available.contains_key(key)
-            || self.h2.contains_key(key)
-        {
-            VecDeque::new()
-        } else {
-            self.waiters
-                .borrow_mut()
-                .waiters
-                .remove(key)
-                .unwrap_or_default()
-        }
+        waiters.take(key, id).into_iter().collect()
     }
 
     /// Cleans up dropped waiters and wakes the pool task if waiters are left.
@@ -427,25 +505,25 @@ impl Inner {
         let mut waiters = self.waiters.borrow_mut();
         waiters.cleanup();
         // http/2 capacity does not depend on the connection limit
-        if !waiters.waiters.is_empty() {
+        if !waiters.queues.is_empty() {
             let _ = self.waker.send(());
         }
     }
 
-    /// Returns whether the pool holds connections that the pool task checks.
-    fn has_pooled(&self) -> bool {
-        !self.available.is_empty() || !self.h2.is_empty()
+    /// Returns whether the pool holds connections or hosts that the pool task checks.
+    fn needs_sweep(&self) -> bool {
+        !self.available.is_empty() || !self.h2.is_empty() || !self.hosts.is_empty()
     }
 
-    /// Wakes the pool task to check pooled connections when the pool fills.
+    /// Wakes the pool task to start checking the pool when the pool fills.
     fn pooling(&self) {
-        if !self.has_pooled() {
+        if !self.needs_sweep() {
             let _ = self.waker.send(());
         }
     }
 
     /// Closes pooled connections that expired or were closed by the peer,
-    /// hosts without pooled connections are removed.
+    /// unused hosts are removed.
     fn sweep(&mut self) {
         let now = now();
         let cfg = &self.cfg;
@@ -466,6 +544,94 @@ impl Inner {
             connections.retain(|conn| keep_h2(cfg, conn, now));
             !connections.is_empty()
         });
+        self.hosts
+            .retain(|_, host| host.in_use > 0 || host.connecting > 0);
+    }
+}
+
+/// Hands out pooled connections and opens new ones for waiting requests.
+///
+/// Hosts share the connection limit, so the oldest request is served first.
+fn serve_waiters(
+    cfg: &SharedCfg,
+    svc: &PipelineBinding<Connect, IoBoxed, Error<ConnectError>>,
+    inner: &Rc<RefCell<Inner>>,
+    waiters: &mut Waiters,
+) {
+    waiters.cleanup();
+
+    // the next host is the last one
+    let mut hosts: Vec<_> = waiters
+        .queues
+        .iter()
+        .map(|(key, waiting)| (host_turn(waiting), key.clone()))
+        .collect();
+    hosts.sort_unstable_by_key(|(turn, _)| Reverse(*turn));
+
+    while let Some((_, key)) = hosts.pop() {
+        let Some(waiting) = waiters.queues.get_mut(&key) else {
+            continue;
+        };
+        let result = inner.borrow_mut().acquire(&key);
+        match result {
+            Acquire::NotAvailable => continue,
+            Acquire::Acquired(io, created) => {
+                let Some(first) = waiting.pop_front() else {
+                    continue;
+                };
+                log::trace!(
+                    "{}: Use existing {:?} connection for {:?}, wake up waiter",
+                    cfg.tag(),
+                    io,
+                    first.req.uri
+                );
+                let _ = first.tx.send(Ok(acquired(key.clone(), inner, io, created)));
+            }
+            Acquire::Available => {
+                let Some(next) = waiting.iter_mut().find(|w| w.needs_connect()) else {
+                    continue;
+                };
+                log::trace!("{}: Connecting to {:?}", cfg.tag(), next.req.uri);
+                next.connecting = true;
+                open_connection(
+                    cfg.clone(),
+                    next.req.clone(),
+                    key.clone(),
+                    next.id,
+                    inner.clone(),
+                    svc.clone(),
+                );
+            }
+        }
+
+        remove_canceled(waiting);
+        if waiting.is_empty() {
+            waiters.queues.remove(&key);
+        } else {
+            let turn = host_turn(waiting);
+            let idx = hosts.partition_point(|(other, _)| *other > turn);
+            hosts.insert(idx, (turn, key));
+        }
+    }
+}
+
+/// Position of a host among the hosts with waiting requests, the lowest one is next.
+///
+/// It is the age of the oldest request without a connect, hosts without such
+/// requests are last.
+fn host_turn(waiting: &VecDeque<Waiting>) -> (bool, u64) {
+    let next = waiting.iter().find(|w| w.needs_connect());
+    let id = next.or(waiting.front()).map_or(0, |w| w.id);
+    (next.is_none(), id)
+}
+
+/// Removes dropped requests from the front of the queue.
+fn remove_canceled(waiting: &mut VecDeque<Waiting>) {
+    while let Some(first) = waiting.front()
+        && first.tx.is_canceled()
+    {
+        log::trace!("Waiter for {:?} is gone, remove waiter", first.req.uri);
+        waiting.pop_front();
     }
 }
 
@@ -478,55 +644,13 @@ async fn run_connection_pool(
 ) {
     log::trace!("{}: Starting connection pool support task", cfg.tag());
 
-    // checks pooled connections, armed while the pool holds any
+    // checks pooled connections and hosts, armed while the pool holds any
     let mut sweep: Option<Sleep> = None;
 
     loop {
-        // check waiters, cleanup waiters at the same time
-        waiters.borrow_mut().waiters.retain(|key, waiters| {
-            while let Some((req, tx)) = waiters.front() {
-                // is waiter still alive
-                if tx.is_canceled() {
-                    log::trace!("{}: Waiter for {:?} is gone, cleanup", cfg.tag(), req.uri);
-                    waiters.pop_front();
-                    continue;
-                }
+        serve_waiters(&cfg, &svc, &inner, &mut waiters.borrow_mut());
 
-                let result = inner.borrow_mut().acquire(key);
-                match result {
-                    Acquire::NotAvailable => break,
-                    Acquire::Acquired(io, created) => {
-                        log::trace!(
-                            "{}: Use existing {:?} connection for {:?}, wake up waiter",
-                            cfg.tag(),
-                            io,
-                            req.uri
-                        );
-                        let (_, tx) = waiters.pop_front().unwrap();
-                        let _ = tx.send(Ok(acquired(key.clone(), &inner, io, created)));
-                    }
-                    Acquire::Available => {
-                        log::trace!(
-                            "{}: Connecting to {:?} and wake up waiter",
-                            cfg.tag(),
-                            req.uri
-                        );
-                        let (connect, tx) = waiters.pop_front().unwrap();
-                        open_connection(
-                            cfg.clone(),
-                            connect,
-                            key.clone(),
-                            tx,
-                            inner.clone(),
-                            svc.clone(),
-                        );
-                    }
-                }
-            }
-            !waiters.is_empty()
-        });
-
-        if sweep.is_none() && inner.borrow().has_pooled() {
+        if sweep.is_none() && inner.borrow().needs_sweep() {
             sweep = Some(Sleep::new(SWEEP_INTERVAL));
         }
 
@@ -558,15 +682,17 @@ async fn run_connection_pool(
     }
 }
 
+/// Opens a connection for the waiting request `id`.
 fn open_connection(
     cfg: SharedCfg,
     connect: Connect,
     key: Key,
-    tx: Waiter,
+    id: u64,
     inner: Rc<RefCell<Inner>>,
     pl: PipelineBinding<Connect, IoBoxed, Error<ConnectError>>,
 ) {
-    let guard = OpenGuard::new(key.clone(), inner.clone());
+    let guard = OpenGuard::new(key.clone(), id, inner.clone());
+    let waiters = inner.borrow().waiters.clone();
     let uri = connect.uri.clone();
 
     spawn_detached(async move {
@@ -574,14 +700,14 @@ fn open_connection(
         match pl.call(connect).await {
             Err(err) => {
                 log::trace!(
-                    "Failed to open client connection for {:?} with error {:?}",
+                    "{}: Failed to open client connection for {:?} with error {:?}",
+                    cfg.tag(),
                     key.authority,
                     err
                 );
-                let waiters = inner.borrow_mut().take_unserved(&key);
-                let _ = tx.send(Err(err.clone()));
-                for (_, tx) in waiters {
-                    let _ = tx.send(Err(err.clone()));
+                let failed = inner.borrow_mut().connect_failed(&key, id);
+                for waiting in failed {
+                    let _ = waiting.tx.send(Err(err.clone()));
                 }
             }
             Ok(io) => {
@@ -602,18 +728,16 @@ fn open_connection(
                         uri.scheme().is_none_or(|s| s == crate::url::Scheme::HTTPS),
                         h2_authority(&uri),
                     );
-                    let conn = add_h2_client(&inner, &key, client).begin();
+                    let client = add_h2_client(&inner, &key, client);
+                    let waiting = waiters.borrow_mut().take(&key, id);
+                    let result = waiting.map(|w| (w.tx, client.begin()));
                     // wake up waiters, connection can be shared
                     drop(guard);
 
-                    let result = conn
-                        .map(|conn| Connection::new(ConnectionType::H2(conn), now(), None))
-                        .ok_or_else(|| Error::from(ConnectError::Disconnected(None)));
-                    if tx.send(result).is_err() {
-                        log::trace!(
-                            "{}: Waiter for {:?} is gone while connecting to host",
-                            cfg.tag(),
-                            key.authority
+                    if let Some((tx, conn)) = result {
+                        let _ = tx.send(
+                            conn.map(|conn| Connection::new(ConnectionType::H2(conn), now(), None))
+                                .ok_or_else(|| ConnectError::Disconnected(None).into()),
                         );
                     }
                 } else {
@@ -624,8 +748,13 @@ fn open_connection(
                     );
                     let conn =
                         Connection::new(ConnectionType::H1(io), now(), Some(guard.consume()));
-                    if let Err(Ok(conn)) = tx.send(Ok(conn)) {
-                        // waiter is gone, return connection to pool
+                    let waiting = waiters.borrow_mut().take(&key, id);
+                    let unused = match waiting {
+                        Some(waiting) => waiting.tx.send(Ok(conn)).err(),
+                        None => Some(Ok(conn)),
+                    };
+                    if let Some(Ok(conn)) = unused {
+                        // the request is served or gone, return connection to pool
                         conn.release(false);
                     }
                     inner.borrow_mut().check_availability();
@@ -658,7 +787,7 @@ fn add_h2_client(
         let waker = inner.waker.clone();
         let waiters = inner.waiters.clone();
         client.on_capacity(move || {
-            if waiters.try_borrow().map_or(true, |w| !w.waiters.is_empty()) {
+            if waiters.try_borrow().map_or(true, |w| !w.queues.is_empty()) {
                 let _ = waker.send(());
             }
         });
@@ -678,18 +807,22 @@ fn add_h2_client(
 /// the protocol is not known until the connection is established.
 struct OpenGuard {
     key: Key,
+    /// request the connection is opened for
+    id: u64,
     inner: Option<Rc<RefCell<Inner>>>,
 }
 
 impl OpenGuard {
-    fn new(key: Key, inner: Rc<RefCell<Inner>>) -> Self {
+    fn new(key: Key, id: u64, inner: Rc<RefCell<Inner>>) -> Self {
         {
             let mut pool = inner.borrow_mut();
-            pool.connecting.insert(key.clone());
+            pool.pooling();
+            pool.host(&key).connecting += 1;
             pool.acquired += 1;
         }
         OpenGuard {
             key,
+            id,
             inner: Some(inner),
         }
     }
@@ -699,8 +832,10 @@ impl OpenGuard {
         let inner = self.inner.take().unwrap();
         {
             let mut pool = inner.borrow_mut();
-            pool.connecting.remove(&self.key);
-            pool.add_in_use(&self.key);
+            let host = pool.host(&self.key);
+            host.connecting -= 1;
+            host.in_use += 1;
+            pool.allow_connect(&self.key);
         }
         Acquired(self.key.clone(), inner)
     }
@@ -710,8 +845,20 @@ impl Drop for OpenGuard {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             let mut pool = inner.borrow_mut();
-            pool.connecting.remove(&self.key);
+            // the connect failed or the host uses http/2
+            let host = pool.host(&self.key);
+            host.connecting -= 1;
+            host.extra_connects = 0;
             pool.acquired -= 1;
+            // the connector panicked, the request receives `Disconnected` error
+            let mut waiters = pool.waiters.borrow_mut();
+            if waiters
+                .get(&self.key, self.id)
+                .is_some_and(|w| w.connecting)
+            {
+                waiters.take(&self.key, self.id);
+            }
+            drop(waiters);
             pool.check_availability();
         }
     }
@@ -725,7 +872,7 @@ impl Acquired {
         {
             let mut pool = inner.borrow_mut();
             pool.acquired += 1;
-            pool.add_in_use(&key);
+            pool.host(&key).in_use += 1;
         }
         Acquired(key, inner)
     }
@@ -746,7 +893,6 @@ impl Acquired {
                 io.tag(),
                 self.0.authority
             );
-            inner.pooling();
             inner
                 .available
                 .entry(self.0.clone())
@@ -764,7 +910,7 @@ impl Drop for Acquired {
     fn drop(&mut self) {
         let mut inner = self.1.borrow_mut();
         inner.acquired -= 1;
-        inner.remove_in_use(&self.0);
+        inner.host(&self.0).in_use -= 1;
         // a key without idle connections is not kept
         if inner.available.get(&self.0).is_some_and(VecDeque::is_empty) {
             inner.available.remove(&self.0);
@@ -891,7 +1037,7 @@ mod tests {
         sleep(Millis(10)).await;
         assert_eq!(store.borrow().len(), 2);
         assert_eq!(pool.0.inner.borrow().acquired, 2);
-        assert_eq!(pool.0.waiters.borrow().waiters.len(), 2);
+        assert_eq!(pool.0.waiters.borrow().queues.len(), 4);
 
         gate.notify_and_lock(());
         let timeout = |fut| crate::time::timeout(Millis(1000), fut);
@@ -964,7 +1110,7 @@ mod tests {
         let mut futs = futs.into_iter();
         let timeout = |fut| crate::time::timeout(Millis(1000), fut);
 
-        // connects to one host are serialized, waiters are served in order
+        // waiters are served in order
         let c1 = timeout(futs.next().unwrap()).await.unwrap().unwrap();
         let c2 = timeout(futs.next().unwrap()).await.unwrap().unwrap();
         let c3 = timeout(futs.next().unwrap()).await.unwrap().unwrap();
@@ -994,7 +1140,7 @@ mod tests {
     }
 
     /// Pool with a connector that counts connects and, once `gate` is released,
-    /// fails them while `down` is set.
+    /// fails them while `down` is set, or only the first one if `fail_once` is set.
     fn gated_pool(
         cfg: ClientConfig,
     ) -> (
@@ -1012,7 +1158,7 @@ mod tests {
                 let gate = state.gate.wait();
                 Box::pin(async move {
                     let _ = gate.await;
-                    if state.down.get() {
+                    if state.down.get() || state.fail_once.take() {
                         return Err(Error::from(ConnectError::Unresolved));
                     }
                     let (client, server) = IoTest::create();
@@ -1029,8 +1175,18 @@ mod tests {
     struct Gated {
         gate: Condition,
         down: Cell<bool>,
+        fail_once: Cell<bool>,
         connects: Cell<usize>,
         servers: RefCell<Vec<IoTest>>,
+    }
+
+    fn in_use(pool: &ConnectionPool) -> usize {
+        pool.0.inner.borrow().hosts.values().map(|h| h.in_use).sum()
+    }
+
+    fn connecting(pool: &ConnectionPool) -> usize {
+        let inner = pool.0.inner.borrow();
+        inner.hosts.values().map(|h| h.connecting).sum()
     }
 
     fn connect_to(uri: &str) -> Connect {
@@ -1084,7 +1240,7 @@ mod tests {
         sleep(Millis(10)).await;
         assert_eq!(state.connects.get(), 2);
         assert_eq!(pool.0.inner.borrow().acquired, 0);
-        assert!(pool.0.waiters.borrow().waiters.is_empty());
+        assert!(pool.0.waiters.borrow().queues.is_empty());
 
         // the failure is not remembered
         state.down.set(false);
@@ -1102,7 +1258,8 @@ mod tests {
     #[crate::rt_test]
     async fn failed_connect_keeps_waiting_requests_of_h1_host() {
         for reuse in [false, true] {
-            let (pipe, pool, state) = gated_pool(ClientConfig::new());
+            // the second request waits for the limit
+            let (pipe, pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(2));
             let req = connect_to("http://localhost/test");
             let call = || Box::pin(pipe.call(req.clone()));
 
@@ -1137,9 +1294,9 @@ mod tests {
 
             // the host has no connections left once both are closed
             conn.release(true);
-            assert_eq!(pool.0.inner.borrow().in_use.values().sum::<usize>(), 1);
+            assert_eq!(in_use(&pool), 1);
             conn2.release(true);
-            assert!(pool.0.inner.borrow().in_use.is_empty());
+            assert_eq!(in_use(&pool), 0);
             let (mut f1, mut f2) = (call(), call());
             assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
             assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
@@ -1154,15 +1311,47 @@ mod tests {
         }
     }
 
-    /// STATEMENT: A request waiting for a host gets the connection released to the pool at the same time as a connect to the host fails.
+    /// STATEMENT: A failed connect fails only its own request while another connect to the host is running.
     ///
     /// HOW:
-    /// - Hold a connection and queue two requests behind a held connect.
+    /// - Open and close a connection, so that the host has none but two connects can run.
+    /// - Hold the connects of two requests, fail the first one and complete the second one.
+    /// - Verify that the first request fails and the second one gets its connection.
+    #[crate::rt_test]
+    async fn failed_connect_keeps_request_of_running_connect() {
+        let (pipe, pool, state) = gated_pool(ClientConfig::new());
+        let req = connect_to("http://localhost/test");
+
+        let mut fut = Box::pin(pipe.call(req.clone()));
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        state.gate.notify(());
+        connected(fut).await.release(true);
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        assert_eq!((in_use(&pool), connecting(&pool)), (0, 2));
+
+        state.fail_once.set(true);
+        state.gate.notify(());
+        let res = crate::time::timeout(Millis(1000), f1).await.unwrap();
+        assert!(res.is_err());
+        connected(f2).await;
+        assert_eq!(state.connects.get(), 3);
+    }
+
+    /// STATEMENT: A request whose connect fails gets a connection that is released to the pool at the same time.
+    ///
+    /// HOW:
+    /// - Hold the first of two allowed connections and queue two requests, one of them behind a held connect.
     /// - Fail the connect and release the connection before the pool runs.
-    /// - Verify that the first request fails and the second one gets the released connection without another connect.
+    /// - Verify that the first request gets the released connection and the second one starts its own connect.
     #[crate::rt_test]
     async fn failed_connect_keeps_waiting_requests_with_idle_connection() {
-        let (pipe, _pool, state) = gated_pool(ClientConfig::new());
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(2));
         let req = connect_to("http://localhost/test");
 
         let mut fut = Box::pin(pipe.call(req.clone()));
@@ -1176,14 +1365,422 @@ mod tests {
         assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
         assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
         sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 2);
 
         state.down.set(true);
         state.gate.notify(());
         conn.release(false);
-        let res = crate::time::timeout(Millis(1000), f1).await.unwrap();
-        assert!(res.is_err());
+        let _conn = connected(f1).await;
+        sleep(Millis(10)).await;
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(state.connects.get(), 3);
+
+        state.down.set(false);
+        state.gate.notify(());
         connected(f2).await;
+    }
+
+    /// STATEMENT: Parallel connects to a host double with every round of opened connections, up to half of the HTTP/1 limit, and start over with one after a failed connect.
+    ///
+    /// HOW:
+    /// - Queue 40 requests to one host for several limits, keep the first connection in use and close the others.
+    /// - Complete the held connects round by round and compare the number of connects that run in parallel.
+    /// - Fail one round and verify that one connect runs, then two after it succeeds.
+    #[crate::rt_test]
+    async fn parallel_connects_ramp_up() {
+        for (limit, rounds) in [(8, [1, 2, 4, 4]), (3, [1, 1, 1, 1]), (0, [1, 2, 4, 8])] {
+            let (pipe, pool, state) =
+                gated_pool(ClientConfig::new().set_h1_connection_limit(limit));
+            let req = connect_to("http://localhost/test");
+            let mut reqs: VecDeque<_> = (0..40).map(|_| Box::pin(pipe.call(req.clone()))).collect();
+            for fut in &mut reqs {
+                assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+            }
+
+            let mut held = None;
+            for parallel in rounds {
+                sleep(Millis(10)).await;
+                assert_eq!(connecting(&pool), parallel, "limit {limit}");
+                state.gate.notify(());
+                for fut in reqs.drain(..parallel) {
+                    let conn = connected(fut).await;
+                    if held.is_none() {
+                        held = Some(conn);
+                    } else {
+                        conn.release(true);
+                    }
+                }
+            }
+
+            sleep(Millis(10)).await;
+            let parallel = connecting(&pool);
+            state.down.set(true);
+            state.gate.notify(());
+            for fut in reqs.drain(..parallel) {
+                let res = crate::time::timeout(Millis(1000), fut).await.unwrap();
+                assert!(res.is_err());
+            }
+            state.down.set(false);
+
+            for parallel in &rounds[..2] {
+                sleep(Millis(10)).await;
+                assert_eq!(connecting(&pool), *parallel, "limit {limit}");
+                state.gate.notify(());
+                for fut in reqs.drain(..*parallel) {
+                    connected(fut).await.release(true);
+                }
+            }
+        }
+    }
+
+    /// STATEMENT: The per-host limit counts used and opening HTTP/1 connections of one host and does not hold back other hosts.
+    ///
+    /// HOW:
+    /// - Allow two connections per host, use one and queue two requests; verify that only one of them connects.
+    /// - Verify that a request to another host connects.
+    /// - Release a connection for reuse and close another one; verify that waiting requests get
+    ///   the released connection and a new one.
+    #[crate::rt_test]
+    async fn h1_host_limit_caps_one_host() {
+        let cfg = ClientConfig::new().set_h1_connection_limit_per_host(2);
+        let (pipe, pool, state) = gated_pool(cfg);
+        let req = connect_to("http://localhost/test");
+        let call = |req: &Connect| Box::pin(pipe.call(req.clone()));
+
+        let mut fut = call(&req);
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        state.gate.notify(());
+        let c1 = connected(fut).await;
+
+        let mut reqs = [call(&req), call(&req), call(&req), call(&req)];
+        for fut in &mut reqs {
+            assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        }
+        let [f2, mut f3, mut f4, _f5] = reqs;
+        sleep(Millis(10)).await;
         assert_eq!(state.connects.get(), 2);
+
+        let mut other = call(&connect_to("http://localhost2/test"));
+        assert!(lazy(|cx| other.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 3);
+
+        state.gate.notify(());
+        let (c2, _other) = (connected(f2).await, connected(other).await);
+        sleep(Millis(10)).await;
+        assert_eq!((in_use(&pool), connecting(&pool)), (3, 0));
+        assert!(lazy(|cx| f3.as_mut().poll(cx)).await.is_pending());
+
+        c1.release(false);
+        let _c3 = connected(f3).await;
+        assert_eq!(state.connects.get(), 3);
+        assert!(lazy(|cx| f4.as_mut().poll(cx)).await.is_pending());
+
+        c2.release(true);
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 4);
+        state.gate.notify(());
+        connected(f4).await;
+    }
+
+    /// STATEMENT: A released connection serves the oldest request even while a connect for it is running, and that connect serves the next request or the pool.
+    ///
+    /// HOW:
+    /// - Use one connection and hold the connects of two more requests, then release the connection.
+    /// - Verify that the first request gets it, and let both connects complete.
+    /// - Verify that the second request gets one connection and the other one stays in the pool.
+    #[crate::rt_test]
+    async fn released_connection_serves_oldest_request() {
+        let (pipe, pool, state) = gated_pool(ClientConfig::new());
+        let req = connect_to("http://localhost/test");
+
+        let mut fut = Box::pin(pipe.call(req.clone()));
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        state.gate.notify(());
+        let conn = connected(fut).await;
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 3);
+
+        conn.release(false);
+        let _c1 = connected(f1).await;
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+
+        state.gate.notify(());
+        let _c2 = connected(f2).await;
+        sleep(Millis(10)).await;
+        assert_eq!(state.connects.get(), 3);
+        assert_eq!((in_use(&pool), connecting(&pool)), (2, 0));
+        assert_eq!(pool.0.inner.borrow().available[&h2_key()].len(), 1);
+    }
+
+    /// STATEMENT: A failed connect fails no request if the request it was started for already has a connection.
+    ///
+    /// HOW:
+    /// - Use the first of two allowed connections, hold a connect for the next request and queue another one.
+    /// - Release the connection to the request that is connecting, then fail its connect.
+    /// - Verify that the queued request stays pending, starts its own connect and gets the connection.
+    #[crate::rt_test]
+    async fn failed_connect_of_served_request_fails_nobody() {
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(2));
+        let req = connect_to("http://localhost/test");
+
+        let mut fut = Box::pin(pipe.call(req.clone()));
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        state.gate.notify(());
+        let conn = connected(fut).await;
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        conn.release(false);
+        let _conn = connected(f1).await;
+        assert_eq!(state.connects.get(), 2);
+
+        state.down.set(true);
+        state.gate.notify(());
+        sleep(Millis(10)).await;
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        assert_eq!(state.connects.get(), 3);
+
+        state.down.set(false);
+        state.gate.notify(());
+        connected(f2).await;
+    }
+
+    /// STATEMENT: A new request does not take a released connection ahead of the requests that wait for the host.
+    ///
+    /// HOW:
+    /// - Use the only allowed connection and queue a request.
+    /// - Release the connection and start another request before the pool runs.
+    /// - Verify that the queued request gets the connection first.
+    #[crate::rt_test]
+    async fn new_request_waits_behind_queued_requests() {
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(1));
+        state.gate.notify_and_lock(());
+        let req = connect_to("http://localhost/test");
+        let conn = connected(pipe.call(req.clone())).await;
+
+        let mut f1 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        conn.release(false);
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+
+        let conn = connected(f1).await;
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        conn.release(false);
+        connected(f2).await;
+        assert_eq!(state.connects.get(), 1);
+    }
+
+    /// STATEMENT: When hosts wait for the shared HTTP/1 limit, the request that waits longest is served first.
+    ///
+    /// HOW:
+    /// - Use the only allowed connection, queue one request to each of ten hosts, then close
+    ///   connections one by one and verify that the hosts are served in the order of the requests.
+    /// - Allow two connections, use both for one host, and queue requests to this host, another
+    ///   host and this host again.
+    /// - Release both connections at once and verify that only the last request still waits.
+    #[crate::rt_test]
+    async fn oldest_request_is_served_first_across_hosts() {
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(1));
+        state.gate.notify_and_lock(());
+        let mut conn = connected(pipe.call(connect_to("http://localhost/test"))).await;
+        let mut reqs: VecDeque<_> = (0..10)
+            .map(|idx| Box::pin(pipe.call(connect_to(&format!("http://host{idx}/test")))))
+            .collect();
+        for fut in &mut reqs {
+            assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        }
+        while let Some(fut) = reqs.pop_front() {
+            conn.release(true);
+            conn = connected(fut).await;
+            for fut in &mut reqs {
+                assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+            }
+        }
+
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(2));
+        state.gate.notify_and_lock(());
+        let call = |uri| Box::pin(pipe.call(connect_to(uri)));
+        let c1 = connected(call("http://localhost/test")).await;
+        let c2 = connected(call("http://localhost/test")).await;
+        let mut f1 = call("http://localhost/test");
+        let mut other = call("http://localhost2/test");
+        let mut f2 = call("http://localhost/test");
+        assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| other.as_mut().poll(cx)).await.is_pending());
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+
+        c1.release(false);
+        c2.release(false);
+        let _conns = (connected(f1).await, connected(other).await);
+        assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+    }
+
+    /// STATEMENT: A request that is connecting does not take a released connection while a request to another host waits for the limit.
+    ///
+    /// HOW:
+    /// - Allow two connections, use one, and hold the connect of another request to the same host.
+    /// - Queue a request to another host, optionally one more to the first host, and release the connection.
+    /// - Verify that the other host connects and that the held request gets its own connection.
+    #[crate::rt_test]
+    async fn connecting_request_does_not_hold_up_other_hosts() {
+        for queued in [false, true] {
+            let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(2));
+            let call = |uri| Box::pin(pipe.call(connect_to(uri)));
+            let mut fut = call("http://localhost/test");
+            assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+            sleep(Millis(10)).await;
+            state.gate.notify(());
+            let conn = connected(fut).await;
+
+            let mut f1 = call("http://localhost/test");
+            let mut other = call("http://localhost2/test");
+            let mut f2 = call("http://localhost/test");
+            assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+            assert!(lazy(|cx| other.as_mut().poll(cx)).await.is_pending());
+            if queued {
+                assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+            }
+            sleep(Millis(10)).await;
+            assert_eq!(state.connects.get(), 2);
+
+            conn.release(false);
+            sleep(Millis(10)).await;
+            assert_eq!(state.connects.get(), 3);
+            assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+
+            state.gate.notify(());
+            let _conns = (connected(f1).await, connected(other).await);
+            assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+        }
+    }
+
+    /// STATEMENT: A new request does not take the last connection that the HTTP/1 limit allows while a request to another host waits.
+    ///
+    /// HOW:
+    /// - Use the only allowed connection and queue a request to another host.
+    /// - Release the connection and start a new request to the first host before the pool runs.
+    /// - Verify that the queued request is served first.
+    #[crate::rt_test]
+    async fn new_request_waits_behind_other_hosts() {
+        let (pipe, _pool, state) = gated_pool(ClientConfig::new().set_h1_connection_limit(1));
+        state.gate.notify_and_lock(());
+        let conn = connected(pipe.call(connect_to("http://localhost/test"))).await;
+
+        let mut other = Box::pin(pipe.call(connect_to("http://localhost2/test")));
+        let mut fut = Box::pin(pipe.call(connect_to("http://localhost/test")));
+        assert!(lazy(|cx| other.as_mut().poll(cx)).await.is_pending());
+        conn.release(false);
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+
+        let conn = connected(other).await;
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        conn.release(true);
+        connected(fut).await;
+        assert_eq!(state.connects.get(), 2);
+    }
+
+    /// STATEMENT: The connection opened for a dropped request serves the next request, or stays in the pool if there is none.
+    ///
+    /// HOW:
+    /// - Hold the connect of a request, optionally queue another one, and drop the first request.
+    /// - Complete the connect and verify that the next request gets the connection or that it is idle.
+    #[crate::rt_test]
+    async fn connection_of_dropped_request_is_used() {
+        for queued in [false, true] {
+            let (pipe, pool, state) = gated_pool(ClientConfig::new());
+            let req = connect_to("http://localhost/test");
+
+            let mut f1 = Box::pin(pipe.call(req.clone()));
+            let mut f2 = Box::pin(pipe.call(req));
+            assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
+            if queued {
+                assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
+            }
+            sleep(Millis(10)).await;
+            drop(f1);
+
+            state.gate.notify(());
+            sleep(Millis(10)).await;
+            assert_eq!(connecting(&pool), 0);
+            if !queued {
+                assert_eq!(pool.0.inner.borrow().available[&h2_key()].len(), 1);
+            }
+            connected(f2).await;
+            assert_eq!(state.connects.get(), 1);
+        }
+    }
+
+    /// STATEMENT: A connect that ends without a result fails only the request it was started for.
+    ///
+    /// HOW:
+    /// - Queue two requests and drop the guard of the first one's connect, as a panicking connector does.
+    /// - Verify that the first request is disconnected and the second one still waits.
+    #[crate::rt_test]
+    async fn abandoned_connect_fails_its_request() {
+        let (_pipe, pool, _state) = gated_pool(ClientConfig::new());
+        let req = connect_to("http://localhost/test");
+        let (key, waiters) = (h2_key(), &pool.0.waiters);
+
+        let (id, mut rx1) = waiters
+            .borrow_mut()
+            .wait_for(key.clone(), req.clone(), true);
+        let (_, mut rx2) = waiters.borrow_mut().wait_for(key.clone(), req, false);
+        drop(OpenGuard::new(key, id, pool.0.inner.clone()));
+
+        let res = lazy(|cx| Pin::new(&mut rx1).poll(cx)).await;
+        assert!(matches!(res, Poll::Ready(Err(_))));
+        assert!(lazy(|cx| Pin::new(&mut rx2).poll(cx)).await.is_pending());
+        assert_eq!(connecting(&pool), 0);
+    }
+
+    /// STATEMENT: The pool forgets hosts that have no connection in use or being opened.
+    ///
+    /// HOW:
+    /// - Check the pool while a connect is held and verify that the host is kept.
+    /// - Keep a connection to one host in use and close the connection to another host.
+    /// - Wait for the pool task and verify that only the first host is left, then close
+    ///   its connection and verify that no host is left.
+    #[crate::rt_test]
+    async fn unused_hosts_are_forgotten() {
+        async fn wait_hosts(pool: &ConnectionPool, count: usize) {
+            for _ in 0..150 {
+                if pool.0.inner.borrow().hosts.len() == count {
+                    break;
+                }
+                sleep(Millis(20)).await;
+            }
+            assert_eq!(pool.0.inner.borrow().hosts.len(), count);
+        }
+
+        let (pipe, pool, state) = gated_pool(ClientConfig::new());
+        let mut fut = Box::pin(pipe.call(connect_to("http://localhost/test")));
+        assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
+        sleep(Millis(10)).await;
+        pool.0.inner.borrow_mut().sweep();
+        assert_eq!(connecting(&pool), 1);
+
+        state.gate.notify_and_lock(());
+        let conn = connected(fut).await;
+        let conn2 = connected(pipe.call(connect_to("http://localhost2/test"))).await;
+        conn2.release(true);
+        assert_eq!(pool.0.inner.borrow().hosts.len(), 2);
+
+        wait_hosts(&pool, 1).await;
+        assert_eq!(in_use(&pool), 1);
+        conn.release(true);
+        wait_hosts(&pool, 0).await;
     }
 
     /// STATEMENT: A failed connect fails only its own request while the host has a busy HTTP/2 connection.
@@ -1191,7 +1788,7 @@ mod tests {
     /// HOW:
     /// - Fill the only stream of an HTTP/2 connection and queue two requests behind a held connect.
     /// - Fail the connect and verify that the first request fails and the second one stays pending.
-    /// - Free the stream and verify that a new request uses the HTTP/2 connection.
+    /// - Free the stream and verify that the second request uses the HTTP/2 connection.
     #[crate::rt_test]
     async fn failed_connect_keeps_waiting_requests_of_h2_host() {
         let (pipe, pool, state) = gated_pool(ClientConfig::new().set_h2_max_streams(1));
@@ -1200,7 +1797,7 @@ mod tests {
         let busy = acquire_h2(&pool).unwrap();
 
         let mut f1 = Box::pin(pipe.call(req.clone()));
-        let mut f2 = Box::pin(pipe.call(req.clone()));
+        let mut f2 = Box::pin(pipe.call(req));
         assert!(lazy(|cx| f1.as_mut().poll(cx)).await.is_pending());
         assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
         sleep(Millis(10)).await;
@@ -1214,7 +1811,7 @@ mod tests {
         assert!(lazy(|cx| f2.as_mut().poll(cx)).await.is_pending());
 
         drop(busy);
-        let conn = connected(pipe.call(req)).await;
+        let conn = connected(f2).await;
         assert_eq!(conn.protocol(), HttpProtocol::Http2);
     }
 
@@ -1800,19 +2397,19 @@ mod tests {
         assert!(format!("{conn:?}").contains("Connection(h1)"));
         assert_eq!(conn.protocol(), HttpProtocol::Http1);
         assert_eq!(pool.0.inner.borrow().acquired, 1);
-        assert!(pool.0.inner.borrow().connecting.is_empty());
+        assert_eq!(connecting(&pool), 0);
 
         // pool is full, waiting
         let mut fut = std::pin::pin!(pipe.call(req.clone()));
         assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
-        assert_eq!(pool.0.waiters.borrow().waiters.len(), 1);
+        assert_eq!(pool.0.waiters.borrow().queues.len(), 1);
 
         // release connection and push it to next waiter
         conn.release(false);
         assert_eq!(pool.0.inner.borrow().acquired, 0);
         let conn = fut.await.unwrap();
         assert_eq!(store.borrow().len(), 1);
-        assert!(pool.0.waiters.borrow().waiters.is_empty());
+        assert!(pool.0.waiters.borrow().queues.is_empty());
         drop(conn);
         assert!(pool.0.inner.borrow().available.is_empty());
 
@@ -1820,20 +2417,20 @@ mod tests {
         let conn = pipe.call(req.clone()).await.unwrap();
         assert_eq!(store.borrow().len(), 2);
         assert_eq!(pool.0.inner.borrow().acquired, 1);
-        assert!(pool.0.inner.borrow().connecting.is_empty());
+        assert_eq!(connecting(&pool), 0);
         let mut fut = std::pin::pin!(pipe.call(req.clone()));
         assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
-        assert_eq!(pool.0.waiters.borrow().waiters.len(), 1);
+        assert_eq!(pool.0.waiters.borrow().queues.len(), 1);
 
         // release and close
         conn.release(true);
         assert_eq!(pool.0.inner.borrow().acquired, 0);
-        assert!(pool.0.inner.borrow().connecting.is_empty());
+        assert_eq!(connecting(&pool), 0);
 
         let conn = fut.await.unwrap();
         assert_eq!(store.borrow().len(), 3);
-        assert!(pool.0.waiters.borrow().waiters.is_empty());
-        assert!(pool.0.inner.borrow().connecting.is_empty());
+        assert!(pool.0.waiters.borrow().queues.is_empty());
+        assert_eq!(connecting(&pool), 0);
         assert_eq!(pool.0.inner.borrow().acquired, 1);
 
         // drop waiter, no interest in connection
@@ -1842,7 +2439,7 @@ mod tests {
         drop(fut);
         sleep(Millis(50)).await;
         pool.0.inner.borrow_mut().check_availability();
-        assert!(pool.0.waiters.borrow().waiters.is_empty());
+        assert!(pool.0.waiters.borrow().queues.is_empty());
 
         // different uri
         let req = Connect {
@@ -1851,15 +2448,15 @@ mod tests {
         };
         let mut fut = std::pin::pin!(pipe.call(req.clone()));
         assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
-        assert_eq!(pool.0.waiters.borrow().waiters.len(), 1);
+        assert_eq!(pool.0.waiters.borrow().queues.len(), 1);
         conn.release(false);
         assert_eq!(pool.0.inner.borrow().acquired, 0);
         assert_eq!(pool.0.inner.borrow().available.len(), 1);
 
         let conn = fut.await.unwrap();
         assert_eq!(store.borrow().len(), 4);
-        assert!(pool.0.waiters.borrow().waiters.is_empty());
-        assert!(pool.0.inner.borrow().connecting.is_empty());
+        assert!(pool.0.waiters.borrow().queues.is_empty());
+        assert_eq!(connecting(&pool), 0);
         assert_eq!(pool.0.inner.borrow().acquired, 1);
         conn.release(false);
         assert_eq!(pool.0.inner.borrow().acquired, 0);
