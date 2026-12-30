@@ -1,5 +1,10 @@
 # Changes
 
+## [4.16.0] - 2026-12-30
+
+* polling: Detect on Linux and Android that the peer closed the connection while
+  reads are paused, see `IoRef::is_read_closed()`
+
 ## [4.15.3] - 2026-12-25
 
 * io-uring: Wait for completions with `IORING_ENTER_NO_IOWAIT` where the
