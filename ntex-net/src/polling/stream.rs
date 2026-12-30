@@ -56,6 +56,11 @@ bitflags::bitflags! {
         /// The peer closed its sending side and the stream reported it. Input
         /// may still be queued.
         const RDHUP        = 0b1000_0000_0000;
+        /// Input filled the receive buffer of a kqueue stream while its read
+        /// interest was disarmed. A close stays unnoticed until a read makes
+        /// room, see `StreamOpsInner::modify`. In practice that concerns Unix
+        /// sockets, their buffer holds only 8 KiB on macOS.
+        const RD_FULL      = 0b1_0000_0000_0000;
     }
 }
 
@@ -71,12 +76,26 @@ bitflags::bitflags! {
 /// would only add a syscall there.
 const DELETE_ON_EOF: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-/// Whether interest includes `EPOLLRDHUP`, which reports a peer that closed its
-/// sending side while read interest is disarmed.
+/// Whether the poller is kqueue.
 ///
-/// Limited to epoll: a kqueue read filter needs more than this bit to stay
-/// silent for data.
-const SUBSCRIBE_RDHUP: bool = cfg!(any(target_os = "linux", target_os = "android"));
+/// It differs from epoll in how it reports a closed peer:
+///
+/// - The event is readable and writable whatever the interest, as `HUP` is on
+///   epoll.
+/// - A reset looks like a close, only the socket knows the error.
+/// - Without read interest a close is watched by a read filter that waits for
+///   more input than the receive buffer holds. A full buffer reports it anyway.
+const KQUEUE: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+));
+
+/// Whether interest includes `RDHUP`, which reports a peer that closed its
+/// sending side while read interest is disarmed.
+const SUBSCRIBE_RDHUP: bool = KQUEUE || cfg!(any(target_os = "linux", target_os = "android"));
 
 /// Whether `err` reports a connection that the kernel already closed.
 fn is_reset(err: &io::Error) -> bool {
@@ -250,8 +269,8 @@ impl Handler for StreamOpsHandler {
     /// may be reported as `HUP` by epoll, its input is read the same way.
     ///
     /// No read follows while reads are paused, so eof could stay unnoticed for
-    /// as long as the pause lasts. `EPOLLRDHUP` announces it ahead of the input
-    /// that is still queued, and is passed on with `IoContext::read_closed()`.
+    /// as long as the pause lasts. `RDHUP` announces it ahead of the input that
+    /// is still queued, and is passed on with `IoContext::read_closed()`.
     fn event(&mut self, id: usize, ev: Event) {
         let key = Key::from_id(id);
         let id = key.idx;
@@ -273,23 +292,20 @@ impl Handler for StreamOpsHandler {
             #[cfg(feature = "trace")]
             log::trace!("{}: {:?}-Evt {ev:?} {:?}", io.tag(), io.fd(), io.flags);
 
-            // epoll reports `HUP` and `ERR` whatever the interest, as readable
-            // and writable. Only armed interest reads or writes then, a read
-            // pause would be bypassed otherwise.
-            let terminal = ev.is_interrupt() || ev.is_err() == Some(true);
             let hup = ev.is_interrupt() && !io.flags.contains(Flags::HUP);
             if hup {
                 io.flags.insert(Flags::HUP);
             }
-            // After an error the connection is stopped instead, see below. `HUP`
-            // needs no check, a hung-up socket reports `RDHUP` as well.
-            let closed = ev.is_rd_interrupt() && ev.is_err() != Some(true);
-            if closed {
-                io.flags.insert(Flags::RDHUP);
-                io.ctx.read_closed();
+            // epoll reports `HUP` and `ERR` whatever the interest, as readable
+            // and writable, and kqueue a closed peer. Only armed interest reads
+            // or writes then, a read pause would be bypassed otherwise.
+            let readable = ev.readable && prev.contains(Flags::RD);
+            let writable = ev.writable && prev.contains(Flags::WR);
+            // Level mode would report a full receive buffer on every wait
+            let full = KQUEUE && ev.readable && !ev.is_rd_interrupt() && !prev.contains(Flags::RD);
+            if full {
+                io.flags.insert(Flags::RD_FULL);
             }
-            let readable = ev.readable && (!terminal || io.flags.contains(Flags::RD));
-            let writable = ev.writable && (!terminal || io.flags.contains(Flags::WR));
 
             if readable {
                 if io.flags.contains(Flags::RD_PAUSED) {
@@ -333,37 +349,38 @@ impl Handler for StreamOpsHandler {
                 renew_wr = true;
             }
 
+            // Armed reads go on until they find eof or the error. The close is
+            // only reported if none follow, because reads are paused or stopped
+            // by backpressure. `HUP` needs no check, a hung-up socket reports
+            // `RDHUP` as well.
+            let reading = io.flags.contains(Flags::RD) && !io.flags.contains(Flags::RD_PAUSED);
+            let closed = ev.is_rd_interrupt()
+                && !reading
+                && !io.flags.intersects(Flags::RDHUP | Flags::RD_EOF);
+
             // `EPOLLERR` is terminal. Re-arming on it makes no progress, and
             // level-triggered interest would keep reporting it, so the stream
             // is detached. `EPOLLHUP` without an error is not, input may still
             // be queued: reads go on while they are armed, and the stream is
             // deleted from the poller once no interest is left, see `modify`.
-            // kqueue reports neither, failures surface through reads and
-            // writes instead.
-            if ev.is_err() == Some(true) {
-                // The error is not surfaced by a read or write when their
-                // interest is not armed, so it is taken from the socket. It
-                // may already have been consumed by an earlier operation,
-                // a read that failed with a reset always consumed it.
-                let err = if io.flags.contains(Flags::RD_RESET) {
-                    None
-                } else {
-                    count_option_query();
-                    io.io.take_error().ok().flatten()
-                };
-                let err = err.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::ConnectionReset, "transport error")
-                });
+            if let Some(err) = io.failure(&ev, closed) {
                 if is_reset(&err) {
                     io.flags.insert(Flags::RD_EOF | Flags::RD_RESET);
                 }
                 io.ctx.stop(Some(err));
                 self.inner.detach(id, io);
-            } else if self.inner.mode != PollMode::Level
+                return;
+            }
+
+            if closed {
+                io.flags.insert(Flags::RDHUP);
+                io.ctx.read_closed();
+            }
+            if self.inner.mode != PollMode::Level
                 || prev != io.flags & (Flags::RD | Flags::WR)
                 || (hup && !(renew_rd || renew_wr))
-                // Armed read interest ends with eof, which drops `RDHUP` too
-                || (closed && !renew_rd)
+                || closed
+                || full
             {
                 #[cfg(feature = "trace")]
                 log::trace!(
@@ -487,15 +504,16 @@ impl StreamOpsInner {
     ///
     /// `RDHUP` is part of every interest, also of an empty one, until the close
     /// of the peer is known. Level mode would report it on every wait after that.
+    /// The same goes for a full receive buffer on kqueue, which drops `RDHUP` until
+    /// a read makes room.
     fn modify(&self, id: u32, item: &mut StreamItem, rd: bool, wr: bool) {
         if item.flags.contains(Flags::DETACHED) {
             return;
         }
         let key = Key::new(id, item.generation).id();
         let mut event = Event::new(0, rd, wr);
-        event.set_rd_interrupt(
-            SUBSCRIBE_RDHUP && !item.flags.intersects(Flags::RDHUP | Flags::RD_EOF),
-        );
+        let known = Flags::RDHUP | Flags::RD_EOF | Flags::RD_FULL;
+        event.set_rd_interrupt(SUBSCRIBE_RDHUP && !item.flags.intersects(known));
         if item.flags.contains(Flags::UNREGISTERED) {
             if rd || wr {
                 item.flags.remove(Flags::UNREGISTERED);
@@ -612,10 +630,16 @@ impl StreamOpsInner {
                 if io.flags.contains(Flags::RD) {
                     event_rd = true;
                     io.flags.remove(Flags::RD_PAUSED);
-                } else if io.read().0 == IoTaskStatus::Io {
-                    event_rd = true;
-                    want_update_read = true;
-                    io.flags.insert(Flags::RD);
+                } else {
+                    // The read makes room, `RDHUP` is subscribed again even if
+                    // backpressure stops the reads right away
+                    want_update_read = io.flags.contains(Flags::RD_FULL);
+                    io.flags.remove(Flags::RD_FULL);
+                    if io.read().0 == IoTaskStatus::Io {
+                        event_rd = true;
+                        want_update_read = true;
+                        io.flags.insert(Flags::RD);
+                    }
                 }
             } else if io.flags.contains(Flags::RD) {
                 // Interest stays armed, the next readable event disarms it
@@ -748,6 +772,30 @@ impl StreamItem {
 
     fn tag(&self) -> &'static str {
         self.ctx.tag()
+    }
+
+    /// Returns the error of a connection that failed.
+    ///
+    /// kqueue does not report failures. They surface through reads and writes, or are
+    /// taken from the socket if `closed` is set and no read follows.
+    fn failure(&self, ev: &Event, closed: bool) -> Option<io::Error> {
+        let failed = ev.is_err() == Some(true);
+        // The error is not surfaced by a read or write when their interest is not
+        // armed, so it is taken from the socket. It may already have been consumed by
+        // an earlier operation, a read that failed with a reset always consumed it.
+        let err = if (failed && !self.flags.contains(Flags::RD_RESET)) || (KQUEUE && closed) {
+            count_option_query();
+            self.io.take_error().ok().flatten()
+        } else {
+            None
+        };
+        if failed && err.is_none() {
+            return Some(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "transport error",
+            ));
+        }
+        err
     }
 
     /// Writes buffered output until the socket is full or the write budget is
@@ -1395,10 +1443,14 @@ mod tests {
     impl Fixture<()> {
         /// A loopback TCP connection, the stream is the accepted side. Returns its peer.
         fn tcp() -> (Self, std::net::TcpStream) {
+            Self::tcp_with_cfg(SharedCfg::default())
+        }
+
+        fn tcp_with_cfg(cfg: impl Into<SharedCfg>) -> (Self, std::net::TcpStream) {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (socket, _) = listener.accept().unwrap();
-            let fixture = Fixture::with_socket(Socket::from(socket), (), SharedCfg::default());
+            let fixture = Fixture::with_socket(Socket::from(socket), (), cfg);
             (fixture, peer)
         }
     }
@@ -1491,16 +1543,27 @@ mod tests {
 
     /// Half-close and terminal-condition handling.
     ///
-    /// Only epoll reports `HUP`, `RDHUP` and `ERR`, so those tests run on Linux.
+    /// Only epoll reports `HUP` and `ERR`, so those tests run on Linux. epoll and kqueue
+    /// report a close while reads are paused.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
     mod hup {
         use std::net::Shutdown;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         use std::{
             io::Write,
             sync::{Arc, atomic::AtomicBool, atomic::Ordering},
             task::{Context, Wake},
             time::{Duration, Instant},
         };
+
+        use ntex_bytes::BytePageSize;
 
         use super::*;
 
@@ -1526,7 +1589,6 @@ mod tests {
         }
 
         /// Replaces the peer with an unconnected socket, which closes it.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn close_peer(fixture: &mut Fixture) {
             drop(mem::replace(
                 &mut fixture.peer,
@@ -1534,7 +1596,6 @@ mod tests {
             ));
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn poll_events<P>(fixture: &Fixture<P>, timeout: Duration) -> Vec<Event> {
             let mut events = ntex_polling::Events::new();
             fixture
@@ -1546,7 +1607,6 @@ mod tests {
         }
 
         /// Handles the poller's events until `done` holds or five seconds passed.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn handle_events<P>(fixture: &mut Fixture<P>, done: impl Fn(&Fixture<P>) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !done(fixture) && Instant::now() < deadline {
@@ -1556,17 +1616,62 @@ mod tests {
             }
         }
 
+        /// Handles the events of a single wait.
+        fn handle_batch<P>(fixture: &mut Fixture<P>) {
+            for ev in poll_events(fixture, Duration::from_millis(50)) {
+                fixture.fire(ev);
+            }
+        }
+
+        /// 4 KiB read pages with 1 KiB of read backpressure, a single read stops the reads.
+        fn small_reads() -> SharedCfg {
+            SharedCfg::new("RDHUP")
+                .add(
+                    ntex_io::IoConfig::default()
+                        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+                        .set_read_backpressure(1024),
+                )
+                .into()
+        }
+
+        /// Writes from the peer until the socket is full, returns the number of bytes.
+        fn fill_from_peer(fixture: &mut Fixture) -> usize {
+            fixture.peer.set_nonblocking(true).unwrap();
+            let mut sent = 0;
+            loop {
+                match fixture.peer.write(&[b'x'; 1024]) {
+                    Ok(n) => sent += n,
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                        return sent;
+                    }
+                }
+            }
+        }
+
+        /// Waits until the reset of the peer arrived, the socket has no peer after that.
+        fn wait_reset<P>(fixture: &Fixture<P>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let connected = || {
+                fixture
+                    .ops
+                    .0
+                    .with(|streams| streams[fixture.id].io.peer_addr().is_ok())
+            };
+            while connected() {
+                assert!(Instant::now() < deadline, "connection is still open");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         /// Takes the read buffer and returns its length.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn take_input<P>(fixture: &Fixture<P>) -> usize {
             fixture.io.with_read_dst(|b| b.take().len())
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[derive(Default)]
         struct Woken(AtomicBool);
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         impl Wake for Woken {
             fn wake(self: Arc<Self>) {
                 self.0.store(true, Ordering::Relaxed);
@@ -1575,7 +1680,6 @@ mod tests {
 
         /// Pauses reads as a dispatcher and the io task do, returns the waker of the
         /// dispatcher.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn pause<P>(fixture: &Fixture<P>) -> Arc<Woken> {
             let woken = Arc::new(Woken::default());
             let waker = woken.clone().into();
@@ -1587,7 +1691,6 @@ mod tests {
 
         /// Pauses reads, then sends `size` bytes from the peer, which disarms
         /// read interest.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn pause_and_disarm<P>(
             fixture: &mut Fixture<P>,
             size: usize,
@@ -1603,7 +1706,6 @@ mod tests {
 
         /// Resumes reads and handles the poller's events until read eof, returns
         /// the number of bytes received.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         fn resume_until_eof<P>(fixture: &mut Fixture<P>) -> usize {
             let mut received = 0;
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1625,7 +1727,6 @@ mod tests {
         /// - Expect `is_read_closed()` and a woken dispatcher, no read eof, and the `Io` still
         ///   active.
         /// - Expect no further poller event.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
         async fn close_while_paused_is_reported() {
             let (mut fixture, peer) = Fixture::tcp();
@@ -1657,7 +1758,6 @@ mod tests {
         ///   reported; expect a woken dispatcher.
         /// - Expect all 5000 bytes still queued in the socket and no further poller event.
         /// - Resume reads; expect 5000 bytes and then eof.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
         async fn half_close_behind_paused_input_is_reported() {
             let (mut fixture, mut peer) = Fixture::tcp();
@@ -1688,10 +1788,9 @@ mod tests {
         /// HOW:
         /// - Pause reads of a Unix stream and send 5000 bytes, which disarms read interest.
         /// - Close the peer and handle the poller's events until the close is reported.
-        /// - Expect a woken dispatcher, the `HUP` flag, the `Io` still active, and no further
-        ///   poller event.
+        /// - Expect a woken dispatcher, the `HUP` flag on epoll, the `Io` still active, and no
+        ///   further poller event.
         /// - Resume reads; expect 5000 bytes.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
         async fn unix_close_behind_paused_input_is_reported() {
             let mut fixture = Fixture::new();
@@ -1710,7 +1809,10 @@ mod tests {
 
             assert!(closed, "close was not reported");
             assert!(woken.0.load(Ordering::Relaxed), "dispatcher was not woken");
-            assert!(flags.contains(Flags::HUP), "not a hang-up: {flags:?}");
+            assert!(
+                KQUEUE || flags.contains(Flags::HUP),
+                "not a hang-up: {flags:?}"
+            );
             assert!(active, "close stopped the stream");
             assert_eq!(later, 0, "poller kept reporting the stream");
             assert_eq!(received, 5000, "queued input was lost");
@@ -1720,26 +1822,17 @@ mod tests {
         /// backpressure admits is reported before that input is read.
         ///
         /// HOW:
-        /// - With 1 KiB of read backpressure and 4 KiB pages, send 16 KiB from the peer and
+        /// - With 1 KiB of read backpressure and 4 KiB pages, send 6 KiB from the peer and
         ///   shut its write half.
         /// - Handle the poller's events until read interest ends; expect the close reported,
         ///   input still queued in the socket, and no further poller event.
-        /// - Resume reads; expect all 16 KiB and then eof.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        /// - Resume reads; expect all 6 KiB and then eof.
         #[ntex::test]
         async fn half_close_behind_backpressure_is_reported() {
-            use ntex_bytes::BytePageSize;
-            use ntex_io::IoConfig;
+            // Fits the 8 KiB buffer of a Unix socket on macOS
+            const SIZE: usize = 6 * 1024;
 
-            const SIZE: usize = 16 * 1024;
-
-            let mut fixture = Fixture::with_cfg(
-                SharedCfg::new("RDHUP").add(
-                    IoConfig::default()
-                        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
-                        .set_read_backpressure(1024),
-                ),
-            );
+            let mut fixture = Fixture::with_cfg(small_reads());
             fixture.peer.write_all(&[b'x'; SIZE]).unwrap();
             fixture.peer.shutdown(Shutdown::Write).unwrap();
 
@@ -1767,7 +1860,6 @@ mod tests {
         /// - Shut the peer's write half and handle the poller's events until the close is
         ///   reported; expect `WR` still set and no further poller event.
         /// - Drain the peer while handling the poller's events; expect all output.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
         async fn close_report_keeps_write_interest() {
             const SIZE: usize = 1024 * 1024;
@@ -1817,7 +1909,6 @@ mod tests {
         /// - Reset the connection from the peer and handle the poller's events until the
         ///   stream is detached.
         /// - Expect peer-gone status with `ECONNRESET`, and `is_read_closed()` unset.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         #[ntex::test]
         async fn reset_behind_paused_input_stops() {
             let (mut fixture, mut peer) = Fixture::tcp();
@@ -1829,11 +1920,125 @@ mod tests {
 
             handle_events(&mut fixture, |f| f.flags().contains(Flags::DETACHED));
             let closed = fixture.io.is_read_closed();
+            let detached = fixture.flags().contains(Flags::DETACHED);
+            assert!(detached, "reset did not stop the stream");
             let err = peer_gone_error(&fixture.io).await;
             fixture.teardown();
 
             assert_eq!(err.and_then(|e| e.raw_os_error()), Some(libc::ECONNRESET));
             assert!(!closed, "reset was reported as a close");
+        }
+
+        /// STATEMENT: A reset behind more input than read backpressure admits stops the
+        /// stream with the socket error, although no read gets far enough to find it.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure and 4 KiB pages, send 16 KiB over TCP, reset the
+        ///   connection from the peer and wait until the socket knows about it.
+        /// - Handle the poller's events until the stream is detached.
+        /// - Expect peer-gone status with `ECONNRESET`, and `is_read_closed()` unset.
+        #[ntex::test]
+        async fn reset_behind_backpressure_stops() {
+            let (mut fixture, mut peer) = Fixture::tcp_with_cfg(small_reads());
+            peer.write_all(&[b'x'; 16 * 1024]).unwrap();
+            // abortive close sends a reset
+            let peer = Socket::from(peer);
+            peer.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(peer);
+            wait_reset(&fixture);
+
+            handle_events(&mut fixture, |f| f.flags().contains(Flags::DETACHED));
+            let detached = fixture.flags().contains(Flags::DETACHED);
+            let closed = fixture.io.is_read_closed();
+            assert!(detached, "reset did not stop the stream");
+            let err = peer_gone_error(&fixture.io).await;
+            fixture.teardown();
+
+            assert_eq!(err.and_then(|e| e.raw_os_error()), Some(libc::ECONNRESET));
+            assert!(!closed, "reset was reported as a close");
+        }
+
+        /// STATEMENT: Input that fills the receive buffer during a read pause is neither
+        /// read nor reported on every wait, and arrives completely once reads resume.
+        ///
+        /// HOW:
+        /// - Pause reads and write from the peer until its writes would block.
+        /// - Handle the events of one wait; expect no further poller event and all input
+        ///   still queued in the socket.
+        /// - Arm and disarm write interest as a flush does; expect no event for the input.
+        /// - Close the peer and resume reads; expect everything it sent and then eof.
+        #[ntex::test]
+        async fn full_buffer_behind_pause_is_reported_once() {
+            let mut fixture = Fixture::new();
+            pause_and_disarm(&mut fixture, 1024, |f, data| {
+                f.peer.write_all(data).unwrap();
+            });
+            let sent = 1024 + fill_from_peer(&mut fixture);
+
+            handle_batch(&mut fixture);
+            let later = poll_events(&fixture, Duration::from_millis(50)).len();
+            let kept = queued(fixture.fd());
+
+            let id = fixture.id as u32;
+            fixture.ops.0.with(|streams| {
+                let item = &mut streams[id as usize];
+                fixture.ops.0.modify(id, item, false, true);
+                fixture.ops.0.modify(id, item, false, false);
+            });
+            let after_write = poll_events(&fixture, Duration::from_millis(50)).len();
+
+            close_peer(&mut fixture);
+            let received = resume_until_eof(&mut fixture);
+            let eof = fixture.io.is_read_eof();
+            fixture.teardown();
+
+            assert_eq!(later, 0, "poller kept reporting the full buffer");
+            assert_eq!(
+                usize::try_from(kept),
+                Ok(sent),
+                "input was read during the pause"
+            );
+            assert_eq!(after_write, 0, "write interest armed the reports again");
+            assert_eq!(received, sent, "input was lost");
+            assert!(eof, "eof did not reach the io layer");
+        }
+
+        /// STATEMENT: After a full receive buffer, a close is reported again once a resume
+        /// read some of the input, even if backpressure stops the reads right away.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure and 4 KiB pages, pause reads and write from the
+        ///   peer until its writes would block. Handle the events of one wait.
+        /// - Resume reads once; expect read interest still disarmed.
+        /// - Close the peer and handle the poller's events until the close is reported.
+        /// - Resume reads; expect everything the peer sent and then eof.
+        #[ntex::test]
+        async fn close_is_reported_after_full_buffer_made_room() {
+            let mut fixture = Fixture::with_cfg(small_reads());
+            pause_and_disarm(&mut fixture, 1024, |f, data| {
+                f.peer.write_all(data).unwrap();
+            });
+            let sent = 1024 + fill_from_peer(&mut fixture);
+            handle_batch(&mut fixture);
+
+            fixture.ops.0.interest(fixture.id as u32, true, false);
+            let flags = fixture.flags();
+            close_peer(&mut fixture);
+            handle_events(&mut fixture, |f| f.io.is_read_closed());
+            let closed = fixture.io.is_read_closed();
+            let later = poll_events(&fixture, Duration::from_millis(50)).len();
+            let received = resume_until_eof(&mut fixture);
+            let eof = fixture.io.is_read_eof();
+            fixture.teardown();
+
+            assert!(
+                !flags.contains(Flags::RD),
+                "reads were not stopped: {flags:?}"
+            );
+            assert!(closed, "close was not reported");
+            assert_eq!(later, 0, "poller kept reporting the stream");
+            assert_eq!(received, sent, "input was lost");
+            assert!(eof, "eof did not reach the io layer");
         }
 
         /// STATEMENT: A peer that closes with input still queued is reported by epoll as
@@ -2026,7 +2231,6 @@ mod tests {
             );
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         async fn peer_gone_error(io: &Io) -> Option<io::Error> {
             match std::future::poll_fn(|cx| io.poll_status_update(cx)).await {
                 ntex_io::IoStatusUpdate::PeerGone(err) => err,
