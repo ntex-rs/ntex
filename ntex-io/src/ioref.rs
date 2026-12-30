@@ -1350,6 +1350,11 @@ mod tests {
             Either::Right(ref err)
                 if err.kind() == io::ErrorKind::Other && err.to_string() == "err"
         ));
+        // The scheduled write fails outside the transport task, which stops
+        // the connection when it runs next. The runtime may resume this task
+        // first.
+        assert!(state.flags().is_terminating());
+        state.on_disconnect().await;
         assert!(state.flags().is_closed());
 
         let res = state.send(Bytes::from_static(b"test"), &BytesCodec).await;
