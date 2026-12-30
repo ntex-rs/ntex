@@ -1,5 +1,11 @@
 # Changes
 
+## [4.13.1] - 2026-12-30
+
+* schannel: `Certificate::as_raw_context()` returns the certificate's
+  `CERT_CONTEXT` for other Windows APIs, for example to pass a certificate
+  selected with `Certificate::from_store_by_subject()` to a native library
+
 ## [4.13.0] - 2026-12-19
 
 * schannel: imported identities send a chain built with the certificates
