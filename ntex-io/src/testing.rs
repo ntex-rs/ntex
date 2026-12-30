@@ -22,6 +22,7 @@ use crate::{Handle, IoContext, IoStream, IoTaskStatus, Readiness, types};
 pub struct IoTest {
     side: Side,
     is_clone: bool,
+    watch_close: bool,
     peer_addr: Option<net::SocketAddr>,
     /// Carries the bytes this endpoint reads.
     local: Pipe,
@@ -189,6 +190,7 @@ impl IoTest {
             IoTest {
                 side: Side::Client,
                 is_clone: false,
+                watch_close: false,
                 peer_addr: None,
                 local: local.clone(),
                 remote: remote.clone(),
@@ -196,6 +198,7 @@ impl IoTest {
             IoTest {
                 side: Side::Server,
                 is_clone: false,
+                watch_close: false,
                 peer_addr: None,
                 local: remote,
                 remote: local,
@@ -258,6 +261,20 @@ impl IoTest {
     #[must_use]
     pub fn set_peer_addr(mut self, addr: net::SocketAddr) -> Self {
         self.peer_addr = Some(addr);
+        self
+    }
+
+    /// Makes the transport of this endpoint detect at once that the peer closed
+    /// or failed, even while reads are paused.
+    ///
+    /// By default the transport only finds out when it reads. With this, a
+    /// closed peer is reported through [`IoContext::read_closed`] and buffered
+    /// data stays readable. An error set with [`read_error`](Self::read_error),
+    /// or a peer that aborts the connection, terminates the connection without
+    /// reading the rest.
+    #[must_use]
+    pub fn watch_close(mut self) -> Self {
+        self.watch_close = true;
         self
     }
 
@@ -519,6 +536,7 @@ impl Clone for IoTest {
         IoTest {
             side: self.side,
             is_clone: true,
+            watch_close: self.watch_close,
             peer_addr: self.peer_addr,
             local: self.local.clone(),
             remote: self.remote.clone(),
@@ -576,6 +594,18 @@ async fn run(io: Rc<IoTest>, ctx: IoContext) {
 }
 
 fn turn(io: &IoTest, ctx: &IoContext, cx: &mut Context<'_>) -> Poll<()> {
+    if io.watch_close {
+        let end = io.local.with(|ch| {
+            ch.wait(Wait::Read, cx);
+            ch.take_end()
+        });
+        match end {
+            Some(Ok(())) => ctx.read_closed(),
+            Some(Err(err)) => ctx.stop(Some(err)),
+            None => (),
+        }
+    }
+
     let read = match ctx.poll_read_ready(cx) {
         Poll::Ready(Readiness::Ready) => read(io, ctx, cx),
         Poll::Ready(Readiness::Close | Readiness::Terminate) => Poll::Ready(()),
@@ -677,7 +707,7 @@ mod tests {
     use ntex_util::{future::join, future::lazy, spawn, time::timeout};
 
     use super::*;
-    use crate::Io;
+    use crate::{Io, IoStatusUpdate};
 
     /// Fails the test instead of hanging it if a wakeup is lost.
     async fn wait<F: Future>(fut: F) -> F::Output {
@@ -746,6 +776,27 @@ mod tests {
         assert!(client.is_closed());
         assert!(!client.is_server_dropped());
         assert_eq!(wait(client.read()).await.unwrap(), "");
+    }
+
+    /// STATEMENT: With `watch_close()`, a peer that aborts ends the connection while reads are paused.
+    ///
+    /// HOW:
+    /// - Start both endpoints as `Io`, pause reads of a clone of the watching one, and terminate the peer.
+    /// - Assert `poll_read_pause()` reports `PeerGone` with `ConnectionReset`.
+    #[ntex::test]
+    async fn watch_close_abort() {
+        let (client, server) = IoTest::pair();
+        let client = Io::from(client);
+        let server = server.watch_close();
+        let io = Io::from(server.clone());
+
+        assert!(lazy(|cx| io.poll_read_pause(cx)).await.is_pending());
+        client.terminate();
+        let status = wait(poll_fn(|cx| io.poll_read_pause(cx))).await;
+        let IoStatusUpdate::PeerGone(Some(err)) = status else {
+            panic!("Unexpected status: {status:?}")
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     }
 
     /// STATEMENT: `read()` returns buffered data, then reports how the peer ended its input.

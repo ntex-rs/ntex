@@ -86,6 +86,19 @@ impl IoRef {
     }
 
     #[inline]
+    /// Checks whether the peer closed its sending side.
+    ///
+    /// Unlike [`is_read_eof`](Self::is_read_eof), this can be `true` before
+    /// all input was read, for example while reads are paused. Not every
+    /// transport detects that; with the others it turns `true` at EOF.
+    ///
+    /// The peer may be gone, or it may only be done sending and still wait for
+    /// output. The transport cannot tell these apart.
+    pub fn is_read_closed(&self) -> bool {
+        self.0.flags.is_read_closed()
+    }
+
+    #[inline]
     /// Checks whether the connection is closed.
     ///
     /// Turns `true` once the transport released the socket, however the

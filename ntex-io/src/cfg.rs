@@ -17,6 +17,7 @@ pub struct IoConfig {
     keepalive_timeout: Seconds,
     shutdown_timeout: Seconds,
     frame_read_rate: Option<FrameReadRate>,
+    read_closed_timeout: Seconds,
     write_timeout: Seconds,
 
     // read side configuration
@@ -132,6 +133,7 @@ impl IoConfig {
             keepalive_timeout: Seconds(0),
             shutdown_timeout: Seconds(1),
             frame_read_rate: None,
+            read_closed_timeout: Seconds(15),
 
             read_size_min: BytePageSize::Size4,
             read_size_max: BytePageSize::Size64,
@@ -175,6 +177,13 @@ impl IoConfig {
     /// Returns the frame read-rate limits, `None` if they are disabled.
     pub fn frame_read_rate(&self) -> Option<&FrameReadRate> {
         self.frame_read_rate.as_ref()
+    }
+
+    #[inline]
+    /// Returns how long a service may stay not ready after the peer closed its
+    /// sending side, zero for no limit.
+    pub fn read_closed_timeout(&self) -> Seconds {
+        self.read_closed_timeout
     }
 
     #[inline]
@@ -376,6 +385,30 @@ impl IoConfig {
                 rate,
             })
         };
+        self
+    }
+
+    /// Sets how long a service may stay not ready after the peer closed its
+    /// sending side.
+    ///
+    /// The dispatcher pauses reads while its service is not ready. A peer that
+    /// closes during such a pause may be gone, or it may only be done sending
+    /// and still wait for responses. The transport cannot tell these apart, so
+    /// the service gets this much time to become ready. After that the
+    /// dispatcher stops as if the peer is gone, and input that was not read is
+    /// lost.
+    ///
+    /// A service that becomes ready in time gets the remaining input, and its
+    /// next pause starts a new period.
+    ///
+    /// This needs a transport that detects the close while reads are paused,
+    /// see [`IoRef::is_read_closed`](crate::IoRef::is_read_closed). With other
+    /// transports, the connection stays open until the service is ready.
+    ///
+    /// A zero duration disables the timeout. The default is 15 seconds.
+    #[must_use]
+    pub fn set_read_closed_timeout<T: Into<Seconds>>(mut self, timeout: T) -> Self {
+        self.read_closed_timeout = timeout.into();
         self
     }
 

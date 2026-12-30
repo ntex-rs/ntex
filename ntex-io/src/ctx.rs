@@ -215,6 +215,25 @@ impl IoContext {
         res
     }
 
+    /// Reports that the peer closed its sending side.
+    ///
+    /// For transports that learn about it before they read EOF, for example
+    /// while reads are paused. A dispatcher that paused reads is woken and can
+    /// check [`IoRef::is_read_closed`](crate::IoRef::is_read_closed). Repeated
+    /// calls do nothing.
+    ///
+    /// The connection stays open. Input that is still queued can be read, and
+    /// the transport reports EOF after it as usual. Call [`stop`](Self::stop)
+    /// instead if the connection failed, for example after a reset.
+    pub fn read_closed(&self) {
+        let st = self.st();
+        // the flag is set first, a waker may poll the dispatcher right away
+        if st.flags.set_read_closed() && st.flags.is_read_paused() {
+            log::trace!("{}: Peer closed while reads are paused", st.tag());
+            st.wake_dispatch_task();
+        }
+    }
+
     /// Terminates the connection, for example after a transport error.
     ///
     /// Filter shutdown is skipped and buffered output is not written. Unlike
@@ -593,17 +612,17 @@ impl IoContext {
     pub fn update_write_status(&self, status: io::Result<usize>) -> IoTaskStatus {
         let st = &self.st();
 
-        #[cfg(feature = "trace")]
-        log::trace!(
-            "{}: write-status == {status:?} buf:{} inflight:{} flags:{:?}",
-            st.tag(),
-            st.buffer.write_buf_size(),
-            st.wr_inflight.get(),
-            st.flags
-        );
-
         match status {
             Ok(written) => {
+                #[cfg(feature = "trace")]
+                log::trace!(
+                    "{}: write-status == Ok({written}) buf:{} inflight:{} flags:{:?}",
+                    st.tag(),
+                    st.buffer.write_buf_size(),
+                    st.wr_inflight.get(),
+                    st.flags
+                );
+
                 st.wr_inflight_written(written);
                 st.metrics().written(written);
 
@@ -686,6 +705,16 @@ impl IoContext {
                 }
             }
             Err(err) => {
+                // An error can be reported from within `with_write_dst`, so the
+                // write buffer may be in use and its size is not logged.
+                #[cfg(feature = "trace")]
+                log::trace!(
+                    "{}: write-status == Err({err:?}) inflight:{} flags:{:?}",
+                    st.tag(),
+                    st.wr_inflight.get(),
+                    st.flags
+                );
+
                 st.terminate_connection(Some(err));
                 IoTaskStatus::Stop
             }

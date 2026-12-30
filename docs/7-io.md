@@ -100,6 +100,11 @@ discarded. Abort the connection: do not drain the receive queue or call
 `close()`. The peer then sees an RST and cannot mistake a truncated stream
 for a complete one.
 
+If the transport learns that the peer closed its sending side before it reads
+EOF, for example while reads are paused, call [`IoContext::read_closed`]. The
+connection stays open and queued input can still be read. It lets a dispatcher
+that paused reads find out that the peer may be gone.
+
 To end the connection from the transport side, for example after an error,
 call [`IoContext::stop`]. Buffered output is not written, and the tasks then
 see `Readiness::Close`.
@@ -181,6 +186,7 @@ async fn write_task(socket: Rc<TcpStream>, ctx: IoContext) {
 [`IoContext`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html
 [`IoContext::poll_read_ready`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.poll_read_ready
 [`IoContext::poll_write_ready`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.poll_write_ready
+[`IoContext::read_closed`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.read_closed
 [`IoContext::stop`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.stop
 [`IoContext::stopped`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.stopped
 [`IoContext::with_read_buf`]: https://docs.ntex.rs/api/ntex/io/struct.IoContext.html#method.with_read_buf

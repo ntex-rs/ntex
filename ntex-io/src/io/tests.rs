@@ -5688,6 +5688,88 @@ async fn read_pause_stops_transport_reads() {
     assert_eq!(io.with_read_dst(BytesMut::take), b"data");
 }
 
+/// STATEMENT: `IoContext::read_closed` wakes the dispatcher once, only while reads are paused, and
+/// leaves the connection open.
+///
+/// HOW:
+/// - Report the close twice during a pause; check one wake, `is_read_closed()`, no EOF, an active
+///   connection, and that `poll_read_pause` still returns `Pending`.
+/// - On other connections report it while reads are active, and after EOF was read; check no wake,
+///   and that a later pause sees `is_read_closed()`.
+#[ntex::test]
+async fn read_closed_wakes_paused_dispatcher_once() {
+    let connect = || {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        (io, ctx, std::sync::Arc::new(WakeCounter::default()))
+    };
+
+    let (io, ctx, wakes) = connect();
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(io.poll_read_pause(&mut cx).is_pending());
+    assert!(!io.is_read_closed());
+    ctx.read_closed();
+    assert_eq!(wakes.count(), 1);
+    assert!(io.is_read_closed());
+    assert!(!io.is_read_eof());
+    assert!(io.is_active());
+    assert!(io.poll_read_pause(&mut cx).is_pending());
+    ctx.read_closed();
+    assert_eq!(wakes.count(), 1);
+
+    // reads are active, the transport reads EOF itself
+    let (io, ctx, wakes) = connect();
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    io.register_dispatch(&mut cx);
+    ctx.read_closed();
+    assert_eq!(wakes.count(), 0);
+    assert!(io.poll_read_pause(&mut cx).is_pending());
+    assert!(io.is_read_closed());
+
+    // the dispatcher already knows about EOF
+    let (io, ctx, wakes) = connect();
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    ctx.release_read_buf(BytesMut::new(), Poll::Ready(Ok(0)));
+    assert!(io.poll_read_pause(&mut cx).is_pending());
+    assert!(io.is_read_closed());
+    ctx.read_closed();
+    assert_eq!(wakes.count(), 0);
+}
+
+/// STATEMENT: Input queued in the transport stays readable after the peer closed during a read
+/// pause, and EOF follows it.
+///
+/// HOW:
+/// - Pause reads, send bytes and close the peer, with a transport that watches for the close and
+///   with one that does not; check only the first reports `is_read_closed()`, with nothing read.
+/// - Resume reads; check both deliver the bytes and then EOF with `is_read_closed()` set.
+#[ntex::test]
+async fn read_closed_keeps_queued_input() {
+    for watch in [true, false] {
+        let (client, server) = IoTest::pair();
+        let server = if watch { server.watch_close() } else { server };
+        let io = Io::new(server, SharedCfg::new("SRV"));
+
+        assert!(lazy(|cx| io.poll_read_pause(cx)).await.is_pending());
+        client.write("data");
+        client.close().await;
+        assert!(lazy(|cx| io.poll_read_pause(cx)).await.is_pending());
+        assert_eq!(io.is_read_closed(), watch);
+        assert_eq!(io.st().buffer.read_dst_size(), 0);
+        assert!(io.is_active());
+
+        let item = timeout(Millis(5_000), io.recv(&BytesCodec)).await;
+        assert_eq!(item.unwrap().unwrap().unwrap(), "data");
+        let item = timeout(Millis(5_000), io.recv(&BytesCodec)).await;
+        assert!(item.unwrap().unwrap().is_none());
+        assert!(io.is_read_eof());
+        assert!(io.is_read_closed());
+    }
+}
+
 /// STATEMENT: Querying destination-buffer size preserves read-pause and input-ready flags.
 ///
 /// HOW:

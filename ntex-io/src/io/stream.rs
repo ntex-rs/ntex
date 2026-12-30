@@ -622,6 +622,12 @@ impl<F> Io<F> {
     ///
     /// See [`poll_status_update`](Self::poll_status_update) for the reported
     /// updates.
+    ///
+    /// A peer that closes its sending side is not an update, because the
+    /// connection is still open. If that happens during the pause, the task is
+    /// woken, but this still returns `Pending`. Check
+    /// [`IoRef::is_read_closed`] after every `Pending`, the peer may also have
+    /// closed before the pause.
     pub fn poll_read_pause(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
         let st = self.st();
         if !st.flags.is_read_paused() {
