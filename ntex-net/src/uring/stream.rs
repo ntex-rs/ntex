@@ -136,6 +136,8 @@ bitflags::bitflags! {
         const RD_EOF       = 0b01_0000_0000_0000;
         /// A receive reported a reset or timed out connection, the socket is closed
         const RD_RESET     = 0b10_0000_0000_0000;
+        /// The peer's close was reported, see `StreamOpsStorage::watch_close`
+        const RD_CLOSED    = 0b100_0000_0000_0000;
     }
 }
 
@@ -202,6 +204,8 @@ struct StreamItem {
     recvs: u8,
     rd_op: Option<NonZeroU32>,
     wr_op: Option<NonZeroU32>,
+    /// Poll for the peer's close, see `StreamOpsStorage::watch_close`
+    poll_op: Option<NonZeroU32>,
     ctx: IoContext,
 }
 
@@ -233,6 +237,10 @@ enum Operation {
     /// Close of the stream's slot in the file table, its completion releases
     /// the slot; a descriptor is closed by a detached `Close`
     Close {
+        id: StreamId,
+    },
+    /// Poll for the peer's close
+    PollClosed {
         id: StreamId,
     },
     Nop,
@@ -763,6 +771,7 @@ impl StreamOps {
                 generation: 0,
                 rd_op: None,
                 wr_op: None,
+                poll_op: None,
             })
         });
         (
@@ -806,6 +815,11 @@ impl Handler for StreamOpsHandler {
                         }
                     } else {
                         buf.discard(&mut st.send_bufs);
+                    }
+                }
+                Operation::PollClosed { id } => {
+                    if let Some(item) = st.streams.get_mut(id) {
+                        item.poll_op.take();
                     }
                 }
                 Operation::Nop | Operation::Close { .. } => {}
@@ -947,6 +961,7 @@ impl Handler for StreamOpsHandler {
                         st.streams[id].flags.insert(Flags::DROPPED_PRI);
                     }
                 }
+                Operation::PollClosed { id } => st.poll_closed_done(id, &res),
                 Operation::Nop => {}
             }
             let _ = st.ops.remove(user_data);
@@ -1393,6 +1408,9 @@ impl StreamOpsStorage {
             item.flags.insert(Flags::RD_CANCELING);
             api.cancel(op.get());
         }
+        if status != IoTaskStatus::Io {
+            self.watch_close(id, api);
+        }
     }
 
     /// Completes a receive into `buf`.
@@ -1424,6 +1442,8 @@ impl StreamOpsStorage {
                 .set(Flags::RD_DIRECT, nonempty || buf.remaining_mut() == 0);
             if item.ctx.release_read_buf(buf, Poll::Ready(res)) == IoTaskStatus::Io {
                 self.recv(id, true, api);
+            } else {
+                self.watch_close(id, api);
             }
         }
     }
@@ -1577,6 +1597,72 @@ impl StreamOpsStorage {
         }
     }
 
+    /// Polls for the peer's close, no receive finds it while reads are paused.
+    ///
+    /// The poll stays armed once reads resume, so a connection submits it once
+    /// and not for every pause. A connection that is closing anyway needs none.
+    /// After the close was reported a reset is only found by the next receive or
+    /// send, another poll would complete right away.
+    fn watch_close(&mut self, id: StreamId, api: &ReactorApi) {
+        if let Some(item) = self.streams.get_mut(id)
+            && item.poll_op.is_none()
+            && !item
+                .flags
+                .intersects(Flags::CLOSING | Flags::RD_EOF | Flags::RD_CLOSED)
+            && item.ctx.is_active()
+        {
+            let op_id = self.ops.insert(Some(Operation::PollClosed { id })) as u32;
+            item.poll_op = NonZeroU32::new(op_id);
+
+            // SAFETY: the entry holds no pointers, the descriptor is closed by
+            // a later `Close` entry
+            unsafe {
+                api.submit(op_id, move |entry| {
+                    with_fd!(item, fd => opcode::PollAdd::new(entry, fd, libc::POLLRDHUP as u32));
+                });
+            }
+        }
+    }
+
+    /// Handles the completion of the poll for the peer's close, `res` is a
+    /// `poll(2)` event mask.
+    fn poll_closed_done(&mut self, id: StreamId, res: &io::Result<usize>) {
+        let Some(item) = self.streams.get_mut(id) else {
+            return;
+        };
+        item.poll_op.take();
+
+        let Ok(events) = *res else {
+            return;
+        };
+        if item.flags.intersects(Flags::CLOSING | Flags::RD_EOF) {
+            return;
+        }
+        #[cfg(feature = "trace")]
+        log::trace!("{}: PollClosed({id}) {events:#x}", item.ctx.tag());
+
+        if events & libc::POLLERR as usize == 0 {
+            item.flags.insert(Flags::RD_CLOSED);
+            item.ctx.read_closed();
+            return;
+        }
+
+        // A receive reports the error itself, after the input that is still
+        // queued. If it stops at read backpressure before that, the poll is
+        // submitted again
+        let paused =
+            item.flags.contains(Flags::RD_CANCELING) && !item.flags.contains(Flags::RD_REISSUE);
+        if item.rd_op.is_none() || paused {
+            let res = Err(match item.io.take_error() {
+                Ok(Some(err)) => err,
+                // the canceled receive took the error
+                _ => io::ErrorKind::ConnectionReset.into(),
+            });
+            item.flags.insert(eof_flags(&res));
+            item.ctx.stop(res.err());
+        }
+    }
+
     fn drop_stream(&mut self, id: StreamId, api: &ReactorApi) {
         // Dropping while `StreamOps` handling event
         let Some(item) = self.streams.get_mut(id) else {
@@ -1600,6 +1686,9 @@ impl StreamOpsStorage {
             && !item.flags.contains(Flags::WR_CANCELING)
         {
             item.flags.insert(Flags::WR_CANCELING);
+            api.cancel(op.get());
+        }
+        if let Some(op) = item.poll_op {
             api.cancel(op.get());
         }
 
@@ -1689,7 +1778,11 @@ impl StreamOpsStorage {
             let Some(item) = streams.get_mut(id) else {
                 return false;
             };
-            if item.rd_op.is_some() || item.wr_op.is_some() || item.slot.is_some() {
+            if item.rd_op.is_some()
+                || item.wr_op.is_some()
+                || item.poll_op.is_some()
+                || item.slot.is_some()
+            {
                 return true;
             }
             item.flags.remove(Flags::LINGER);
@@ -1859,8 +1952,10 @@ impl StreamCtl {
     }
 
     pub(crate) fn pause_read(&self) {
-        self.inner
-            .with(|storage| storage.pause_read(self.id, &self.inner.api));
+        self.inner.with(|storage| {
+            storage.pause_read(self.id, &self.inner.api);
+            storage.watch_close(self.id, &self.inner.api);
+        });
     }
 }
 
@@ -1996,17 +2091,36 @@ mod tests {
 
     fn new_stream(ops: &StreamOps, cfg: SharedCfg, prepared: bool) -> (Io, StreamCtl, UnixStream) {
         let (socket, peer) = UnixStream::pair().unwrap();
+        let (io, ctl) = register_socket(ops, socket.into(), cfg, prepared);
+        (io, ctl, peer)
+    }
+
+    fn register_socket(
+        ops: &StreamOps,
+        socket: Socket,
+        cfg: SharedCfg,
+        prepared: bool,
+    ) -> (Io, StreamCtl) {
         let ctl = Rc::new(Cell::new(None));
         let io = Io::new(
             TestStream {
-                socket: Socket::from(socket),
-                ops: ops.clone(),
+                socket,
                 prepared,
+                ops: ops.clone(),
                 ctl: ctl.clone(),
             },
             cfg,
         );
-        (io, ctl.take().unwrap(), peer)
+        (io, ctl.take().unwrap())
+    }
+
+    /// Connected TCP sockets, the first one is non-blocking.
+    fn tcp_pair() -> (Socket, std::net::TcpStream) {
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+        let (peer, _) = lst.accept().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        (sock.into(), peer)
     }
 
     /// Submits and dispatches until `f` returns `true`, panics after 5 s.
@@ -2052,11 +2166,7 @@ mod tests {
     /// Registers a TCP stream whose socket has a 5 s linger timeout and a full
     /// send buffer, returns the peer and the number of bytes sent.
     fn register_lingering(ops: &StreamOps) -> (Io, StreamCtl, std::net::TcpStream, usize) {
-        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let sock = std::net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
-        let (peer, _) = lst.accept().unwrap();
-        let sock = Socket::from(sock);
-        sock.set_nonblocking(true).unwrap();
+        let (sock, peer) = tcp_pair();
         sock.set_linger(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let chunk = vec![0u8; 65536];
@@ -2068,17 +2178,8 @@ mod tests {
                 Err(e) => panic!("{e:?}"),
             }
         }
-        let ctl = Rc::new(Cell::new(None));
-        let io = Io::new(
-            TestStream {
-                socket: sock,
-                ops: ops.clone(),
-                prepared: false,
-                ctl: ctl.clone(),
-            },
-            SharedCfg::default(),
-        );
-        (io, ctl.take().unwrap(), peer, sent)
+        let (io, ctl) = register_socket(ops, sock, SharedCfg::default(), false);
+        (io, ctl, peer, sent)
     }
 
     /// Reads `peer` to eof with a 10 s timeout, returns the number of bytes read.
@@ -2288,15 +2389,16 @@ mod tests {
     }
 
     /// STATEMENT: The descriptor of a dropped stream whose socket has a linger timeout
-    /// is closed in the blocking pool once no receive and no slot refers to the
-    /// socket: the reactor does not wait for the unsent output, which still reaches
-    /// the peer.
+    /// is closed in the blocking pool once no receive, no poll and no slot refers to
+    /// the socket: the reactor does not wait for the unsent output, which still
+    /// reaches the peer.
     ///
     /// HOW:
     /// - Register a TCP stream with a 5 s linger timeout and a full send buffer, once
-    ///   with a receive in flight and once with a slot in the file table.
-    /// - Receive: drop the control first. Slot: drop the `Io` first, then the control.
-    ///   Check the stream waits in the lingering list.
+    ///   with a receive in flight, once with reads paused, so it polls for the peer's
+    ///   close, and once with a slot in the file table.
+    /// - Receive and poll: drop the control first. Slot: drop the `Io` first, then the
+    ///   control. Check the stream waits in the lingering list.
     /// - Dispatch until nothing is in flight and the list is empty, expect it to take
     ///   less than 1 s.
     /// - Drop the `Io`, check the stream is removed, read the peer to eof and expect
@@ -2312,13 +2414,16 @@ mod tests {
         // a kernel without sparse file tables gives no slots
         let fixed_files = ops.0.with(|st| st.files.cap) != 0;
 
-        for fixed in [false, true] {
+        for (fixed, paused) in [(false, false), (false, true), (true, false)] {
             if fixed && !fixed_files {
                 continue;
             }
             let (io, ctl, mut peer, sent) = register_lingering(&ops);
             let id = ctl.id;
-            if fixed {
+            if paused {
+                ctl.pause_read();
+                assert!(ops.0.with(|st| st.streams[id].poll_op.is_some()));
+            } else if fixed {
                 count_recvs(&ops, id);
                 assert!(ops.0.with(|st| st.streams[id].slot.is_some()));
             } else {
@@ -2589,7 +2694,8 @@ mod tests {
     /// - Write one byte from the peer, dispatch until the `Io` holds it and check a
     ///   `RecvRing` is still armed.
     /// - Write another byte, dispatch until the stream has no receive and check the
-    ///   `Io` holds both bytes and only the placeholder operation is stored.
+    ///   `Io` holds both bytes and only the placeholder and the poll for the peer's
+    ///   close are stored.
     /// - Resume reading and check a `RecvRing` is armed again.
     #[ntex::test]
     async fn ring_receive_ends_on_backpressure() {
@@ -2616,7 +2722,8 @@ mod tests {
             ops.0.with(|st| st.streams[ctl.id].rd_op.is_none())
         });
         assert_eq!(io.read_dst_size(), 2);
-        assert_eq!(ops.0.with(|st| st.ops.len()), 1);
+        assert!(find_op(&ops, |op| matches!(op, Operation::PollClosed { .. })).is_some());
+        assert_eq!(ops.0.with(|st| st.ops.len()), 2);
 
         ctl.resume_read();
         assert!(rd_op_is(&ops, ctl.id, is_ring));
@@ -3556,5 +3663,398 @@ mod tests {
         buf.pages[0] = Some(BytePage::from(Bytes::from_static(b"hello")));
         buf.pages[1] = Some(BytePage::from(Bytes::from_static(b"abc")));
         assert_eq!(format!("{buf:?}"), "SendBuf { pages: 2, len: 8 }");
+    }
+
+    /// The peer closes the connection while reads are paused.
+    mod peer_close {
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+        use std::task::{Context, Wake};
+        use std::{io::Read, io::Write, net::Shutdown, time::Duration};
+
+        use ntex_bytes::BytePageSize;
+        use ntex_io::IoStatusUpdate;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn register_tcp(ops: &StreamOps, cfg: SharedCfg) -> (Io, StreamCtl, Socket) {
+            let (sock, peer) = tcp_pair();
+            let (io, ctl) = register_socket(ops, sock, cfg, false);
+            (io, ctl, peer.into())
+        }
+
+        fn register_unix(ops: &StreamOps, cfg: SharedCfg) -> (Io, StreamCtl, Socket) {
+            let (io, ctl, peer) = register_with(ops, cfg);
+            (io, ctl, peer.into())
+        }
+
+        /// A single read of 4 KiB stops the reads.
+        fn small_reads() -> SharedCfg {
+            SharedCfg::new("RDHUP")
+                .add(
+                    IoConfig::default()
+                        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+                        .set_read_backpressure(1024),
+                )
+                .into()
+        }
+
+        /// Pauses reads as a dispatcher and the io task do and waits for the canceled
+        /// receive, returns the waker of the dispatcher.
+        fn pause(reactor: &Reactor, ops: &StreamOps, io: &Io, ctl: &StreamCtl) -> Arc<Woken> {
+            let woken = Arc::new(Woken::default());
+            let waker = woken.clone().into();
+            assert!(
+                io.poll_read_pause(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            ctl.pause_read();
+            wait_no_recv(reactor, ops, ctl);
+            assert!(!io.is_read_closed());
+            woken
+        }
+
+        fn wait_no_recv(reactor: &Reactor, ops: &StreamOps, ctl: &StreamCtl) {
+            dispatch_until(reactor, || {
+                ops.0.with(|st| st.streams[ctl.id].rd_op.is_none())
+            });
+        }
+
+        /// Resumes reads until eof, returns the number of bytes received.
+        fn resume_until_eof(reactor: &Reactor, io: &Io, ctl: &StreamCtl) -> usize {
+            let mut received = 0;
+            dispatch_until(reactor, || {
+                received += io.with_read_dst(|buf| buf.take().len());
+                if !io.is_read_eof() {
+                    ctl.resume_read();
+                }
+                io.is_read_eof()
+            });
+            received + io.with_read_dst(|buf| buf.take().len())
+        }
+
+        /// Closes the peer with a reset.
+        fn reset(peer: Socket) {
+            peer.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(peer);
+        }
+
+        async fn peer_gone_error(io: &Io) -> io::Error {
+            match std::future::poll_fn(|cx| io.poll_status_update(cx)).await {
+                IoStatusUpdate::PeerGone(Some(err)) => err,
+                st => panic!("unexpected status {st:?}"),
+            }
+        }
+
+        fn poll_op(ops: &StreamOps, ctl: &StreamCtl) -> Option<NonZeroU32> {
+            ops.0.with(|st| st.streams[ctl.id].poll_op)
+        }
+
+        fn stored_polls(ops: &StreamOps) -> usize {
+            ops.0.with(|st| {
+                st.ops
+                    .iter()
+                    .filter(|(_, op)| matches!(op, Some(Operation::PollClosed { .. })))
+                    .count()
+            })
+        }
+
+        /// STATEMENT: A peer that closes while reads are paused is reported and wakes the
+        /// dispatcher. The connection stays open, input that is still queued is not read
+        /// until reads resume.
+        ///
+        /// HOW:
+        /// - For a TCP and a Unix stream, with a half-close and a close, without input and
+        ///   with 5000 bytes sent during the pause: pause a receive in flight, then close
+        ///   the peer and dispatch until `is_read_closed()`.
+        /// - Expect a woken dispatcher, an active `Io` without input or eof, and no stored
+        ///   poll.
+        /// - Resume reads and expect the input followed by eof.
+        #[ntex::test]
+        async fn close_while_paused_is_reported() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+
+            for register in [register_tcp, register_unix] {
+                for (half, size) in [(true, 0), (true, 5000), (false, 0), (false, 5000)] {
+                    let (io, ctl, mut peer) = register(&ops, SharedCfg::default());
+                    ctl.resume_read();
+                    let woken = pause(&reactor, &ops, &io, &ctl);
+
+                    peer.write_all(&vec![b'x'; size]).unwrap();
+                    let peer = if half {
+                        peer.shutdown(Shutdown::Write).unwrap();
+                        Some(peer)
+                    } else {
+                        drop(peer);
+                        None
+                    };
+                    dispatch_until(&reactor, || io.is_read_closed());
+
+                    assert!(woken.0.load(Ordering::Relaxed), "dispatcher was not woken");
+                    assert!(io.is_active(), "close stopped the stream");
+                    assert!(!io.is_read_eof(), "read during a pause");
+                    assert_eq!(io.read_dst_size(), 0, "read during a pause");
+                    assert_eq!(stored_polls(&ops), 0);
+
+                    assert_eq!(resume_until_eof(&reactor, &io, &ctl), size);
+                    drop(peer);
+                }
+            }
+        }
+
+        /// STATEMENT: A half-close behind more input than read backpressure admits is
+        /// reported once the reads stop, for a ring receive and for a direct one.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure, send 64 KiB from the peer and shut its write
+        ///   half, then resume reading.
+        /// - Dispatch until `is_read_closed()`, expect only a part of the input and no
+        ///   eof.
+        /// - Resume reads and expect all input followed by eof.
+        #[ntex::test]
+        async fn half_close_behind_backpressure_is_reported() {
+            const SIZE: usize = 64 * 1024;
+
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+
+            for direct in [false, true] {
+                let (io, ctl, mut peer) = register_unix(&ops, small_reads());
+                peer.write_all(&vec![b'x'; SIZE]).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+                ops.0
+                    .with(|st| st.streams[ctl.id].flags.set(Flags::RD_DIRECT, direct));
+                ctl.resume_read();
+
+                dispatch_until(&reactor, || io.is_read_closed());
+                let received = io.with_read_dst(|buf| buf.take().len());
+                assert!(received > 0 && received < SIZE, "{received}");
+                assert!(!io.is_read_eof());
+                assert_eq!(received + resume_until_eof(&reactor, &io, &ctl), SIZE);
+            }
+        }
+
+        /// STATEMENT: A half-close is reported if input stops the reads while its ring
+        /// receive is still armed, as with a filter that expands the input.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure, resume reading, then add 1 KiB to the read
+        ///   buffer, which the receive's read budget does not include.
+        /// - Send one byte from the peer, dispatch until the `Io` holds it and the canceled
+        ///   receive completed.
+        /// - Shut the peer's write half and dispatch until `is_read_closed()`.
+        #[ntex::test]
+        async fn half_close_behind_expanded_input_is_reported() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+
+            let (io, ctl, mut peer) = register_unix(&ops, small_reads());
+            ctl.resume_read();
+            io.with_read_dst(|buf| buf.extend_from_slice(&[b'x'; 1024]));
+            peer.write_all(b"x").unwrap();
+            wait_no_recv(&reactor, &ops, &ctl);
+            assert_eq!(io.read_dst_size(), 1025);
+
+            peer.shutdown(Shutdown::Write).unwrap();
+            dispatch_until(&reactor, || io.is_read_closed());
+            assert!(!io.is_read_eof());
+        }
+
+        /// STATEMENT: A reset while reads are paused, or stopped by read backpressure,
+        /// stops the stream with the socket error and is not reported as a close of the
+        /// sending side.
+        ///
+        /// HOW:
+        /// - Pause a receive in flight on a TCP stream, send 5000 bytes from the peer and
+        ///   reset the connection. Expect the peer-gone status with `ECONNRESET`, and
+        ///   `is_read_closed()` unset.
+        /// - Expect the same for a stream with 1 KiB of read backpressure that is reset
+        ///   after 64 KiB of input stopped its reads.
+        #[ntex::test]
+        async fn reset_while_paused_stops() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+
+            for backpressure in [false, true] {
+                let cfg = if backpressure {
+                    small_reads()
+                } else {
+                    SharedCfg::default()
+                };
+                let (io, ctl, mut peer) = register_tcp(&ops, cfg);
+                ctl.resume_read();
+                if backpressure {
+                    peer.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+                    wait_no_recv(&reactor, &ops, &ctl);
+                } else {
+                    pause(&reactor, &ops, &io, &ctl);
+                    peer.write_all(&[b'x'; 5000]).unwrap();
+                }
+                assert!(io.is_active());
+
+                reset(peer);
+                dispatch_until(&reactor, || !io.is_active());
+                let err = peer_gone_error(&io).await;
+                assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+                assert!(!io.is_read_closed(), "reset was reported as a close");
+            }
+        }
+
+        /// STATEMENT: A reset found by the poll while a receive is armed is left to that
+        /// receive, which delivers the input before the error. Once that receive is being
+        /// paused, the reset stops the stream.
+        ///
+        /// HOW:
+        /// - Pause and resume reads, so the poll and a receive are armed. Complete the poll
+        ///   with `POLLERR`, expect an active `Io` and no poll.
+        /// - Pause reads, which cancels the receive and arms the poll again. Complete it
+        ///   the same way and expect the peer-gone status with `ConnectionReset`.
+        #[ntex::test]
+        async fn reset_is_left_to_armed_receive() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+            let mut handler = StreamOpsHandler {
+                inner: ops.0.clone(),
+            };
+            // the faked completions leave the kernel's polls in flight, nothing is
+            // dispatched after them
+            let mut complete_poll = |ctl: &StreamCtl| {
+                let op = poll_op(&ops, ctl).unwrap().get() as usize;
+                let events = libc::POLLERR | libc::POLLHUP | libc::POLLRDHUP;
+                handler.completed(op, 0, Ok(usize::try_from(events).unwrap()));
+            };
+
+            let (io, ctl, _peer) = register(&ops);
+            ctl.pause_read();
+            ctl.resume_read();
+            complete_poll(&ctl);
+            assert!(io.is_active());
+            assert!(!io.is_read_closed());
+            assert_eq!(poll_op(&ops, &ctl), None);
+
+            ctl.pause_read();
+            assert!(ops.0.with(|st| st.streams[ctl.id].rd_op.is_some()));
+            complete_poll(&ctl);
+            assert!(!io.is_active());
+            let err = peer_gone_error(&io).await;
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        }
+
+        /// STATEMENT: A connection has at most one poll for the peer's close. It stays
+        /// armed across pauses, and is not submitted again after the close was reported,
+        /// nor for a connection that is closing or whose input ended.
+        ///
+        /// HOW:
+        /// - Resume reading and expect no poll. Pause and resume reads three times and
+        ///   expect the same single poll.
+        /// - Close the peer during a pause, dispatch until it is reported, pause again and
+        ///   expect no poll.
+        /// - Pause reads of a stream after `Io::close()`, and of one that read eof, and
+        ///   expect no poll.
+        #[ntex::test]
+        async fn connection_is_polled_once() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+
+            let (io, ctl, peer) = register(&ops);
+            ctl.resume_read();
+            assert_eq!(stored_polls(&ops), 0);
+            ctl.pause_read();
+            let op = poll_op(&ops, &ctl);
+            assert!(op.is_some());
+            for _ in 0..3 {
+                reactor.submit_and_dispatch();
+                ctl.resume_read();
+                reactor.submit_and_dispatch();
+                ctl.pause_read();
+                assert_eq!(poll_op(&ops, &ctl), op);
+                assert_eq!(stored_polls(&ops), 1);
+            }
+            drop(peer);
+            dispatch_until(&reactor, || io.is_read_closed());
+            ctl.pause_read();
+            assert_eq!(stored_polls(&ops), 0);
+
+            let (io, ctl, _peer) = register(&ops);
+            io.close();
+            ctl.pause_read();
+            assert_eq!(stored_polls(&ops), 0);
+
+            let (io, ctl, peer) = register(&ops);
+            drop(peer);
+            ctl.resume_read();
+            dispatch_until(&reactor, || io.is_read_eof());
+            ctl.pause_read();
+            assert_eq!(stored_polls(&ops), 0);
+        }
+
+        /// STATEMENT: Dropping a stream that polls for the peer's close ends the
+        /// connection: with a FIN, or with a reset if it was aborted.
+        ///
+        /// HOW:
+        /// - Pause reads of a TCP stream, with and without a slot in the file table, and
+        ///   drop its control, once after a terminating shutdown.
+        /// - Dispatch until no operation is stored.
+        /// - Read the peer with a 5 s timeout, expect eof, or `ECONNRESET` after the
+        ///   terminating shutdown.
+        #[ntex::test]
+        async fn dropped_paused_stream_ends_connection() {
+            let Ok(reactor) = Reactor::new(64) else {
+                return;
+            };
+            let ops = StreamOps::get(&reactor);
+            // a kernel without sparse file tables gives no slots
+            let fixed_files = ops.0.with(|st| st.files.cap) != 0;
+
+            for (fixed, terminate) in [(false, false), (false, true), (true, false), (true, true)] {
+                if fixed && !fixed_files {
+                    continue;
+                }
+                let (_io, ctl, mut peer) = register_tcp(&ops, SharedCfg::default());
+                if fixed {
+                    count_recvs(&ops, ctl.id);
+                    assert!(ops.0.with(|st| st.streams[ctl.id].slot.is_some()));
+                }
+                ctl.pause_read();
+                reactor.submit_and_dispatch();
+                assert!(poll_op(&ops, &ctl).is_some());
+
+                if terminate {
+                    ctl.shutdown(true).unwrap();
+                }
+                drop(ctl);
+                dispatch_until(&reactor, || ops.0.with(|st| st.ops.len()) == 1);
+
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let res = peer.read(&mut [0; 8]).map_err(|e| e.raw_os_error());
+                let expected = if terminate {
+                    Err(Some(libc::ECONNRESET))
+                } else {
+                    Ok(0)
+                };
+                assert_eq!(res, expected, "fixed:{fixed} terminate:{terminate}");
+            }
+        }
     }
 }
