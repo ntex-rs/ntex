@@ -8,6 +8,8 @@
 * Add `IoConfig::set_read_closed_timeout()`, 15 seconds by default. It limits how
   long a dispatcher waits for a service that is not ready after such a close
 
+* Add `IoContext::is_active()`
+
 * Add `IoTest::watch_close()`
 
 ## [4.11.1] - 2026-12-28

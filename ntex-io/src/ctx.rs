@@ -68,6 +68,14 @@ impl IoContext {
         self.0.tag()
     }
 
+    #[inline]
+    /// Checks whether the connection is active.
+    ///
+    /// See [`IoRef::is_active`](crate::IoRef::is_active).
+    pub fn is_active(&self) -> bool {
+        self.st().flags.is_active()
+    }
+
     /// Returns the tracker charged with the read buffers of the connection.
     ///
     /// Charge read buffers the transport allocates itself to it with
