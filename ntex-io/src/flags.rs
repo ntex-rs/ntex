@@ -79,6 +79,9 @@ bitflags::bitflags! {
         const RD_BACKPRESSURE     = 1 << 2;
         /// transport reads reached EOF, or failed during transport shutdown
         const RD_EOF              = 1 << 3;
+        /// the transport reported that the peer closed its sending side, input
+        /// may still be queued in the transport
+        const RD_CLOSED           = 1 << 19;
 
         /// a `read_notify()` waiter wants to hear about the next transport read
         const RD_NOTIFY           = 1 << 4;
@@ -319,6 +322,12 @@ impl Flags {
         self.contains(FlagsKind::RD_EOF)
     }
 
+    /// Checks whether the peer closed its sending side, whether or not EOF was
+    /// read already.
+    pub(crate) fn is_read_closed(&self) -> bool {
+        self.intersects(FlagsKind::RD_CLOSED | FlagsKind::RD_EOF)
+    }
+
     pub(crate) fn is_wr_backpressure(&self) -> bool {
         self.contains(FlagsKind::DSP_W_BACKPRESSURE)
     }
@@ -487,6 +496,14 @@ impl Flags {
 
     pub(crate) fn set_read_eof(&self) {
         self.insert(FlagsKind::RD_EOF);
+    }
+
+    /// Records that the peer closed its sending side, returns `true` if that
+    /// was not known before. The flag is never cleared.
+    pub(crate) fn set_read_closed(&self) -> bool {
+        let closed = !self.is_read_closed();
+        self.insert(FlagsKind::RD_CLOSED);
+        closed
     }
 
     /// Moves on to transport shutdown, keeping how the connection ends.

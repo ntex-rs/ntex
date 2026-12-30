@@ -1,5 +1,15 @@
 # Changes
 
+## [4.12.0] - 2026-12-30
+
+* Add `IoContext::read_closed()` and `IoRef::is_read_closed()`. A transport can
+  report that the peer closed its sending side while reads are paused
+
+* Add `IoConfig::set_read_closed_timeout()`, 15 seconds by default. It limits how
+  long a dispatcher waits for a service that is not ready after such a close
+
+* Add `IoTest::watch_close()`
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
