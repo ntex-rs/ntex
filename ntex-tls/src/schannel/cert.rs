@@ -2,7 +2,7 @@
 //!
 //! PFX imports persist each private key as its own CNG key, because Schannel requires a
 //! persisted key. Store lookups borrow existing identities and never delete their private keys.
-use std::{fmt, fmt::Write, io, ptr, sync::Arc};
+use std::{ffi::c_void, fmt, fmt::Write, io, ptr, sync::Arc};
 
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom, CERT_CONTEXT,
@@ -195,6 +195,23 @@ impl Certificate {
     #[must_use]
     pub fn der(&self) -> &[u8] {
         self.0.cert.der()
+    }
+
+    /// Returns the certificate's `PCCERT_CONTEXT` for other Windows APIs.
+    ///
+    /// The context belongs to this certificate and stays valid while it or a clone
+    /// is alive. No Windows reference is transferred: do not free or modify the
+    /// context, and call `CertDuplicateCertificateContext` to keep it longer. The
+    /// context carries the private key association, so APIs that take a
+    /// certificate context can use the key. The key of a certificate from
+    /// [`Self::from_pkcs12`] is still deleted after the last clone drops, even if
+    /// the context was duplicated.
+    ///
+    /// The pointer is untyped so that this API does not depend on a `windows-sys`
+    /// version. Cast it to `*const CERT_CONTEXT`.
+    #[must_use]
+    pub fn as_raw_context(&self) -> *const c_void {
+        self.as_ptr().cast()
     }
 
     /// Borrows the context pointer without transferring a Windows reference.
@@ -733,6 +750,27 @@ mod tests {
         assert!(key_exists(&other_name));
         drop(other);
         assert!(!key_exists(&other_name));
+    }
+
+    /// STATEMENT: The raw context is the certificate's own `CERT_CONTEXT`, shared by clones, and
+    /// other Windows APIs can open the private key through it.
+    ///
+    /// HOW:
+    /// - Import the example PKCS#12 archive and read the raw context of the certificate and of a
+    ///   clone.
+    /// - Check that both pointers are equal, the context encodes the certificate's DER, and
+    ///   `CryptAcquireCertificatePrivateKey` opens the key from the context.
+    #[test]
+    fn test_as_raw_context() {
+        let cert = Certificate::from_pkcs12(PFX, "ntex").unwrap();
+        let raw = cert.as_raw_context();
+        assert!(!raw.is_null());
+        assert_eq!(cert.clone().as_raw_context(), raw);
+
+        // SAFETY: the context stays live while `cert` is.
+        let ctx = unsafe { Cert::from_ptr(raw.cast()) };
+        assert_eq!(ctx.der(), cert.der());
+        assert!(can_open_key(ctx));
     }
 
     /// STATEMENT: The temporary key of a DER or PKCS#12 identity is deleted only after the
