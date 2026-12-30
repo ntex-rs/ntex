@@ -678,6 +678,7 @@ mod tests {
     use ntex_service::{Pipeline, ReadyNotifier, fn_factory, fn_service, service};
 
     use super::*;
+    use crate::channel::condition::Condition;
     use crate::services::inflight::InFlightService;
     use crate::{time::Millis, time::sleep, time::timeout};
 
@@ -1471,24 +1472,36 @@ mod tests {
     /// tickets are not affected.
     ///
     /// HOW:
-    /// - Cancel external tickets while one request is in `A` and others wait for the turn, then
-    ///   call with a ticket issued after the cancel.
+    /// - Cancel external tickets while one request is held in `A` and others wait for the turn,
+    ///   then release the held request and call with a ticket issued after the cancel.
     #[ntex::test]
     async fn canceled_tickets() {
         let sink = Sink::default();
-        let svc = Ordered::new(fn_service(first), sink.clone())
-            .sequencer(tickets(|m: &mut Msg| m.ticket.take()));
+        let gate = Condition::default();
+        let g = gate.clone();
+        let a = fn_service(move |msg: Msg| {
+            let open = g.wait();
+            async move {
+                if msg.id == 1 {
+                    open.await;
+                }
+                first(msg).await
+            }
+        });
+        let svc = Ordered::new(a, sink.clone()).sequencer(tickets(|m: &mut Msg| m.ticket.take()));
         let pl = Pipeline::new((), svc);
 
         let tickets = Tickets::new();
         let msgs = [
-            Msg::new(1, 30).ticket(tickets.issue()),
+            Msg::new(1, 0).ticket(tickets.issue()),
             Msg::new(2, 0).ticket(tickets.issue()),
             Msg::new(3, 0).ticket(tickets.issue()),
         ];
         let handles = dispatch(&pl, msgs).await;
+        // the spawned calls park, the first one in `A`, the others on the turn
         sleep(Millis(10)).await;
         tickets.cancel();
+        gate.notify_and_lock(());
         assert_eq!(results(handles).await, vec![Err(CANCELED); 3]);
         assert_eq!(sink.entered(), Vec::<u32>::new());
 
