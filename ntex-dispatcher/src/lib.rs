@@ -123,6 +123,9 @@
 //!   during stop delivery and its wait for a paused service to take the frames
 //!   left by a peer that is gone. It is not a general deadline for service
 //!   calls or service shutdown; see [`Dispatcher`].
+//! - [`set_read_closed_timeout`](ntex_io::IoConfig::set_read_closed_timeout)
+//!   bounds how long a paused service may stay not ready after the peer closed
+//!   its sending side. The default is 15 seconds.
 //!
 //! Keep-alive, frame-read, and write timeouts are disabled by default.
 //! [`Dispatcher::max_inflight`] separately limits normal frame admission;
@@ -340,6 +343,16 @@ pub enum Reason<U: Encoder + Decoder> {
 /// dispatcher stops and drops the remaining frames. It stops at once if only
 /// an incomplete frame is left.
 ///
+/// A peer that closes its sending side during a pause may still wait for
+/// responses. The service then has the transport's
+/// [`read_closed_timeout`](ntex_io::IoConfig::read_closed_timeout) to become
+/// ready, and gets the same time again for its next pause. After that the
+/// dispatcher stops with [`Reason::Io`] and drops the remaining input. Calls in
+/// flight are not cancelled, their responses are still written. The timeout does
+/// not start during write backpressure, and zero disables it. A close that
+/// arrives during the pause is only seen with a transport that detects it, see
+/// [`IoRef::is_read_closed`](ntex_io::IoRef::is_read_closed).
+///
 /// If pending stop delivery is blocked by readiness beyond the transport's
 /// [`shutdown_timeout`](ntex_io::IoConfig::shutdown_timeout), the dispatcher
 /// starts transport shutdown without waiting for it. Stop delivery, draining,
@@ -439,8 +452,8 @@ where
     items: Vec<<U as Decoder>::Item>,
     // stop condition decoded after the queued frames
     queued_stop: Option<Reason<U>>,
-    // set while a paused service has frames left from a peer that is gone
-    leftover: Option<Leftover>,
+    // runs while the service is paused and the peer closed or is gone
+    pause_timeout: Option<PauseTimeout>,
     // write backpressure state last delivered to the service
     reported_backpressure: bool,
     // output that may be added during write backpressure before frames wait
@@ -452,12 +465,12 @@ where
     stop_on_timeout: bool,
 }
 
-/// Input left when the peer is gone while the service is paused.
-struct Leftover {
-    // queued frames and buffered bytes, they only change when the service
-    // takes a frame
-    size: (usize, usize),
-    timeout: Sleep,
+/// Time a paused service has to become ready.
+enum PauseTimeout {
+    /// The peer closed its sending side.
+    ReadClosed(Sleep),
+    /// The peer is gone, frames received before are left.
+    PeerGone(Sleep),
 }
 
 pub(crate) struct DispatcherShared<U, Err>
@@ -605,7 +618,7 @@ where
                 max_inflight: u32::MAX,
                 items: Vec::new(),
                 queued_stop: None,
-                leftover: None,
+                pause_timeout: None,
                 reported_backpressure: false,
                 backpressure_extra: 0,
                 backpressure_limit: 0,
@@ -800,6 +813,7 @@ where
                             inner.report_backpressure(false, cx);
                         }
                         PollService::Ready => {
+                            inner.end_pause();
                             let next = if inner.items.is_empty() {
                                 let next = inner.recv_items(cx);
                                 // calls take frames from the end
@@ -842,7 +856,10 @@ where
                             inner.report_backpressure(true, cx);
                             continue;
                         }
-                        Poll::Ready(PollService::Ready) => true,
+                        Poll::Ready(PollService::Ready) => {
+                            inner.end_pause();
+                            true
+                        }
                         Poll::Ready(PollService::Backpressure) => false,
                         Poll::Ready(PollService::Continue) => continue,
                         // a paused service, at the in-flight limit or not ready,
@@ -1276,6 +1293,14 @@ where
         }
     }
 
+    /// The service is ready for a frame, its next pause starts a new timeout.
+    #[inline]
+    fn end_pause(&mut self) {
+        if self.pause_timeout.is_some() {
+            self.pause_timeout = None;
+        }
+    }
+
     #[inline]
     fn poll_service(&mut self, cx: &mut Context<'_>) -> Poll<PollService> {
         // Valid readiness is used without `poll_ready`, which would register
@@ -1317,7 +1342,15 @@ where
                 }
                 self.timers.reset_read(self.shared.io.cfg());
 
-                match ready!(self.shared.io.poll_read_pause(cx)) {
+                let Poll::Ready(status) = self.shared.io.poll_read_pause(cx) else {
+                    if self.shared.io.is_read_closed() {
+                        ready!(self.poll_read_closed(cx));
+                        self.st = self.stop(Reason::Io(None));
+                        return Poll::Ready(PollService::Continue);
+                    }
+                    return Poll::Pending;
+                };
+                match status {
                     IoStatusUpdate::Timeout => {
                         if let Err(reason) = self.handle_timeout() {
                             log::trace!(
@@ -1376,19 +1409,36 @@ where
             }
         }
 
-        let size = (self.items.len(), io.read_dst_size());
-        let leftover = match &mut self.leftover {
-            Some(leftover) if leftover.size == size => leftover,
-            leftover => {
-                log::trace!("{}: Peer is gone during pause, wait for service", io.tag());
-                leftover.insert(Leftover {
-                    size,
-                    timeout: sleep(io.cfg().shutdown_timeout()),
-                })
-            }
+        let timeout = if let Some(PauseTimeout::PeerGone(timeout)) = &self.pause_timeout {
+            timeout
+        } else {
+            log::trace!("{}: Peer is gone during pause, wait for service", io.tag());
+            let timeout = sleep(io.cfg().shutdown_timeout());
+            let (PauseTimeout::ReadClosed(timeout) | PauseTimeout::PeerGone(timeout)) =
+                self.pause_timeout.insert(PauseTimeout::PeerGone(timeout));
+            timeout
         };
-        ready!(leftover.timeout.poll_elapsed(cx));
+        ready!(timeout.poll_elapsed(cx));
         Poll::Ready(Reason::Io(err))
+    }
+
+    /// Waits for a paused service after the peer closed its sending side.
+    ///
+    /// The peer may still wait for responses, the transport reports a half-close
+    /// and a full close the same way.
+    #[cold]
+    fn poll_read_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let io = &self.shared.io;
+        let timeout = io.cfg().read_closed_timeout();
+        if timeout.is_zero() {
+            return Poll::Pending;
+        }
+        let (PauseTimeout::ReadClosed(timeout) | PauseTimeout::PeerGone(timeout)) =
+            self.pause_timeout.get_or_insert_with(|| {
+                log::trace!("{}: Peer closed during pause, wait for service", io.tag());
+                PauseTimeout::ReadClosed(sleep(timeout))
+            });
+        timeout.poll_elapsed(cx)
     }
 
     /// Starts the write timeout when write backpressure is enabled.

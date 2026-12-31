@@ -401,9 +401,10 @@ impl IoConfig {
     /// A service that becomes ready in time gets the remaining input, and its
     /// next pause starts a new period.
     ///
-    /// This needs a transport that detects the close while reads are paused,
-    /// see [`IoRef::is_read_closed`](crate::IoRef::is_read_closed). With other
-    /// transports, the connection stays open until the service is ready.
+    /// A close that arrives while reads are paused needs a transport that
+    /// detects it, see [`IoRef::is_read_closed`](crate::IoRef::is_read_closed).
+    /// With other transports, the connection then stays open until the service
+    /// is ready.
     ///
     /// A zero duration disables the timeout. The default is 15 seconds.
     #[must_use]

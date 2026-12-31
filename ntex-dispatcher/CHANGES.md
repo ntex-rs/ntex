@@ -1,5 +1,11 @@
 # Changes
 
+## [4.8.0] - 2026-12-31
+
+* Stop a paused dispatcher if its service does not become ready within
+  `IoConfig::read_closed_timeout()` after the peer closed its sending side. Such a
+  connection stayed open for as long as the service was paused
+
 ## [4.7.0] - 2026-12-28
 
 * Add `Dispatcher::read_during_backpressure()`. It keeps dispatching frames during

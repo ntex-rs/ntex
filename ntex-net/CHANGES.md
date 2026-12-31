@@ -1,6 +1,6 @@
 # Changes
 
-## [4.16.0] - 2026-12-30
+## [4.16.0] - 2026-12-31
 
 * polling, io-uring, iocp, tokio: Detect that the peer closed the connection while
   reads are paused, see `IoRef::is_read_closed()`. iocp needs Windows 11 or
