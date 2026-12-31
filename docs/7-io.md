@@ -515,6 +515,7 @@ read task. Consuming input through these methods wakes the task once the
 buffer falls to half that mark:
 
 - [`IoRef::decode`]
+- [`IoRef::decode_item`]
 - [`IoRef::decode_items`]
 - [`IoRef::with_buf`]
 - [`IoRef::with_read_src`]
@@ -551,10 +552,11 @@ alive. The page returns to the cache when the last frame is dropped.
 
 Before each socket read, ntex calls [`BytesMut::reserve_more`] on the read
 buffer. It grows the buffer only when less than [`BytePageSize::low`] of the
-page remains free. If the page can hold the data plus half a page more, the
-data is compacted in place; otherwise the buffer moves to the next page size.
-Beyond the largest page size, it uses a plain allocation. That allocation is
-freed rather than cached.
+page remains free. If the page can hold the data plus half a page more, at
+most 16 KiB, the page size stays the same: the data is compacted in place, or
+moves to a new page if split frames still share the old one. Otherwise the
+buffer moves to the next page size. Beyond the largest page size, it uses a
+plain allocation. That allocation is freed rather than cached.
 
 ### Writing
 
@@ -577,8 +579,9 @@ Use [`Io::flush`] to choose the write wait policy:
 - `flush(false)` waits for backpressure to ease, rather than draining all
   output. It returns immediately below the high-water mark. Once that mark
   is reached, it waits until outstanding output falls to half the mark.
-- `flush(true)` waits until all queued data reaches the peer. This includes
-  bytes owned by the transport but not yet written.
+- `flush(true)` waits until the transport has written all queued data. This
+  includes bytes owned by the transport but not yet written. The peer may not
+  have received the data yet.
 
 [`Io::send`] combines codec encoding with a full flush.
 
@@ -630,6 +633,7 @@ place the result in the next buffer toward the transport.
 [`IoConfig::set_read_size`]: https://docs.ntex.rs/api/ntex/io/struct.IoConfig.html#method.set_read_size
 [`HttpServiceConfig`]: https://docs.ntex.rs/api/ntex/http/struct.HttpServiceConfig.html
 [`IoRef::decode`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.decode
+[`IoRef::decode_item`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.decode_item
 [`IoRef::decode_items`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.decode_items
 [`IoRef::encode`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.encode
 [`IoRef::encode_bytes`]: https://docs.ntex.rs/api/ntex/io/struct.IoRef.html#method.encode_bytes
@@ -691,11 +695,13 @@ to finish, in two phases.
 During the first phase, both directions stay open. Each filter can emit
 closing data through [`FilterLayer::shutdown`], such as TLS `close_notify` or
 a WebSocket close frame. Reads continue, so the peer's closing data still
-reaches the filters. The phase ends early if the peer sends EOF, if a read
-fails, or if unconsumed input keeps reads paused.
+reaches the filters. The phase ends once every filter is done and the
+transport has taken all buffered output. It ends early if a read or a filter
+fails, or if a filter still waits for the peer after the peer sent EOF or
+while unconsumed input keeps reads paused.
 
-During the second phase, the transport drains remaining output into the
-connection, then closes both directions. The filters are done, so reads
+During the second phase, the transport drains any output that is left into
+the connection, then closes both directions. The filters are done, so reads
 pause and any input that still arrives is discarded. The application
 receives no more input in this phase.
 
