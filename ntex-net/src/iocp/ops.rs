@@ -4,8 +4,9 @@ use std::{cmp, io, mem, os::windows::io::RawSocket, ptr, task::Poll};
 use windows_sys::Win32::{
     Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, GetLastError},
     Networking::WinSock::{
-        SOCKET_ERROR, WSABUF, WSAECONNABORTED, WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT,
-        WSAEWOULDBLOCK, WSARecv, WSASend,
+        MSG_PEEK, POLLERR, POLLHUP, SOCK_NOTIFY_EVENT_ERR, SOCK_NOTIFY_EVENT_HANGUP, SOCKET_ERROR,
+        WSABUF, WSAECONNABORTED, WSAECONNRESET, WSAENETRESET, WSAETIMEDOUT, WSAEWOULDBLOCK,
+        WSAPOLLFD, WSAPoll, WSARecv, WSASend,
     },
     System::IO::{CancelIoEx, OVERLAPPED},
 };
@@ -19,7 +20,7 @@ use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
 use ntex_rt::syscall;
 
-use super::reactor::{RESUME_READ, RESUME_WRITE, Resumer};
+use super::reactor::{NotifyOn, RESUME_READ, RESUME_WRITE, Resumer};
 use super::{Op, Overlapped};
 
 pub(crate) const RD_OP: u32 = 1;
@@ -36,7 +37,7 @@ pub(crate) const WRITE_BUDGET: usize = 256 * 1024;
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Debug)]
-    struct Flags: u8 {
+    struct Flags: u16 {
         const WAITING     = 0b0000_0001;
         const CLOSING     = 0b0000_0010;
         /// The socket could not be switched to non-blocking mode, so it is
@@ -51,11 +52,19 @@ bitflags::bitflags! {
         const NOTIFY      = 0b0001_0000;
         /// A read returned eof, the receive queue is empty and stays empty.
         const EOF         = 0b0010_0000;
-        /// A read failed because the connection is gone, see `is_reset()`.
+        /// The connection is gone, a read failed or the socket reported it
+        /// during a pause, see `is_reset()`.
         const RESET       = 0b0100_0000;
         /// The operation stopped at its budget, and a packet that resumes it
         /// is queued, see `resume_later()`.
         const RESUMING    = 0b1000_0000;
+        /// The last read found the socket empty and no notification arrived
+        /// since, so the next change is reported, the peer's close included.
+        const DRAINED     = 0b0001_0000_0000;
+        /// Notifications report only the peer's close, see `watch_close()`.
+        const CLOSE_ONLY  = 0b0010_0000_0000;
+        /// The peer's close was reported during a pause.
+        const PEER_CLOSED = 0b0100_0000_0000;
     }
 }
 
@@ -85,6 +94,47 @@ fn ended_by(err: &io::Error) -> Flags {
             Flags::EOF | Flags::RESET
         }
         _ => Flags::empty(),
+    }
+}
+
+/// Waits for input with a zero-byte recv, so the kernel holds no buffer.
+///
+/// # Safety
+///
+/// `overlapped` must be the header of a live read op without a recv in flight.
+unsafe fn wait_input(io: RawSocket, overlapped: *mut OVERLAPPED) -> Poll<io::Result<()>> {
+    debug_assert!(!overlapped.is_null(), "recv without a read header");
+    let lpbufs = [WSABUF {
+        len: 0,
+        buf: ptr::null_mut(),
+    }];
+    let mut size = 0;
+    let mut flags = 0;
+    // SAFETY: Winsock copies the zero-length descriptor; the driver retains the header
+    // until completion, and the stack outputs are used only during this call.
+    let result = unsafe {
+        WSARecv(
+            io as _,
+            ptr::from_ref(&lpbufs[0]),
+            1,
+            &raw mut size,
+            &raw mut flags,
+            overlapped,
+            None,
+        )
+    };
+    winsock_result(result)
+}
+
+/// Returns the error of a failed connection, which `SO_ERROR` does not report.
+fn socket_error(io: RawSocket) -> io::Error {
+    let mut buf = 0u8;
+    // SAFETY: the live non-blocking socket writes at most one byte into `buf`
+    let res = unsafe { recv(io as _, &raw mut buf, 1, MSG_PEEK) };
+    if res == SOCKET_ERROR {
+        io::Error::last_os_error()
+    } else {
+        io::ErrorKind::ConnectionReset.into()
     }
 }
 
@@ -175,13 +225,13 @@ impl ReadOperation {
         self.flags.contains(Flags::BLOCKING)
     }
 
-    /// Whether a read returned eof or found the connection gone, so the
+    /// Whether a read returned eof, or the connection was found gone, so the
     /// receive queue is empty.
     pub(crate) fn is_eof(&self) -> bool {
         self.flags.contains(Flags::EOF)
     }
 
-    /// Whether a read found the connection reset or aborted.
+    /// Whether the connection was found reset or aborted.
     pub(crate) fn is_reset(&self) -> bool {
         self.flags.contains(Flags::RESET)
     }
@@ -198,20 +248,49 @@ impl ReadOperation {
         self.flags.insert(Flags::NOTIFY);
     }
 
-    /// Input is available, reads it unless reading is paused or closing.
+    /// Whether notifications report only the peer's close.
+    #[cfg(test)]
+    pub(crate) fn is_close_only(&self) -> bool {
+        self.flags.contains(Flags::CLOSE_ONLY)
+    }
+
+    /// Handles the socket state notification `events`.
+    ///
+    /// Reads the input, or the error, unless closing. While reading is paused
+    /// the input stays in the socket, and only the peer's close is reported.
     ///
     /// # Safety
     ///
     /// Same as for [`read`](Self::read).
-    pub(crate) unsafe fn notified(this: *mut Self, overlapped: *mut OVERLAPPED) {
+    pub(crate) unsafe fn notified(this: *mut Self, overlapped: *mut OVERLAPPED, events: u32) {
         // SAFETY: the caller guarantees `this` is live and not borrowed, the
-        // borrow ends before the read
-        let rd = unsafe { &*this };
+        // borrow ends before the read and the `IoContext` calls
+        let rd = unsafe { &mut *this };
         #[cfg(feature = "trace")]
-        log::trace!("{}: RcvNotify({}) {:?}", rd.ctx.tag(), rd.io, rd.flags);
-        if !rd.flags.intersects(Flags::PAUSED | Flags::CLOSING) {
+        log::trace!(
+            "{}: RcvNotify({}) {events:#x} {:?}",
+            rd.ctx.tag(),
+            rd.io,
+            rd.flags
+        );
+        if rd.flags.contains(Flags::CLOSING) {
+            return;
+        }
+        if !rd.flags.contains(Flags::PAUSED) {
             // SAFETY: guaranteed by the caller
             unsafe { Self::read(this, overlapped) };
+            return;
+        }
+
+        rd.flags.remove(Flags::DRAINED);
+        if let Some(res) = rd.peer_closed(events) {
+            let ctx = rd.ctx.clone();
+            match res {
+                Ok(()) => ctx.read_closed(),
+                Err(err) => ctx.stop(Some(err)),
+            }
+        } else {
+            rd.watch_close();
         }
     }
 
@@ -224,9 +303,83 @@ impl ReadOperation {
     pub(crate) unsafe fn resumed(this: *mut Self, overlapped: *mut OVERLAPPED) {
         // SAFETY: the caller guarantees `this` is live and not borrowed, the
         // borrow ends before the read
-        unsafe { (*this).flags.remove(Flags::RESUMING) };
-        // SAFETY: guaranteed by the caller
-        unsafe { Self::notified(this, overlapped) };
+        let rd = unsafe { &mut *this };
+        rd.flags.remove(Flags::RESUMING);
+        if !rd.flags.intersects(Flags::PAUSED | Flags::CLOSING) {
+            // SAFETY: guaranteed by the caller
+            unsafe { Self::read(this, overlapped) };
+        }
+    }
+
+    /// Makes sure that the peer's close is reported while reading is paused.
+    ///
+    /// A drained socket reports it already. With unread input the close may
+    /// have been missed, see [`NotifyOn::Input`], so the notifications are
+    /// changed until [`read`](Self::read) resumes.
+    fn watch_close(&mut self) {
+        if self.flags.contains(Flags::NOTIFY)
+            && !self.flags.intersects(
+                Flags::DRAINED
+                    | Flags::CLOSE_ONLY
+                    | Flags::PEER_CLOSED
+                    | Flags::EOF
+                    | Flags::CLOSING,
+            )
+            && self.ctx.is_active()
+            && let Some(resumer) = &self.resumer
+        {
+            match resumer.notify_on(self.io as _, NotifyOn::Close) {
+                Ok(()) => self.flags.insert(Flags::CLOSE_ONLY),
+                Err(err) => log::error!(
+                    "{}: Cannot wait for the peer's close({}): {err:?}",
+                    self.ctx.tag(),
+                    self.io
+                ),
+            }
+        }
+    }
+
+    /// Reverts [`watch_close()`](Self::watch_close), before the read that
+    /// drains the socket.
+    fn watch_input(&mut self) -> io::Result<()> {
+        if self.flags.contains(Flags::CLOSE_ONLY)
+            && let Some(resumer) = &self.resumer
+        {
+            resumer.notify_on(self.io as _, NotifyOn::Input)?;
+            self.flags.remove(Flags::CLOSE_ONLY);
+        }
+        Ok(())
+    }
+
+    /// Checks whether the peer closed its sending side, or the connection
+    /// failed, after `events` reported so.
+    ///
+    /// The events are not enough, they may be those of an earlier socket in
+    /// the same slot, see `StreamOpsHandler::notified()`.
+    fn peer_closed(&mut self, events: u32) -> Option<io::Result<()>> {
+        if events & (SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_ERR) == 0
+            || self.flags.contains(Flags::EOF)
+        {
+            return None;
+        }
+        let mut fd = WSAPOLLFD {
+            fd: self.io as _,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: `fd` is a single descriptor that outlives the call, which does not wait
+        let res = unsafe { WSAPoll(&raw mut fd, 1, 0) };
+        if res <= 0 {
+            None
+        } else if fd.revents & POLLERR != 0 {
+            self.flags.insert(Flags::EOF | Flags::RESET);
+            Some(Err(socket_error(self.io)))
+        } else if fd.revents & POLLHUP != 0 {
+            self.flags.insert(Flags::PEER_CLOSED);
+            Some(Ok(()))
+        } else {
+            None
+        }
     }
 
     /// Pauses reading until the next `read()`.
@@ -244,6 +397,7 @@ impl ReadOperation {
             self.flags
         );
         self.flags.insert(Flags::PAUSED);
+        self.watch_close();
     }
 
     /// Cancels the recv in flight for a close, its completion starts the close.
@@ -326,11 +480,11 @@ impl ReadOperation {
     /// duration of the call, and `overlapped` must be its kernel header, or
     /// null if it has none.
     pub(crate) unsafe fn read(this: *mut Self, overlapped: *mut OVERLAPPED) {
-        let (io, ctx, blocking, notify) = {
+        let (io, ctx, blocking, notify, res) = {
             // SAFETY: the caller guarantees `this` is live and not borrowed,
             // the borrow ends before anything else runs
             let rd = unsafe { &mut *this };
-            rd.flags.remove(Flags::PAUSED);
+            rd.flags.remove(Flags::PAUSED | Flags::DRAINED);
             if rd.flags.contains(Flags::WAITING) {
                 return;
             }
@@ -341,8 +495,14 @@ impl ReadOperation {
             // both are fixed once the stream is registered
             let blocking = rd.flags.contains(Flags::BLOCKING);
             let notify = rd.flags.contains(Flags::NOTIFY);
-            (rd.io, rd.ctx.clone(), blocking, notify)
+            let res = rd.watch_input();
+            (rd.io, rd.ctx.clone(), blocking, notify, res)
         };
+        if let Err(err) = res {
+            // new input would not be reported
+            ctx.stop(Some(err));
+            return;
+        }
 
         // A blocking socket is only read once it has been reported readable
         let mut readable = !blocking;
@@ -363,7 +523,7 @@ impl ReadOperation {
                 // a read that fills the buffer is likely to leave more input
                 // behind, a shorter one most likely drained the socket
                 let mut drained = false;
-                let mut ended = Flags::empty();
+                let mut found = Flags::empty();
                 let st = ctx.with_read_buf(|buf| {
                     let chunk = buf.chunk_mut();
                     let len = i32::try_from(chunk.len()).unwrap_or(i32::MAX);
@@ -373,14 +533,15 @@ impl ReadOperation {
                         let err = io::Error::last_os_error();
                         if err.raw_os_error() == Some(WSAEWOULDBLOCK) {
                             drained = true;
+                            found = Flags::DRAINED;
                             Poll::Pending
                         } else {
-                            ended = ended_by(&err);
+                            found = ended_by(&err);
                             Poll::Ready(Err(err))
                         }
                     } else {
                         if res == 0 {
-                            ended = Flags::EOF;
+                            found = Flags::EOF;
                         }
                         let size = usize::try_from(res).unwrap_or_default();
                         // a queued FIN raises no edge after a short read, so a
@@ -394,12 +555,13 @@ impl ReadOperation {
                 });
                 // SAFETY: the op is live, and no other borrow of it is held
                 let rd = unsafe { &mut *this };
-                rd.flags.insert(ended);
+                rd.flags.insert(found);
                 if st != IoTaskStatus::Io {
                     // Reading resumes only through `read()`, once the io
                     // layer reports read readiness again. A notification
                     // meanwhile must not read past the back-pressure.
                     rd.flags.insert(Flags::PAUSED);
+                    rd.watch_close();
                     break;
                 }
                 if !drained && !blocking {
@@ -412,29 +574,9 @@ impl ReadOperation {
                 break;
             }
 
-            // wait for more input without handing a buffer to the kernel
-            debug_assert!(!overlapped.is_null(), "recv without a read header");
-            let lpbufs = [WSABUF {
-                len: 0,
-                buf: ptr::null_mut(),
-            }];
-            let mut size = 0;
-            let mut flags = 0;
-            // SAFETY: Winsock copies the zero-length descriptor; the driver retains the header
-            // until completion, and the stack outputs are used only during this call.
-            let result = unsafe {
-                WSARecv(
-                    io as _,
-                    ptr::from_ref(&lpbufs[0]),
-                    1,
-                    &raw mut size,
-                    &raw mut flags,
-                    overlapped,
-                    None,
-                )
-            };
-
-            match winsock_result(result) {
+            // SAFETY: the caller guarantees the header belongs to this op,
+            // which has no recv in flight
+            match unsafe { wait_input(io, overlapped) } {
                 // input is available already, completions are skipped on success
                 Poll::Ready(Ok(())) => readable = true,
                 Poll::Ready(Err(err)) => {

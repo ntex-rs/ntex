@@ -133,7 +133,8 @@ impl ReactorApi {
     /// `id` does not fit into a completion key. The stream then waits for
     /// input with a zero-byte recv.
     pub(crate) fn register_notify(&self, sock: WinSock::SOCKET, id: usize) -> bool {
-        notify_key(self.hnd as usize, id).is_some_and(|key| self.reactor.register_notify(sock, key))
+        self.resumer(id)
+            .is_some_and(|r| r.notify_on(sock, NotifyOn::Input).is_ok())
     }
 
     /// Returns the [`Resumer`] of the stream `id`, `None` if `id` does not
@@ -161,7 +162,22 @@ pub(crate) const RESUME_READ: u32 = 1 << 30;
 /// Events of a packet that resumes writing, see [`Resumer`].
 pub(crate) const RESUME_WRITE: u32 = 1 << 31;
 
-/// Resumes the reads or writes of a stream in a later reactor turn.
+/// What the socket state notifications of a stream report. Errors are always
+/// reported.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum NotifyOn {
+    /// New input and the peer's close, as they happen.
+    ///
+    /// Nothing is reported for a change that happens before the registration,
+    /// or while the packet of an earlier change is still queued.
+    Input,
+    /// The peer's close, once, even if it happened before the registration or
+    /// waits behind unread input.
+    Close,
+}
+
+/// Resumes the reads or writes of a stream in a later reactor turn, and
+/// selects what its socket state notifications report.
 ///
 /// The packet is queued behind the completions in the port already, so the
 /// other streams, tasks and timers run before it is delivered to
@@ -187,6 +203,12 @@ impl Resumer {
             )
         )
         .is_ok()
+    }
+
+    /// Registers the stream's socket for notifications, or changes what they
+    /// report.
+    pub(crate) fn notify_on(&self, sock: WinSock::SOCKET, on: NotifyOn) -> io::Result<()> {
+        self.reactor.notify_on(sock, self.key, on)
     }
 }
 
@@ -687,18 +709,26 @@ impl ReactorInner {
         self.register(h, true)
     }
 
-    fn register_notify(&self, sock: WinSock::SOCKET, key: usize) -> bool {
+    fn notify_on(&self, sock: WinSock::SOCKET, key: usize, on: NotifyOn) -> io::Result<()> {
         let Some(psn) = process_socket_notifications() else {
-            return false;
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let (events, trigger) = match on {
+            NotifyOn::Input => (
+                WinSock::SOCK_NOTIFY_REGISTER_EVENT_IN | WinSock::SOCK_NOTIFY_REGISTER_EVENT_HANGUP,
+                WinSock::SOCK_NOTIFY_TRIGGER_PERSISTENT | WinSock::SOCK_NOTIFY_TRIGGER_EDGE,
+            ),
+            NotifyOn::Close => (
+                WinSock::SOCK_NOTIFY_REGISTER_EVENT_HANGUP,
+                WinSock::SOCK_NOTIFY_TRIGGER_ONESHOT | WinSock::SOCK_NOTIFY_TRIGGER_LEVEL,
+            ),
         };
         let mut reg = WinSock::SOCK_NOTIFY_REGISTRATION {
             socket: sock,
             completionKey: key as _,
-            eventFilter: (WinSock::SOCK_NOTIFY_REGISTER_EVENT_IN
-                | WinSock::SOCK_NOTIFY_REGISTER_EVENT_HANGUP) as u16,
+            eventFilter: events as u16,
             operation: WinSock::SOCK_NOTIFY_OP_ENABLE as u8,
-            triggerFlags: (WinSock::SOCK_NOTIFY_TRIGGER_PERSISTENT
-                | WinSock::SOCK_NOTIFY_TRIGGER_EDGE) as u8,
+            triggerFlags: trigger as u8,
             registrationResult: 0,
         };
         // SAFETY: The port and socket are live; `reg` is writable and no completion output is requested.
@@ -713,7 +743,10 @@ impl ReactorInner {
                 ptr::null_mut(),
             )
         };
-        res == 0 && reg.registrationResult == 0
+        match if res == 0 { reg.registrationResult } else { res } {
+            0 => Ok(()),
+            err => Err(io::Error::from_raw_os_error(err.cast_signed())),
+        }
     }
 
     fn register(&self, h: RawHandle, skip_iocp_on_success: bool) -> io::Result<()> {
