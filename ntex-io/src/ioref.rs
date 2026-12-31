@@ -119,6 +119,7 @@ impl IoRef {
     /// reading from the transport.
     ///
     /// Consuming input through [`decode`](Self::decode),
+    /// [`decode_item`](Self::decode_item), [`decode_items`](Self::decode_items),
     /// [`with_buf`](Self::with_buf), [`with_read_src`](Self::with_read_src) or
     /// [`with_read_dst`](Self::with_read_dst) releases it once the buffer falls
     /// to half the high watermark. Asking for more input through
@@ -133,8 +134,8 @@ impl IoRef {
     ///
     /// Turns `true` once outstanding output reaches the configured high
     /// watermark. Outstanding output is buffered data plus data the transport
-    /// took but has not written to the peer yet. It is released once the
-    /// outstanding size falls to half the high watermark.
+    /// took but has not written yet. It is released once the outstanding size
+    /// falls to half the high watermark.
     ///
     /// Encoding still succeeds while it is set, see [`encode`](Self::encode)
     /// and [`write_ready`](Self::write_ready).
@@ -145,8 +146,8 @@ impl IoRef {
     /// Returns the size of outstanding output in bytes.
     ///
     /// Outstanding output is buffered data plus data the transport took but has
-    /// not written to the peer yet. Write backpressure compares this size with
-    /// its watermark, see [`is_wr_backpressure`](Self::is_wr_backpressure).
+    /// not written yet. Write backpressure compares this size with its
+    /// watermark, see [`is_wr_backpressure`](Self::is_wr_backpressure).
     pub fn write_outstanding(&self) -> usize {
         self.0.write_outstanding()
     }
@@ -216,7 +217,9 @@ impl IoRef {
 
     /// Returns the reason reported with [`set_close_reason`](Self::set_close_reason).
     ///
-    /// Returns `None` if the connection was closed locally without a reason.
+    /// Returns `None` if no reason was reported, for example while the
+    /// connection is open or after a local [`close`](Self::close) without a
+    /// reason.
     pub fn close_reason(&self) -> Option<CloseReason> {
         if let Close::Reason(reason) = self.0.close.get() {
             Some(reason)
@@ -879,7 +882,7 @@ impl IoRef {
         }
 
         // A direct write may have changed the amount of buffered data.
-        // In-flight output counts too: it has not reached the peer yet.
+        // In-flight output counts too: it is not written yet.
         let mut outstanding = if wrote {
             st.write_outstanding()
         } else {
@@ -999,7 +1002,7 @@ impl IoRef {
 
     /// Wakes the dispatcher.
     pub fn notify_dispatcher(&self) {
-        log::trace!("{}: Timer, notify dispatcher", self.tag());
+        log::trace!("{}: Notify dispatcher", self.tag());
         self.0.wake_dispatch_task();
     }
 

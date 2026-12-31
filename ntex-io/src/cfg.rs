@@ -299,7 +299,8 @@ impl IoConfig {
     ///
     /// 1. **Filter shutdown.** Both directions stay open, so a filter can send
     ///    its closing data and read the peer's. A TLS filter sends its
-    ///    `close_notify` here, and a WebSocket filter its close frame.
+    ///    `close_notify` here, and a WebSocket filter its close frame. The
+    ///    phase also lasts until the transport has taken all buffered output.
     /// 2. **Transport shutdown.** The remaining output is sent to the peer.
     ///    Reads are paused and further input is discarded. Then the
     ///    connection is closed.
@@ -633,8 +634,8 @@ impl IoConfig {
     ///
     /// Write backpressure starts when outstanding output reaches `size` bytes
     /// and stops once it falls to half of that. Outstanding output is the
-    /// buffered output plus output the transport has taken but not yet
-    /// written to the peer.
+    /// buffered output plus output the transport has taken but not written
+    /// yet.
     ///
     /// Backpressure has no time limit by itself: a peer that stops reading
     /// keeps it on. To limit how long a connection can stay in backpressure,

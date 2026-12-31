@@ -58,6 +58,19 @@ pub trait Filter: 'static {
 
     /// Shuts the chain down gracefully, from the outermost layer toward the
     /// transport.
+    ///
+    /// `Poll::Pending` keeps the chain active, and the read task calls this
+    /// again after it is woken. Shutdown goes on without a chain that cannot
+    /// finish, for example after a read EOF or when the shutdown deadline
+    /// expires, see [`FilterLayer::shutdown`].
+    ///
+    /// `Poll::Ready` means every layer is done. Transport shutdown starts once
+    /// the transport has also taken all buffered output. Until then this can be
+    /// called again and must stay ready.
+    ///
+    /// An error ends the connection like any filter error, and the rest of
+    /// filter shutdown is skipped. Output that reached the transport is still
+    /// delivered within the shutdown deadline.
     fn shutdown(&self, ctx: &mut FilterCtx<'_>) -> io::Result<Poll<()>>;
 
     /// Checks whether the chain is ready to process more input.
