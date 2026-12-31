@@ -12,6 +12,8 @@
 
 * Add `IoTest::watch_close()`
 
+* Implement `Display` and `Error` for `RecvError`
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
