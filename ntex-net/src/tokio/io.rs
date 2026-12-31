@@ -33,6 +33,16 @@ trait Stream {
 
     fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 
+    /// Waits until the peer closed its sending side, fails if the connection was
+    /// reset.
+    ///
+    /// Input does not end the wait, so it can be used while reads are paused.
+    /// Tokio can wait for that on Linux and Android only, elsewhere this never
+    /// completes.
+    fn closed(&self) -> impl Future<Output = io::Result<()>> {
+        std::future::pending()
+    }
+
     /// Closes both directions gracefully, after draining the receive queue.
     fn terminate(&self) -> io::Result<()>;
 
@@ -53,6 +63,14 @@ impl Stream for TcpStream {
 
     fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         TcpStream::poll_write_ready(self, cx)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn closed(&self) -> io::Result<()> {
+        // completes for a closed read half too, and for nothing else: the
+        // stream is not registered for urgent data
+        self.ready(tok_io::io::Interest::PRIORITY).await?;
+        self.take_error()?.map_or(Ok(()), Err)
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -104,6 +122,10 @@ impl Stream for TcpSock {
         self.io.poll_write_ready(cx)
     }
 
+    fn closed(&self) -> impl Future<Output = io::Result<()>> {
+        Stream::closed(&*self.io)
+    }
+
     fn terminate(&self) -> io::Result<()> {
         Stream::terminate(&*self.io)
     }
@@ -149,6 +171,13 @@ impl Stream for tok_io::net::UnixStream {
 
     fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         tok_io::net::UnixStream::poll_write_ready(self, cx)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn closed(&self) -> io::Result<()> {
+        // see `Stream::closed()` for `TcpStream`
+        self.ready(tok_io::io::Interest::PRIORITY).await?;
+        self.take_error()?.map_or(Ok(()), Err)
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -212,45 +241,98 @@ impl Handle for HandleWrapperUnix {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum RdStatus {
+    /// Waits for input.
+    Pending,
+    /// Does not read: reads are paused, stopped by read backpressure, or ended.
+    Paused,
+    Stop,
+}
+
 async fn run_rd<T>(io: Rc<T>, ctx: IoContext)
 where
     T: Stream + Unpin,
 {
-    let st = poll_fn(|cx| {
-        'outer: loop {
-            let ctx_state = ctx.poll_read_ready(cx);
-            #[cfg(feature = "trace")]
-            log::trace!(
-                "{}: Read task, ctx:{ctx_state:?} flags:{:?}",
-                ctx.tag(),
-                ctx.flags()
-            );
-            return match ready!(ctx_state) {
-                Readiness::Ready => {
-                    let io_state = io.poll_read_ready(cx);
-                    #[cfg(feature = "trace")]
-                    log::trace!("{}: Io read ready: {io_state:?}", ctx.tag());
+    // Created by the first pause and kept when reads resume, so a connection
+    // that pauses often registers it once. Boxed, most connections never need it.
+    let mut closed = None;
 
-                    match ready!(io_state) {
-                        Ok(()) => 'inner: loop {
-                            return match read(io.as_ref(), &ctx) {
-                                Poll::Ready(IoTaskStatus::Io) => continue 'inner,
-                                Poll::Ready(IoTaskStatus::Pause) => Poll::Pending,
-                                Poll::Ready(IoTaskStatus::Stop) => Poll::Ready(()),
-                                Poll::Pending => continue 'outer,
-                            };
-                        },
-                        Err(err) => {
-                            ctx.stop(Some(err));
-                            Poll::Ready(())
-                        }
-                    }
-                }
-                Readiness::Close | Readiness::Terminate => Poll::Ready(()),
-            };
+    poll_fn(|cx| {
+        match poll_rd(io.as_ref(), &ctx, cx) {
+            RdStatus::Pending => return Poll::Pending,
+            RdStatus::Stop => return Poll::Ready(()),
+            RdStatus::Paused => (),
+        }
+        if !ctx.is_active() || ctx.is_read_closed() {
+            return Poll::Pending;
+        }
+
+        let res = ready!(
+            closed
+                .get_or_insert_with(|| Box::pin(io.closed()))
+                .as_mut()
+                .poll(cx)
+        );
+        closed = None;
+        #[cfg(feature = "trace")]
+        log::trace!("{}: Peer closed during a pause: {res:?}", ctx.tag());
+
+        match res {
+            Ok(()) => {
+                ctx.read_closed();
+                Poll::Pending
+            }
+            Err(err) => {
+                ctx.stop(Some(err));
+                Poll::Ready(())
+            }
         }
     })
     .await;
+}
+
+fn poll_rd<T>(io: &T, ctx: &IoContext, cx: &mut Context<'_>) -> RdStatus
+where
+    T: Stream + Unpin,
+{
+    loop {
+        let ctx_state = ctx.poll_read_ready(cx);
+        #[cfg(feature = "trace")]
+        log::trace!(
+            "{}: Read task, ctx:{ctx_state:?} flags:{:?}",
+            ctx.tag(),
+            ctx.flags()
+        );
+        match ctx_state {
+            Poll::Pending => return RdStatus::Paused,
+            Poll::Ready(Readiness::Ready) => (),
+            Poll::Ready(Readiness::Close | Readiness::Terminate) => return RdStatus::Stop,
+        }
+
+        let io_state = io.poll_read_ready(cx);
+        #[cfg(feature = "trace")]
+        log::trace!("{}: Io read ready: {io_state:?}", ctx.tag());
+
+        match io_state {
+            Poll::Pending => return RdStatus::Pending,
+            Poll::Ready(Ok(())) => (),
+            Poll::Ready(Err(err)) => {
+                ctx.stop(Some(err));
+                return RdStatus::Stop;
+            }
+        }
+
+        loop {
+            match read(io, ctx) {
+                Poll::Ready(IoTaskStatus::Io) => (),
+                Poll::Ready(IoTaskStatus::Pause) => return RdStatus::Paused,
+                Poll::Ready(IoTaskStatus::Stop) => return RdStatus::Stop,
+                // the socket is drained, wait for input
+                Poll::Pending => break,
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -783,6 +865,315 @@ mod tests {
             io.shutdown().await.unwrap();
             assert!(client.is_closed());
             assert!(io.is_closed());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod peer_close {
+        use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+        use std::{io::Write, net::Shutdown, os::unix::net::UnixStream, task::Wake};
+
+        use ntex_bytes::BytePageSize;
+        use ntex_io::{IoConfig, IoStatusUpdate};
+        use ntex_util::time::sleep;
+        use socket2::Socket;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn tcp_pair() -> (TcpStream, Socket) {
+            let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (sock, _) = listener.accept().unwrap();
+            sock.set_nonblocking(true).unwrap();
+            (TcpStream::from_std(sock).unwrap(), peer.into())
+        }
+
+        fn start_tcp(cfg: SharedCfg) -> (Io, Socket) {
+            let (sock, peer) = tcp_pair();
+            (Io::new(crate::tokio::TcpStream(sock, false), cfg), peer)
+        }
+
+        fn start_unix(cfg: SharedCfg) -> (Io, Socket) {
+            let (sock, peer) = UnixStream::pair().unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let sock = tok_io::net::UnixStream::from_std(sock).unwrap();
+            (Io::new(crate::tokio::UnixStream(sock), cfg), peer.into())
+        }
+
+        /// A single read of 4 KiB stops the reads.
+        fn small_reads() -> SharedCfg {
+            SharedCfg::new("RDHUP")
+                .add(
+                    IoConfig::default()
+                        .set_read_size(BytePageSize::Size4, BytePageSize::Size4)
+                        .set_read_backpressure(1024),
+                )
+                .into()
+        }
+
+        /// Pauses reads as a dispatcher does, returns its waker.
+        fn pause(io: &Io) -> Arc<Woken> {
+            let woken = Arc::new(Woken::default());
+            let waker = woken.clone().into();
+            assert!(
+                io.poll_read_pause(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            woken
+        }
+
+        async fn wait_until(what: &str, f: impl Fn() -> bool) {
+            for _ in 0..1000 {
+                if f() {
+                    return;
+                }
+                sleep(Millis(5)).await;
+            }
+            panic!("timeout: {what}");
+        }
+
+        /// Resumes reads until eof, returns the number of bytes received.
+        async fn resume_until_eof(io: &Io) -> usize {
+            let mut received = 0;
+            while io.read_more().await.unwrap().is_some() {
+                received += io.with_read_dst(|buf| buf.take().len());
+            }
+            received + io.with_read_dst(|buf| buf.take().len())
+        }
+
+        /// STATEMENT: A peer that closes while reads are paused is reported and wakes the
+        /// dispatcher. The connection stays open, input that is still queued is not read
+        /// until reads resume.
+        ///
+        /// HOW:
+        /// - For a TCP and a Unix stream, with a half-close and a close, without input and
+        ///   with 5000 bytes: pause reads, let the read task run, then send the input,
+        ///   close the peer and wait until `is_read_closed()`.
+        /// - Do the same with a peer that closed before the read task ran.
+        /// - Expect a woken dispatcher and an active `Io` without input or eof.
+        /// - Resume reads and expect the input followed by eof.
+        #[ntex::test]
+        async fn close_while_paused_is_reported() {
+            for start in [start_tcp, start_unix] {
+                for (half, size) in [(true, 0), (true, 5000), (false, 0), (false, 5000)] {
+                    for closed_before in [false, true] {
+                        let (io, mut peer) = start(SharedCfg::default());
+                        let woken = pause(&io);
+                        if !closed_before {
+                            sleep(Millis(10)).await;
+                        }
+                        assert!(!io.is_read_closed());
+
+                        peer.write_all(&vec![b'x'; size]).unwrap();
+                        let peer = if half {
+                            peer.shutdown(Shutdown::Write).unwrap();
+                            Some(peer)
+                        } else {
+                            drop(peer);
+                            None
+                        };
+                        wait_until("close was not reported", || io.is_read_closed()).await;
+
+                        assert!(woken.0.load(Ordering::Relaxed), "dispatcher was not woken");
+                        assert!(io.is_active(), "close stopped the stream");
+                        assert!(!io.is_read_eof(), "read during a pause");
+                        assert_eq!(io.read_dst_size(), 0, "read during a pause");
+
+                        assert_eq!(resume_until_eof(&io).await, size);
+                        drop(peer);
+                    }
+                }
+            }
+        }
+
+        /// STATEMENT: A half-close behind more input than read backpressure admits is
+        /// reported once the reads stop.
+        ///
+        /// HOW:
+        /// - With 1 KiB of read backpressure, send 64 KiB from the peer and shut its write
+        ///   half.
+        /// - Wait until `is_read_closed()`, expect only a part of the input and no eof.
+        /// - Resume reads and expect all input followed by eof.
+        #[ntex::test]
+        async fn half_close_behind_backpressure_is_reported() {
+            const SIZE: usize = 64 * 1024;
+
+            for start in [start_tcp, start_unix] {
+                let (io, mut peer) = start(small_reads());
+                peer.write_all(&vec![b'x'; SIZE]).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+
+                wait_until("close was not reported", || io.is_read_closed()).await;
+                let received = io.with_read_dst(|buf| buf.take().len());
+                assert!(received > 0 && received < SIZE, "{received}");
+                assert!(!io.is_read_eof());
+                assert_eq!(received + resume_until_eof(&io).await, SIZE);
+            }
+        }
+
+        /// STATEMENT: A reset while reads are paused, or stopped by read backpressure,
+        /// stops the stream with the socket error and is not reported as a close of the
+        /// sending side.
+        ///
+        /// HOW:
+        /// - Pause reads of a TCP stream, send 5000 bytes from the peer and reset the
+        ///   connection. Expect the peer-gone status with `ECONNRESET`, and
+        ///   `is_read_closed()` unset.
+        /// - Expect the same for a stream with 1 KiB of read backpressure that is reset
+        ///   after 64 KiB of input stopped its reads.
+        #[ntex::test]
+        async fn reset_while_paused_stops() {
+            for backpressure in [false, true] {
+                let (io, mut peer) = if backpressure {
+                    let (io, mut peer) = start_tcp(small_reads());
+                    peer.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+                    wait_until("no input", || io.read_dst_size() > 1024).await;
+                    (io, peer)
+                } else {
+                    let (io, peer) = start_tcp(SharedCfg::default());
+                    pause(&io);
+                    (io, peer)
+                };
+                sleep(Millis(10)).await;
+                if !backpressure {
+                    peer.write_all(&[b'x'; 5000]).unwrap();
+                }
+                assert!(io.is_active());
+
+                peer.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+                drop(peer);
+                wait_until("reset did not stop the stream", || !io.is_active()).await;
+
+                match poll_fn(|cx| io.poll_status_update(cx)).await {
+                    IoStatusUpdate::PeerGone(Some(err)) => {
+                        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+                    }
+                    st => panic!("unexpected status {st:?}"),
+                }
+                assert!(!io.is_read_closed(), "reset was reported as a close");
+            }
+        }
+
+        /// Counts the waits for the peer's close.
+        struct Watched(TcpStream, Cell<usize>);
+
+        impl Stream for Watched {
+            fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.0.poll_read_ready(cx)
+            }
+
+            fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.0.poll_write_ready(cx)
+            }
+
+            fn closed(&self) -> impl Future<Output = io::Result<()>> {
+                self.1.set(self.1.get() + 1);
+                Stream::closed(&self.0)
+            }
+
+            fn terminate(&self) -> io::Result<()> {
+                Stream::terminate(&self.0)
+            }
+
+            fn abort(&self) {
+                Stream::abort(&self.0);
+            }
+
+            fn try_read_buf(&self, buf: &mut BytesMut) -> io::Result<usize> {
+                self.0.try_read_buf(buf)
+            }
+
+            fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+                self.0.try_write(buf)
+            }
+
+            fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
+                Stream::try_write_vectored(&self.0, buf)
+            }
+        }
+
+        /// Runs the read task, returns the stream and the number of its polls.
+        fn start_watched() -> (Io, Rc<Watched>, Rc<Cell<usize>>, Socket) {
+            let (sock, peer) = tcp_pair();
+            let sock = Rc::new(Watched(sock, Cell::new(0)));
+            let ctx = Rc::new(Cell::new(None));
+            let io = Io::new(CaptureCtx(ctx.clone()), SharedCfg::default());
+
+            let polls = Rc::new(Cell::new(0));
+            let polls2 = polls.clone();
+            let mut task = Box::pin(run_rd(sock.clone(), ctx.take().unwrap()));
+            tok_io::task::spawn_local(poll_fn(move |cx| {
+                polls2.set(polls2.get() + 1);
+                task.as_mut().poll(cx)
+            }));
+            (io, sock, polls, peer)
+        }
+
+        /// STATEMENT: A connection waits for the peer's close once. The wait stays armed
+        /// across pauses, input during a pause does not end it, and it is not started
+        /// again after the close was reported, nor for a connection that is closing or
+        /// whose input ended. The read task does not spin after the report.
+        ///
+        /// HOW:
+        /// - Run the read task over a stream that counts the waits. Read input without a
+        ///   pause and expect no wait.
+        /// - Three times: pause reads, send input, expect one wait and no report, then
+        ///   resume and expect the input.
+        /// - Close the peer during a pause and wait for the report. Expect at most two
+        ///   polls of the read task in the next 50 ms, and still one wait after another
+        ///   pause.
+        /// - Pause reads of a stream after `Io::close()`, and of one that read eof, and
+        ///   expect no wait.
+        #[ntex::test]
+        async fn connection_waits_once() {
+            let (io, sock, polls, mut peer) = start_watched();
+            let read = async || {
+                io.read_more().await.unwrap().unwrap();
+                io.with_read_dst(|buf| buf.take().len())
+            };
+            peer.write_all(b"x").unwrap();
+            assert_eq!(read().await, 1);
+            assert_eq!(sock.1.get(), 0);
+
+            for _ in 0..3 {
+                pause(&io);
+                peer.write_all(b"xx").unwrap();
+                sleep(Millis(10)).await;
+                assert_eq!(sock.1.get(), 1);
+                assert!(!io.is_read_closed());
+                assert_eq!(read().await, 2);
+            }
+
+            pause(&io);
+            drop(peer);
+            wait_until("close was not reported", || io.is_read_closed()).await;
+            let before = polls.get();
+            sleep(Millis(50)).await;
+            assert!(polls.get() - before <= 2, "the read task spins");
+            pause(&io);
+            sleep(Millis(10)).await;
+            assert_eq!(sock.1.get(), 1);
+
+            let (io, sock, _, _peer) = start_watched();
+            io.close();
+            pause(&io);
+            sleep(Millis(10)).await;
+            assert_eq!(sock.1.get(), 0);
+
+            let (io, sock, _, peer) = start_watched();
+            drop(peer);
+            assert!(io.read_more().await.unwrap().is_none());
+            sleep(Millis(10)).await;
+            assert_eq!(sock.1.get(), 0);
         }
     }
 }
