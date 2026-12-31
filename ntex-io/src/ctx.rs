@@ -359,13 +359,13 @@ impl IoContext {
 
         // Transport shutdown phase: the filters are done and the connection is
         // about to close. The read task is paused, but a read issued earlier
-        // can still complete here. Its input is discarded, nothing can consume
-        // it anymore.
+        // can still complete here. Its input is discarded, input buffered
+        // earlier stays readable.
         if st.flags.is_stopping() {
             let mut buf = buf;
-            buf.clear();
+            discard_read(st, &mut buf, &status);
             st.buffer.set_read_buf(buf);
-            stopping_read_status(st, &status)
+            stopping_read_status(&status)
         } else {
             let mut buf = buf;
             track_read(st, &buf, &status);
@@ -409,9 +409,7 @@ impl IoContext {
                 track_read(st, buf, &status);
             }
             if discard {
-                // the filters are done or the `Io` is gone, nothing can
-                // consume this input anymore
-                buf.clear();
+                discard_read(st, buf, &status);
             }
             status
         });
@@ -424,7 +422,7 @@ impl IoContext {
         );
 
         if stopping {
-            stopping_read_status(st, &status)
+            stopping_read_status(&status)
         } else {
             self.process_read_status(orig, usage, status)
         }
@@ -900,19 +898,30 @@ fn track_read(st: &IoState, buf: &BytesMut, status: &Poll<io::Result<usize>>) {
     }
 }
 
+/// Removes the input of the last read from `buf`.
+///
+/// Once the `Io` is gone nothing can consume the input buffered earlier
+/// either, so all of it is removed.
+fn discard_read(st: &IoState, buf: &mut BytesMut, status: &Poll<io::Result<usize>>) {
+    if st.is_io_dropped() {
+        buf.clear();
+    } else if let Poll::Ready(Ok(n)) = status {
+        buf.truncate(buf.len().saturating_sub(*n));
+    }
+}
+
 /// Returns the read task status for a read that completed during transport
 /// shutdown.
 ///
 /// Neither EOF nor an error terminates the connection. Output keeps draining
 /// until it is done or the shutdown deadline elapses.
-fn stopping_read_status(st: &IoState, status: &Poll<io::Result<usize>>) -> IoTaskStatus {
+///
+/// EOF is not recorded either. Input read in this phase is discarded, so the
+/// buffered input may be incomplete without being truncated by the peer.
+fn stopping_read_status(status: &Poll<io::Result<usize>>) -> IoTaskStatus {
     match status {
         Poll::Ready(Ok(n)) if *n != 0 => IoTaskStatus::Io,
-        Poll::Ready(_) => {
-            st.flags.set_read_eof();
-            IoTaskStatus::Pause
-        }
-        Poll::Pending => IoTaskStatus::Pause,
+        _ => IoTaskStatus::Pause,
     }
 }
 
@@ -1257,11 +1266,12 @@ mod tests {
         assert_eq!(io.with_read_dst(BytesMut::take), b"456");
     }
 
-    /// STATEMENT: Transport shutdown discards input and treats read errors as EOF rather than termination.
+    /// STATEMENT: Transport shutdown discards input, and a read error or EOF only pauses reads.
     ///
     /// HOW:
     /// - Enter transport shutdown and deliver bytes through both read-buffer APIs.
-    /// - Check no input reaches the application, pending reads pause, and an error marks EOF.
+    /// - Check no input reaches the application and pending reads pause.
+    /// - Report an error and then EOF, check neither is recorded or terminates the connection.
     /// - Complete the resulting close request and verify the connection is closed.
     #[ntex::test]
     async fn reads_are_discarded_in_transport_shutdown_phase() {
@@ -1294,7 +1304,6 @@ mod tests {
             IoTaskStatus::Pause
         );
         assert_eq!(ctx.with_read_buf(|_| Poll::Pending), IoTaskStatus::Pause);
-        assert!(!io.is_read_eof());
 
         // a read error does not terminate the connection
         assert_eq!(
@@ -1304,13 +1313,14 @@ mod tests {
             ),
             IoTaskStatus::Pause
         );
-        assert!(io.is_read_eof());
+        assert!(!io.is_read_eof());
         assert!(!ctx.flags().is_terminating());
 
         assert_eq!(
             ctx.with_read_buf(|_| Poll::Ready(Ok(0))),
             IoTaskStatus::Pause
         );
+        assert!(!io.is_read_eof());
 
         // nothing left to drain, the transport closes the connection
         assert_eq!(

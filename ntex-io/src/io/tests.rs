@@ -2991,6 +2991,57 @@ async fn a_stopped_connection_keeps_its_buffered_input() {
     );
 }
 
+/// STATEMENT: A read that ends during transport shutdown discards only its own input. Input buffered
+/// earlier stays readable, and an incomplete frame in it is not reported as truncated.
+///
+/// HOW:
+/// - Buffer three bytes, attempt a decode that needs more, and enter transport shutdown.
+/// - End a read without input, with an error, and with input followed by eof, through
+///   `take_read_buf` and `release_read_buf`, and on a second connection through `with_read_buf`.
+/// - Receive an eight byte frame and check for a clean end, then receive the three buffered bytes.
+#[ntex::test]
+async fn transport_shutdown_keeps_buffered_input() {
+    for release in [true, false] {
+        for reads in [
+            vec![Poll::Pending],
+            vec![Poll::Ready(Err(io::Error::other("err")))],
+            vec![Poll::Ready(Ok(5)), Poll::Ready(Ok(0))],
+        ] {
+            let case = format!("release:{release} {reads:?}");
+            let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+            let ctx = IoContext::new(io.get_ref());
+            ctx.release_read_buf(BytesMut::copy_from_slice(b"abc"), Poll::Ready(Ok(3)));
+            assert!(io.decode(&FixedSize(8)).unwrap().is_none());
+
+            io.close();
+            assert!(lazy(|cx| ctx.poll_read_ready(cx)).await.is_pending());
+            assert!(io.st().flags.is_stopping());
+
+            for status in reads {
+                let input = match &status {
+                    Poll::Ready(Ok(n)) => &b"defgh"[..*n],
+                    _ => b"",
+                };
+                if release {
+                    let mut buf = ctx.take_read_buf();
+                    assert_eq!(buf, b"abc", "{case}");
+                    buf.extend_from_slice(input);
+                    ctx.release_read_buf(buf, status);
+                } else {
+                    ctx.with_read_buf(|buf| {
+                        buf.extend_from_slice(input);
+                        status
+                    });
+                }
+            }
+
+            assert!(io.recv(&FixedSize(8)).await.expect(&case).is_none());
+            let item = io.recv(&FixedSize(3)).await.expect(&case);
+            assert_eq!(item.expect(&case), b"abc", "{case}");
+        }
+    }
+}
+
 /// STATEMENT: Draining final output during transport shutdown wakes the write task to request closure.
 ///
 /// HOW:

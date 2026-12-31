@@ -80,7 +80,8 @@ impl IoRef {
     #[inline]
     /// Checks whether the transport read half reached a clean EOF.
     ///
-    /// Buffered input stays readable and the write half may still be used.
+    /// Buffered input stays readable and the write half may still be used. EOF
+    /// is not recorded once a graceful shutdown stopped reading.
     pub fn is_read_eof(&self) -> bool {
         self.0.flags.is_read_eof()
     }

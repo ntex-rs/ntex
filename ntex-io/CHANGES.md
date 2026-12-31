@@ -14,6 +14,10 @@
 
 * Implement `Display` and `Error` for `RecvError`
 
+* Input received before a graceful shutdown stays readable while the remaining
+  output is written. Previously a late read could discard it, or a read error
+  could report it as truncated
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
