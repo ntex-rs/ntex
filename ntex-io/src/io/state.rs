@@ -379,7 +379,7 @@ impl IoState {
         size <= self.cfg().write_half()
     }
 
-    /// Returns the output that has not reached the peer yet.
+    /// Returns the output that is not written yet.
     ///
     /// This is the buffered output plus output the transport holds but has
     /// not written. Flush completion, write backpressure and the shutdown
@@ -434,7 +434,7 @@ impl IoState {
         }
     }
 
-    /// Records output that reached the peer.
+    /// Records output the transport has written.
     pub(crate) fn wr_inflight_written(&self, written: usize) {
         #[allow(clippy::cast_possible_truncation)]
         self.wr_total

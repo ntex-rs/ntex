@@ -195,7 +195,10 @@ impl<F> Io<F> {
     }
 
     #[inline]
-    /// Encodes `item` and waits until all output has reached the peer.
+    /// Encodes `item` and waits until all output is written.
+    ///
+    /// Written output was accepted by the operating system, the peer may not
+    /// have received it yet.
     ///
     /// The wait is bounded by the
     /// [write timeout](crate::IoConfig::set_write_timeout), if one is set.
@@ -223,8 +226,8 @@ impl<F> Io<F> {
     #[inline]
     /// Flushes queued output, see [`poll_flush`](Self::poll_flush).
     ///
-    /// With `full`, this waits until all output has reached the peer.
-    /// Otherwise it waits only under write backpressure.
+    /// With `full`, this waits until all output is written. The peer may not
+    /// have received it yet. Otherwise it waits only under write backpressure.
     ///
     /// The wait is bounded by the
     /// [write timeout](crate::IoConfig::set_write_timeout), if one is set.
@@ -242,8 +245,9 @@ impl<F> Io<F> {
     /// Shutdown runs in two phases, bounded together by one
     /// [`IoConfig::set_shutdown_timeout`]. First the filters shut down while
     /// both directions stay open, so a filter can send its closing data and
-    /// read the peer's. Then the transport stops reading, drains the remaining
-    /// output, and closes the connection.
+    /// read the peer's. This phase also lasts until the transport has taken all
+    /// buffered output. Then the transport stops reading, writes any output
+    /// that is left, and closes the connection.
     ///
     /// If the deadline expires in either phase, this returns
     /// [`io::ErrorKind::TimedOut`] once the transport has stopped.
@@ -511,9 +515,10 @@ impl<F> Io<F> {
     #[inline]
     /// Polls a flush of queued output.
     ///
-    /// With `full`, this waits until all output has reached the peer. Output a
-    /// completion-based transport holds for an in-flight write counts until
-    /// the transport reports it written.
+    /// With `full`, this waits until all output is written. Written output was
+    /// accepted by the operating system, the peer may not have received it yet.
+    /// Output a completion-based transport holds for an in-flight write counts
+    /// until the transport reports it written.
     ///
     /// Otherwise this returns at once while outstanding output is below the
     /// write high watermark. Reaching the watermark enables write
@@ -612,10 +617,11 @@ impl<F> Io<F> {
     /// There is no explicit resume. The pause ends when more input is
     /// requested or the read buffer is consumed:
     /// [`read_more`](Self::read_more), [`poll_read_more`](Self::poll_read_more),
-    /// [`IoRef::decode`], [`IoRef::decode_item`] and [`IoRef::with_read_dst`]
-    /// end it. [`IoRef::with_buf`] and [`IoRef::with_read_src`] end it only if
-    /// the application read buffer got smaller. Under read backpressure,
-    /// consuming input ends the pause only once backpressure is released.
+    /// [`IoRef::decode`], [`IoRef::decode_item`], [`IoRef::decode_items`] and
+    /// [`IoRef::with_read_dst`] end it. [`IoRef::with_buf`] and
+    /// [`IoRef::with_read_src`] end it only if the application read buffer got
+    /// smaller. Under read backpressure, consuming input ends the pause only
+    /// once backpressure is released.
     ///
     /// Any [`IoRef`] clone can do this, so the pause holds only while no other
     /// holder touches the read buffer.

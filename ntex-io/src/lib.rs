@@ -174,7 +174,7 @@ pub trait FilterLayer: fmt::Debug + 'static {
 /// them.
 pub trait IoStream {
     /// Starts the transport read and write tasks and returns their handle.
-    fn start(self, _: IoContext) -> Box<dyn Handle>;
+    fn start(self, ctx: IoContext) -> Box<dyn Handle>;
 }
 
 #[doc(hidden)]
@@ -191,16 +191,17 @@ pub trait IoCallbacks {
 ///
 /// Its methods are called synchronously and must not block. The connection
 /// drops the handle when it terminates or stops.
+#[allow(unused_variables)]
 pub trait Handle {
-    /// Returns transport information of the type identified by the `TypeId`,
-    /// such as [`types::PeerAddr`].
-    fn query(&self, _: TypeId) -> Option<Box<dyn Any>> {
+    /// Returns transport information of the type identified by `id`, such as
+    /// [`types::PeerAddr`].
+    fn query(&self, id: TypeId) -> Option<Box<dyn Any>> {
         None
     }
 
     #[inline]
     /// Asks the transport to start or resume writing.
-    fn write(&self, _: &IoContext) {}
+    fn write(&self, ctx: &IoContext) {}
 }
 
 /// Tells a transport task what to do next.

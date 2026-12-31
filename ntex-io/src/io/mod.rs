@@ -68,7 +68,7 @@ pub struct IoRef(pub(super) Rc<IoState>);
 #[repr(C)]
 pub(crate) struct IoState {
     pub(super) flags: Flags,
-    /// Bytes handed to the transport that have not reached the peer yet.
+    /// Bytes handed to the transport that are not written yet.
     ///
     /// Completion-based transports own their write pages until the operation
     /// completes, so those bytes are no longer in `buffer`. They still count
@@ -284,6 +284,13 @@ impl<F> Io<F> {
     /// The write page size and eager writes take effect at once, and the read
     /// page size restarts at the new min read size. Buffers already allocated
     /// and a registered timer are kept as they are.
+    ///
+    /// New watermarks are used the next time a buffer size is checked, which
+    /// happens as data is read, written or consumed. This call does not start
+    /// or stop backpressure itself. New timeouts apply to waits and shutdowns
+    /// that start later, one already in progress keeps its deadline. A
+    /// dispatcher may read its timeouts only once: `ntex-dispatcher` takes the
+    /// keep-alive timeout when it is created.
     ///
     /// With the `tracker` feature, read buffers held by the connection are
     /// charged to the tracker of the new `BufTracker` mode. A per-connection
