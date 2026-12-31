@@ -2,8 +2,9 @@
 
 ## [4.16.0] - 2026-12-30
 
-* polling, io-uring: Detect that the peer closed the connection while reads are
-  paused, see `IoRef::is_read_closed()`
+* polling, io-uring, iocp: Detect that the peer closed the connection while reads
+  are paused, see `IoRef::is_read_closed()`. On Windows this needs Windows 11 or
+  Server 2022
 
 ## [4.15.3] - 2026-12-25
 
