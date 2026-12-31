@@ -703,7 +703,8 @@ while unconsumed input keeps reads paused.
 During the second phase, the transport drains any output that is left into
 the connection, then closes both directions. The filters are done, so reads
 pause and any input that still arrives is discarded. The application
-receives no more input in this phase.
+receives no more input in this phase, but input buffered earlier stays
+readable.
 
 One deadline covers both phases. If the filters finish early, the transport
 gets the remaining time to drain output. If the deadline expires in either
