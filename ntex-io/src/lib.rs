@@ -15,7 +15,7 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 use std::io::{Error as IoError, Result as IoResult};
-use std::{any::Any, any::TypeId, fmt, task::Poll};
+use std::{any::Any, any::TypeId, error::Error, fmt, task::Poll};
 
 pub mod cfg;
 pub mod testing;
@@ -278,6 +278,36 @@ where
     }
 }
 
+impl<U> fmt::Display for RecvError<U>
+where
+    U: Decoder,
+    U::Error: fmt::Display,
+{
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecvError::Timeout => fmt.write_str("Dispatcher timeout"),
+            RecvError::WriteBackpressure => fmt.write_str("Write backpressure is active"),
+            RecvError::Decoder(err) => write!(fmt, "Failed to decode a frame: {err}"),
+            RecvError::PeerGone(Some(err)) => write!(fmt, "Peer is gone: {err}"),
+            RecvError::PeerGone(None) => fmt.write_str("Peer is gone"),
+        }
+    }
+}
+
+impl<U> Error for RecvError<U>
+where
+    U: Decoder,
+    U::Error: Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            RecvError::Decoder(err) => Some(err),
+            RecvError::PeerGone(Some(err)) => Some(err),
+            RecvError::Timeout | RecvError::WriteBackpressure | RecvError::PeerGone(None) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +339,37 @@ mod tests {
             )
             .contains("RecvError::PeerGone")
         );
+    }
+
+    /// STATEMENT: `RecvError` describes the failure and exposes the codec or connection error as its source.
+    ///
+    /// HOW:
+    /// - Format every variant and check its message.
+    /// - Check that only variants carrying an error have a source.
+    #[test]
+    fn recv_error_display_and_source() {
+        let check = |err: RecvError<BytesCodec>, msg: &str, source: Option<&str>| {
+            assert_eq!(err.to_string(), msg);
+            assert_eq!(err.source().map(ToString::to_string).as_deref(), source);
+        };
+
+        check(RecvError::Timeout, "Dispatcher timeout", None);
+        check(
+            RecvError::WriteBackpressure,
+            "Write backpressure is active",
+            None,
+        );
+        check(
+            RecvError::Decoder(io::Error::other("bad frame")),
+            "Failed to decode a frame: bad frame",
+            Some("bad frame"),
+        );
+        check(
+            RecvError::PeerGone(Some(io::Error::other("reset"))),
+            "Peer is gone: reset",
+            Some("reset"),
+        );
+        check(RecvError::PeerGone(None), "Peer is gone", None);
     }
 
     /// STATEMENT: Readiness merging is commutative and prioritizes termination and close over waiting.
