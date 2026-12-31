@@ -304,6 +304,15 @@ If the dispatcher stops during write backpressure, the service receives
 waits only for that event never finishes and keeps the dispatcher running. To
 pause a handler until more output fits, await `IoRef::write_ready()` instead.
 
+A peer can also close its sending side while the service is not ready and reads
+are paused. It may be gone, or it may still wait for responses. The service then
+has the read-closed timeout to become ready, 15 seconds by default. After that
+the dispatcher stops and drops the input it has not handled. Each time the
+service becomes ready, the timeout starts over. Raise it with
+`set_read_closed_timeout()` if single calls take longer and clients half-close
+after sending. `Seconds::ZERO` disables it, but then a client that is gone can
+hold the connection until the service is ready.
+
 When you use `Io` directly, the write timeout also bounds each wait in
 `send()`, `flush()`, and `write_ready()`. If it expires, the wait fails with
 `TimedOut` and leaves the connection open for you to close.

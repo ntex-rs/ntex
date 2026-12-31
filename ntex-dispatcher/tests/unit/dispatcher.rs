@@ -2044,6 +2044,357 @@ async fn peer_gone_during_pause_wait_restarts_per_frame() {
     );
 }
 
+/// How `closed_peer_dispatcher` handles frames.
+#[derive(Copy, Clone)]
+enum Handle {
+    /// The call completes after the stop event.
+    UntilStop,
+    /// The call completes after a time.
+    For(Millis),
+}
+
+/// Starts a dispatcher limited to one in-flight call, with a shutdown timeout
+/// of one second. Records `item`, the stop reason and `finished`.
+fn closed_peer_dispatcher(
+    server: IoTest,
+    cfg: IoConfig,
+    handle: Handle,
+) -> (IoRef, Rc<RefCell<Vec<String>>>) {
+    let io = Io::new(server, SharedCfg::new("TEST").add(cfg));
+    let ioref = io.get_ref();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let (ev, ev2) = (events.clone(), events.clone());
+    let stopped = Condition::new();
+    let disp = Dispatcher::new(
+        io,
+        BCodec(8),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let (ev, stopped) = (ev.clone(), stopped.clone());
+                async move {
+                    match msg {
+                        DispatchItem::Item(item) => {
+                            ev.borrow_mut().push("item".to_string());
+                            match handle {
+                                Handle::UntilStop => {
+                                    stopped.wait().await;
+                                }
+                                Handle::For(time) => sleep(time).await,
+                            }
+                            return Ok::<_, ()>(Some(item));
+                        }
+                        DispatchItem::Stop(reason) => {
+                            ev.borrow_mut().push(match reason {
+                                Reason::Io(err) => format!("io: {:?}", err.map(|e| e.kind())),
+                                reason => format!("{reason:?}"),
+                            });
+                            stopped.notify(());
+                        }
+                        DispatchItem::Control(_) => {}
+                    }
+                    Ok(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1)
+    .stop_on_notify_timeout();
+    spawn(async move {
+        let _ = disp.await;
+        ev2.borrow_mut().push("finished".to_string());
+    });
+    (ioref, events)
+}
+
+/// STATEMENT: A dispatcher whose service stays paused stops once `read_closed_timeout()` has passed
+/// after the peer closed its sending side. A live peer or a zero timeout keeps it waiting.
+///
+/// HOW:
+/// - With `max_inflight(1)`, start a call that completes only after the stop event.
+/// - Close the peer during the pause, with and without a second frame queued, or before the
+///   dispatcher starts, so that EOF is read together with the frames.
+/// - With a timeout of one second, verify there is no stop event after half of it, and that the
+///   stop event without an error, the call and the dispatcher then complete.
+/// - With a zero timeout, or if the peer does not close, verify the dispatcher still waits after two
+///   seconds.
+#[ntex::test]
+async fn peer_closed_during_pause_stops_after_timeout() {
+    #[derive(Copy, Clone, PartialEq, Debug)]
+    enum Close {
+        BeforeStart,
+        DuringPause,
+        Never,
+    }
+
+    for (input, close, secs) in [
+        ("12345678", Close::DuringPause, 1),
+        ("1234567887654321", Close::DuringPause, 1),
+        ("12345678", Close::BeforeStart, 1),
+        ("1234567887654321", Close::BeforeStart, 1),
+        ("1234567887654321", Close::DuringPause, 0),
+        ("1234567887654321", Close::Never, 1),
+    ] {
+        let case = format!("{input}, close: {close:?}, timeout: {secs}");
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        client.write(input);
+        if close == Close::BeforeStart {
+            client.close().await;
+        }
+        let (io, events) = closed_peer_dispatcher(
+            server.watch_close(),
+            IoConfig::new().set_read_closed_timeout(Seconds(secs)),
+            Handle::UntilStop,
+        );
+        sleep(Millis(25)).await;
+        if close == Close::DuringPause {
+            client.close().await;
+        }
+        assert_eq!(io.is_read_closed(), close != Close::Never, "{case}");
+
+        sleep(Millis(500)).await;
+        assert_eq!(*events.borrow(), ["item"], "{case}");
+
+        wait_until(Millis(1500), || events.borrow().len() == 3).await;
+        if secs == 0 || close == Close::Never {
+            assert_eq!(*events.borrow(), ["item"], "{case}");
+            assert!(io.is_active(), "{case}");
+        } else {
+            assert_eq!(*events.borrow(), ["item", "io: None", "finished"], "{case}");
+            assert_eq!(io.close_reason(), Some(CloseReason::PeerGone), "{case}");
+        }
+    }
+}
+
+/// STATEMENT: A service that keeps taking frames gets all input of a half-closed peer and answers
+/// it, even if that takes longer than `read_closed_timeout()`.
+///
+/// HOW:
+/// - Send five frames to a `max_inflight(1)` service that handles a frame in 400 ms, and close
+///   the sending side of the peer during the first call.
+/// - With a timeout of one second, verify all frames are handled and answered before the stop
+///   event.
+#[ntex::test]
+async fn peer_closed_during_pause_timeout_restarts_per_frame() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("12345678".repeat(5));
+    let (_, events) = closed_peer_dispatcher(
+        server.watch_close(),
+        IoConfig::new().set_read_closed_timeout(Seconds(1)),
+        Handle::For(Millis(400)),
+    );
+    sleep(Millis(25)).await;
+    client.close().await;
+
+    wait_until(Millis(4000), || events.borrow().len() == 7).await;
+    assert_eq!(
+        *events.borrow(),
+        [
+            "item", "item", "item", "item", "item", "io: None", "finished"
+        ]
+    );
+    assert_eq!(client.read_any(), "12345678".repeat(5));
+}
+
+/// STATEMENT: A connection that fails after the peer closed its sending side is handled as a peer
+/// that is gone, without waiting for the rest of `read_closed_timeout()`.
+///
+/// HOW:
+/// - Close the peer while a `max_inflight(1)` service is paused, with a timeout of ten seconds.
+/// - Fail a write with `ConnectionReset`. Without a queued frame, verify the dispatcher stops
+///   within half the shutdown timeout, and with the error.
+/// - With a queued frame, verify it stops with the error only after the shutdown timeout.
+/// - Send a dispatcher timeout instead, and verify it stops with `KeepAlive` at once.
+#[ntex::test]
+async fn peer_gone_after_peer_closed_during_pause() {
+    for (input, notify) in [
+        ("12345678", false),
+        ("1234567887654321", false),
+        ("1234567887654321", true),
+    ] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        client.write(input);
+        let (io, events) = closed_peer_dispatcher(
+            server.watch_close(),
+            IoConfig::new()
+                .set_read_closed_timeout(Seconds(10))
+                .set_shutdown_timeout(Seconds(1)),
+            Handle::UntilStop,
+        );
+        sleep(Millis(25)).await;
+        client.close().await;
+        assert!(io.is_read_closed());
+        assert_eq!(*events.borrow(), ["item"]);
+
+        if notify {
+            io.notify_timeout();
+        } else {
+            client.write_error(io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
+            io.encode(Bytes::from_static(b"push"), &BCodec(8)).unwrap();
+        }
+        sleep(Millis(400)).await;
+        let stop = if notify {
+            "Reason::KeepAlive"
+        } else {
+            "io: Some(ConnectionReset)"
+        };
+        if input.len() == 16 && !notify {
+            assert_eq!(*events.borrow(), ["item"]);
+            wait_until(Millis(1500), || events.borrow().len() == 3).await;
+        }
+        assert_eq!(*events.borrow(), ["item", stop, "finished"]);
+    }
+}
+
+/// STATEMENT: `read_closed_timeout()` does not stop a dispatcher during write backpressure, a
+/// half-closed peer can still read the output. A frame taken during write backpressure starts the
+/// timeout over.
+///
+/// HOW:
+/// - With a 1 KiB write-backpressure mark and a timeout of one second, close the sending side of a
+///   peer that accepts nothing during the first of two calls.
+/// - Queue 4 KiB of output in that call before it completes, and verify the second frame is taken
+///   during write backpressure, by a call that completes only after the stop event.
+/// - Verify there is no stop event after 1.5 seconds.
+/// - Let the peer read, and verify the stop event arrives only after another half second.
+#[ntex::test]
+async fn peer_closed_during_pause_and_write_backpressure() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(0);
+    let events: Events = Rc::new(RefCell::new(Vec::new()));
+    let ev = events.clone();
+    let io = Io::new(
+        server.watch_close(),
+        SharedCfg::new("TEST").add(
+            IoConfig::new()
+                .set_write_backpressure(1024)
+                .set_read_closed_timeout(Seconds(1)),
+        ),
+    );
+    let ioref = io.get_ref();
+    let out = io.get_ref();
+    let stopped = Condition::new();
+    let disp = Dispatcher::new(
+        io,
+        BCodec(8),
+        Pipeline::new(
+            (),
+            ntex_service::fn_service(move |msg: DispatchItem<BCodec>| {
+                let (ev, stopped, out) = (ev.clone(), stopped.clone(), out.clone());
+                async move {
+                    match msg {
+                        DispatchItem::Item(item) if item[0] == b'1' => {
+                            ev.borrow_mut().push("first");
+                            sleep(Millis(200)).await;
+                            out.encode(Bytes::from(vec![b'x'; 4096]), &BCodec(8))
+                                .unwrap();
+                            sleep(Millis(100)).await;
+                        }
+                        DispatchItem::Item(_) => {
+                            ev.borrow_mut().push("second");
+                            stopped.wait().await;
+                        }
+                        DispatchItem::Stop(_) => {
+                            ev.borrow_mut().push("stop");
+                            stopped.notify(());
+                        }
+                        DispatchItem::Control(_) => {}
+                    }
+                    Ok::<_, ()>(None)
+                }
+            }),
+        ),
+    )
+    .max_inflight(1)
+    .read_during_backpressure(65536);
+    spawn(async move {
+        let _ = disp.await;
+    });
+    client.write("1234567887654321");
+    sleep(Millis(25)).await;
+    client.close().await;
+    sleep(Millis(1500)).await;
+    assert!(ioref.is_wr_backpressure());
+    assert_eq!(*events.borrow(), ["first", "second"]);
+
+    client.remote_buffer_cap(65536);
+    sleep(Millis(500)).await;
+    assert!(!ioref.is_wr_backpressure());
+    assert_eq!(*events.borrow(), ["first", "second"]);
+    wait_until(Millis(1500), || events.borrow().len() == 3).await;
+    assert_eq!(*events.borrow(), ["first", "second", "stop"]);
+}
+
+/// STATEMENT: A service that never becomes ready doesn't keep a connection open after the peer
+/// closed.
+///
+/// HOW:
+/// - Close the gate of a service with no call in flight, then close the peer.
+/// - With a timeout of one second and a shutdown timeout of one second, verify the transport is
+///   closed after both, and not after the first half.
+/// - Open the gate, and verify the service still gets the stop event.
+#[ntex::test]
+async fn peer_closed_while_service_is_never_ready() {
+    struct Srv(Condition, Rc<RefCell<Vec<&'static str>>>);
+
+    impl Service<(), DispatchItem<BCodec>> for Srv {
+        type Res = Option<Bytes>;
+        type Error = ();
+
+        async fn ready(&self, _: Ctx<'_, Self>) -> Result<(), Self::Error> {
+            self.0.wait().await;
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            msg: DispatchItem<BCodec>,
+            _: Ctx<'_, Self>,
+        ) -> Result<Option<Bytes>, Self::Error> {
+            self.1.borrow_mut().push(match msg {
+                DispatchItem::Item(_) => "item",
+                DispatchItem::Stop(Reason::Io(None)) => "stop",
+                _ => "other",
+            });
+            Ok(None)
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    client.write("12345678");
+    let gate = Condition::new();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let io = Io::new(
+        server.watch_close(),
+        SharedCfg::new("TEST").add(
+            IoConfig::new()
+                .set_read_closed_timeout(Seconds(1))
+                .set_shutdown_timeout(Seconds(1)),
+        ),
+    );
+    let ioref = io.get_ref();
+    let (disp, _) = Dispatcher::debug(io, BCodec(8), Srv(gate.clone(), events.clone()));
+    spawn(async move {
+        let _ = disp.await;
+    });
+    sleep(Millis(25)).await;
+    client.close().await;
+
+    sleep(Millis(1000)).await;
+    assert!(!ioref.is_closed());
+    wait_until(Millis(2000), || ioref.is_closed()).await;
+    assert!(ioref.is_closed());
+    assert!(events.borrow().is_empty());
+
+    gate.notify(());
+    wait_until(Millis(500), || !events.borrow().is_empty()).await;
+    assert_eq!(*events.borrow(), ["stop"]);
+}
+
 /// STATEMENT: A failed call or response encoding stops the dispatcher while the service is not
 /// ready.
 ///
