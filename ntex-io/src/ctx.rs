@@ -76,6 +76,14 @@ impl IoContext {
         self.st().flags.is_active()
     }
 
+    #[inline]
+    /// Checks whether the peer closed its sending side.
+    ///
+    /// See [`IoRef::is_read_closed`](crate::IoRef::is_read_closed).
+    pub fn is_read_closed(&self) -> bool {
+        self.st().flags.is_read_closed()
+    }
+
     /// Returns the tracker charged with the read buffers of the connection.
     ///
     /// Charge read buffers the transport allocates itself to it with
