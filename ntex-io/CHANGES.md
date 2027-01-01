@@ -16,6 +16,8 @@
 
 * `FilterCtx::write_dst_size()` takes `&self`
 
+* The tokio `AsyncWrite` implementations support vectored writes
+
 * Input received before a graceful shutdown stays readable while the remaining
   output is written. Previously a late read could discard it, or a read error
   could report it as truncated
