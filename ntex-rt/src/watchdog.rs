@@ -268,6 +268,11 @@ fn capture_backtrace(arb: &Arbiter) -> Option<ntex_error::BacktraceRaw> {
 
 #[track_caller]
 #[cfg(target_family = "unix")]
+/// Handler of `SIGUSR2`.
+///
+/// # Safety-usable invariant
+///
+/// This function is async-signal-safe.
 pub(crate) fn sig_usr2() {
     #[cfg(target_os = "linux")]
     #[allow(clippy::cast_possible_truncation)]

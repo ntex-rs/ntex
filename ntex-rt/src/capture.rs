@@ -1,6 +1,30 @@
 //! Backtrace capture slot for the SIGUSR2 handler.
+//!
+//! The handler interrupts a thread at any instruction, so it may run the
+//! platform unwinder only if the unwinder is async-signal-safe. What matters is
+//! how the unwinder finds the unwind table of a frame:
+//!
+//! - glibc, libgcc that uses `_dl_find_object`: safe. glibc documents this
+//!   function as async-signal-safe. libgcc uses it since GCC 12 if it was built
+//!   for glibc 2.35 or newer, some distributions backport it to older versions.
+//! - glibc, any other libgcc: not safe. `dl_iterate_phdr` takes the loader lock,
+//!   and libgcc keeps its results in a list it updates without atomics.
+//! - static musl, the LLVM libunwind shipped with Rust: safe. There is a single
+//!   object, `dl_iterate_phdr` takes no lock.
+//! - dynamic musl: not safe. `dl_iterate_phdr` takes a lock that `dlopen` holds.
+//! - static glibc: not known which of the two functions libgcc uses.
+//!
+//! Only `x86_64` and `aarch64` are supported, their unwind tables are valid at
+//! every instruction. Tables of 32-bit ARM are valid only at calls. Capture is
+//! off where the unwinder is not known to be safe.
+//!
+//! One case remains. Unwind tables can be registered at run time with
+//! `__register_frame`, as JIT compilers do. Both unwinders may take a lock to
+//! look them up, so a capture can block the thread in a program that uses them.
+use std::ffi::{c_uint, c_void};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{cell::UnsafeCell, mem::MaybeUninit};
+use std::{cell::UnsafeCell, fs, mem::MaybeUninit};
 
 pub(crate) static CAPTURE: Capture = Capture::new();
 
@@ -10,7 +34,11 @@ pub(crate) static CAPTURE: Capture = Capture::new();
 /// locks or allocates. State is `tid << 3 | tag`, so a late signal cannot fill
 /// a slot armed for another thread.
 pub(crate) struct Capture {
+    // Safety invariant: the tag becomes `ARMED` only after `prepare_unwinder` returned `true`.
     state: AtomicUsize,
+    // Safety invariant: initialized while the tag is `READY`. Only the handler that replaced
+    // `ARMED` with `WRITING` accesses it until it stores `READY` or `IDLE`, and only the arming
+    // watchdog accesses it while the tag is `READY`.
     slot: UnsafeCell<MaybeUninit<ntex_error::BacktraceRaw>>,
 }
 
@@ -49,19 +77,27 @@ impl Capture {
         ((tid as u32 as usize) << 3) | tag
     }
 
-    /// Arm the slot for `tid`, fails if another capture is in progress.
+    /// Arm the slot for `tid`, fails if another capture is in progress or the
+    /// unwinder cannot run in a signal handler.
     pub(crate) fn arm(&self, tid: i32) -> bool {
-        self.state
-            .compare_exchange(
-                Self::IDLE,
-                Self::state(tid, Self::ARMED),
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
+        prepare_unwinder()
+            && self
+                .state
+                .compare_exchange(
+                    Self::IDLE,
+                    Self::state(tid, Self::ARMED),
+                    // release makes the prepared unwinder visible to the handler
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 
     /// Called from the signal handler.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This function is async-signal-safe.
     pub(crate) fn capture(&self, tid: i32, location: &'static str) {
         if self
             .state
@@ -76,7 +112,10 @@ impl Capture {
             return;
         }
 
-        // SAFETY: `WRITING` serializes handler captures; the platform unwinder is assumed signal-safe.
+        // SAFETY: The slot was `ARMED`, so `prepare_unwinder` returned `true` (invariant of
+        // `state`), and the exchange above synchronizes with `arm`. `prepare_unwinder`
+        // guarantees that this call may run in a signal handler and concurrently with other
+        // unwinds.
         let bt = unsafe { ntex_error::BacktraceRaw::with_filename_unsynchronized(location) };
         // SAFETY: Winning `ARMED` to `WRITING` grants this handler exclusive access to the slot.
         unsafe { (*self.slot.get()).write(bt) };
@@ -132,6 +171,102 @@ impl Capture {
             }
         }
     }
+}
+
+/// Prepares the unwinder for the signal handler, returns `false` if it must not
+/// run there.
+///
+/// Must not be called from a signal handler.
+///
+/// # Safety-usable invariant
+///
+/// After this function returned `true`, `BacktraceRaw::with_filename_unsynchronized`
+/// is async-signal-safe and can run on several threads at once. The module docs
+/// describe the exception for unwind tables registered at run time.
+fn prepare_unwinder() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+
+    *READY.get_or_init(|| {
+        if !is_unwinder_signal_safe() {
+            log::warn!("Stall backtraces are disabled, the unwinder is not signal-safe");
+            return false;
+        }
+        // The first unwind of a process initializes the unwinder and binds the
+        // functions it calls, this is not signal-safe. The global lock of the
+        // `backtrace` crate is not used, a stalled arbiter may hold it.
+        //
+        // SAFETY: The function only needs an unwinder that can run on several threads at once.
+        // libgcc and LLVM libunwind can, panics on different threads unwind without a common lock.
+        let _ = unsafe { ntex_error::BacktraceRaw::with_filename_unsynchronized(file!()) };
+        true
+    })
+}
+
+/// Returns `true` for the unwinders listed as safe in the module docs.
+fn is_unwinder_signal_safe() -> bool {
+    let is_static = cfg!(target_feature = "crt-static");
+
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        false
+    } else if cfg!(target_env = "gnu") {
+        !is_static && is_dl_find_object_used()
+    } else {
+        cfg!(target_env = "musl") && is_static
+    }
+}
+
+/// Checks that the process unwinds with a libgcc that imports `_dl_find_object`.
+///
+/// The library itself is checked, its version does not tell for which glibc it
+/// was built.
+///
+/// In a position-dependent executable the address of `_Unwind_Backtrace` can
+/// belong to the executable, the library is not found then.
+fn is_dl_find_object_used() -> bool {
+    // Same signature as in `unwind.h`, `_Unwind_Reason_Code` is a C enum without
+    // negative values.
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(
+            trace: extern "C" fn(ctx: *mut c_void, arg: *mut c_void) -> c_uint,
+            arg: *mut c_void,
+        ) -> c_uint;
+    }
+    const SYMBOL: &[u8] = b"_dl_find_object\0";
+
+    let Ok(maps) = fs::read("/proc/self/maps") else {
+        return false;
+    };
+    let maps = String::from_utf8_lossy(&maps);
+
+    // other unwinders and executables can contain the name for other reasons
+    mapped_file(&maps, _Unwind_Backtrace as *const () as usize)
+        .filter(|path| {
+            path.rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("libgcc_s"))
+        })
+        .and_then(|path| fs::read(path).ok())
+        .is_some_and(|lib| lib.windows(SYMBOL.len()).any(|name| name == SYMBOL))
+}
+
+/// Returns path of the file mapped at `addr`, `maps` is `/proc/self/maps`.
+///
+/// If the file was replaced since it was mapped, the path ends with ` (deleted)`
+/// and does not name the new file.
+fn mapped_file(maps: &str, addr: usize) -> Option<&str> {
+    maps.lines().find_map(|line| {
+        // `start-end perms offset dev inode path`, only the path has slashes
+        let (range, rest) = line.split_once(' ')?;
+        let (start, end) = range.split_once('-')?;
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+
+        if (start..end).contains(&addr) {
+            rest.find('/').map(|idx| &rest[idx..])
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]

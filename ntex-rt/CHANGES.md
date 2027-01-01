@@ -5,6 +5,11 @@
 * Windows x64: Stall backtraces end at a caller without unwind data, instead of
   guessing further frames from its stack
 
+* Linux: Capture stall backtraces only if the unwinder is safe to use in a signal
+  handler, otherwise a stall is reported without one. This turns them off with an
+  older libgcc (Debian 11, Ubuntu 20.04, RHEL 8), with dynamically linked musl or
+  static glibc, and on targets other than x86_64 and aarch64
+
 * Deprecate the `syscall!` macro and hide it from the docs, it runs the caller's
   expression in a hidden `unsafe` block
 

@@ -351,8 +351,8 @@ impl System {
     /// Set arbiter latency callback.
     ///
     /// This callback is called with the backtrace of a stalled arbiter, see
-    /// [`Builder::ping_threshold`]. Backtraces are captured on Linux and
-    /// Windows. The provided backtrace is not resolved. The location is the
+    /// [`Builder::ping_threshold`], which also lists the supported platforms.
+    /// The provided backtrace is not resolved. The location is the
     /// spawn location of the task that blocks the arbiter, see
     /// [`Handle::current_task`].
     pub fn set_latency_callback<F>(f: F)
