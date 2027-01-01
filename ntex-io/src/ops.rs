@@ -165,8 +165,7 @@ impl TimerHandle {
 
     pub(crate) fn update(self, timeout: Seconds, io: &IoRef) -> TimerHandle {
         IoManager::with(|mgr| {
-            let new_hnd = mgr.timers.deadline(timeout);
-            if self.0 == new_hnd || self.0 == new_hnd + 1 {
+            if self.0 == mgr.timers.deadline(timeout) {
                 self
             } else {
                 mgr.timers.unregister(self, io);
@@ -926,6 +925,42 @@ mod tests {
         assert!(
             elapsed >= Duration::from_secs(1) && elapsed < Duration::from_millis(1800),
             "elapsed: {elapsed:?}"
+        );
+    }
+
+    /// STATEMENT: Restarting a timer with a timeout one second shorter moves its deadline to
+    /// less than `timeout + 1` seconds after the restart.
+    ///
+    /// HOW:
+    /// - Keep a ten-second timer pending, so the timer clock keeps its base, and wait half a
+    ///   second.
+    /// - Start a two-second timer on another io and restart it with one second.
+    /// - Check the handle changes, and its deadline is at least one and less than two seconds
+    ///   after the restart.
+    #[ntex::test]
+    async fn timer_restart_with_shorter_timeout_moves_deadline() {
+        use ntex_service::cfg::SharedCfg;
+
+        use crate::{Io, testing::IoTest};
+
+        let (_client1, server1) = IoTest::create();
+        let (_client2, server2) = IoTest::create();
+        let io1 = Io::new(server1, SharedCfg::new("T"));
+        let io2 = Io::new(server2, SharedCfg::new("T"));
+
+        io1.start_timer(Seconds(10));
+        sleep(Millis(500)).await;
+
+        let hnd = io2.start_timer(Seconds(2));
+        let start = now();
+        let hnd2 = io2.start_timer(Seconds(1));
+        assert_ne!(hnd2, hnd);
+        assert_eq!(io2.timer_handle(), hnd2);
+
+        let timeout = hnd2.instant() - start;
+        assert!(
+            timeout >= Duration::from_secs(1) && timeout < Duration::from_secs(2),
+            "timeout: {timeout:?}"
         );
     }
 
