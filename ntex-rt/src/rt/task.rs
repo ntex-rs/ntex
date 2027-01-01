@@ -190,22 +190,35 @@ impl<F: Future> Fns<F> {
     /// owner thread, with no overlapping access to its stage.
     /// The stage must be `Running`.
     unsafe fn poll(h: NonNull<Header>, cx: &mut Context<'_>) -> bool {
-        // SAFETY: The caller guarantees exclusive owner access to the pinned, running future.
-        unsafe {
-            let polled = Self::with_stage(h, |stage| {
-                let Stage::Running(fut) = &mut *stage else {
-                    unreachable!()
+        let poll = |stage: *mut Stage<F>| {
+            // SAFETY: `stage` is the initialized stage of this live task, and the caller
+            // rules out overlapping access to it.
+            let Stage::Running(fut) = (unsafe { &mut *stage }) else {
+                unreachable!()
+            };
+            // SAFETY: A running future is pinned in the task allocation. It is never moved
+            // out, and is dropped in place.
+            unsafe { Pin::new_unchecked(fut) }.poll(cx)
+        };
+        // SAFETY: The caller meets the same contract for `h`, and `poll` does not keep the
+        // pointer.
+        match unsafe { Self::with_stage(h, poll) } {
+            Poll::Ready(out) => {
+                // SAFETY: The caller meets the same contract for `h`; the borrow of the
+                // stage ended with `poll`.
+                unsafe { Self::drop_future(h) };
+
+                let store = |stage: *mut Stage<F>| {
+                    // SAFETY: `stage` is valid for writes, without overlapping access.
+                    // `drop_future` left it `Consumed`, so nothing is overwritten undropped.
+                    unsafe { ptr::write(stage, Stage::Finished(out)) };
                 };
-                Pin::new_unchecked(fut).poll(cx)
-            });
-            match polled {
-                Poll::Ready(out) => {
-                    Self::drop_future(h);
-                    Self::with_stage(h, |stage| ptr::write(stage, Stage::Finished(out)));
-                    true
-                }
-                Poll::Pending => false,
+                // SAFETY: The caller meets the same contract for `h`, and `store` does not
+                // keep the pointer.
+                unsafe { Self::with_stage(h, store) };
+                true
             }
+            Poll::Pending => false,
         }
     }
 
@@ -227,13 +240,16 @@ impl<F: Future> Fns<F> {
             }
         }
 
-        // SAFETY: The caller guarantees exclusive owner access; the pinned future is dropped in place.
-        unsafe {
-            Self::with_stage(h, |stage| {
-                let guard = Guard(stage);
-                ptr::drop_in_place(guard.0);
-            });
-        }
+        let drop_stage = |stage: *mut Stage<F>| {
+            let guard = Guard(stage);
+            // SAFETY: `stage` is the initialized stage of this live task, without overlapping
+            // access. The pinned future is dropped in place, and the guard replaces the
+            // dropped stage, also on panic, so it is not dropped again.
+            unsafe { ptr::drop_in_place(guard.0) };
+        };
+        // SAFETY: The caller meets the same contract for `h`. The guard holds the pointer, and
+        // drops before `drop_stage` returns or unwinds.
+        unsafe { Self::with_stage(h, drop_stage) };
     }
 
     /// Moves a stored result into the caller's typed output slot.
@@ -270,18 +286,22 @@ impl<F: Future> Fns<F> {
     /// `h` must identify a task of type `F` that stays live for the call, on its
     /// owner thread, with no overlapping access to its stage.
     unsafe fn take_output_value(h: NonNull<Header>) -> Option<F::Output> {
-        // SAFETY: The caller guarantees exclusive owner access; only an unpinned output is moved.
-        unsafe {
-            Self::with_stage(h, |stage| {
-                if matches!(*stage, Stage::Finished(_))
-                    && let Stage::Finished(v) = ptr::replace(stage, Stage::Consumed)
-                {
-                    Some(v)
-                } else {
-                    None
-                }
-            })
-        }
+        let take = |stage: *mut Stage<F>| {
+            // SAFETY: `stage` is the initialized stage of this live task, without overlapping
+            // access.
+            if unsafe { matches!(*stage, Stage::Finished(_)) }
+                // SAFETY: As above, `stage` is valid for reads and writes. It holds the output,
+                // which is not pinned and can be moved; `Consumed` takes its place.
+                && let Stage::Finished(v) = unsafe { ptr::replace(stage, Stage::Consumed) }
+            {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        // SAFETY: The caller meets the same contract for `h`, and `take` does not keep the
+        // pointer.
+        unsafe { Self::with_stage(h, take) }
     }
 
     /// Frees the task, drops a left future, output and awaiter.

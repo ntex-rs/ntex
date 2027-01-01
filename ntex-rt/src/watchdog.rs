@@ -344,23 +344,28 @@ mod windows {
         pub(crate) fn current() -> Option<Self> {
             let mut handle = std::ptr::null_mut();
             let mut stack = (0, 0);
-            // SAFETY: Current-process/thread pseudo-handles are valid, and all output pointers are writable locals.
-            unsafe {
-                let process = GetCurrentProcess();
-                if DuplicateHandle(
+            // SAFETY: The call has no requirements, it returns a constant pseudo-handle.
+            let process = unsafe { GetCurrentProcess() };
+            // SAFETY: The call has no requirements, it returns a constant pseudo-handle.
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY: Both pseudo-handles are valid on this thread, and `handle` is a writable
+            // local.
+            let result = unsafe {
+                DuplicateHandle(
                     process,
-                    GetCurrentThread(),
+                    thread,
                     process,
                     &raw mut handle,
                     0,
                     0,
                     DUPLICATE_SAME_ACCESS,
-                ) == 0
-                {
-                    return None;
-                }
-                GetCurrentThreadStackLimits(&raw mut stack.0, &raw mut stack.1);
+                )
+            };
+            if result == 0 {
+                return None;
             }
+            // SAFETY: Both output pointers refer to writable locals.
+            unsafe { GetCurrentThreadStackLimits(&raw mut stack.0, &raw mut stack.1) };
             Some(Self { handle, stack })
         }
 
@@ -373,20 +378,23 @@ mod windows {
             if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
                 return Ok(0);
             }
-            // SAFETY: The owned handle has full access to the thread, which is suspended until
-            // `ResumeThread`. `CONTEXT` is valid when zeroed, and `AlignedContext` aligns it to
-            // 16 bytes. `unwind` runs only after `get_context` filled `ctx`, and `stack` has the
-            // limits of the stack of this thread.
-            unsafe {
-                if SuspendThread(self.handle) == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                let mut ctx: AlignedContext = std::mem::zeroed();
-                let result = get_context(self.handle, &mut ctx.0)
-                    .map(|()| unwind(&mut ctx.0, self.stack, ips));
-                ResumeThread(self.handle);
-                result
+            // SAFETY: The owned handle is open and has full access to the thread.
+            if unsafe { SuspendThread(self.handle) } == u32::MAX {
+                return Err(io::Error::last_os_error());
             }
+            // SAFETY: `CONTEXT` holds only numbers, also in its unions; zero is valid for all.
+            let mut ctx: AlignedContext = unsafe { std::mem::zeroed() };
+            // SAFETY: The handle has full access to the thread. It is suspended until
+            // `ResumeThread`, only the watchdog thread calls this and never for itself.
+            // `AlignedContext` aligns `ctx` to 16 bytes.
+            let result = unsafe { get_context(self.handle, &mut ctx.0) }.map(|()| {
+                // SAFETY: `get_context` filled the aligned `ctx`, `stack` has the limits of the
+                // stack of this thread, and the thread is still suspended.
+                unsafe { unwind(&mut ctx.0, self.stack, ips) }
+            });
+            // SAFETY: The handle is open and has full access; this ends the suspension above.
+            unsafe { ResumeThread(self.handle) };
+            result
         }
     }
 
