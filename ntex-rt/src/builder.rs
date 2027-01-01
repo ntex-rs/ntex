@@ -155,6 +155,14 @@ impl Builder {
     /// parks while every arbiter is idle. Otherwise the watchdog wakes when the
     /// earliest stall can start, at most once per latency interval.
     ///
+    /// On Linux the backtrace is captured in a signal handler, this needs signal
+    /// handling to be enabled and an unwinder that is safe to use there. It is
+    /// supported on `x86_64` and `aarch64`, with a libgcc that uses
+    /// `_dl_find_object` (GCC 12 or newer, built for glibc 2.35 or newer) or with
+    /// statically linked musl. With glibc the executable must also be
+    /// position-independent, which is the default. Otherwise stalls are reported
+    /// without a backtrace.
+    ///
     /// The threshold is specified in milliseconds and defaults to 1,000.
     pub fn ping_threshold(mut self, interval: usize) -> Self {
         self.ping_threshold = interval;

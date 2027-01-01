@@ -193,7 +193,7 @@ pub(crate) fn start(sys: &System) -> bool {
             }
         };
 
-        // SAFETY: The callback only reads atomics and captures frames into the preallocated signal slot.
+        // SAFETY: `sig_usr2` guarantees that it is async-signal-safe.
         let usr2 = unsafe { register(SIGUSR2, || crate::watchdog::sig_usr2()) };
         if usr2.is_err() {
             log::error!("Cannot install signal handler for SIGUSR2");
