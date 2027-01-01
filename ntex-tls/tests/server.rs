@@ -1816,6 +1816,7 @@ macro_rules! common_tests {
 }
 
 /// Instantiates the tests for the portable settings that OpenSSL and rustls implement.
+#[cfg(any(feature = "rustls", not(windows)))]
 macro_rules! engine_tests {
     () => {
         #[ntex::test]

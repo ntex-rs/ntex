@@ -15,10 +15,12 @@ use ntex_error::{Error, ErrorDiagnostic};
 use ntex_io::{Filter, Io, Layer, Sealed, testing::IoTest, types::HttpProtocol};
 use ntex_net::connect::{Connect, ConnectError, Connector};
 use ntex_service::{Ctx, Pipeline, Service, cfg::SharedCfg, fn_service};
+#[cfg(any(feature = "rustls", not(windows)))]
+use ntex_tls::PeerCertChainDer;
 use ntex_tls::client::{Backend, DefaultBackend, TlsClientConfig, TlsClientConnector};
 use ntex_tls::x509::Certificate;
 use ntex_tls::x509::testgen::{self, ExtKeyUsage, Key, San};
-use ntex_tls::{Engine, PeerCertChainDer, PeerCertDer, TlsConfig, TlsVersion};
+use ntex_tls::{Engine, PeerCertDer, TlsConfig, TlsVersion};
 use ntex_util::future::join;
 use ntex_util::time::{Millis, Seconds, timeout};
 
