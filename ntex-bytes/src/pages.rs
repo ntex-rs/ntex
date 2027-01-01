@@ -333,15 +333,26 @@ impl BytePages {
     /// Removes and returns the first page from the collection.
     ///
     /// The current writable page is returned last. Returns `None` if there are
-    /// no pages with data, an empty current page keeps its spare capacity for
-    /// later writes.
+    /// no pages with data. An empty current page keeps its spare capacity while
+    /// data is left, and is dropped once the buffer is empty.
     pub fn take(&mut self) -> Option<BytePage> {
         if let Some(page) = self.pop_front() {
+            self.release_empty();
             Some(page)
-        } else if self.current_len() == 0 {
-            None
         } else {
-            self.current.take().map(BytePage::from)
+            self.current
+                .take()
+                .filter(|st| st.len() != 0)
+                .map(BytePage::from)
+        }
+    }
+
+    // An idle connection must not hold a page, the next write takes one from
+    // the page cache.
+    #[inline]
+    fn release_empty(&mut self) {
+        if self.is_empty() {
+            self.current = None;
         }
     }
 
@@ -362,7 +373,8 @@ impl BytePages {
     /// Advance the internal cursor.
     ///
     /// Afterwards `self` contains elements `[cnt, len)`. Fully consumed pages
-    /// are dropped, the current writable page keeps its spare capacity.
+    /// are dropped. The current writable page keeps its spare capacity while
+    /// data is left, and is dropped as well once the buffer is empty.
     ///
     /// # Panics
     ///
@@ -390,6 +402,7 @@ impl BytePages {
             // SAFETY: `cnt <= st.len()`, checked by the assert above
             unsafe { st.set_start(cnt) };
         }
+        self.release_empty();
     }
 
     #[inline]
@@ -414,19 +427,20 @@ impl BytePages {
     }
 
     /// Moves all buffered data to the back of another [`BytePages`] value,
-    /// leaving `self` empty.
+    /// leaving `self` empty and without a current page.
     ///
     /// Pages are moved as is, without merging. If the current page of `self`
     /// is 8 KiB or bigger (for a buffer without a page size, its capacity is
     /// at least 8 KiB) and holds less than 4 KiB, its data is copied into
     /// the current page of `pages` if it fits there, so a mostly empty page
-    /// is not kept alive, and `self` keeps that page for later writes.
+    /// is not kept alive.
     /// Otherwise the current page of `self` is moved as a regular page.
     /// Nothing is allocated. The filled part of
     /// the current page of `pages` is split off in front of moved pages, its
     /// spare capacity stays available for later writes.
     pub fn move_to(&mut self, pages: &mut BytePages) {
         if self.is_empty() {
+            self.current = None;
             return;
         }
 
@@ -457,19 +471,15 @@ impl BytePages {
             }
         }
 
-        if copy {
-            let st = self.current.as_mut().unwrap();
-            pages.put_slice(st.as_ref());
-            // a clone of `self` can still share the copied data, so the start
-            // is moved past it, `truncate` reclaims the page only if it is unique
-            // SAFETY: `len` is the length of the current page
-            unsafe { st.set_start(len) };
-            st.truncate(0);
-        } else if len != 0
-            && let Some(st) = self.current.take()
+        if let Some(st) = self.current.take()
+            && len != 0
         {
-            pages.split_current();
-            pages.push_back(BytePage::from(st));
+            if copy {
+                pages.put_slice(st.as_ref());
+            } else {
+                pages.split_current();
+                pages.push_back(BytePage::from(st));
+            }
         }
     }
 
@@ -1233,7 +1243,8 @@ mod tests {
     ///
     /// HOW:
     /// - Append payloads at and above `APPEND_COPY_LIMIT` after a header and check page counts, spare capacity, and storage pointers.
-    /// - Add a trailer, drain pages in order, compare concatenated contents, and verify an empty current page remains reusable.
+    /// - Add a trailer, drain pages in order, compare concatenated contents, and verify an empty current page stays
+    ///   reusable until the last page is taken.
     #[test]
     fn append_copies_small_and_splits_for_large() {
         let cap = BytePageSize::Size16.capacity();
@@ -1274,14 +1285,15 @@ mod tests {
         let data = [first.as_ref(), second.as_ref(), third.as_ref()].concat();
         assert_eq!(data, expected);
 
-        // draining the pages keeps an empty current page for later writes
+        // the empty current page is kept until the last page is taken
         pages.extend_from_slice(b"x");
         pages.append(body);
         assert_eq!(pages.take().unwrap().as_ref(), b"x");
+        assert_eq!(pages.spare(), cap - 1);
         assert_eq!(pages.take().unwrap().len(), APPEND_COPY_LIMIT + 1);
+        assert_eq!(pages.spare(), 0);
         assert!(pages.take().is_none());
         assert_eq!(pages.num_pages(), 0);
-        assert_eq!(pages.spare(), cap - 1);
     }
 
     /// STATEMENT: `append` ignores empty inputs, copies small payloads of every input type into the current page (spilling to a new page when spare capacity runs out), and keeps empty-current page-adoption rules intact.
@@ -2328,8 +2340,8 @@ mod tests {
     /// HOW:
     /// - Attempt to transfer `data` into a destination containing `x` and check both lengths stay unchanged.
     /// - Transfer into an empty buffer, check source and destination lengths, append `!`, and freeze to `data!`.
-    /// - Keep a shared view of a drained page, transfer it, and verify filling the destination
-    ///   leaves the shared bytes intact.
+    /// - Take the head of a page and keep it, transfer the empty rest, and verify filling the
+    ///   destination leaves the head intact.
     #[test]
     fn pages_try_get_current_from() {
         let mut src = BytePages::new(BytePageSize::Size4);
@@ -2350,11 +2362,14 @@ mod tests {
         assert_eq!(dst.freeze(), "data!");
 
         src.extend_from_slice(&[42; 3072]);
-        let mut shared = src.clone();
-        src.advance_to(3072);
+        src.append(Bytes::from(vec![1; APPEND_COPY_LIMIT + 1]));
+        let head = src.take().unwrap();
+        let spare = src.spare();
+        assert_ne!(spare, 0);
         dst.try_get_current_from(&mut src);
+        assert_eq!(dst.spare(), spare);
         dst.extend_from_slice(&[17; 3072]);
-        assert_eq!(&shared.freeze()[..], &[42; 3072]);
+        assert_eq!(head.as_ref(), &[42; 3072]);
         assert_eq!(&dst.freeze()[..], &[17; 3072]);
     }
 
@@ -2483,11 +2498,11 @@ mod tests {
         assert_eq!(pages.num_pages(), 0);
     }
 
-    /// STATEMENT: Advancing across pages drops consumed data while retaining the current page's reusable spare capacity.
+    /// STATEMENT: Advancing across pages drops consumed data, and the current page keeps its spare capacity while data is left.
     ///
     /// HOW:
     /// - Advance by zero, whole pages, and partial pages in `mixed_pages`, checking lengths, page counts, and remaining chunks.
-    /// - Consume the current page, write `next`, and verify its pointer continues after the consumed bytes.
+    /// - Consume a part of the current page, write `next`, and verify it follows the remaining data in the same page.
     #[test]
     fn advance_to_pages() {
         let mut pages = mixed_pages();
@@ -2516,13 +2531,94 @@ mod tests {
 
         // the current page keeps its spare capacity
         let ptr = pages.iter().next().unwrap().as_ptr();
-        pages.advance_to(5);
-        assert!(pages.is_empty());
-        assert_eq!(pages.num_pages(), 0);
+        pages.advance_to(4);
         pages.extend_from_slice(b"next");
         assert_eq!(pages.num_pages(), 1);
-        assert_eq!(pages.iter().next().unwrap().as_ptr(), ptr.wrapping_add(5));
-        assert_eq!(pages.freeze(), "next");
+        assert_eq!(pages.iter().next().unwrap().as_ptr(), ptr.wrapping_add(4));
+        assert_eq!(pages.freeze(), "tnext");
+    }
+
+    /// STATEMENT: Consuming all data releases the current page to the page cache, also if the page itself is empty.
+    ///
+    /// HOW:
+    /// - Consume data held by the current page only, and check that the page is cached and reused by the next write.
+    /// - Append a large body after a small head, which leaves an empty current page behind it. Check that the page
+    ///   is kept while the body is left, and cached once the body is consumed.
+    #[test]
+    fn advance_to_releases_current_page() {
+        let size = BytePageSize::Size16;
+        crate::cache::reset();
+        let cached = || crate::cache::cached_pages(size);
+
+        let mut pages = BytePages::new(size);
+        pages.extend_from_slice(b"data");
+        let ptr = pages.iter().next().unwrap().as_ptr();
+        pages.advance_to(4);
+        assert!(pages.is_empty());
+        assert_eq!(cached(), 1);
+
+        pages.extend_from_slice(b"head");
+        assert_eq!(cached(), 0);
+        assert_eq!(pages.iter().next().unwrap().as_ptr(), ptr);
+
+        pages.append(Bytes::from(vec![1; APPEND_COPY_LIMIT + 1]));
+        assert_eq!(pages.current_len(), 0);
+        pages.advance_to(4);
+        assert_eq!(pages.spare(), size.capacity() - 4);
+        assert_eq!(cached(), 0);
+        pages.advance_to(APPEND_COPY_LIMIT + 1);
+        assert_eq!(pages.spare(), 0);
+        assert_eq!(cached(), 1);
+    }
+
+    /// STATEMENT: Taking the last page or moving all data out releases an empty current page to the page cache.
+    ///
+    /// HOW:
+    /// - Append a large body after a small head, which leaves an empty current page behind it. Check that taking the
+    ///   head keeps the page, and that taking the body caches it.
+    /// - Move the same data into another buffer, and check that the page is cached.
+    /// - Move a small current page that is copied into the destination, and check that it is cached.
+    /// - Start a page with `chunk_mut` without writing data, and check that `take` and `move_to` cache it.
+    #[test]
+    fn take_and_move_to_release_current_page() {
+        let size = BytePageSize::Size16;
+        crate::cache::reset();
+        let cached = || crate::cache::cached_pages(size);
+        let fill = |pages: &mut BytePages| {
+            pages.extend_from_slice(b"head");
+            pages.append(Bytes::from(vec![1; APPEND_COPY_LIMIT + 1]));
+            assert_eq!(pages.spare(), size.capacity() - 4);
+        };
+
+        let mut pages = BytePages::new(size);
+        fill(&mut pages);
+        assert_eq!(pages.take().unwrap().as_ref(), b"head");
+        assert_eq!((pages.spare(), cached()), (size.capacity() - 4, 0));
+        assert_eq!(pages.take().unwrap().len(), APPEND_COPY_LIMIT + 1);
+        assert_eq!((pages.spare(), cached()), (0, 1));
+
+        let mut dst = BytePages::new(size);
+        fill(&mut pages);
+        assert_eq!(cached(), 0);
+        pages.move_to(&mut dst);
+        assert_eq!(dst.len(), 4 + APPEND_COPY_LIMIT + 1);
+        assert_eq!((pages.spare(), cached()), (0, 1));
+
+        dst.extend_from_slice(b"tail");
+        pages.extend_from_slice(b"data");
+        assert_eq!(cached(), 0);
+        pages.move_to(&mut dst);
+        assert!(dst.freeze().ends_with(b"taildata"));
+        assert_eq!(pages.spare(), 0);
+        assert_eq!(cached(), 2);
+
+        let _ = pages.chunk_mut();
+        assert_eq!((pages.spare(), cached()), (size.capacity(), 1));
+        assert!(pages.take().is_none());
+        assert_eq!((pages.spare(), cached()), (0, 2));
+        let _ = pages.chunk_mut();
+        pages.move_to(&mut dst);
+        assert_eq!((pages.spare(), cached()), (0, 2));
     }
 
     /// STATEMENT: Moving buffers retains page allocations, destination size settings, and page order without merging small pages.
@@ -2585,7 +2681,7 @@ mod tests {
     /// STATEMENT: `move_to` copies less than 4 KiB of current data from a page of 8 KiB or more only into existing spare capacity of the destination and never allocates for it.
     ///
     /// HOW:
-    /// - Move a 5-byte current page into a destination with a partially filled current page and check that the bytes are appended there, no page is added, and the source keeps its emptied page.
+    /// - Move a 5-byte current page into a destination with a partially filled current page and check that the bytes are appended there, no page is added, and the source releases its page to the page cache, where its next write finds it.
     /// - Move into a destination without a current page and check that the source page pointer is moved instead.
     /// - Move into a destination whose spare capacity is too small and check that the source page is moved after the split destination data.
     /// - Move exactly `APPEND_COPY_LIMIT` bytes and check that the page is moved even though it would fit.
@@ -2697,9 +2793,8 @@ mod tests {
     ///
     /// HOW:
     /// - Fill an 8 KiB source page with 100 bytes (above the inline size), clone the source, and borrow a slice from the clone.
-    /// - Move the source into a destination with spare capacity and check that the data was copied and that the source keeps its page.
-    /// - Write 100 different bytes into the source and check that the borrowed slice and the clone still read the original bytes, and that the new bytes follow the copied ones in the shared page.
-    /// - Drop the clone, move again, and check that the now-unique page is reclaimed, so the next write starts at the same address as the original data.
+    /// - Move the source into a destination with spare capacity and check that the data was copied.
+    /// - Write 100 different bytes into the source and check that they go to another page, and that the borrowed slice and the clone still read the original bytes.
     #[test]
     fn move_to_copy_keeps_shared_current() {
         let mut src = BytePages::new(BytePageSize::Size8);
@@ -2724,14 +2819,7 @@ mod tests {
         );
         let chunk = src.iter().next().unwrap();
         assert_eq!(chunk, &[2; 100][..]);
-        assert_eq!(chunk.as_ptr(), src_ptr.wrapping_add(100));
-
-        drop(clone);
-        let mut dst = BytePages::new(BytePageSize::Size8);
-        dst.put_slice(b"head");
-        src.move_to(&mut dst);
-        src.put_slice(&[3; 100]);
-        assert_eq!(src.iter().next().unwrap().as_ptr(), src_ptr);
+        assert_ne!(chunk.as_ptr(), src_ptr);
     }
 
     /// STATEMENT: Advancing a vector-backed page retains the correct suffix.

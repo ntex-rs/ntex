@@ -1267,10 +1267,11 @@ mod tests {
         }
     }
 
-    /// STATEMENT: Releasing a stack frees the empty page each write buffer keeps for later writes.
+    /// STATEMENT: Releasing a stack frees the empty page a write buffer can hold for later writes.
     ///
     /// HOW:
-    /// - Write to and drain the write buffer of every layer, and check that the pages are kept.
+    /// - Request spare capacity in the write buffer of every layer without writing to it, and
+    ///   check that the pages are kept.
     /// - Release the stack and count the pages handed back to the page cache.
     /// - Check that the buffers keep their page size and accept new data.
     #[test]
@@ -1291,8 +1292,8 @@ mod tests {
         let before = released();
         for buf in layers.buffers() {
             buf.with_write(|wb| {
-                wb.put_slice(b"data");
-                wb.advance_to(4);
+                assert_ne!(wb.chunk_mut().len(), 0);
+                assert!(wb.is_empty());
             });
         }
         assert_eq!(released(), before);

@@ -234,10 +234,6 @@ pub(super) fn write_buf<SD: SideData>(
             // no input remains, or the session buffer is full
             return Ok(());
         }
-        if session.wants_write() && w_src.is_empty() {
-            // Only transfer an empty page: unaccepted plaintext must stay in w_src.
-            w_dst.try_get_current_from(w_src);
-        }
     }
 }
 

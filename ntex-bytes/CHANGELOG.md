@@ -1,5 +1,10 @@
 # Changes
 
+## [1.18.2] - 2027-01-01
+
+* `BytePages::advance_to()`, `take()` and `move_to()` release the current page once all
+  data is consumed.
+
 ## [1.18.1] - 2026-12-19
 
 * `io::Write::write_vectored` for `BytePages`, `PageWriter`, `BytesMut` and
