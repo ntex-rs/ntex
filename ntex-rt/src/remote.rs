@@ -6,7 +6,7 @@
 use std::cell::UnsafeCell;
 use std::sync::{Arc, atomic::AtomicU8, atomic::Ordering};
 use std::task::{Context, Poll, ready};
-use std::{future::Future, mem, pin::Pin, ptr};
+use std::{future::Future, future::Ready, mem, pin::Pin, ptr};
 
 use atomic_waker::AtomicWaker;
 
@@ -38,12 +38,37 @@ pub(crate) struct Job<F: Future> {
     stage: UnsafeCell<Stage<F>>,
 }
 
-// SAFETY: The future and output are `Send`, the other fields are `Send` by themselves.
+// SAFETY: The future and output are `Send`, the other fields are `Send` by themselves, checked
+// below.
 unsafe impl<F: Future + Send> Send for Job<F> where F::Output: Send {}
 // SAFETY: By the invariant of `stage`, threads access it one after another: setting `DONE` with
 // release ordering ends the access of the owner, the joiner loads it with acquire ordering first.
-// The future and output are `Send`, the other fields are `Sync` by themselves.
+// The future and output are `Send`, the other fields are `Sync` by themselves, checked below.
 unsafe impl<F: Future + Send> Sync for Job<F> where F::Output: Send {}
+
+// The impls above turn off the compiler checks of all fields, this restores them. The pattern has
+// no `..`, a new field must be added here. `check` is generic, it holds for every `F`.
+const _: fn(&Job<Ready<()>>) = {
+    fn check<F: Future + Send>(job: &Job<F>)
+    where
+        F::Output: Send,
+    {
+        fn shared<T: Send + Sync>(_: &T) {}
+        fn moved<T: Send>(_: &UnsafeCell<T>) {}
+
+        let Job {
+            state,
+            join_waker,
+            run_waker,
+            stage,
+        } = job;
+        shared(state);
+        shared(join_waker);
+        shared(run_waker);
+        moved(stage);
+    }
+    check
+};
 
 impl<F: Future> Job<F> {
     /// Allocates a job, `joinable` jobs can be cancelled by their joiner.
