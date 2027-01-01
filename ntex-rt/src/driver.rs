@@ -114,7 +114,15 @@ pub trait Notify: Send + Sync + fmt::Debug + 'static {
 /// The `BOOL` and `SOCKET` forms check for zero and nonzero respectively;
 /// `HANDLE` checks for `INVALID_HANDLE_VALUE`. The general form accepts an
 /// explicit comparison, as in `syscall!(expression, == 0)`.
+///
+/// The expression runs in an `unsafe` block that the caller does not see. The
+/// caller must meet the safety requirements of every call in it.
 #[cfg(windows)]
+#[doc(hidden)]
+#[deprecated(
+    since = "4.12.2",
+    note = "hides `unsafe` from the caller, use an `unsafe` block and check the result instead"
+)]
 #[macro_export]
 macro_rules! syscall {
     (BOOL, $e:expr) => {
@@ -141,7 +149,15 @@ macro_rules! syscall {
 ///
 /// The `break` form retries interruptions and returns [`std::task::Poll::Pending`]
 /// for `WouldBlock` or `EINPROGRESS`, otherwise returning a ready result.
+///
+/// The expression runs in an `unsafe` block that the caller does not see. The
+/// caller must meet the safety requirements of every call in it.
 #[cfg(unix)]
+#[doc(hidden)]
+#[deprecated(
+    since = "4.12.2",
+    note = "hides `unsafe` from the caller, use an `unsafe` block and check the result instead"
+)]
 #[macro_export]
 macro_rules! syscall {
     (break $e:expr) => {

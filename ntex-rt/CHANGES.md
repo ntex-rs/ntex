@@ -5,6 +5,9 @@
 * Windows x64: Stall backtraces end at a caller without unwind data, instead of
   guessing further frames from its stack
 
+* Deprecate the `syscall!` macro and hide it from the docs, it runs the caller's
+  expression in a hidden `unsafe` block
+
 ## [4.12.1] - 2026-12-19
 
 * `spawn()` and `spawn_detached()` store the spawned future once instead of
