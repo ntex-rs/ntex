@@ -95,6 +95,9 @@ struct VTable {
 pub(super) struct Header {
     vtable: &'static VTable,
     /// Owner-only; may dangle after shutdown, retaining no queue storage or driver.
+    // Safety invariant: a pointer to the `RunnableQueue` of the runtime `routing.runtime`. The
+    // queue is allocated while the endpoint of that runtime is registered, and while the task
+    // is unfinished and not leaked. At other times it may be freed.
     queue: NonNull<RunnableQueue>,
     /// Where the task is spawned, for logs and stats.
     location: SpawnLocation,
@@ -397,7 +400,8 @@ fn is_owner(h: NonNull<Header>) -> bool {
 /// The caller must establish liveness independently of the pointer. Completed-task
 /// callers check registration and use the borrow only for callback-free operations.
 fn owner_queue<'a>(h: NonNull<Header>) -> &'a RunnableQueue {
-    // SAFETY: Callers establish endpoint liveness on the owner and do not outlive that endpoint.
+    // SAFETY: Callers are on the owner thread and establish a condition under which the
+    // invariant of `queue` keeps it allocated. They do not use the borrow after that ends.
     unsafe { header(h).queue.as_ref() }
 }
 
@@ -800,7 +804,11 @@ fn alloc<F: Future>(
 }
 
 /// An owner-thread-only task in the local queue, owns a reference.
-pub(crate) struct Runnable(pub(super) NonNull<Header>);
+pub(crate) struct Runnable(
+    // Safety invariant: points to a task that is not freed. This value owns one of the
+    // references counted in its `refs`.
+    pub(super) NonNull<Header>,
+);
 
 impl Runnable {
     /// Returns the self-wake bookkeeping of a task.
@@ -928,9 +936,16 @@ impl fmt::Debug for Runnable {
 }
 
 /// An unpolled, detached `Send` future submitted to its owner, owns a reference.
-pub(crate) struct Remote(pub(super) NonNull<Header>);
+pub(crate) struct Remote(
+    // Safety invariant: points to a task that is not freed. This value owns its only reference.
+    // The task is detached and its future has not been polled. The future is `Send`, unless
+    // this value never leaves the owner thread.
+    pub(super) NonNull<Header>,
+);
 
-// SAFETY: Only unpolled, detached `Send` futures are submitted; task state is accessed only by the owner.
+// SAFETY: By the invariant of the field, a value that changes threads moves the only reference
+// to a task with an unpolled `Send` future. Off the owner thread, only the routing and the spawn
+// location are read, both are immutable.
 unsafe impl Send for Remote {}
 
 impl Remote {
@@ -967,7 +982,11 @@ impl fmt::Debug for Remote {
 
 /// Self-wake bookkeeping of a task, valid while the task is alive.
 #[derive(Clone, Copy)]
-pub(crate) struct TaskRef(NonNull<Header>);
+pub(crate) struct TaskRef(
+    // Safety invariant: a pointer `alloc` returned. This value owns no reference, the task may
+    // be freed.
+    NonNull<Header>,
+);
 
 impl TaskStats for TaskRef {
     /// Returns the spawn location while the task allocation remains alive.
@@ -1130,6 +1149,8 @@ impl fmt::Debug for TaskList {
 
 /// Join side of a task, owns a reference.
 pub(crate) struct Task<T> {
+    // Safety invariant: points to a task that is not freed and whose future has the output type
+    // `T`. This value owns one of the references counted in its `refs`.
     h: NonNull<Header>,
     _t: PhantomData<T>,
 }
@@ -1173,7 +1194,8 @@ impl<T> Task<T> {
             drop(unsafe { hdr.awaiter.take() });
         }
         let mut out = None;
-        // SAFETY: This join retains the completed task of output type `T`; `out` is its exclusive typed slot.
+        // SAFETY: By the invariant of `h`, this join retains the task and its output type is `T`.
+        // The task is finished, and `out` is an exclusive slot of that type.
         unsafe { (header(self.h).vtable.take_output)(self.h, (&raw mut out).cast()) };
         Poll::Ready(out)
     }

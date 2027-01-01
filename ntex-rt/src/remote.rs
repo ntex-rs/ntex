@@ -30,12 +30,19 @@ pub(crate) struct Job<F: Future> {
     join_waker: AtomicWaker,
     /// Woken to let the runner observe a cancellation.
     run_waker: AtomicWaker,
+    // Safety invariant: until `DONE` is set in `state`, a shared job's stage is accessed only by
+    // the owner thread, or by the submitting thread if the job was never published. Afterwards,
+    // only by the unique joiner, in one call at a time. The stage is initialized, except while
+    // `finish` replaces it. A `Running` future is pinned, it is never moved out and is dropped in
+    // place.
     stage: UnsafeCell<Stage<F>>,
 }
 
-// SAFETY: The future and output are `Send`; the owner transfers stage access to the unique joiner via `DONE`.
+// SAFETY: The future and output are `Send`, the other fields are `Send` by themselves.
 unsafe impl<F: Future + Send> Send for Job<F> where F::Output: Send {}
-// SAFETY: Only the owner accesses the stage before publishing `DONE`, and only the unique joiner afterward.
+// SAFETY: By the invariant of `stage`, threads access it one after another: setting `DONE` with
+// release ordering ends the access of the owner, the joiner loads it with acquire ordering first.
+// The future and output are `Send`, the other fields are `Sync` by themselves.
 unsafe impl<F: Future + Send> Sync for Job<F> where F::Output: Send {}
 
 impl<F: Future> Job<F> {
@@ -70,19 +77,21 @@ impl<F: Future> Job<F> {
         impl<F: Future> Drop for Complete<'_, F> {
             fn drop(&mut self) {
                 let stage = mem::replace(&mut self.stage, Stage::Empty);
-                // SAFETY: before DONE, only the owner (or unpublished submitter) accesses
-                // the stage. The old stage is already dropped, also if its destructor
-                // panicked, so it is overwritten without dropping it again.
+                // SAFETY: DONE is not set and this is the owner thread (or the unpublished
+                // submitter), so by the invariant of `stage` nothing else accesses it. The old
+                // stage is already dropped, also if its destructor panicked, so it is
+                // overwritten without dropping it again.
                 unsafe { ptr::write(self.job.stage.get(), stage) };
                 self.job.complete();
             }
         }
 
         let complete = Complete { job: self, stage };
-        // SAFETY: before DONE, only the owner (or unpublished submitter) accesses the
-        // stage, and it is initialized. The future is dropped in place, as pinning
-        // requires. The guard replaces the dropped stage before publishing DONE, even
-        // if the destructor panics, so nothing reads or drops it again.
+        // SAFETY: DONE is not set and this is the owner thread (or the unpublished
+        // submitter), so by the invariant of `stage` nothing else accesses it and it is
+        // initialized. The future is dropped in place, as pinning requires. The guard
+        // replaces the dropped stage before publishing DONE, even if the destructor
+        // panics, so nothing reads or drops it again.
         unsafe { ptr::drop_in_place(complete.job.stage.get()) };
     }
 
