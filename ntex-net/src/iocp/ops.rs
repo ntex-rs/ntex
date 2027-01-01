@@ -18,11 +18,10 @@ use windows_sys::Win32::Networking::WinSock::recv;
 
 use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
-use ntex_rt::syscall;
 
 use super::reactor::{NotifyOn, RESUME_READ, RESUME_WRITE, Resumer};
 use super::{Op, Overlapped};
-use crate::helpers::Queue;
+use crate::helpers::{Queue, syscall};
 
 pub(crate) const RD_OP: u32 = 1;
 pub(crate) const WR_OP: u32 = 2;
@@ -451,7 +450,12 @@ impl ReadOperation {
 
             #[cfg(test)]
             crate::helpers::close_calls::record(|c| c.cancel += 1);
-            if let Err(err) = syscall!(BOOL, CancelIoEx(self.io as _, overlapped)) {
+            if let Err(err) = syscall!(
+                BOOL,
+                // SAFETY: The socket is not closed yet, and the header of a recv in flight is
+                // alive. `CancelIoEx` only uses its address to find the recv.
+                unsafe { CancelIoEx(self.io as _, overlapped) }
+            ) {
                 let e = err.raw_os_error();
                 if e != Some(ERROR_NOT_FOUND as _) && e != Some(ERROR_OPERATION_ABORTED as _) {
                     // The recv is still live and the kernel still owns the
@@ -768,7 +772,12 @@ impl WriteOperation {
 
     pub(crate) fn pause(&mut self, overlapped: *mut OVERLAPPED) -> bool {
         if self.flags.contains(Flags::WAITING) {
-            if let Err(err) = syscall!(BOOL, CancelIoEx(self.io as _, overlapped)) {
+            if let Err(err) = syscall!(
+                BOOL,
+                // SAFETY: The socket is not closed yet, and the header of a send in flight is
+                // alive. `CancelIoEx` only uses its address to find the send.
+                unsafe { CancelIoEx(self.io as _, overlapped) }
+            ) {
                 let e = err.raw_os_error();
                 if e != Some(ERROR_NOT_FOUND as _) && e != Some(ERROR_OPERATION_ABORTED as _) {
                     // The send is still live and the kernel still owns the queued

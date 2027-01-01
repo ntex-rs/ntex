@@ -2,7 +2,6 @@ use std::os::windows::io::AsRawSocket;
 use std::{cell::Cell, io, mem, net, pin::pin, rc::Rc};
 
 use ntex_io::IoContext;
-use ntex_rt::syscall;
 use ntex_util::future::{Either, select};
 use ntex_util::{channel::pool, time::sleep};
 use slab::Slab;
@@ -11,7 +10,7 @@ use windows_sys::Win32::Networking::WinSock;
 
 use super::reactor::{RESUME_READ, RESUME_WRITE};
 use super::{Handler, OpPairBox, Overlapped, Reactor, ReactorApi, ops};
-use crate::helpers::Queue;
+use crate::helpers::{Queue, syscall};
 
 /// Releases a socket, gracefully unless the connection was force-closed.
 ///
@@ -63,13 +62,21 @@ fn close_socket(io: WinSock::SOCKET, terminate: bool, st: SocketState) -> Close 
         } else {
             #[cfg(test)]
             crate::helpers::close_calls::record(|c| c.shutdown += 1);
-            crate::helpers::shutdown_result(
-                syscall!(SOCKET, WinSock::shutdown(io, WinSock::SD_BOTH)).map(|_| ()),
-            )
+            let res = syscall!(
+                SOCKET,
+                // SAFETY: the socket is open, it is closed below
+                unsafe { WinSock::shutdown(io, WinSock::SD_BOTH) }
+            );
+            crate::helpers::shutdown_result(res.map(|_| ()))
         }
     };
     if st.nonblocking {
-        match syscall!(SOCKET, WinSock::closesocket(io)) {
+        match syscall!(
+            SOCKET,
+            // SAFETY: The caller hands over the open socket. It is used afterwards only if the call
+            // fails with `WSAEWOULDBLOCK`, which leaves it open.
+            unsafe { WinSock::closesocket(io) }
+        ) {
             Ok(_) => return Close::Done(shutdown),
             // A linger timeout set by the application cannot be waited for
             // on a non-blocking socket; the socket stays open and the close
@@ -144,7 +151,12 @@ fn close_blocking(io: WinSock::SOCKET) -> io::Result<()> {
     // a non-blocking socket would fail the close with `WSAEWOULDBLOCK` again
     // SAFETY: the caller owns the socket, it is closed below, after the borrow ends
     let _ = unsafe { crate::helpers::with_sock_ref(io as _, |sock| sock.set_nonblocking(false)) };
-    syscall!(SOCKET, WinSock::closesocket(io)).map(|_| ())
+    syscall!(
+        SOCKET,
+        // SAFETY: the caller owns the open socket and does not use it afterwards
+        unsafe { WinSock::closesocket(io) }
+    )
+    .map(|_| ())
 }
 
 impl Close {

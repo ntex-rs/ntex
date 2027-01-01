@@ -1523,10 +1523,10 @@ mod tests {
 
     use ntex_io_uring::opcode::{Close, Nop, Read, Timeout};
     use ntex_io_uring::types::Fd;
-    use ntex_rt::syscall;
 
     use super::notifier::NotifierState;
     use super::*;
+    use crate::helpers::syscall;
 
     /// STATEMENT: The io-uring reactor sends the writes that tasks schedule, without a write
     /// task, and enables driver writes only while it runs.
@@ -1944,7 +1944,11 @@ mod tests {
             return;
         };
         let mut fds = [0; 2];
-        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
+        syscall!(
+            // SAFETY: `fds` has room for the two descriptors that `pipe` writes.
+            unsafe { libc::pipe(fds.as_mut_ptr()) }
+        )
+        .unwrap();
         // SAFETY: `pipe` returned two fresh descriptors that nothing else owns.
         let (rd, _wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let mut buf = [0u8; 8];
@@ -2116,7 +2120,11 @@ mod tests {
             return;
         };
         let mut fds = [0; 2];
-        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
+        syscall!(
+            // SAFETY: `fds` has room for the two descriptors that `pipe` writes.
+            unsafe { libc::pipe(fds.as_mut_ptr()) }
+        )
+        .unwrap();
         // SAFETY: `pipe` returned two fresh descriptors that nothing else owns.
         let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
 
@@ -2144,10 +2152,22 @@ mod tests {
         assert_eq!(Rc::strong_count(&events), 1);
         drop(buf);
 
-        syscall!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK)).unwrap();
-        syscall!(libc::write(wr.as_raw_fd(), b"x".as_ptr().cast(), 1)).unwrap();
+        syscall!(
+            // SAFETY: `rd` is open, and `F_SETFL` takes its flags by value.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) }
+        )
+        .unwrap();
+        syscall!(
+            // SAFETY: `wr` is open, and the literal is readable for one byte.
+            unsafe { libc::write(wr.as_raw_fd(), b"x".as_ptr().cast(), 1) }
+        )
+        .unwrap();
         let mut out = [0u8; 8];
-        let n = syscall!(libc::read(fd, out.as_mut_ptr().cast(), 8)).unwrap();
+        let n = syscall!(
+            // SAFETY: `rd` is open, and `out` is writable for 8 bytes.
+            unsafe { libc::read(fd, out.as_mut_ptr().cast(), 8) }
+        )
+        .unwrap();
         assert_eq!(&out[..n.cast_unsigned()], b"x");
     }
 
@@ -2313,7 +2333,11 @@ mod tests {
         hnd: Box<dyn Handler>,
     ) -> (OwnedFd, OwnedFd) {
         let mut fds = [0; 2];
-        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
+        syscall!(
+            // SAFETY: `fds` has room for the two descriptors that `pipe` writes.
+            unsafe { libc::pipe(fds.as_mut_ptr()) }
+        )
+        .unwrap();
         // SAFETY: `pipe` returned two fresh descriptors that nothing else owns.
         let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let (fd, buf_ptr) = (rd.as_raw_fd(), buf.as_mut_ptr());
@@ -2337,10 +2361,22 @@ mod tests {
     /// Checks a byte written to the pipe is still readable, so no read is pending.
     fn assert_pipe_unread(rd: &OwnedFd, wr: &OwnedFd) {
         let fd = rd.as_raw_fd();
-        syscall!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK)).unwrap();
-        syscall!(libc::write(wr.as_raw_fd(), b"x".as_ptr().cast(), 1)).unwrap();
+        syscall!(
+            // SAFETY: `rd` is open, and `F_SETFL` takes its flags by value.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) }
+        )
+        .unwrap();
+        syscall!(
+            // SAFETY: `wr` is open, and the literal is readable for one byte.
+            unsafe { libc::write(wr.as_raw_fd(), b"x".as_ptr().cast(), 1) }
+        )
+        .unwrap();
         let mut out = [0u8; 8];
-        let n = syscall!(libc::read(fd, out.as_mut_ptr().cast(), 8)).unwrap();
+        let n = syscall!(
+            // SAFETY: `rd` is open, and `out` is writable for 8 bytes.
+            unsafe { libc::read(fd, out.as_mut_ptr().cast(), 8) }
+        )
+        .unwrap();
         assert_eq!(&out[..n.cast_unsigned()], b"x");
     }
 
@@ -2818,10 +2854,11 @@ mod tests {
         submitter.submit().unwrap();
         let fd = reactor.notifier.as_raw_fd();
         let full = u64::MAX - 1;
-        assert_eq!(
-            syscall!(libc::write(fd, (&raw const full).cast(), 8)).unwrap(),
-            8
+        let res = syscall!(
+            // SAFETY: The reactor keeps the eventfd open, `full` is readable for 8 bytes.
+            unsafe { libc::write(fd, (&raw const full).cast(), 8) }
         );
+        assert_eq!(res.unwrap(), 8);
         submitter.submit_and_wait(1).unwrap();
         // SAFETY: The test is the only consumer of the completion queue.
         let mut cq = unsafe { reactor.inner.ring.completion_shared() };
@@ -2834,10 +2871,11 @@ mod tests {
         cq.sync();
         assert_eq!(cq.next().map(|e| e.user_data()), Some(Reactor::NOTIFY));
         let mut count = 0u64;
-        assert_eq!(
-            syscall!(libc::read(fd, (&raw mut count).cast(), 8)).unwrap(),
-            8
+        let res = syscall!(
+            // SAFETY: The reactor keeps the eventfd open, `count` is writable for 8 bytes.
+            unsafe { libc::read(fd, (&raw mut count).cast(), 8) }
         );
+        assert_eq!(res.unwrap(), 8);
         assert_eq!(count, 1);
     }
 
@@ -2944,9 +2982,13 @@ mod tests {
         let Some(reactor) = sync_cancel_reactor() else {
             return;
         };
-        let duplicate =
-            // SAFETY: `dup` returned a fresh descriptor that nothing else owns.
-            unsafe { OwnedFd::from_raw_fd(syscall!(libc::dup(reactor.as_raw_fd())).unwrap()) };
+        let duplicate = syscall!(
+            // SAFETY: The reactor keeps its descriptor open.
+            unsafe { libc::dup(reactor.as_raw_fd()) }
+        )
+        .unwrap();
+        // SAFETY: `dup` returned a fresh descriptor that nothing else owns.
+        let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
         let notify = reactor.notifier.handle();
         reactor.register(|api| {
             // SAFETY: `Nop` entries reference no memory or descriptors.

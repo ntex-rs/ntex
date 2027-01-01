@@ -1,19 +1,18 @@
-use std::os::windows::io::{AsRawSocket, RawSocket};
+use std::os::windows::io::AsRawSocket;
 use std::{cell::Cell, cell::RefCell, ffi::c_void, io, mem, net, ptr, rc::Rc, task::Poll};
 
 use ntex_io::Io;
-use ntex_rt::syscall;
 use ntex_service::cfg::SharedCfg;
 use slab::Slab;
 use socket2::{Domain, SockAddr, Socket};
 use windows_sys::Win32::{Networking::WinSock, System::IO::OVERLAPPED};
-use windows_sys::core::{BOOL, GUID};
+use windows_sys::core::BOOL;
 
 use super::{
     Handler, OpBox, Overlapped, Reactor, ReactorApi, TcpStream, UnixStream, ops, stream::StreamOps,
 };
 use crate::channel::{self, Receiver, Sender};
-use crate::helpers::Queue;
+use crate::helpers::{Queue, syscall};
 
 #[derive(Clone)]
 pub(crate) struct ConnectOps(Rc<ConnectOpsInner>);
@@ -71,13 +70,12 @@ impl ConnectOpsInner {
             return Ok(connect);
         }
 
-        let connect = get_wsa_fn::<ConnectExFn>(sock.as_raw_socket(), WinSock::WSAID_CONNECTEX)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "The socket provider has no ConnectEx function",
-                )
-            })?;
+        let connect = lookup_connect_ex(sock)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The socket provider has no ConnectEx function",
+            )
+        })?;
         if let Some(slot) = slot {
             slot.set(Some(connect));
         }
@@ -236,13 +234,17 @@ impl ConnectOp {
 fn update_connect_context(sock: &Socket) -> io::Result<()> {
     syscall!(
         SOCKET,
-        WinSock::setsockopt(
-            sock.as_raw_socket() as _,
-            WinSock::SOL_SOCKET,
-            WinSock::SO_UPDATE_CONNECT_CONTEXT,
-            ptr::null(),
-            0,
-        )
+        // SAFETY: `sock` is open. The option takes no value, a null pointer with a zero length is
+        // valid.
+        unsafe {
+            WinSock::setsockopt(
+                sock.as_raw_socket() as _,
+                WinSock::SOL_SOCKET,
+                WinSock::SO_UPDATE_CONNECT_CONTEXT,
+                ptr::null(),
+                0,
+            )
+        }
     )
     .map(|_| ())
 }
@@ -326,27 +328,34 @@ impl Handler for ConnectOpsHandler {
     }
 }
 
-fn get_wsa_fn<F>(sock: RawSocket, fguid: GUID) -> io::Result<Option<F>> {
+/// Looks up the `ConnectEx` of the provider of `sock`.
+fn lookup_connect_ex(sock: &Socket) -> io::Result<Option<ConnectExFn>> {
     #[cfg(test)]
     if let Some(res) = tests::LOOKUP.take() {
         return res.map(|()| None);
     }
 
-    let mut fptr = None;
+    let fguid = WinSock::WSAID_CONNECTEX;
+    let mut fptr: Option<ConnectExFn> = None;
     let mut returned = 0;
     syscall!(
         SOCKET,
-        WinSock::WSAIoctl(
-            sock as _,
-            WinSock::SIO_GET_EXTENSION_FUNCTION_POINTER,
-            ptr::addr_of!(fguid).cast(),
-            mem::size_of_val(&fguid) as _,
-            ptr::addr_of_mut!(fptr).cast(),
-            mem::size_of::<F>() as _,
-            &raw mut returned,
-            ptr::null_mut(),
-            None,
-        )
+        // SAFETY: `sock` is open. `fguid` is readable, `fptr` and `returned` are writable for their
+        // sizes, and without an `OVERLAPPED` the call is done with them when it returns. The
+        // provider stores its `ConnectEx`, which has the type `ConnectExFn`; null is `None`.
+        unsafe {
+            WinSock::WSAIoctl(
+                sock.as_raw_socket() as _,
+                WinSock::SIO_GET_EXTENSION_FUNCTION_POINTER,
+                (&raw const fguid).cast(),
+                mem::size_of_val(&fguid) as _,
+                (&raw mut fptr).cast(),
+                mem::size_of_val(&fptr) as _,
+                &raw mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        }
     )?;
     Ok(fptr)
 }
@@ -354,7 +363,7 @@ fn get_wsa_fn<F>(sock: RawSocket, fguid: GUID) -> io::Result<Option<F>> {
 #[cfg(test)]
 mod tests {
     use socket2::{Protocol, Type};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, RawSocket};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::IO::GetQueuedCompletionStatus};
 
@@ -456,13 +465,16 @@ mod tests {
         let (mut bytes, mut key, mut completed) = (0, 0, ptr::null_mut());
         syscall!(
             BOOL,
-            GetQueuedCompletionStatus(
-                reactor.as_raw_handle().cast(),
-                &raw mut bytes,
-                &raw mut key,
-                &raw mut completed,
-                5000,
-            )
+            // SAFETY: The reactor keeps the port open, the other pointers are writable locals.
+            unsafe {
+                GetQueuedCompletionStatus(
+                    reactor.as_raw_handle().cast(),
+                    &raw mut bytes,
+                    &raw mut key,
+                    &raw mut completed,
+                    5000,
+                )
+            }
         )
         .unwrap();
         assert_eq!(key, 0);
@@ -581,13 +593,16 @@ mod tests {
         let (mut bytes, mut key, mut completed) = (0, 0, ptr::null_mut());
         let res = syscall!(
             BOOL,
-            GetQueuedCompletionStatus(
-                reactor.as_raw_handle().cast(),
-                &raw mut bytes,
-                &raw mut key,
-                &raw mut completed,
-                0,
-            )
+            // SAFETY: The reactor keeps the port open, the other pointers are writable locals.
+            unsafe {
+                GetQueuedCompletionStatus(
+                    reactor.as_raw_handle().cast(),
+                    &raw mut bytes,
+                    &raw mut key,
+                    &raw mut completed,
+                    0,
+                )
+            }
         );
         assert_eq!(
             res.unwrap_err().raw_os_error(),

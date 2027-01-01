@@ -6,7 +6,9 @@ use ntex_io_uring::cqueue::more;
 use ntex_io_uring::opcode::PollAdd;
 use ntex_io_uring::squeue::{Entry as SEntry, SubmissionQueue};
 use ntex_io_uring::types::Fd;
-use ntex_rt::{Notify, syscall};
+use ntex_rt::Notify;
+
+use crate::helpers::syscall;
 
 pub(super) const NOTIFY: u64 = u64::MAX;
 
@@ -85,7 +87,10 @@ pub(super) struct Notifier {
 impl Notifier {
     /// Create a new notifier.
     pub(super) fn new() -> io::Result<Self> {
-        let fd = syscall!(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?;
+        let fd = syscall!(
+            // SAFETY: `eventfd` takes no pointers and no existing descriptor.
+            unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }
+        )?;
         // SAFETY: `eventfd` returned a new descriptor, transferred to this sole owner.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self { fd: Arc::new(fd) })
@@ -122,13 +127,21 @@ impl Notify for NotifyHandle {
     fn notify(&self) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
         let data = 1u64;
-        let write = || syscall!(libc::write(fd, (&raw const data).cast(), size_of::<u64>()));
+        let write = || {
+            syscall!(
+                // SAFETY: `self` keeps the eventfd open, `data` is readable for its size.
+                unsafe { libc::write(fd, (&raw const data).cast(), size_of::<u64>()) }
+            )
+        };
         if let Err(e) = write() {
             if e.raw_os_error() != Some(libc::EAGAIN) {
                 return Err(e);
             }
             let mut buf = 0u64;
-            let _ = syscall!(libc::read(fd, (&raw mut buf).cast(), size_of::<u64>()));
+            let _ = syscall!(
+                // SAFETY: `self` keeps the eventfd open, `buf` is writable for its size.
+                unsafe { libc::read(fd, (&raw mut buf).cast(), size_of::<u64>()) }
+            );
             write()?;
         }
         Ok(())
