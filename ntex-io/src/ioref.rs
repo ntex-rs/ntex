@@ -404,7 +404,6 @@ impl IoRef {
             self.0
                 .flags
                 .set_read_decoded(matches!(res, Ok(Some(_))) && !buf.is_empty());
-            self.update_read_destination(buf.len());
             res
         });
         res.unwrap_or(Ok(None))
@@ -434,7 +433,6 @@ impl IoRef {
             self.0.flags.set_read_decoded(
                 matches!(res, Ok(Decoded { item: Some(_), .. })) && !buf.is_empty(),
             );
-            self.update_read_destination(buf.len());
             res
         });
         res.unwrap_or(Ok(Decoded {
@@ -502,14 +500,14 @@ impl IoRef {
                 }
             };
             self.0.flags.set_read_decoded(undecoded);
-            self.update_read_destination(buf.len());
             res
         });
         res.unwrap_or(Ok(DecodedItems::default()))
     }
 
     /// Calls `f` with the application-facing read buffer for a decode
-    /// attempt, then reports the read buffer usage to the metrics.
+    /// attempt, then reports the read buffer usage to the metrics and updates
+    /// the read destination.
     ///
     /// Before EOF an attempt on an empty read buffer is skipped: `f` is not
     /// called, the read state is updated like an attempt that consumed
@@ -521,14 +519,22 @@ impl IoRef {
         F: FnOnce(&mut BytesMut) -> R,
     {
         let skip_empty = !self.0.flags.is_read_eof();
-        if let Some((res, (size, cap))) = self.0.buffer.with_read_dst_usage(self, skip_empty, f) {
+        let mut len = 0;
+        let res = self.0.buffer.with_read_dst_usage(self, skip_empty, |buf| {
+            let res = f(buf);
+            len = buf.len();
+            res
+        });
+        let res = if let Some((res, (size, cap))) = res {
             self.0.sync_read_buffered_for(size, cap);
             Some(res)
         } else {
             self.0.flags.set_read_decoded(false);
-            self.update_read_destination(0);
             None
-        }
+        };
+        // This may wake the read task, so the buffer must be back in place
+        self.update_read_destination(len);
+        res
     }
 
     fn decode_buf<U: Decoder>(
@@ -574,7 +580,6 @@ impl IoRef {
                 // output the transport left behind
                 if self.call_write() == WakeWriteTask::Yes {
                     st.wake_write_task();
-                    st.flags.unset_write_paused();
                 }
             } else {
                 st.wake_write_task();
@@ -651,12 +656,13 @@ impl IoRef {
     where
         F: FnOnce(&mut BytesMut) -> R,
     {
-        let res = self.0.buffer.with_read_dst(self, |buf| {
+        let (res, len) = self.0.buffer.with_read_dst(self, |buf| {
             let res = f(buf);
-            self.0.flags.unset_read_undecoded();
-            self.update_read_destination(buf.len());
-            res
+            (res, buf.len())
         });
+        self.0.flags.unset_read_undecoded();
+        // This may wake the read task, so the buffer must be back in place
+        self.update_read_destination(len);
         self.0.sync_read_buffered();
         res
     }

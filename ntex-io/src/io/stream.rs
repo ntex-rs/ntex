@@ -552,6 +552,10 @@ impl IoRef {
                 return Poll::Ready(Ok(None));
             }
 
+            if !ready {
+                // A resumed read may complete before this returns
+                st.dispatch_task.register(cx.waker());
+            }
             // The caller asks for more input, so reads must not stay paused
             if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
                 // Reported input is marked undecoded, not consumed: the
@@ -562,7 +566,6 @@ impl IoRef {
             if ready {
                 Poll::Ready(Ok(Some(())))
             } else {
-                st.dispatch_task.register(cx.waker());
                 Poll::Pending
             }
         }
@@ -587,11 +590,11 @@ impl IoRef {
             Poll::Ready(Ok(Some(())))
         } else {
             st.flags.set_read_notify();
+            st.dispatch_task.register(cx.waker());
             // Resume paused reads. The result is ignored: buffered input
             // does not complete this wait, and EOF and close are handled
             // above.
             let _ = self.poll_read_more(cx);
-            st.dispatch_task.register(cx.waker());
             Poll::Pending
         }
     }
@@ -629,7 +632,11 @@ impl IoRef {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
-                Poll::Pending | Poll::Ready(Ok(Some(()))) => {
+                res @ (Poll::Pending | Poll::Ready(Ok(Some(())))) => {
+                    if res.is_ready() {
+                        // The input arrived after the decode attempt
+                        cx.waker().wake_by_ref();
+                    }
                     #[cfg(feature = "trace")]
                     if decoded.remains != 0 {
                         log::trace!("{}: Not enough data to decode next frame", self.tag());
@@ -675,7 +682,13 @@ impl IoRef {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
-                Poll::Pending | Poll::Ready(Ok(Some(()))) => Ok(decoded),
+                res @ (Poll::Pending | Poll::Ready(Ok(Some(())))) => {
+                    if res.is_ready() {
+                        // The input arrived after the decode attempt
+                        cx.waker().wake_by_ref();
+                    }
+                    Ok(decoded)
+                }
                 Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
                 Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
             }
@@ -745,6 +758,8 @@ impl IoRef {
                 Poll::Ready(Ok(()))
             }
         } else {
+            // The tasks woken below may finish the shutdown
+            st.dispatch_task.register(cx.waker());
             st.set_closed_locally();
             st.start_shutdown();
             // Reads keep running during shutdown, so the transport can see a
@@ -765,7 +780,6 @@ impl IoRef {
             if st.flags.is_read_paused() {
                 st.resume_read_task();
             }
-            st.dispatch_task.register(cx.waker());
             Poll::Pending
         }
     }
@@ -774,8 +788,8 @@ impl IoRef {
     fn poll_read_pause(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
         let st = &self.0;
         if !st.flags.is_read_paused() {
-            st.wake_read_task();
             st.flags.set_read_paused();
+            st.wake_read_task();
         }
         self.poll_status_update(cx)
     }

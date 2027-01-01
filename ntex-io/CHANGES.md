@@ -34,6 +34,9 @@
 * `CloseReason::PeerGone` is ignored after `Io::shutdown()`, like after
   `IoRef::close()`
 
+* State is updated, and the caller's waker registered, before tasks are woken.
+  Previously a waker that runs its task inline could lose input or a wake-up
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
