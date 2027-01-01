@@ -22,6 +22,9 @@
   output is written. Previously a late read could discard it, or a read error
   could report it as truncated
 
+* A held `IoRef` no longer keeps an empty write page, 16 KiB by default, after
+  its `Io` is dropped
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`

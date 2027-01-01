@@ -461,7 +461,8 @@ impl Stack {
     pub(crate) fn release(&self) {
         for b in self.borrow().buffers() {
             drop(b.read.take());
-            b.with_write_if_free(BytePages::clear);
+            // `clear()` would keep an empty page for later writes
+            b.with_write_if_free(|wb| *wb = BytePages::new(wb.page_size()));
         }
     }
 
@@ -977,7 +978,7 @@ impl fmt::Debug for Buffer {
 mod tests {
     use std::ptr;
 
-    use ntex_bytes::BufMut;
+    use ntex_bytes::{BufMut, PageCacheMetrics};
 
     use super::*;
     use crate::{Io, testing::IoTest};
@@ -1263,6 +1264,48 @@ mod tests {
         for buf in layers.buffers() {
             assert_eq!(buf.read_len(), 0);
             assert_eq!(buf.write_len(), 0);
+        }
+    }
+
+    /// STATEMENT: Releasing a stack frees the empty page each write buffer keeps for later writes.
+    ///
+    /// HOW:
+    /// - Write to and drain the write buffer of every layer, and check that the pages are kept.
+    /// - Release the stack and count the pages handed back to the page cache.
+    /// - Check that the buffers keep their page size and accept new data.
+    #[test]
+    fn release_frees_empty_write_pages() {
+        let size = BytePageSize::Size16;
+        let metrics = PageCacheMetrics::current();
+        let released = || {
+            let stats = *metrics.snapshot().get(size).unwrap();
+            stats.cached + stats.freed
+        };
+
+        let stack = Stack::new(size);
+        stack.add_layer(size);
+        stack.add_layer(size);
+        let layers = stack.borrow();
+        assert_eq!(layers.buffers().count(), 3);
+
+        let before = released();
+        for buf in layers.buffers() {
+            buf.with_write(|wb| {
+                wb.put_slice(b"data");
+                wb.advance_to(4);
+            });
+        }
+        assert_eq!(released(), before);
+
+        stack.release();
+        assert_eq!(released(), before + 3);
+
+        for buf in layers.buffers() {
+            buf.with_write(|wb| {
+                assert_eq!(wb.page_size(), size);
+                wb.put_slice(b"data");
+                assert_eq!(wb.len(), 4);
+            });
         }
     }
 
