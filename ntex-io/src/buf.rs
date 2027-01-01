@@ -237,6 +237,14 @@ impl Stack {
         }
     }
 
+    /// Same as [`write_buf_size`](Self::write_buf_size), but returns `None`
+    /// while the application-facing write buffer is in use.
+    pub(crate) fn try_write_buf_size(&self) -> Option<usize> {
+        let layers = self.borrow();
+        let len = layers.app.write.try_borrow().ok()?.len();
+        Some(len + layers.wire().map_or(0, Buffer::write_len))
+    }
+
     /// Returns the size of the transport-facing write buffer.
     pub(crate) fn write_dst_size(&self) -> usize {
         self.borrow().write_dst_size()

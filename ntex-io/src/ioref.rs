@@ -744,6 +744,9 @@ impl IoRef {
     /// [`with_write_src`](Self::with_write_src). Mainly for transport and
     /// filter implementations.
     ///
+    /// The access does not start a write or enable write backpressure. Output
+    /// added here waits for the next write or flush.
+    ///
     /// # Panics
     ///
     /// Panics if the closure accesses the same transport-facing write buffer
@@ -752,7 +755,14 @@ impl IoRef {
     where
         F: FnOnce(&mut BytePages) -> R,
     {
-        self.0.buffer.with_write_dst(self, f)
+        let st = &self.0;
+        let result = st.buffer.with_write_dst(self, f);
+        // `None` means this call is nested in an access to the
+        // application-facing buffer, which updates the gauge when it ends
+        if let Some(size) = st.buffer.try_write_buf_size() {
+            st.sync_write_buffered_for(size + st.wr_inflight.get() as usize);
+        }
+        result
     }
 
     /// Ends the connection after the filter chain failed.
