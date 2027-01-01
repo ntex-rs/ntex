@@ -308,17 +308,20 @@ pub(crate) fn enable_fatal_signals() {
 
         // Use u128 for alignment.
         let buf = Vec::leak(vec![0u128; 4096]);
+        let size = std::mem::size_of_val(buf);
         let stack = libc::stack_t {
-            ss_sp: buf.as_ptr() as *mut libc::c_void,
+            ss_sp: buf.as_mut_ptr().cast(),
             ss_flags: 0,
-            ss_size: std::mem::size_of_val(buf),
+            ss_size: size,
         };
         let mut old = libc::stack_t {
             ss_sp: std::ptr::null_mut(),
             ss_flags: 0,
             ss_size: 0,
         };
-        // SAFETY: The aligned alternate stack is leaked, and both stack descriptors are valid for this call.
+        // SAFETY: Both stack descriptors are valid for this call. `ss_sp` is writable
+        // for `ss_size` bytes and aligned, the buffer is leaked, so it stays valid while
+        // the kernel uses it as a stack, and `buf` is not used after `ss_sp` is taken.
         let result = unsafe { libc::sigaltstack(&raw const stack, &raw mut old) };
         if result != 0 {
             log::error!("Cannot set signal stack");
