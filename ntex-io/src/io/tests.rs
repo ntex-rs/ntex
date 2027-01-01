@@ -4203,6 +4203,12 @@ impl std::task::Wake for InlineWake {
     }
 }
 
+/// Returns a waker that runs `hook` inline on its first wakeup.
+fn inline_waker(hook: impl FnOnce() + 'static) -> Waker {
+    WAKE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    Waker::from(std::sync::Arc::new(InlineWake))
+}
+
 /// Registers an inline waker as the read task, and returns what the
 /// state check observed when it was woken.
 fn wake_read_task_inline<F>(
@@ -4211,25 +4217,31 @@ fn wake_read_task_inline<F>(
 ) -> Rc<Cell<Option<bool>>> {
     let seen = Rc::new(Cell::new(None));
     let (s, ioref) = (seen.clone(), io.get_ref());
-    WAKE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move || s.set(Some(check(&ioref))))));
     io.st()
         .read_task
-        .register(&std::task::Waker::from(std::sync::Arc::new(InlineWake)));
+        .register(&inline_waker(move || s.set(Some(check(&ioref)))));
     seen
 }
 
-/// STATEMENT: Read-task wake callbacks observe resumed reads or advanced shutdown state immediately.
+/// STATEMENT: Read-task wake callbacks observe paused or resumed reads and advanced shutdown state
+/// immediately.
 ///
 /// HOW:
-/// - Install synchronous wake hooks before source/destination access and filter-shutdown resumption.
+/// - Install a synchronous wake hook before pausing reads and check it sees the pause.
+/// - Install hooks before source/destination access and filter-shutdown resumption.
 /// - Check each hook sees reads unpaused, and a final hook sees transport shutdown already published.
 #[ntex::test]
 async fn read_task_is_woken_after_state_is_published() {
     let not_paused = |io: &IoRef| !io.0.flags.is_read_paused();
 
+    let mut cx = Context::from_waker(Waker::noop());
+
     let (_client, server) = IoTest::create();
     let io = Io::new(server, SharedCfg::new("SRV"));
-    io.st().flags.set_read_paused();
+    let seen = wake_read_task_inline(&io, |io| io.0.flags.is_read_paused());
+    assert!(io.poll_read_pause(&mut cx).is_pending());
+    assert_eq!(seen.get(), Some(true), "pause");
+
     let seen = wake_read_task_inline(&io, not_paused);
     io.with_read_dst(|_| ());
     assert_eq!(seen.get(), Some(true), "read_dst resume");
@@ -4242,7 +4254,6 @@ async fn read_task_is_woken_after_state_is_published() {
 
     let (_client, server) = IoTest::create();
     let io = Io::new(server, SharedCfg::new("SRV")).add_filter(StuckShutdown(Cell::new(false)));
-    let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(io.poll_shutdown(&mut cx).is_pending());
     io.st().flags.set_read_paused();
     let seen = wake_read_task_inline(&io, not_paused);
@@ -4252,6 +4263,226 @@ async fn read_task_is_woken_after_state_is_published() {
     let seen = wake_read_task_inline(&io, |io| io.0.flags.is_stopping());
     io.st().filters_stopped();
     assert_eq!(seen.get(), Some(true), "transport shutdown");
+}
+
+/// A filter that holds input back until EOF, then passes on `"final"` or fails.
+#[derive(Debug)]
+struct AtEof {
+    fail: bool,
+}
+
+impl FilterLayer for AtEof {
+    fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+        if !buf.io().is_read_eof() {
+            Ok(())
+        } else if self.fail {
+            Err(io::Error::other("truncated"))
+        } else {
+            buf.with_read_buffers(|_, dst| dst.extend_from_slice(b"final"));
+            Ok(())
+        }
+    }
+
+    fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+        buf.with_write_buffers(BytePages::move_to);
+        Ok(())
+    }
+}
+
+/// STATEMENT: A dispatcher polled by its own wakeup sees the complete result of a transport read.
+///
+/// HOW:
+/// - Wait for more input with an inline waker and deliver EOF. Check the waker sees the final input
+///   of the filter, or its error, and not a clean end of the stream.
+/// - Wait for a read notification with an inline waker and deliver input that reaches the
+///   application, input the filter holds back, and EOF. Check the waker always sees the notification.
+#[ntex::test]
+async fn dispatcher_is_woken_after_read_state_is_published() {
+    type Poller<F> = fn(&Io<F>, &mut Context<'_>) -> Poll<io::Result<Option<()>>>;
+
+    /// Waits with `poll`, delivers `data`, and returns what `poll` reports from the wakeup.
+    fn deliver<F: 'static>(
+        io: Io<F>,
+        poll: Poller<F>,
+        data: &'static [u8],
+    ) -> Option<Poll<io::Result<Option<()>>>> {
+        let io = Rc::new(io);
+        let seen = Rc::new(RefCell::new(None));
+        let (io2, seen2) = (io.clone(), seen.clone());
+        let waker = inline_waker(move || {
+            let res = poll(&io2, &mut Context::from_waker(Waker::noop()));
+            *seen2.borrow_mut() = Some(res);
+        });
+        assert!(poll(&io, &mut Context::from_waker(&waker)).is_pending());
+
+        let _ = IoContext::new(io.get_ref()).with_read_buf(|buf| {
+            buf.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        });
+        seen.take()
+    }
+
+    let io = || Io::new(ManualTransport, SharedCfg::new("SRV"));
+
+    let res = deliver(
+        io().add_filter(AtEof { fail: false }),
+        Io::poll_read_more,
+        b"",
+    );
+    assert!(matches!(res, Some(Poll::Ready(Ok(Some(()))))), "{res:?}");
+    let res = deliver(
+        io().add_filter(AtEof { fail: true }),
+        Io::poll_read_more,
+        b"",
+    );
+    assert!(matches!(res, Some(Poll::Ready(Err(_)))), "{res:?}");
+
+    let res = deliver(io(), Io::poll_read_notify, b"1");
+    assert!(matches!(res, Some(Poll::Ready(Ok(Some(()))))), "{res:?}");
+    for data in [&b"1"[..], b""] {
+        let io = io().add_filter(AtEof { fail: false });
+        let res = deliver(io, Io::poll_read_notify, data);
+        assert!(matches!(res, Some(Poll::Ready(Ok(Some(()))))), "{res:?}");
+    }
+}
+
+/// Passes one byte of transport input to the connection.
+fn read_byte(ctx: &IoContext, byte: u8) {
+    let _ = ctx.with_read_buf(|buf| {
+        buf.extend_from_slice(&[byte]);
+        Poll::Ready(Ok(1))
+    });
+}
+
+/// STATEMENT: A caller is woken if the task it resumes makes progress before the poll returns.
+///
+/// HOW:
+/// - Pause reads and register a read task that delivers input as soon as it is woken.
+/// - Poll for more input, for a read notification, and for an item, the last two also with one byte
+///   already buffered. Check each poll is pending, wakes its caller, and that the next poll is ready.
+/// - Register a read task that closes the transport when woken, and repeat this with a shutdown.
+#[ntex::test]
+async fn caller_is_woken_by_inline_read_task() {
+    fn check<T: std::fmt::Debug>(
+        name: &str,
+        buffered: bool,
+        poll: fn(&Io, &mut Context<'_>) -> Poll<T>,
+        read_task: fn(&IoContext),
+    ) {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        if buffered {
+            read_byte(&ctx, b'1');
+        }
+        io.st().flags.set_read_paused();
+        io.st()
+            .read_task
+            .register(&inline_waker(move || read_task(&ctx)));
+
+        let counter = std::sync::Arc::new(WakeCounter::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(poll(&io, &mut cx).is_pending(), "{name}");
+        assert_eq!(counter.count(), 1, "{name}");
+        assert!(poll(&io, &mut cx).is_ready(), "{name}");
+    }
+
+    fn recv<const N: usize>(
+        io: &Io,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Bytes, RecvError<FixedSize>>> {
+        io.poll_recv(&FixedSize(N), cx)
+    }
+
+    fn recv_items<const N: usize>(
+        io: &Io,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Vec<Bytes>, RecvError<FixedSize>>> {
+        let mut items = Vec::new();
+        io.poll_recv_decode_items(&FixedSize(N), &mut items, 1, cx)?;
+        if items.is_empty() {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(items))
+        }
+    }
+
+    let read = |ctx: &IoContext| read_byte(ctx, b'2');
+    check("read_more", false, Io::poll_read_more, read);
+    check("read_notify", false, Io::poll_read_notify, read);
+    check("read_notify, buffered", true, Io::poll_read_notify, read);
+    check("recv", false, recv::<1>, read);
+    check("recv, partial frame", true, recv::<2>, read);
+    check("recv_items", false, recv_items::<1>, read);
+    check("recv_items, partial frame", true, recv_items::<2>, read);
+    check("shutdown", false, Io::poll_shutdown, |ctx| {
+        ctx.stopped(None);
+    });
+}
+
+/// STATEMENT: Input read by a task that a read buffer access resumes is appended to the buffer.
+///
+/// HOW:
+/// - Buffer one byte, pause reads, and register a read task that delivers a second byte when woken.
+/// - Access the buffer with every decode method and `with_read_dst` without consuming the first byte.
+///   Check both bytes are buffered in order and the new input is reported.
+#[ntex::test]
+async fn inline_read_task_keeps_accessed_read_buffer() {
+    type Access = fn(&Io);
+
+    let access: [(&str, Access); 4] = [
+        ("decode", |io| {
+            assert!(io.decode(&FixedSize(2)).unwrap().is_none());
+        }),
+        ("decode_item", |io| {
+            assert!(io.decode_item(&FixedSize(2)).unwrap().item.is_none());
+        }),
+        ("decode_items", |io| {
+            let res = io.decode_items(&FixedSize(2), &mut Vec::new(), 1);
+            assert_eq!(res.unwrap().items, 0);
+        }),
+        ("with_read_dst", |io| {
+            assert_eq!(io.with_read_dst(|buf| buf.len()), 1);
+        }),
+    ];
+
+    for (name, access) in access {
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        read_byte(&ctx, b'1');
+        io.st().flags.set_read_paused();
+        io.st()
+            .read_task
+            .register(&inline_waker(move || read_byte(&ctx, b'2')));
+
+        access(&io);
+        assert!(io.st().flags.is_read_ready(), "{name}");
+        assert_eq!(io.with_read_dst(BytesMut::take), b"12"[..], "{name}");
+    }
+}
+
+/// STATEMENT: The write task stays paused if it writes all output as soon as a scheduled write wakes it.
+///
+/// HOW:
+/// - Register a write task that takes all output when woken, and run a scheduled write.
+/// - Check the task is paused, and that new output schedules another write.
+#[ntex::test]
+async fn scheduled_write_keeps_pause_of_inline_write_task() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+    let ctx = IoContext::new(io.get_ref());
+    io.encode_slice(b"1234").unwrap();
+    assert!(io.st().flags.is_wr_send_scheduled());
+
+    io.st().write_task.register(&inline_waker(move || {
+        let page = ctx.with_write_dst(BytePages::take).unwrap();
+        assert_eq!(ctx.update_write_status(Ok(page.len())), IoTaskStatus::Pause);
+    }));
+    io.get_ref().ops_send_buf();
+    assert_eq!(io.st().write_outstanding(), 0);
+    assert!(io.st().flags.is_write_paused());
+
+    io.encode_slice(b"5").unwrap();
+    assert!(io.st().flags.is_wr_send_scheduled());
 }
 
 /// STATEMENT: Pending filter shutdown does not allow unbounded input buffering.

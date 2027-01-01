@@ -455,9 +455,15 @@ impl IoContext {
                 } else {
                     if nbytes == 0 {
                         st.flags.set_read_eof();
+                    }
+                    let res = self.process_read_input(orig, usage.map(|(size, _)| size));
+                    if nbytes == 0 && res.is_ok() {
+                        // Filters may emit final input at EOF, so the
+                        // dispatcher is woken after them. A filter error wakes
+                        // it once the error is recorded.
                         st.wake_dispatch_task();
                     }
-                    self.process_read_input(orig, usage.map(|(size, _)| size))
+                    res
                 }
             }
         };
@@ -496,15 +502,16 @@ impl IoContext {
         st.buffer.process_read_buf(&self.0).and_then(|status| {
             let size = plain_size.unwrap_or_else(|| st.buffer.read_dst_size());
 
+            // A `read_notify` waiter is woken by any transport input,
+            // even input the filters did not pass on.
+            let notify = st.flags.is_read_notify();
+            if notify {
+                st.flags.set_read_notified();
+            }
             if size > orig {
                 st.report_read_input(size);
-            }
-
-            if st.flags.is_read_notify() {
-                // A `read_notify` waiter is woken by any transport input,
-                // even input the filters did not pass on.
+            } else if notify {
                 st.wake_dispatch_task();
-                st.flags.set_read_notified();
             }
 
             // A filter may write while processing reads, for example a
