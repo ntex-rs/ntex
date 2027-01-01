@@ -760,7 +760,7 @@ impl IoRef {
     /// delivers the transport-facing output, bounded by the shutdown deadline.
     pub(crate) fn fail_filters(&self, err: io::Error) {
         let st = &self.0;
-        st.set_shutdown_error(err);
+        st.set_error(Some(err));
         if st.flags.is_aborted() || st.flags.is_filter_failed() {
             return;
         }

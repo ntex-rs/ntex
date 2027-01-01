@@ -350,14 +350,7 @@ impl Stack {
     where
         F: FnOnce(&mut FilterCtx<'_>) -> R,
     {
-        let layers = self.borrow();
-        let mut ctx = FilterCtx {
-            io,
-            idx: 0,
-            layers: &layers,
-            st: FilterUpdates { wants_write: false },
-        };
-        f(&mut ctx)
+        f(&mut FilterCtx::new(io, &self.borrow(), false))
     }
 
     pub(crate) fn get_read_buf(&self) -> Option<BytesMut> {
@@ -400,12 +393,7 @@ impl Stack {
             return Ok(FilterUpdates { wants_write: false });
         }
         let layers = self.borrow();
-        let mut ctx = FilterCtx {
-            io,
-            idx: 0,
-            layers: &layers,
-            st: FilterUpdates { wants_write: false },
-        };
+        let mut ctx = FilterCtx::new(io, &layers, false);
         io.with_callbacks(|cb| cb.before_processing(io));
         let result = read_filter(io, &mut ctx);
         io.with_callbacks(|cb| cb.after_processing(io));
@@ -417,35 +405,14 @@ impl Stack {
         if io.0.flags.is_filter_skipped() {
             return Ok(FilterUpdates { wants_write: false });
         }
-        let layers = self.borrow();
-        let mut ctx = FilterCtx {
-            io,
-            idx: 0,
-            layers: &layers,
-            st: FilterUpdates { wants_write: false },
-        };
-        read_filter(io, &mut ctx).map(|()| ctx.st)
+        self.with_filter(io, |ctx| read_filter(io, ctx).map(|()| ctx.st))
     }
 
     pub(crate) fn process_write_buf(&self, io: &IoRef) -> io::Result<()> {
-        if io.0.flags.is_filter_skipped() {
-            return Ok(());
-        }
-        let layers = self.borrow();
-        if layers.app.is_write_empty() {
+        if io.0.flags.is_filter_skipped() || self.borrow().app.is_write_empty() {
             Ok(())
         } else {
-            let mut ctx = FilterCtx {
-                io,
-                idx: 0,
-                layers: &layers,
-                st: FilterUpdates { wants_write: true },
-            };
-            io.with_callbacks(|cb| cb.before_processing(io));
-            let res = io.filter().process_write_buf(&mut ctx);
-            io.with_callbacks(|cb| cb.after_processing(io));
-
-            res
+            self.process_write_buf_force(io)
         }
     }
 
@@ -457,13 +424,8 @@ impl Stack {
         if layers.app.is_write_empty() {
             Ok(())
         } else {
-            let mut ctx = FilterCtx {
-                io,
-                idx: 0,
-                layers: &layers,
-                st: FilterUpdates { wants_write: true },
-            };
-            io.filter().process_write_buf(&mut ctx)
+            io.filter()
+                .process_write_buf(&mut FilterCtx::new(io, &layers, true))
         }
     }
 
@@ -472,12 +434,7 @@ impl Stack {
             return Ok(());
         }
         let layers = self.borrow();
-        let mut ctx = FilterCtx {
-            io,
-            idx: 0,
-            layers: &layers,
-            st: FilterUpdates { wants_write: true },
-        };
+        let mut ctx = FilterCtx::new(io, &layers, true);
         io.with_callbacks(|cb| cb.before_processing(io));
         let res = io.filter().process_write_buf(&mut ctx);
         io.with_callbacks(|cb| cb.after_processing(io));
@@ -766,7 +723,17 @@ pub struct FilterCtx<'a> {
     st: FilterUpdates,
 }
 
-impl FilterCtx<'_> {
+impl<'a> FilterCtx<'a> {
+    /// Creates a context at the outermost layer.
+    fn new(io: &'a IoRef, layers: &'a Layers, wants_write: bool) -> Self {
+        FilterCtx {
+            io,
+            idx: 0,
+            layers,
+            st: FilterUpdates { wants_write },
+        }
+    }
+
     #[inline]
     /// Returns the connection.
     pub fn io(&self) -> &IoRef {
@@ -822,7 +789,7 @@ impl FilterCtx<'_> {
     #[inline]
     /// Returns the size of the transport's write buffer, at the inner end of
     /// the chain.
-    pub fn write_dst_size(&mut self) -> usize {
+    pub fn write_dst_size(&self) -> usize {
         self.layers.write_dst_size()
     }
 

@@ -94,7 +94,7 @@ impl IoState {
         self.wake_write_waiters();
     }
 
-    fn set_error(&self, err: Option<io::Error>) {
+    pub(crate) fn set_error(&self, err: Option<io::Error>) {
         if let Some(err) = err {
             if let Some(current) = self.error.take() {
                 self.error.set(Some(current));
@@ -102,10 +102,6 @@ impl IoState {
                 self.error.set(Some(err));
             }
         }
-    }
-
-    pub(crate) fn set_shutdown_error(&self, err: io::Error) {
-        self.set_error(Some(err));
     }
 
     /// Aborts the connection instead of closing it gracefully.

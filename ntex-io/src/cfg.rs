@@ -741,6 +741,7 @@ mod tests {
     fn inverted_read_size() {
         let _ = IoConfig::new().set_read_size(BytePageSize::Size16, BytePageSize::Size8);
     }
+
     /// STATEMENT: An unset write page size is rejected.
     ///
     /// HOW:

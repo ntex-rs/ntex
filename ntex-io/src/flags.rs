@@ -189,9 +189,7 @@ impl Flags {
     /// filter shutdown, when the filter chain may still produce output for
     /// the peer.
     pub(crate) fn is_peer_gone(&self) -> bool {
-        self.is_closed()
-            || self.reached(Phase::TransportShutdown(Manner::Graceful))
-            || self.is_terminating()
+        self.is_stopping() || self.is_terminating()
     }
 
     /// Checks whether the backend released the socket.
@@ -233,10 +231,6 @@ impl Flags {
     /// Stays true once teardown completes.
     pub(crate) fn is_force_closing(&self) -> bool {
         self.ending_at_least(Manner::ForceClosed)
-    }
-
-    pub(crate) fn is_stopping_or_terminating(&self) -> bool {
-        self.is_stopping() || self.is_terminating()
     }
 
     /// Checks whether the connection is still active.
