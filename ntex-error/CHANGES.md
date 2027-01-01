@@ -1,6 +1,6 @@
 # Changes
 
-## [3.2.0] - 2026-12-31
+## [3.2.0] - 2027-01-01
 
 * Fix data race in `set_backtrace_start()` and `set_backtrace_start_alt()`.
   The first `set_backtrace_start()` call now takes effect, and every distinct

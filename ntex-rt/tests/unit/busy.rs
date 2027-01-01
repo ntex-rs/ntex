@@ -24,8 +24,8 @@ fn read_before_stop_is_not_undone() {
     assert!(Duration::from_nanos(clock.read()) < read);
     let next = Instant::now();
     clock.start(next);
-    clock.stop(next + Duration::from_millis(5));
-    assert_eq!(clock.busy_duration(), Duration::from_millis(6));
+    clock.stop(next + read);
+    assert_eq!(clock.busy_duration(), Duration::from_millis(1) + read);
 }
 
 /// STATEMENT: A turn is counted as long once it ends after running for at least 100 ms,

@@ -47,12 +47,12 @@ fn test_bind() {
 /// - Assert a TCP connection succeeds, await `stop(true)`, and stop and join the system.
 #[ntex::test]
 async fn test_listen() {
-    let addr = TestServer::unused_addr();
+    let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
 
     let h = thread::spawn(move || {
         let sys = ntex::rt::System::new("test", ntex::rt::DefaultRuntime);
-        let lst = net::TcpListener::bind(addr).unwrap();
         let _ = sys.run(move || {
             let srv = build()
                 .disable_signals()

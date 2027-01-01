@@ -3,6 +3,20 @@ use std::any::Any;
 
 use crate::{BlockFuture, Runner};
 
+/// Turns off Windows crash reporting for this process, does nothing elsewhere.
+///
+/// For child processes that abort on purpose: Windows ends them only after the
+/// crash dump is written, which can take minutes on a loaded machine.
+pub(crate) fn disable_crash_reports() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_NOGPFAULTERRORBOX, SetErrorMode};
+
+        // SAFETY: Only changes the error mode of the current process.
+        unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+    }
+}
+
 #[cfg(all(not(feature = "tokio"), not(feature = "compio")))]
 mod busy {
     use std::io;

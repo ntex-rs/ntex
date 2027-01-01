@@ -1589,7 +1589,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn store_source_subject_preference() {
-        use crate::utils::testing::UserCerts;
+        use crate::utils::testing::{UserCerts, delete_key};
+        use windows_sys::Win32::Security::Cryptography::CERT_SYSTEM_STORE_CURRENT_USER;
 
         let san = San::default();
         let nanos = std::time::SystemTime::now()
@@ -1604,7 +1605,7 @@ mod tests {
         let (exact, exact_key) = generate(&subject, (-1, 10));
         let (longer, longer_key) = generate(&format!("{subject} longer"), (-1, 20));
         let (no_key, no_key_key) = generate(&subject, (-1, 30));
-        let mut installed = UserCerts::install(
+        let _installed = UserCerts::install(
             &[
                 (&exact, &exact_key),
                 (&longer, &longer_key),
@@ -1612,8 +1613,9 @@ mod tests {
             ],
             &[],
         );
-        delete_user_key(&no_key);
-        installed.key_deleted(&no_key);
+        let store =
+            crate::win::CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "My").unwrap();
+        assert!(delete_key(&store.find_sha1(no_key.sha1()).unwrap()));
 
         let prefix = &subject[..subject.len() - 1];
         for (select, expected) in [
@@ -1630,36 +1632,6 @@ mod tests {
                 "{select}"
             );
         }
-    }
-
-    /// Deletes the private key of a certificate imported by
-    /// [`UserCerts`](crate::utils::testing::UserCerts). The key provider info stays on the
-    /// certificate.
-    #[cfg(windows)]
-    fn delete_user_key(cert: &Certificate) {
-        use windows_sys::Win32::Security::Cryptography::{
-            CERT_SYSTEM_STORE_CURRENT_USER, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG,
-            CRYPT_ACQUIRE_SILENT_FLAG, CryptAcquireCertificatePrivateKey, NCryptDeleteKey,
-        };
-
-        let store =
-            crate::win::CertStore::open_system(CERT_SYSTEM_STORE_CURRENT_USER, "My").unwrap();
-        let ctx = store.find_sha1(cert.sha1()).unwrap();
-        let (mut key, mut spec, mut free) = (0, 0, 0);
-        // SAFETY: the context is live and the out pointers are valid.
-        let ok = unsafe {
-            CryptAcquireCertificatePrivateKey(
-                ctx.as_ptr(),
-                CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
-                std::ptr::null(),
-                &raw mut key,
-                &raw mut spec,
-                &raw mut free,
-            )
-        };
-        assert!(ok != 0 && free != 0);
-        // SAFETY: the caller owns the key handle, and deleting the key frees it.
-        assert_eq!(unsafe { NCryptDeleteKey(key, 0) }, 0);
     }
 
     /// STATEMENT: A store name or subject containing a NUL is rejected, not cut at the NUL.

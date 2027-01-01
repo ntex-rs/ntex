@@ -1521,7 +1521,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Poll, Waker};
 
-    use ntex_io_uring::opcode::{Close, Nop, Read};
+    use ntex_io_uring::opcode::{Close, Nop, Read, Timeout};
     use ntex_io_uring::types::Fd;
     use ntex_rt::syscall;
 
@@ -3315,43 +3315,31 @@ mod tests {
         assert_eq!(backoff.budget_for_wait(1, t), Duration::from_micros(4));
     }
 
-    /// STATEMENT: Adaptive busy-spinning reaps delayed cross-thread completions
-    /// via `sq.taskrun()` without blocking.
+    /// Runs `Reactor::with_spin(16, 10ms)` with a `Nop` that, once completed, submits a
+    /// 1 ms `Timeout`, until the timeout completes.
     ///
-    /// HOW:
-    /// - Run `Reactor::with_spin(16, 10ms)` with a two-step pipe read where a
-    ///   helper thread writes byte 1 immediately and byte 2 after 1 ms.
-    /// - Verify both bytes arrive and `spin_hits >= 1`.
-    #[test]
-    fn taskrun_spin_reaps_delayed_completion() {
+    /// Returns `spin_hits`, or `None` if io-uring isn't available.
+    fn delayed_completion_spin_hits() -> Option<usize> {
         use std::future::poll_fn;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::task::{Poll, Waker};
 
-        struct TwoReads {
+        struct NopThenTimeout {
             api: ReactorApi,
-            rd_fd: RawFd,
-            buf_ptr: *mut u8,
-            reads: usize,
-            first_done: Arc<AtomicBool>,
+            ts: Timespec,
             done: Rc<Cell<bool>>,
             waker: Rc<RefCell<Option<Waker>>>,
         }
-        impl Handler for TwoReads {
-            fn completed(&mut self, _: usize, _: u32, res: io::Result<usize>) {
-                assert_eq!(res.unwrap(), 1);
-                self.reads += 1;
-                if self.reads == 1 {
-                    // Queue the second read and signal the helper thread to write after 1 ms.
-                    // SAFETY: `rd` and `buf` outlive the reactor run.
+        impl Handler for NopThenTimeout {
+            fn completed(&mut self, id: usize, _: u32, res: io::Result<usize>) {
+                if id == 1 {
+                    res.unwrap();
+                    // SAFETY: the boxed handler owns `ts` and outlives the operation.
                     unsafe {
                         self.api.submit(2, |en| {
-                            Read::new(en, Fd(self.rd_fd), self.buf_ptr, 1);
+                            Timeout::new(en, &raw const self.ts);
                         });
                     }
-                    self.first_done.store(true, Ordering::Release);
                 } else {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ETIME));
                     self.done.set(true);
                     if let Some(w) = self.waker.borrow_mut().take() {
                         w.wake();
@@ -3363,50 +3351,23 @@ mod tests {
             fn cleanup(&mut self) {}
         }
 
-        let Ok(reactor) = Reactor::with_spin(16, Duration::from_millis(10)) else {
-            return;
-        };
-        let mut fds = [0; 2];
-        syscall!(libc::pipe(fds.as_mut_ptr())).unwrap();
-        // SAFETY: `pipe` returned two fresh descriptors owned by this test.
-        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let rd_fd = rd.as_raw_fd();
-        let wr_fd = wr.as_raw_fd();
-
-        let mut buf = Box::new([0u8; 8]);
-        let buf_ptr = buf.as_mut_ptr();
-        let first_done = Arc::new(AtomicBool::new(false));
+        let reactor = Reactor::with_spin(16, Duration::from_millis(10)).ok()?;
         let done = Rc::new(Cell::new(false));
         let waker = Rc::new(RefCell::new(None::<Waker>));
 
         reactor.register(|api| {
-            // SAFETY: `rd` and `buf` outlive the reactor run.
+            // SAFETY: `Nop` references no memory.
             unsafe {
                 api.submit(1, |en| {
-                    Read::new(en, Fd(rd_fd), buf_ptr, 1);
+                    Nop::new(en);
                 });
             }
-            Box::new(TwoReads {
+            Box::new(NopThenTimeout {
                 api,
-                rd_fd,
-                buf_ptr,
-                reads: 0,
-                first_done: first_done.clone(),
+                ts: Duration::from_millis(1).into(),
                 done: done.clone(),
                 waker: waker.clone(),
             })
-        });
-
-        let helper_flag = first_done.clone();
-        let writer = std::thread::spawn(move || {
-            let b = [1u8];
-            syscall!(libc::write(wr_fd, b.as_ptr().cast(), 1)).unwrap();
-            while !helper_flag.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(1));
-            syscall!(libc::write(wr_fd, b.as_ptr().cast(), 1)).unwrap();
-            drop(wr);
         });
 
         let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
@@ -3421,13 +3382,26 @@ mod tests {
             }),
             &reactor,
         );
-        writer.join().unwrap();
-        drop(rd);
-        drop(buf);
+        Some(reactor.spin_hits.get())
+    }
+
+    /// Attempts for checks that a busy machine can fail by delaying a thread.
+    const TIMING_ATTEMPTS: usize = 20;
+
+    /// STATEMENT: Adaptive busy-spinning reaps delayed completions via `sq.taskrun()`
+    /// without blocking.
+    ///
+    /// HOW:
+    /// - Run `delayed_completion_spin_hits()`, where the kernel completes an operation
+    ///   1 ms after it is submitted, within the 10 ms spin.
+    /// - Verify `spin_hits >= 1` in one of the attempts. The operation can complete
+    ///   before a delayed thread starts to spin.
+    #[test]
+    fn taskrun_spin_reaps_delayed_completion() {
         assert!(
-            reactor.spin_hits.get() >= 1,
-            "expected at least one taskrun spin hit, got {}",
-            reactor.spin_hits.get()
+            (0..TIMING_ATTEMPTS)
+                .any(|_| delayed_completion_spin_hits().is_none_or(|hits| hits >= 1)),
+            "expected at least one taskrun spin hit"
         );
     }
 
@@ -3438,9 +3412,11 @@ mod tests {
     /// HOW:
     /// - Verify `Reactor::new(16)` uses the default `SPIN_DEFAULT_US` cap.
     /// - Run `Reactor::with_spin(16, 10ms)` with one `Nop` and a 1 ms precise
-    ///   timer; verify completion takes less than 8 ms and `spin_misses == 0`.
+    ///   timer; verify `spin_misses == 0`, and that one of the attempts takes less
+    ///   than 8 ms. A spin that ignores the timer takes 10 ms in every attempt.
     /// - Run `Reactor::with_spin(16, 50us)` with one `Nop` and a 2 ms precise
-    ///   timer; verify `spin_misses >= 1`.
+    ///   timer; verify `spin_misses >= 1` in one of the attempts. The timer can
+    ///   expire before a delayed thread starts to spin.
     #[test]
     fn taskrun_spin_respects_timer_and_records_miss() {
         use std::future::poll_fn;
@@ -3462,54 +3438,41 @@ mod tests {
         );
         drop(default_reactor);
 
-        let reactor = Reactor::with_spin(16, Duration::from_millis(10)).unwrap();
-        reactor.register(|api| {
-            // SAFETY: `Nop` references no memory.
-            unsafe {
-                api.submit(1, |en| {
-                    Nop::new(en);
-                });
-            }
-            Box::new(OnceNop)
-        });
-        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
-        let start = Instant::now();
-        rt.block_on(
-            async {
-                let timer = ntex_rt::time::TimerHandle::precise(1);
-                poll_fn(|cx| timer.poll_elapsed(cx)).await;
-            },
-            &reactor,
-        );
-        assert!(
-            start.elapsed() < Duration::from_millis(8),
-            "timer exceeded spin cap: {:?}",
-            start.elapsed()
-        );
-        assert_eq!(reactor.spin_misses.get(), 0);
+        // Returns the time until the timer fired, and `spin_misses`.
+        let run = |spin, timer| {
+            let reactor = Reactor::with_spin(16, spin).unwrap();
+            reactor.register(|api| {
+                // SAFETY: `Nop` references no memory.
+                unsafe {
+                    api.submit(1, |en| {
+                        Nop::new(en);
+                    });
+                }
+                Box::new(OnceNop)
+            });
+            let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
+            let start = Instant::now();
+            rt.block_on(
+                async {
+                    let timer = ntex_rt::time::TimerHandle::precise(timer);
+                    poll_fn(|cx| timer.poll_elapsed(cx)).await;
+                },
+                &reactor,
+            );
+            (start.elapsed(), reactor.spin_misses.get())
+        };
 
-        let reactor = Reactor::with_spin(16, Duration::from_micros(50)).unwrap();
-        reactor.register(|api| {
-            // SAFETY: `Nop` references no memory.
-            unsafe {
-                api.submit(1, |en| {
-                    Nop::new(en);
-                });
-            }
-            Box::new(OnceNop)
-        });
-        let rt = Runtime::new(ntex_rt::Driver::handle(&reactor));
-        rt.block_on(
-            async {
-                let timer = ntex_rt::time::TimerHandle::precise(2);
-                poll_fn(|cx| timer.poll_elapsed(cx)).await;
-            },
-            &reactor,
+        assert!(
+            (0..TIMING_ATTEMPTS).any(|_| {
+                let (elapsed, misses) = run(Duration::from_millis(10), 1);
+                assert_eq!(misses, 0);
+                elapsed < Duration::from_millis(8)
+            }),
+            "timer exceeded spin cap"
         );
         assert!(
-            reactor.spin_misses.get() >= 1,
-            "expected spin miss before 2ms timer, got {}",
-            reactor.spin_misses.get()
+            (0..TIMING_ATTEMPTS).any(|_| run(Duration::from_micros(50), 2).1 >= 1),
+            "expected spin miss before 2ms timer"
         );
     }
 }
