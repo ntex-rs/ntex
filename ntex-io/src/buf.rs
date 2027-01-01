@@ -765,15 +765,15 @@ impl<'a> FilterCtx<'a> {
     /// Calls `f` with the buffers of the current layer.
     pub fn with_buffer<F, R>(&mut self, f: F) -> R
     where
-        F: FnOnce(&mut FilterBuf<'_>) -> R,
+        F: FnOnce(&FilterBuf<'_>) -> R,
     {
-        let mut buf = FilterBuf {
+        let buf = FilterBuf {
             io: self.io,
             curr: self.buffer(),
             next: self.layers.get(self.idx + 1),
             wants_write: Cell::new(self.st.wants_write),
         };
-        let result = f(&mut buf);
+        let result = f(&buf);
         if buf.wants_write.get() {
             self.st.wants_write = true;
         }

@@ -613,7 +613,7 @@ impl IoRef {
     /// example because of a failed eager write.
     pub fn with_buf<F, R>(&self, f: F) -> io::Result<R>
     where
-        F: FnOnce(&mut FilterBuf<'_>) -> R,
+        F: FnOnce(&FilterBuf<'_>) -> R,
     {
         let dst_size = self.paused_read_dst_size();
         self.with_callbacks(|cb| cb.before_processing(self));
