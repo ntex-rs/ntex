@@ -273,3 +273,112 @@ fn stall_backtrace() {
         });
     *ARB_CB.lock() = None;
 }
+
+/// Functions without unwind data, to walk the stack of a thread that runs them.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod no_unwind_data {
+    use std::{arch::naked_asm, mem::offset_of, sync::mpsc, thread};
+
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Default)]
+    /// State shared with a thread that runs [`leaf`].
+    struct Spin {
+        /// Address where `leaf` returns to.
+        ret: AtomicUsize,
+        /// Set by `leaf` after it stored `ret`.
+        ready: AtomicBool,
+        /// Ends `leaf`.
+        stop: AtomicBool,
+    }
+
+    /// Spins until `stop` is set. A leaf function, it needs no unwind data.
+    #[unsafe(naked)]
+    extern "C" fn leaf(spin: &Spin) {
+        naked_asm!(
+            "mov rax, [rsp]",
+            "mov [rcx + {ret}], rax",
+            "mov byte ptr [rcx + {ready}], 1",
+            "2:",
+            "pause",
+            "cmp byte ptr [rcx + {stop}], 0",
+            "je 2b",
+            "ret",
+            ret = const offset_of!(Spin, ret),
+            ready = const offset_of!(Spin, ready),
+            stop = const offset_of!(Spin, stop),
+        )
+    }
+
+    /// Calls `leaf` with the address of `leaf` on top of its stack. Breaks the calling
+    /// convention, it moves `rsp` but has no unwind data.
+    #[unsafe(naked)]
+    extern "C" fn caller(spin: &Spin) {
+        naked_asm!(
+            "sub rsp, 40",
+            "lea rax, [rip + {leaf}]",
+            "mov [rsp], rax",
+            "call {leaf}",
+            "add rsp, 40",
+            "ret",
+            leaf = sym leaf,
+        )
+    }
+
+    /// Walks the stack of a thread that runs `f` until it spins in `leaf`.
+    ///
+    /// Returns the frames and the address where `leaf` returns to.
+    fn walk(f: extern "C" fn(&Spin)) -> (Vec<usize>, usize) {
+        let spin = Spin::default();
+        let (tx, rx) = mpsc::channel();
+        let (ips, res) = thread::scope(|s| {
+            s.spawn(|| {
+                tx.send(ThreadHandle::current()).unwrap();
+                f(&spin);
+            });
+            let handle = rx.recv().unwrap();
+            while !spin.ready.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let mut ips = [0; 80];
+            let res = handle.map(|handle| handle.walk(&mut ips));
+            spin.stop.store(true, Ordering::Release);
+            (ips, res)
+        });
+        let len = res.unwrap().unwrap();
+        (ips[..len].to_vec(), spin.ret.load(Ordering::Relaxed))
+    }
+
+    /// Checks that `ip` is in the code of `leaf`.
+    fn in_leaf(ip: usize) -> bool {
+        (0..64).contains(&ip.wrapping_sub(leaf as *const () as usize))
+    }
+
+    /// STATEMENT: The stack walk continues from a leaf function to its callers.
+    ///
+    /// HOW:
+    /// - Walk a thread that spins in a leaf function without unwind data.
+    /// - Check the second frame is its real return address and more frames follow.
+    #[test]
+    fn walk_from_leaf() {
+        let (ips, ret) = walk(leaf);
+        assert!(in_leaf(ips[0]), "{ips:x?}");
+        assert_eq!(ips[1], ret, "{ips:x?}");
+        assert!(ips.len() > 2, "{ips:x?}");
+    }
+
+    /// STATEMENT: The stack walk ends at a caller without unwind data and does not take
+    /// the top of its stack for a return address.
+    ///
+    /// HOW:
+    /// - Walk a thread that spins in a leaf function called by a function that has a
+    ///   fake return address on top of its stack and no unwind data.
+    /// - Check the walk reports these two frames only.
+    #[test]
+    fn walk_ends_without_unwind_data() {
+        let (ips, ret) = walk(caller);
+        assert!(in_leaf(ips[0]), "{ips:x?}");
+        assert_eq!(ips[1..], [ret], "{ips:x?}");
+    }
+}

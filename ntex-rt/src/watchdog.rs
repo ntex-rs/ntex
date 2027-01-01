@@ -389,7 +389,8 @@ mod windows {
             // `AlignedContext` aligns `ctx` to 16 bytes.
             let result = unsafe { get_context(self.handle, &mut ctx.0) }.map(|()| {
                 // SAFETY: `get_context` filled the aligned `ctx`, `stack` has the limits of the
-                // stack of this thread, and the thread is still suspended.
+                // stack of this thread, and the thread is still suspended. That its code
+                // follows the calling convention is assumed, it cannot be checked.
                 unsafe { unwind(&mut ctx.0, self.stack, ips) }
             });
             // SAFETY: The handle is open and has full access; this ends the suspension above.
@@ -439,7 +440,8 @@ mod windows {
     /// `ctx` must be aligned to 16 bytes and hold the registers that [`get_context`]
     /// read from the thread. `stack` must be the low and high limits of its stack.
     /// The thread must have been suspended since that read, and stay suspended for
-    /// the call.
+    /// the call. Its code must follow the calling convention: every function that
+    /// moves the stack pointer or calls another one has correct unwind data.
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::cast_possible_truncation)]
     unsafe fn unwind(ctx: &mut CONTEXT, stack: (usize, usize), ips: &mut [usize]) -> usize {
@@ -461,14 +463,23 @@ mod windows {
                 // SAFETY: The suspended thread supplies the instruction address, and `base` is a writable local.
                 unsafe { RtlLookupFunctionEntry(ctx.Rip, &raw mut base, std::ptr::null_mut()) };
             if entry.is_null() {
-                // leaf function, the return address is on top of the stack
-                // SAFETY: The suspended stack pointer is in bounds and ABI-aligned for its return address.
-                ctx.Rip = unsafe { *(sp as *const u64) };
+                // Only a leaf function has no unwind data. It calls nothing, so it is
+                // the innermost frame. The return address of any other frame without
+                // unwind data is unknown.
+                if len > 1 || stack.1 - sp < size_of::<u64>() {
+                    break;
+                }
+                // SAFETY: A leaf function does not move `rsp`, so `sp` is where `call`
+                // stored the return address. All 8 bytes are below the high limit of the
+                // stack, checked above, and do not change while the thread is suspended.
+                ctx.Rip = unsafe { (sp as *const u64).read_unaligned() };
                 ctx.Rsp += 8;
             } else {
                 let mut data = std::ptr::null_mut();
                 let mut frame = 0;
-                // SAFETY: The lookup supplied matching unwind metadata for this suspended, writable context.
+                // SAFETY: `entry` and `base` come from the lookup of this address. `ctx` has the
+                // registers of this frame, so the saved registers that the unwind data
+                // describes are on the stack of the suspended thread. The outputs are locals.
                 unsafe {
                     RtlVirtualUnwind(
                         UNW_FLAG_NHANDLER,
@@ -497,7 +508,8 @@ mod windows {
     /// `ctx` must be aligned to 16 bytes and hold the registers that [`get_context`]
     /// read from the thread. `stack` must be the low and high limits of its stack.
     /// The thread must have been suspended since that read, and stay suspended for
-    /// the call.
+    /// the call. Its code must follow the calling convention: every function that
+    /// moves the stack pointer or calls another one has correct unwind data.
     #[cfg(target_arch = "aarch64")]
     #[allow(clippy::cast_possible_truncation)]
     unsafe fn unwind(ctx: &mut CONTEXT, stack: (usize, usize), ips: &mut [usize]) -> usize {
