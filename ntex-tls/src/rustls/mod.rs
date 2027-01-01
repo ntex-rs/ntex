@@ -985,15 +985,15 @@ mod tests {
     }
 
     /// STATEMENT: Queued pages are batched into TLS records without losing partial writes,
-    /// and a fully consumed writable page can hold the ciphertext.
+    /// and the page of fully consumed plaintext is released before the ciphertext is written.
     ///
     /// HOW:
     /// - Queue varied page layouts and tails, then verify that a zero session limit keeps the
     ///   input.
     /// - Enable bounded writes and check that the queue drains with the expected record count.
     ///   Compare the decrypted bytes with all original pages and their tail.
-    /// - Send a writable tail alone, both in one write and in parts. Even a 12 KiB tail sent in
-    ///   one write needs no further page from the cache for its record.
+    /// - Send a writable tail alone, both in one write and in parts. Even for a 12 KiB tail sent
+    ///   in one write, the record takes a single page from the cache and none is allocated.
     #[test]
     #[allow(clippy::assert_is_empty)]
     fn write_gathers_pages_into_records() {
@@ -1077,12 +1077,13 @@ mod tests {
             );
 
             client.set_buffer_limit(Some(buffer_limit));
-            let before = page_activity();
+            let (hits, misses) = page_activity();
             stream::write_buf(&mut client, &mut src, &mut dst).unwrap();
             assert!(src.is_empty() && !client.wants_write());
             if sizes.is_empty() && tail.len() <= buffer_limit {
                 assert_eq!(dst.num_pages(), 1);
-                assert_eq!(page_activity(), before, "reuse the drained writable page");
+                // the released page is taken for the record
+                assert_eq!(page_activity(), (hits + 1, misses));
             }
 
             let wire = dst.freeze();
