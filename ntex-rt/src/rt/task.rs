@@ -74,6 +74,12 @@ const CANCEL_ON_DROP: u8 = 1 << 7;
 pub(crate) const MAX_SELF_WAKES: u32 = u16::MAX as u32;
 
 /// Functions of a task that depend on the future type.
+///
+/// # Safety
+///
+/// The caller of a function must pass a task whose header holds this vtable,
+/// and meet the contract of the [`Fns`] function of the same name for the
+/// future type of that task.
 struct VTable {
     /// Polls the future, on completion drops it and stores the output.
     poll: unsafe fn(NonNull<Header>, &mut Context<'_>) -> bool,
@@ -163,7 +169,13 @@ impl<F: Future> Fns<F> {
         dealloc: Self::dealloc,
     };
 
-    /// Gives `f` the stage, `h` must be a task of the future type `F`.
+    /// Gives `f` a pointer to the stage.
+    ///
+    /// # Safety
+    ///
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
+    /// `f` must not let the pointer outlive its call.
     #[inline]
     unsafe fn with_stage<R>(h: NonNull<Header>, f: impl FnOnce(*mut Stage<F>) -> R) -> R {
         // SAFETY: The caller supplies a live task of type `F`; its `repr(C)` prefixes start at zero.
@@ -174,8 +186,9 @@ impl<F: Future> Fns<F> {
     ///
     /// # Safety
     ///
-    /// `h` must identify a live task of type `F` on its owner thread, with its
-    /// stage in `Running` and no overlapping access to the future.
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
+    /// The stage must be `Running`.
     unsafe fn poll(h: NonNull<Header>, cx: &mut Context<'_>) -> bool {
         // SAFETY: The caller guarantees exclusive owner access to the pinned, running future.
         unsafe {
@@ -200,8 +213,8 @@ impl<F: Future> Fns<F> {
     ///
     /// # Safety
     ///
-    /// `h` must identify a live task of type `F` on its owner thread, with no
-    /// overlapping access to its stage.
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
     unsafe fn drop_future(h: NonNull<Header>) {
         // the future is pinned, it is dropped in place
         struct Guard<F: Future>(*mut Stage<F>);
@@ -227,8 +240,10 @@ impl<F: Future> Fns<F> {
     ///
     /// # Safety
     ///
-    /// `h` must identify a live task of type `F` on its owner thread.
-    /// `out` must exclusively point to an initialized `Option<F::Output>`.
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
+    /// `out` must point to an initialized `Option<F::Output>` that nothing else
+    /// accesses during the call.
     unsafe fn take_output(h: NonNull<Header>, out: *mut ()) {
         // SAFETY: The caller guarantees a live, owner-local task with no overlapping stage access.
         if let Some(v) = unsafe { Self::take_output_value(h) } {
@@ -241,14 +256,19 @@ impl<F: Future> Fns<F> {
     ///
     /// # Safety
     ///
-    /// `h` must identify a live task of type `F` on its owner thread, with no
-    /// overlapping access to its stage.
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
     unsafe fn drop_output(h: NonNull<Header>) {
         // SAFETY: The caller guarantees exclusive owner access to this live task's stage.
         drop(unsafe { Self::take_output_value(h) });
     }
 
     /// Takes the output if there is one, the stage becomes `Consumed`.
+    ///
+    /// # Safety
+    ///
+    /// `h` must identify a task of type `F` that stays live for the call, on its
+    /// owner thread, with no overlapping access to its stage.
     unsafe fn take_output_value(h: NonNull<Header>) -> Option<F::Output> {
         // SAFETY: The caller guarantees exclusive owner access; only an unpinned output is moved.
         unsafe {
@@ -265,6 +285,12 @@ impl<F: Future> Fns<F> {
     }
 
     /// Frees the task, drops a left future, output and awaiter.
+    ///
+    /// # Safety
+    ///
+    /// `h` must be the pointer [`alloc`] returned for a task of type `F` that is
+    /// not freed yet. The caller must be on the owner thread of the task, and no
+    /// reference to the task may be left. The task must not be accessed afterwards.
     unsafe fn dealloc(h: NonNull<Header>) {
         // SAFETY: The vtable matches the leaked `Box<TaskCore<F>>`, and the final reference is gone.
         drop(unsafe { Box::from_raw(h.cast::<TaskCore<F>>().as_ptr()) });
@@ -284,7 +310,8 @@ impl Awaiter {
     ///
     /// # Safety
     ///
-    /// The caller should have exclusive access to the awaiter.
+    /// The caller must be on the thread that owns the awaiter, and no other access
+    /// to the stored waker may overlap the call.
     unsafe fn take(&self) -> Option<crate::LocalWaker> {
         // SAFETY: The caller guarantees exclusive access to the awaiter during this closure.
         self.0.with_mut(|p| unsafe { (*p).take() })
@@ -298,7 +325,8 @@ impl Awaiter {
     ///
     /// # Safety
     ///
-    /// The caller should have exclusive access to the awaiter.
+    /// The contract of [`take`](Self::take) applies, except that code run by
+    /// cloning `waker` may access the awaiter.
     unsafe fn register(&self, waker: &Waker) -> Option<crate::LocalWaker> {
         // SAFETY: The caller guarantees exclusive access; `will_wake` does not invoke waker callbacks.
         if self.0.with_mut(|p| unsafe {
@@ -317,7 +345,8 @@ impl Awaiter {
 impl Drop for Awaiter {
     /// Releases a stored join waker after removing it from the slot.
     fn drop(&mut self) {
-        // SAFETY: `&mut self` guarantees exclusive access to the awaiter.
+        // SAFETY: `&mut self` excludes other access, and the `!Send` awaiter is on its
+        // owner thread.
         drop(unsafe { self.take() });
     }
 }
@@ -377,6 +406,11 @@ fn live_owner_queue<'a>(h: NonNull<Header>) -> Option<&'a RunnableQueue> {
 }
 
 /// Task of a waker data pointer.
+///
+/// # Safety
+///
+/// `ptr` must be a non-null pointer to a native task, such as the data pointer of
+/// a native waker. The returned pointer has the same address and provenance.
 #[inline]
 pub(super) unsafe fn task_ptr(ptr: *const ()) -> NonNull<Header> {
     // SAFETY: Callers supply a native waker data pointer originating from a non-null task allocation.
@@ -607,14 +641,16 @@ fn drop_output(h: NonNull<Header>) {
 ///
 /// # Safety
 ///
-/// The caller must be on the runtime thread and ensure the captured lifetime
-/// is long enough.
+/// The caller must be on the runtime thread of `queue`. All data borrowed by the
+/// future must remain valid until the future is destroyed, and all data borrowed
+/// by its output until the output is destroyed, including on unwind.
 pub(crate) unsafe fn spawn<F: Future>(
     future: F,
     queue: &Arc<RunnableQueue>,
     location: SpawnLocation,
 ) -> Task<F::Output> {
-    // SAFETY: The caller guarantees the owner thread and the captured data's required lifetime.
+    // SAFETY: The caller is on the runtime thread and guarantees the lifetime of borrowed data.
+    // The returned pointer owns the join reference, which passes to `Task`.
     match unsafe { create::<_, true>(future, queue, location, false) } {
         Ok(h) => Task { h, _t: PhantomData },
         Err(future) => {
@@ -630,14 +666,16 @@ pub(crate) unsafe fn spawn<F: Future>(
 ///
 /// # Safety
 ///
-/// The captured lifetime must be long enough. If `LOCAL` is true the caller
-/// must be on the runtime thread; otherwise the future must be `Send`.
+/// Data borrowed by the future and its output must remain valid as required by
+/// [`spawn`]. If `LOCAL` is true, the caller must be on the runtime thread of
+/// `queue`; otherwise the future must be `Send`.
 pub(crate) unsafe fn spawn_detached<F: Future, const LOCAL: bool>(
     future: F,
     queue: &Arc<RunnableQueue>,
     location: SpawnLocation,
 ) {
-    // SAFETY: The caller guarantees the captured lifetime and owner locality or a `Send` submission.
+    // SAFETY: The caller meets the same contract, the task is detached, and its pointer is
+    // not used.
     if let Err(future) = unsafe { create::<_, LOCAL>(future, queue, location, true) } {
         cancel_closed(future, location);
     }
@@ -653,6 +691,14 @@ fn cancel_closed<F>(future: F, location: SpawnLocation) {
 
 /// Allocates a task and queues it on its runtime, returns the future if the
 /// runtime is closed.
+///
+/// # Safety
+///
+/// The contract of [`spawn_detached`] applies. If `LOCAL` is false, `detached`
+/// must be true.
+///
+/// The returned pointer owns the join reference if `detached` is false. Otherwise
+/// the task may already be freed, and the pointer must not be dereferenced.
 unsafe fn create<F: Future, const LOCAL: bool>(
     future: F,
     queue: &Arc<RunnableQueue>,

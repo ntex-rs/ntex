@@ -64,7 +64,8 @@ impl LocalWaker {
     #[inline]
     pub fn from_waker(waker: &Waker) -> Self {
         if let Some(ptr) = wake::local_waker_ptr(waker) {
-            // SAFETY: `local_waker_ptr` verified a native waker on its registered owner thread.
+            // SAFETY: `local_waker_ptr` returns a task only on its owner thread, and `waker` holds
+            // a reference to it. The handle takes the new reference.
             unsafe { wake::clone_local_waker(ptr) };
             Self::native(ptr)
         } else {
@@ -162,7 +163,8 @@ impl From<Waker> for LocalWaker {
     #[inline]
     fn from(waker: Waker) -> Self {
         if let Some(ptr) = wake::local_waker_ptr(&waker) {
-            // SAFETY: `local_waker_ptr` verified a native waker on its registered owner thread.
+            // SAFETY: `local_waker_ptr` returns a task only on its owner thread, and `waker` holds
+            // a reference to it. The handle takes the new reference.
             unsafe { wake::clone_local_waker(ptr) };
             drop(waker);
             Self::native(ptr)

@@ -474,7 +474,7 @@ fn runtime_spawn_skips_owner_lookup() {
     // All Runtime entrypoints already know the owner, even with a cold TLS cache.
     let id = THREAD_ID.with(Cell::take);
     let task = rt.spawn(async move { output });
-    // SAFETY: `borrowed` outlives `rt`, which completes or destroys this future even on unwind.
+    // SAFETY: `borrowed` outlives `rt`, which destroys this future when dropped, even on unwind.
     let unchecked = unsafe { rt.spawn_unchecked(async { borrowed.set(true) }) };
     rt.spawn_detached(async move { done.set(true) });
     assert!(THREAD_ID.with(Cell::get).is_none());

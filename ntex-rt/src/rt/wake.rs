@@ -188,6 +188,13 @@ unsafe fn routing<'a>(data: *const ()) -> &'a Routing {
 }
 
 /// Checks whether this task still has a live endpoint on the current thread.
+///
+/// # Safety
+///
+/// `data` must point to a native task allocation that remains valid for the call.
+///
+/// Returns `true` only on the owner thread of the task, while the endpoint of its
+/// runtime is registered.
 #[inline]
 pub(super) unsafe fn active_owner(data: *const ()) -> bool {
     // SAFETY: The caller retains a native task reference while its routing is inspected.
@@ -196,7 +203,10 @@ pub(super) unsafe fn active_owner(data: *const ()) -> bool {
 
 /// Clones a native reference on its owner thread.
 ///
-/// The caller must hold a native task reference and be on its owner thread.
+/// # Safety
+///
+/// `ptr` must point to a native task. The caller must be on its owner thread and
+/// hold a reference to it for the call. The caller receives one more reference.
 #[inline]
 pub(crate) unsafe fn clone_local_waker(ptr: *const ()) {
     // SAFETY: The caller holds a native task reference on its owner thread.
@@ -205,7 +215,11 @@ pub(crate) unsafe fn clone_local_waker(ptr: *const ()) {
 
 /// Wakes a native task on its owner thread, transferring a reference if owned.
 ///
-/// The caller must hold a native task reference and be on its owner thread.
+/// # Safety
+///
+/// `ptr` must point to a native task. The caller must be on its owner thread and
+/// hold a reference to it for the call. If `owned` is true, the caller must own
+/// that reference, and the call consumes it.
 #[inline]
 pub(crate) unsafe fn wake_local_waker(ptr: *const (), owned: bool) {
     // SAFETY: The caller holds a native owner-thread reference and transfers it when `owned`.
@@ -214,7 +228,10 @@ pub(crate) unsafe fn wake_local_waker(ptr: *const (), owned: bool) {
 
 /// Releases a native reference on its owner thread.
 ///
-/// The caller must own a native task reference and be on its owner thread.
+/// # Safety
+///
+/// `ptr` must point to a native task. The caller must be on its owner thread and
+/// own a reference to it, which the call consumes.
 #[inline]
 pub(crate) unsafe fn drop_local_waker(ptr: *const ()) {
     // SAFETY: The caller transfers an owned native reference on its owner thread.
@@ -228,6 +245,11 @@ pub(crate) fn raw_waker(ptr: *const ()) -> RawWaker {
 }
 
 /// Acquire thread-safe ownership before releasing the local reference.
+///
+/// # Safety
+///
+/// The contract of [`drop_local_waker`] applies. The returned waker owns its own
+/// reference, or is inert if the endpoint of the runtime is closed.
 pub(crate) unsafe fn into_waker(ptr: *const ()) -> Waker {
     // SAFETY: The local reference backs this borrowed native waker; `ManuallyDrop` prevents its release.
     let raw = ManuallyDrop::new(unsafe { Waker::from_raw(raw_waker(ptr)) });
@@ -238,6 +260,13 @@ pub(crate) unsafe fn into_waker(ptr: *const ()) -> Waker {
 }
 
 /// Resolves owner-local liveness, caching closure before shutdown runs callbacks.
+///
+/// # Safety
+///
+/// `data` must point to a native task allocation that remains valid for the call.
+///
+/// Returns [`Owner::Active`] or [`Owner::Closed`] only on the owner thread of the
+/// task.
 #[inline]
 unsafe fn owner(data: *const ()) -> Owner {
     // SAFETY: The caller retains a native task reference while its immutable routing is borrowed.
