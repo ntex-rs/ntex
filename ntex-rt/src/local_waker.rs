@@ -1,13 +1,18 @@
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::task::{RawWaker, RawWakerVTable, Waker};
 use std::{fmt, rc::Rc};
 
 use crate::rt::wake;
 
-// Address 1 cannot be an aligned vtable pointer and leaves the null niche free.
-const NATIVE: NonNull<()> = NonNull::dangling();
+/// Marks a native handle.
+///
+/// Address 1 is not a multiple of the alignment of `RawWakerVTable`, so no vtable
+/// reference can have it. It is not null, which leaves the null niche to
+/// `Option<LocalWaker>`.
+const NATIVE: NonNull<()> = NonNull::without_provenance(NonZeroUsize::MIN);
 const _: () = assert!(align_of::<RawWakerVTable>() > 1);
 
 /// An owned wake handle that can only be used on the thread that acquired it.
