@@ -452,6 +452,9 @@ impl<F: Filter> Io<F> {
     #[allow(clippy::items_after_statements)]
     /// Replaces the filter chain with `f(filter)`.
     ///
+    /// Input that is already buffered is not passed through the new filter. Use
+    /// [`add_filter`](Self::add_filter) for a filter that transforms data.
+    ///
     /// If `f` panics, the connection is force-closed.
     ///
     /// # Panics
@@ -468,7 +471,7 @@ impl<F: Filter> Io<F> {
 
         // Write processing may be deferred; run the current chain over
         // pending output before the chain changes
-        if let Err(e) = self.st().buffer.process_write_buf(&self) {
+        if let Err(e) = self.st().buffer.process_write_buf_no_cb(&self) {
             self.fail_filters(e);
         }
 

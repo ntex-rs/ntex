@@ -278,6 +278,42 @@ async fn callbacks_run_without_filters() {
     assert_eq!(client.read_any(), b"test".as_ref());
 }
 
+/// STATEMENT: Changing the filter chain with `map_filter` runs the callbacks once around the
+/// processing of queued output.
+///
+/// HOW:
+/// - Queue output above a filter layer and register callbacks that log the size of the
+///   transport-facing write buffer.
+/// - Call `map_filter` and check the log has one call before the output was processed and one
+///   after, then flush and check the peer got the output.
+#[ntex::test]
+async fn map_filter_runs_callbacks_once() {
+    struct Cb(Rc<RefCell<Vec<(&'static str, usize)>>>);
+    impl crate::IoCallbacks for Cb {
+        fn before_processing(&self, io: &IoRef) {
+            let size = io.with_write_dst(|buf| buf.len());
+            self.0.borrow_mut().push(("before", size));
+        }
+        fn after_processing(&self, io: &IoRef) {
+            let size = io.with_write_dst(|buf| buf.len());
+            self.0.borrow_mut().push(("after", size));
+        }
+    }
+
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let io = Io::new(server, SharedCfg::new("SRV")).add_filter(Passthrough);
+    io.encode_slice(b"reply").unwrap();
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    io.register_filter_callbacks(Cb(log.clone()));
+    let io = io.map_filter(|f| f);
+    assert_eq!(log.take(), [("before", 0), ("after", 5)]);
+
+    io.flush(true).await.unwrap();
+    assert_eq!(client.read_any(), b"reply".as_ref());
+}
+
 /// STATEMENT: Dropped or closed connections do not retain newly registered callbacks.
 ///
 /// HOW:
