@@ -1,5 +1,10 @@
 # Changes
 
+## [4.12.2] - 2027-01-01
+
+* Windows x64: Stall backtraces end at a caller without unwind data, instead of
+  guessing further frames from its stack
+
 ## [4.12.1] - 2026-12-19
 
 * `spawn()` and `spawn_detached()` store the spawned future once instead of
