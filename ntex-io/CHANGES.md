@@ -25,6 +25,9 @@
 * A held `IoRef` no longer keeps an empty write page, 16 KiB by default, after
   its `Io` is dropped
 
+* `IoConfig::set_write_timeout()` and `IoConfig::set_frame_read_rate()` accept
+  any type that converts to `Seconds`
+
 * Restarting a timer with a timeout one second shorter no longer expires up to a
   second late
 

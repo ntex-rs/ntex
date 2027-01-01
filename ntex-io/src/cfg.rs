@@ -371,18 +371,19 @@ impl IoConfig {
     ///
     /// A zero `timeout` disables the limits, which is the default.
     #[must_use]
-    pub fn set_frame_read_rate(
+    pub fn set_frame_read_rate<T: Into<Seconds>, U: Into<Seconds>>(
         mut self,
-        timeout: Seconds,
-        max_timeout: Seconds,
+        timeout: T,
+        max_timeout: U,
         rate: u32,
     ) -> Self {
+        let timeout = timeout.into();
         self.frame_read_rate = if timeout.is_zero() {
             None
         } else {
             Some(FrameReadRate {
                 timeout,
-                max_timeout,
+                max_timeout: max_timeout.into(),
                 rate,
             })
         };
@@ -445,8 +446,8 @@ impl IoConfig {
     /// peer that does not read can pin the connection and its buffered output.
     /// Servers that accept untrusted peers should set it.
     #[must_use]
-    pub fn set_write_timeout(mut self, timeout: Seconds) -> Self {
-        self.write_timeout = timeout;
+    pub fn set_write_timeout<T: Into<Seconds>>(mut self, timeout: T) -> Self {
+        self.write_timeout = timeout.into();
         self
     }
 
@@ -766,6 +767,7 @@ mod tests {
     ///
     /// HOW:
     /// - Configure timeouts and a byte rate, check all fields, then disable with `Seconds::ZERO`.
+    /// - Pass the timeouts as an integer and `Seconds`, and check both are in seconds.
     #[test]
     fn frame_read_rate_configuration() {
         let cfg = IoConfig::new().set_frame_read_rate(Seconds(1), Seconds(3), 128);
@@ -776,6 +778,11 @@ mod tests {
 
         let cfg = cfg.set_frame_read_rate(Seconds::ZERO, Seconds(10), 1024);
         assert!(cfg.frame_read_rate().is_none());
+
+        let cfg = cfg.set_frame_read_rate(2, Seconds(5), 64);
+        let rate = cfg.frame_read_rate().unwrap();
+        assert_eq!(rate.timeout, Seconds(2));
+        assert_eq!(rate.max_timeout, Seconds(5));
     }
 
     /// STATEMENT: Connection settings and a shared configuration tag remain accessible.
@@ -808,6 +815,7 @@ mod tests {
     ///
     /// HOW:
     /// - Check the default, set three seconds, then reset to `Seconds::ZERO`.
+    /// - Pass the timeout as an integer and check it is in seconds.
     #[test]
     fn write_timeout_configuration() {
         let cfg = IoConfig::new();
@@ -818,6 +826,9 @@ mod tests {
 
         let cfg = cfg.set_write_timeout(Seconds::ZERO);
         assert!(cfg.write_timeout().is_zero());
+
+        let cfg = cfg.set_write_timeout(4);
+        assert_eq!(cfg.write_timeout(), Seconds(4));
     }
 
     /// STATEMENT: Write backpressure requires a positive watermark.
