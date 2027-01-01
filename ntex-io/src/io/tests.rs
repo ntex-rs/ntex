@@ -3907,6 +3907,53 @@ async fn terminate_inside_write_src_discards_output() {
     assert!(!io.flags().is_wr_backpressure());
 }
 
+/// STATEMENT: `IoRef::with_write_dst` updates the write gauge, also when it is
+/// called inside `IoRef::with_write_src`.
+///
+/// HOW:
+/// - Append five bytes to the transport-facing buffer of a filtered connection
+///   and check the gauge reports them.
+/// - Inside `with_write_src`, append two bytes, then four more through a nested
+///   `with_write_dst`, and check the gauge reports all eleven.
+/// - Clear the transport-facing buffer and check only the two application bytes
+///   remain reported.
+#[ntex::test]
+async fn with_write_dst_updates_write_gauge() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV")).add_filter(Passthrough);
+
+    io.with_write_dst(|buf| buf.extend_from_slice(b"12345"));
+    assert_eq!(io.st().wr_buffered.get(), 5);
+
+    io.with_write_src(|src| {
+        src.extend_from_slice(b"ab");
+        io.with_write_dst(|dst| dst.extend_from_slice(b"6789"));
+    })
+    .unwrap();
+    assert_eq!(io.st().wr_buffered.get(), 11);
+
+    io.with_write_dst(BytePages::clear);
+    assert_eq!(io.st().wr_buffered.get(), 2);
+}
+
+/// STATEMENT: Output discarded by terminating inside `IoRef::with_write_dst` is
+/// not reported as buffered.
+///
+/// HOW:
+/// - Queue eight bytes and check the gauge reports them.
+/// - Terminate from inside the closure and check the write buffer is empty and
+///   the gauge is zero.
+#[ntex::test]
+async fn terminate_inside_write_dst_clears_write_gauge() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+    io.encode_slice(b"12345678").unwrap();
+    assert_eq!(io.st().wr_buffered.get(), 8);
+
+    io.with_write_dst(|_| io.terminate());
+
+    assert_eq!(io.st().buffer.write_buf_size(), 0);
+    assert_eq!(io.st().wr_buffered.get(), 0);
+}
+
 /// STATEMENT: Explicit read-more and read-notification requests lift read-output backpressure pauses.
 ///
 /// HOW:

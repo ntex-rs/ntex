@@ -46,6 +46,8 @@
 * `IoRef::with_buf()` and `FilterCtx::with_buffer()` pass `&FilterBuf` instead of
   `&mut FilterBuf`
 
+* `IoRef::with_write_dst()` updates the `write_buffered` metric
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
