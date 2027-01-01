@@ -25,6 +25,9 @@
 * A held `IoRef` no longer keeps an empty write page, 16 KiB by default, after
   its `Io` is dropped
 
+* Restarting a timer with a timeout one second shorter no longer expires up to a
+  second late
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
