@@ -1,7 +1,7 @@
 //! Run queues of a runtime, shared by the runtime and the tasks.
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::{borrow::Cow, cell::Cell, fmt, future::Future, io, panic::Location, ptr, sync::Arc};
+use std::{borrow::Cow, cell::Cell, fmt, future::Future, io, mem, panic::Location, ptr, sync::Arc};
 
 #[cfg(not(ntex_loom))]
 use std::{
@@ -89,10 +89,78 @@ pub(crate) struct RunnableQueue {
 #[repr(align(128))]
 struct CacheLine;
 
-// SAFETY: Non-owner threads use only immutable or synchronized fields; the owner drains all local state.
+// SAFETY: The shared fields are `Send`. The owner-only fields have no drop glue, so the last
+// reference may be dropped on any thread. Both are checked below.
 unsafe impl Send for RunnableQueue {}
-// SAFETY: Local queues and cells are accessed only by the owner; cross-thread operations use synchronization.
+// SAFETY: The shared fields are `Sync`, checked below. The other fields are accessed only by the
+// owner thread.
 unsafe impl Sync for RunnableQueue {}
+
+// The impls above turn off the compiler checks of all fields, this restores them for the shared
+// ones. The pattern has no `..`, a new field must be added to one of the groups.
+const _: fn(&RunnableQueue) = |queue| {
+    fn shared<T: Send + Sync>(_: &T) {}
+
+    let RunnableQueue {
+        id,
+        runtime_id,
+        handle,
+        epoch,
+        self_wake_time,
+        event_interval,
+        self_wake_limit,
+        notified,
+        admission,
+        wake_queue,
+        busy,
+        polls,
+        polls_again,
+        poll_histogram,
+        self_wakes,
+        current,
+        #[cfg(test)]
+        task_allocations,
+        // owner-only
+        idle: _,
+        poll_start: _,
+        self_wake_clock: _,
+        local_queue: _,
+        tasks: _,
+        // alignment
+        _remote: _,
+        _local: _,
+    } = queue;
+
+    shared(id);
+    shared(runtime_id);
+    shared(handle);
+    shared(epoch);
+    shared(self_wake_time);
+    shared(event_interval);
+    shared(self_wake_limit);
+    shared(notified);
+    shared(admission);
+    shared(wake_queue);
+    shared(busy);
+    shared(polls);
+    shared(polls_again);
+    shared(poll_histogram);
+    shared(self_wakes);
+    shared(current);
+    #[cfg(test)]
+    shared(task_allocations);
+};
+const _: () = {
+    const fn owner_only<T>(_: fn(&RunnableQueue) -> &T) {
+        assert!(!mem::needs_drop::<T>());
+    }
+
+    owner_only(|queue| &queue.idle);
+    owner_only(|queue| &queue.poll_start);
+    owner_only(|queue| &queue.self_wake_clock);
+    owner_only(|queue| &queue.local_queue);
+    owner_only(|queue| &queue.tasks);
+};
 
 impl RunnableQueue {
     /// Initializes an idle queue with this thread as its owner.

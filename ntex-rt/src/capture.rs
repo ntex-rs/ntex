@@ -14,8 +14,21 @@ pub(crate) struct Capture {
     slot: UnsafeCell<MaybeUninit<ntex_error::BacktraceRaw>>,
 }
 
-// SAFETY: Atomic states grant the handler exclusive writes and publish them to the single arming watchdog.
+// SAFETY: Atomic states grant the handler exclusive writes and publish them to the single arming
+// watchdog. The watchdog takes the backtrace to its own thread, `BacktraceRaw` is `Send`, checked
+// below.
 unsafe impl Sync for Capture {}
+
+// The impl above turns off the compiler checks of all fields, this restores them. The pattern has
+// no `..`, a new field must be added here.
+const _: fn(&Capture) = |capture| {
+    fn shared<T: Sync>(_: &T) {}
+    fn moved<T: Send>(_: &UnsafeCell<T>) {}
+
+    let Capture { state, slot } = capture;
+    shared(state);
+    moved(slot);
+};
 
 impl Capture {
     const IDLE: usize = 0;
