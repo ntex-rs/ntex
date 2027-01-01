@@ -28,6 +28,9 @@
 * Restarting a timer with a timeout one second shorter no longer expires up to a
   second late
 
+* `CloseReason::PeerGone` is ignored after `Io::shutdown()`, like after
+  `IoRef::close()`
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
