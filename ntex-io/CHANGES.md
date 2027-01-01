@@ -40,6 +40,9 @@
 * `Io::map_filter()` runs filter callbacks once. Previously they ran twice if
   output was queued for a filter, and could count the same bytes twice
 
+* The last input gets to `Decoder::decode_eof()` if a waker that runs its task
+  inline reads EOF during a decode attempt. Previously it could be lost
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`

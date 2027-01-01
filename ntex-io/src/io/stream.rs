@@ -622,11 +622,17 @@ impl IoRef {
             }
         }
 
+        let eof = st.flags.is_read_eof();
         let decoded = self
             .decode_item(codec)
             .map_err(|err| RecvError::Decoder(err))?;
 
         if decoded.item.is_some() {
+            Ok(decoded)
+        } else if !eof && st.flags.is_read_eof() {
+            // The read task may run inline and read EOF during the decode
+            // attempt. The next poll passes the input left to `decode_eof`
+            cx.waker().wake_by_ref();
             Ok(decoded)
         } else if st.flags.is_peer_gone() {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
@@ -672,11 +678,17 @@ impl IoRef {
             }
         }
 
+        let eof = st.flags.is_read_eof();
         let decoded = self
             .decode_items(codec, dst, max)
             .map_err(|err| RecvError::Decoder(err))?;
 
         if decoded.items != 0 {
+            Ok(decoded)
+        } else if !eof && st.flags.is_read_eof() {
+            // The read task may run inline and read EOF during the decode
+            // attempt. The next poll passes the input left to `decode_eof`
+            cx.waker().wake_by_ref();
             Ok(decoded)
         } else if st.flags.is_peer_gone() {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))

@@ -4497,6 +4497,52 @@ async fn inline_read_task_keeps_accessed_read_buffer() {
     }
 }
 
+/// STATEMENT: Input left at peer EOF gets to `decode_eof` before the peer is reported as gone, also
+/// if EOF is read while the input is decoded.
+///
+/// HOW:
+/// - Buffer one byte of a two-byte frame, pause reads, and register a read task that reads EOF when
+///   woken. Repeat with a read task that also terminates the connection.
+/// - Poll `poll_recv_decode` and `poll_recv_decode_items`. Check the first poll returns no item, does
+///   not call `decode_eof` and wakes its caller.
+/// - Check the second poll returns the short frame, and the third reports the peer as gone.
+#[ntex::test]
+async fn eof_from_inline_read_task_keeps_last_frame() {
+    for (terminate, batch) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("terminate:{terminate} batch:{batch}");
+        let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+        let ctx = IoContext::new(io.get_ref());
+        read_byte(&ctx, b'1');
+        io.st().flags.set_read_paused();
+        let ioref = io.get_ref();
+        io.st().read_task.register(&inline_waker(move || {
+            let _ = ctx.with_read_buf(|_| Poll::Ready(Ok(0)));
+            if terminate {
+                ioref.terminate();
+            }
+        }));
+
+        let codec = FixedSizeEof(2, Cell::new(0));
+        let counter = std::sync::Arc::new(WakeCounter::default());
+        let waker = Waker::from(counter.clone());
+        let recv = || {
+            let mut cx = Context::from_waker(&waker);
+            let mut items = Vec::new();
+            if batch {
+                io.poll_recv_decode_items(&codec, &mut items, 4, &mut cx)?;
+            } else {
+                items.extend(io.poll_recv_decode(&codec, &mut cx)?.item);
+            }
+            Ok::<_, RecvError<FixedSizeEof>>(items)
+        };
+
+        assert!(recv().expect(&name).is_empty(), "{name}");
+        assert_eq!((codec.1.get(), counter.count()), (0, 1), "{name}");
+        assert_eq!(recv().expect(&name), [&b"1"[..]], "{name}");
+        assert!(matches!(recv(), Err(RecvError::PeerGone(None))), "{name}");
+    }
+}
+
 /// STATEMENT: The write task stays paused if it writes all output as soon as a scheduled write wakes it.
 ///
 /// HOW:
