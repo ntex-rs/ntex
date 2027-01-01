@@ -43,6 +43,9 @@
 * The last input gets to `Decoder::decode_eof()` if a waker that runs its task
   inline reads EOF during a decode attempt. Previously it could be lost
 
+* `IoRef::with_buf()` and `FilterCtx::with_buffer()` pass `&FilterBuf` instead of
+  `&mut FilterBuf`
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
