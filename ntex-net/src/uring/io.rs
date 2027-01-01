@@ -51,6 +51,7 @@ async fn run(ctl: StreamCtl, ctx: IoContext) {
     let terminate = poll_fn(|cx| poll_readiness(&ctl, &ctx, cx)).await;
 
     let result = ctl.shutdown(terminate);
+    poll_fn(|cx| ctl.poll_input_returned(cx)).await;
     ctx.stopped(result.err());
 }
 

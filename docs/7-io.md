@@ -505,9 +505,10 @@ Choose the highest-level read API that fits your protocol:
   buffer is still large. Use [`IoRef::read_dst_size`] for a passive size
   check. Input that [`IoRef::with_read_dst`] leaves in the buffer counts as
   seen: a transport read may take the buffer over, and the input is
-  unavailable until that read completes. To look at input that you decode
-  later, for example after an `.await`, use [`IoRef::with_buf`], which keeps
-  it reported.
+  unavailable until that read completes or, if the connection closes first,
+  until its shutdown has finished. To look at input that you decode later,
+  for example after an `.await`, use [`IoRef::with_buf`], which keeps it
+  reported.
 
 Read backpressure depends on the size of the application-facing buffer.
 When it reaches the configured high-water mark, ntex pauses the transport

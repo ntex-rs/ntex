@@ -3,10 +3,10 @@ use std::{any, cell::Cell, cmp, future::poll_fn, io, mem, rc::Rc, task::Poll};
 use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, SetLen};
 use compio_driver::ToSharedFd;
 use compio_io::{AsyncRead, AsyncWrite};
-use compio_runtime::Runtime;
+use compio_runtime::{CancelToken, FutureExt, Runtime};
 use ntex_bytes::{BufMut, BytePage, BytePages, BytesMut};
 use ntex_io::{Handle, IoContext, IoStream, IoTaskStatus, Readiness, types};
-use ntex_util::future::{Either, select};
+use ntex_util::{channel::oneshot, future::Either, future::select, time::timeout};
 
 use super::{TcpStream, UnixStream, map_socket_error};
 
@@ -193,36 +193,45 @@ async fn run<T: AsyncRead + AsyncWrite + Clone + Terminate + Unpin + 'static>(
     io: T,
     ctx: IoContext,
 ) {
-    let wr_io = io.clone();
-    let wr_ctx = ctx.clone();
-    let wr_task = compio_runtime::spawn(async move {
-        write(wr_io, &wr_ctx).await;
-        log::debug!("{}: Write task is stopped", wr_ctx.tag());
+    let (closed_tx, closed_rx) = oneshot::channel();
+    let rd_io = io.clone();
+    let rd_ctx = ctx.clone();
+    let rd_task = compio_runtime::spawn(async move {
+        read(rd_io, &rd_ctx, closed_rx).await;
+        log::debug!("{}: Read task is stopped", rd_ctx.tag());
     });
 
-    read(io, &ctx).await;
-    log::debug!("{}: Read task is stopped", ctx.tag());
+    let err = write(io, &ctx).await;
+    log::debug!("{}: Write task is stopped", ctx.tag());
 
-    if !wr_task.is_finished() {
-        let _ = wr_task.await;
-    }
+    // The read task returns unread input before the connection is reported as
+    // stopped, nobody waits for that input afterwards.
+    drop(closed_tx);
+    let _ = rd_task.await;
+    ctx.stopped(err);
 }
 
-async fn read<T>(io: T, ctx: &IoContext)
+/// Reads until the connection ends or `closed` reports that the transport is
+/// closed.
+async fn read<T>(io: T, ctx: &IoContext, closed: oneshot::Receiver<()>)
 where
     T: AsyncRead + AsyncWrite + Clone + Unpin,
 {
     let mut read_fut = None;
 
     loop {
-        if read_ready(ctx).await {
+        if read_ready(ctx, &closed).await {
             break;
         }
 
         // The read buffer is taken only once reads are allowed: a read issued
         // while paused, e.g. after eof, would hold buffered input the
         // dispatcher still has to see.
-        let fut = read_fut.get_or_insert_with(|| Box::pin(read_buf(&io, ctx.take_read_buf())));
+        let (fut, _) = read_fut.get_or_insert_with(|| {
+            let buf = ctx.take_read_buf();
+            let cancel = (!buf.is_empty()).then(CancelToken::new);
+            (Box::pin(read_buf(&io, buf, cancel.clone())), cancel)
+        });
         match select(fut, not_read_ready(ctx)).await {
             Either::Left(BufResult(result, cbuf)) => {
                 read_fut = None;
@@ -236,19 +245,47 @@ where
         }
     }
 
+    // The buffer of a pending read may hold input that was buffered before,
+    // such as a partial frame. Dropping the read would lose it, so the read is
+    // canceled and the buffer is returned without the input of this read. The
+    // driver can lose a cancel, the wait is limited for that case.
+    if let Some((fut, Some(cancel))) = read_fut {
+        cancel.cancel();
+        if let Ok(BufResult(result, CompioBuf(mut buf))) =
+            timeout(ctx.shutdown_timeout(), fut).await
+        {
+            buf.truncate(buf.len() - result.unwrap_or(0));
+            let _ = ctx.release_read_buf(buf, Poll::Pending);
+        }
+    }
+
     log::trace!("{}: Read task shutdown", ctx.tag());
 }
 
-async fn read_buf<T>(io: &T, buf: BytesMut) -> BufResult<usize, CompioBuf>
+/// Reads into `buf`. Once `cancel` is triggered the read completes early and
+/// returns the buffer.
+async fn read_buf<T>(
+    io: &T,
+    buf: BytesMut,
+    cancel: Option<CancelToken>,
+) -> BufResult<usize, CompioBuf>
 where
     T: AsyncRead + AsyncWrite + Clone,
 {
-    io.clone().read(CompioBuf(buf)).await
+    let mut io = io.clone();
+    let fut = io.read(CompioBuf(buf));
+    if let Some(cancel) = cancel {
+        fut.with_cancel(cancel).await
+    } else {
+        fut.await
+    }
 }
 
-async fn read_ready(ctx: &IoContext) -> bool {
+/// Returns `false` once the transport can be read, `true` once it is closed.
+async fn read_ready(ctx: &IoContext, closed: &oneshot::Receiver<()>) -> bool {
     poll_fn(|cx| match ctx.poll_read_ready(cx) {
-        Poll::Pending => Poll::Pending,
+        // reads stay paused while the write task closes the transport
+        Poll::Pending => closed.poll_recv(cx).map(|_| true),
         Poll::Ready(Readiness::Ready) => Poll::Ready(false),
         Poll::Ready(_) => Poll::Ready(true),
     })
@@ -264,7 +301,9 @@ async fn not_read_ready(ctx: &IoContext) -> bool {
     .await
 }
 
-async fn write<T>(mut io: T, ctx: &IoContext)
+/// Writes until the connection ends, then closes the transport and returns the
+/// error of the close.
+async fn write<T>(mut io: T, ctx: &IoContext) -> Option<io::Error>
 where
     T: AsyncRead + AsyncWrite + Clone + Terminate,
 {
@@ -283,10 +322,7 @@ where
                     write_buf(&mut io, ctx, bufs).await;
                 }
             }
-            Readiness::Close => {
-                ctx.stopped(io.terminate().err());
-                break;
-            }
+            Readiness::Close => return io.terminate().err(),
             Readiness::Terminate => {
                 // The connection was force-closed, so the socket is aborted
                 // rather than closed gracefully: the peer sees an RST and
@@ -294,8 +330,7 @@ where
                 // Dropping the transport releases the descriptor once both
                 // tasks are done with it.
                 io.abort();
-                ctx.stopped(None);
-                break;
+                return None;
             }
         }
     }
