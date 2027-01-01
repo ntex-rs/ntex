@@ -28,12 +28,13 @@ use windows_sys::Win32::{
 };
 
 use ntex_io::Io;
-use ntex_rt::{DriverType, Notify, PollResult, Runtime, syscall};
+use ntex_rt::{DriverType, Notify, PollResult, Runtime};
 use ntex_service::cfg::SharedCfg;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::{Overlapped, TcpStream, UnixStream, connect, stream::StreamOps};
 use crate::channel::Receiver;
+use crate::helpers::syscall;
 
 pub(crate) trait Handler {
     /// Operation is completed.
@@ -197,13 +198,16 @@ impl Resumer {
     pub(crate) fn post(&self, events: u32) -> bool {
         syscall!(
             BOOL,
-            PostQueuedCompletionStatus(
-                self.reactor.port.as_raw_handle().cast(),
-                events,
-                self.key,
-                // a notification key marks the packet, it has no `OVERLAPPED`
-                ptr::null_mut()
-            )
+            // SAFETY: `self.reactor` keeps the port open, the other values are only passed through.
+            // A notification key marks the packet, it has no `OVERLAPPED`.
+            unsafe {
+                PostQueuedCompletionStatus(
+                    self.reactor.port.as_raw_handle().cast(),
+                    events,
+                    self.key,
+                    ptr::null_mut(),
+                )
+            }
         )
         .is_ok()
     }
@@ -406,14 +410,18 @@ impl ntex_rt::Driver for Reactor {
 
                 let result = syscall!(
                     BOOL,
-                    GetQueuedCompletionStatusEx(
-                        self.reactor.port.as_raw_handle().cast(),
-                        events.as_mut_ptr().cast(),
-                        512,
-                        &raw mut recv_count,
-                        timeout,
-                        0
-                    )
+                    // SAFETY: The reactor owns the open port. `events` has room for 512 entries,
+                    // and `recv_count` is writable.
+                    unsafe {
+                        GetQueuedCompletionStatusEx(
+                            self.reactor.port.as_raw_handle().cast(),
+                            events.as_mut_ptr().cast(),
+                            512,
+                            &raw mut recv_count,
+                            timeout,
+                            0,
+                        )
+                    }
                 );
                 // tasks woken until the runtime is polled do not need to notify
                 rt.awake();
@@ -530,14 +538,18 @@ impl Reactor {
             let mut count = 0;
             let result = syscall!(
                 BOOL,
-                GetQueuedCompletionStatusEx(
-                    self.reactor.port.as_raw_handle().cast(),
-                    events.as_mut_ptr().cast(),
-                    64,
-                    &raw mut count,
-                    wait,
-                    0
-                )
+                // SAFETY: The reactor owns the open port. `events` has room for 64 entries, and
+                // `count` is writable.
+                unsafe {
+                    GetQueuedCompletionStatusEx(
+                        self.reactor.port.as_raw_handle().cast(),
+                        events.as_mut_ptr().cast(),
+                        64,
+                        &raw mut count,
+                        wait,
+                        0,
+                    )
+                }
             );
             match result {
                 Ok(_) => self.poll_completions(&events[..count as usize]),
@@ -641,14 +653,18 @@ impl Reactor {
         let mut count = 0;
         let result = syscall!(
             BOOL,
-            GetQueuedCompletionStatusEx(
-                self.reactor.port.as_raw_handle().cast(),
-                events.as_mut_ptr().cast(),
-                64,
-                &raw mut count,
-                timeout,
-                0
-            )
+            // SAFETY: The reactor owns the open port. `events` has room for 64 entries, and `count`
+            // is writable.
+            unsafe {
+                GetQueuedCompletionStatusEx(
+                    self.reactor.port.as_raw_handle().cast(),
+                    events.as_mut_ptr().cast(),
+                    64,
+                    &raw mut count,
+                    timeout,
+                    0,
+                )
+            }
         );
         if result.is_ok() {
             self.poll_completions(&events[..count as usize]);
@@ -686,14 +702,17 @@ impl ReactorInner {
     fn notify(&self) -> io::Result<()> {
         syscall!(
             BOOL,
-            PostQueuedCompletionStatus(
-                self.port.as_raw_handle().cast(),
-                0,
-                0,
-                // the kernel does not write to the `OVERLAPPED` of a posted
-                // packet, and the completion only reads the handler index
-                (&raw const self.overlapped.base).cast_mut().cast()
-            )
+            // SAFETY: `self` owns the open port. The kernel does not access the `OVERLAPPED` of a
+            // posted packet. It lives as long as the port, and the completion only reads its
+            // handler index.
+            unsafe {
+                PostQueuedCompletionStatus(
+                    self.port.as_raw_handle().cast(),
+                    0,
+                    0,
+                    (&raw const self.overlapped.base).cast_mut().cast(),
+                )
+            }
         )?;
         Ok(())
     }
@@ -763,15 +782,19 @@ impl ReactorInner {
     fn register(&self, h: RawHandle, skip_iocp_on_success: bool) -> io::Result<()> {
         syscall!(
             BOOL,
-            CreateIoCompletionPort(h, self.port.as_raw_handle(), 0, 0) as isize
+            // SAFETY: The caller keeps `h` open and `self` the port, no memory is passed.
+            unsafe { CreateIoCompletionPort(h, self.port.as_raw_handle(), 0, 0) as isize }
         )?;
         if skip_iocp_on_success {
             syscall!(
                 BOOL,
-                SetFileCompletionNotificationModes(
-                    h,
-                    (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) as _
-                )
+                // SAFETY: The caller keeps `h` open, the modes are passed by value.
+                unsafe {
+                    SetFileCompletionNotificationModes(
+                        h,
+                        (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) as _,
+                    )
+                }
             )?;
         }
         Ok(())
@@ -852,13 +875,17 @@ fn check_ifs_socket(h: RawHandle) -> io::Result<()> {
     let mut len = i32::try_from(mem::size_of_val(&info)).unwrap();
     syscall!(
         SOCKET,
-        WinSock::getsockopt(
-            h as _,
-            WinSock::SOL_SOCKET,
-            WinSock::SO_PROTOCOL_INFOW,
-            (&raw mut info).cast(),
-            &raw mut len,
-        )
+        // SAFETY: The caller keeps `h` open. `info` and `len` are writable locals, `len` is the
+        // size of `info`.
+        unsafe {
+            WinSock::getsockopt(
+                h as _,
+                WinSock::SOL_SOCKET,
+                WinSock::SO_PROTOCOL_INFOW,
+                (&raw mut info).cast(),
+                &raw mut len,
+            )
+        }
     )?;
     if info.dwServiceFlags1 & WinSock::XP1_IFS_HANDLES == 0 {
         Err(io::Error::new(
@@ -1439,12 +1466,16 @@ mod tests {
             if !self.stuck {
                 syscall!(
                     BOOL,
-                    PostQueuedCompletionStatus(
-                        self.api.reactor.port.as_raw_handle().cast(),
-                        0,
-                        0,
-                        (&raw mut self.ov.base).cast()
-                    )
+                    // SAFETY: The port is open. The kernel does not access the `OVERLAPPED` of a
+                    // posted packet, which outlives the dispatch of the packet.
+                    unsafe {
+                        PostQueuedCompletionStatus(
+                            self.api.reactor.port.as_raw_handle().cast(),
+                            0,
+                            0,
+                            (&raw mut self.ov.base).cast(),
+                        )
+                    }
                 )
                 .unwrap();
             }
@@ -1497,7 +1528,9 @@ mod tests {
         for ov in [ptr::null_mut(), &raw mut foreign.base] {
             syscall!(
                 BOOL,
-                PostQueuedCompletionStatus(reactor.as_raw_handle().cast(), 0, 0, ov)
+                // SAFETY: The port is open. The kernel does not access the `OVERLAPPED` of a posted
+                // packet, which is null or outlives the dispatch of the packet.
+                unsafe { PostQueuedCompletionStatus(reactor.as_raw_handle().cast(), 0, 0, ov) }
             )
             .unwrap();
         }
@@ -1613,12 +1646,16 @@ mod tests {
         let mut ov = Box::new(Overlapped::new(2, 0));
         syscall!(
             BOOL,
-            PostQueuedCompletionStatus(
-                reactor.as_raw_handle().cast(),
-                0,
-                0,
-                (&raw mut ov.base).cast()
-            )
+            // SAFETY: The port is open. The kernel does not access the `OVERLAPPED` of a posted
+            // packet, which outlives the dispatch of the packet.
+            unsafe {
+                PostQueuedCompletionStatus(
+                    reactor.as_raw_handle().cast(),
+                    0,
+                    0,
+                    (&raw mut ov.base).cast(),
+                )
+            }
         )
         .unwrap();
 

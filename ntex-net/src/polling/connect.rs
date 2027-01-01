@@ -1,7 +1,7 @@
 use std::{cell::Cell, cell::RefCell, io, mem, os::fd::AsRawFd, os::fd::RawFd, rc::Rc};
 
 use ntex_io::Io;
-use ntex_rt::{Arbiter, syscall};
+use ntex_rt::Arbiter;
 use ntex_service::cfg::SharedCfg;
 use slab::Slab;
 use socket2::{SockAddr, Socket};
@@ -9,6 +9,7 @@ use socket2::{SockAddr, Socket};
 use super::stream::{Origin, StreamOps};
 use super::{Event, Handler, Key, Reactor, ReactorApi, TcpStream, UnixStream};
 use crate::channel::{self, Cancel, Receiver, Sender};
+use crate::helpers::syscall;
 
 #[derive(Clone)]
 pub(crate) struct ConnectOps(Rc<ConnectOpsInner>);
@@ -70,11 +71,10 @@ impl ConnectOps {
         uds: bool,
     ) -> Receiver<Io> {
         let result = loop {
-            match syscall!(libc::connect(
-                sock.as_raw_fd(),
-                addr.as_ptr().cast(),
-                addr.len()
-            )) {
+            match syscall!(
+                // SAFETY: `sock` is open, and `addr` points to an address of `addr.len()` bytes.
+                unsafe { libc::connect(sock.as_raw_fd(), addr.as_ptr().cast(), addr.len()) }
+            ) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 result => break result,
             }
@@ -166,13 +166,19 @@ impl Handler for ConnectOpsBatcher {
                 let mut err: libc::c_int = 0;
                 let mut err_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
 
-                let res = syscall!(libc::getsockopt(
-                    item.fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&raw mut err).cast(),
-                    &raw mut err_len
-                ));
+                let res = syscall!(
+                    // SAFETY: `item` owns the open socket. `err` and `err_len` are writable locals,
+                    // `err_len` is the size of `err`.
+                    unsafe {
+                        libc::getsockopt(
+                            item.fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&raw mut err).cast(),
+                            &raw mut err_len,
+                        )
+                    }
+                );
 
                 let res = if err == 0 {
                     res

@@ -4,6 +4,63 @@ use ntex_io::DriverWrites;
 use ntex_rt::{PollResult, Runtime};
 use socket2::Socket;
 
+/// Converts the failure sentinel of a Windows call to the last I/O error.
+///
+/// The `BOOL` form fails on zero, the `SOCKET` form on nonzero. The call needs
+/// its own `unsafe` block.
+#[cfg(windows)]
+macro_rules! syscall {
+    (BOOL, $e:expr) => {
+        $crate::helpers::syscall!(@check $e, ==)
+    };
+    (SOCKET, $e:expr) => {
+        $crate::helpers::syscall!(@check $e, !=)
+    };
+    (@check $e:expr, $op:tt) => {{
+        let res = $e;
+        if res $op 0 {
+            Err(::std::io::Error::last_os_error())
+        } else {
+            Ok(res)
+        }
+    }};
+}
+
+/// Converts a `-1` result of a Unix call to the last I/O error.
+///
+/// The `break` form retries interrupted calls and returns [`Poll::Pending`] for
+/// `WouldBlock` and `EINPROGRESS`, otherwise a ready result. The call needs its
+/// own `unsafe` block.
+///
+/// [`Poll::Pending`]: std::task::Poll::Pending
+#[cfg(unix)]
+macro_rules! syscall {
+    (break $e:expr) => {
+        loop {
+            match $crate::helpers::syscall!($e) {
+                Ok(n) => break ::std::task::Poll::Ready(Ok(n.cast_unsigned())),
+                Err(e)
+                    if e.kind() == ::std::io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(::libc::EINPROGRESS) =>
+                {
+                    break ::std::task::Poll::Pending;
+                }
+                Err(e) if e.kind() == ::std::io::ErrorKind::Interrupted => {}
+                Err(e) => break ::std::task::Poll::Ready(Err(e)),
+            }
+        }
+    };
+    ($e:expr) => {{
+        let res = $e;
+        if res == -1 {
+            Err(::std::io::Error::last_os_error())
+        } else {
+            Ok(res)
+        }
+    }};
+}
+pub(crate) use syscall;
+
 /// Polls the runtime, then sends the writes that its tasks scheduled.
 ///
 /// Native reactors send scheduled writes themselves, see [`DriverWrites`].
@@ -185,7 +242,10 @@ pub(crate) fn close_now(fd: std::os::fd::OwnedFd) {
     use std::os::fd::IntoRawFd;
 
     let fd = fd.into_raw_fd();
-    if let Err(err) = ntex_rt::syscall!(libc::close(fd)) {
+    if let Err(err) = syscall!(
+        // SAFETY: `into_raw_fd()` gave up the open descriptor, so it is closed once.
+        unsafe { libc::close(fd) }
+    ) {
         log::error!("Cannot close file descriptor ({fd:?}), {err:?}");
     }
 }

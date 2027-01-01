@@ -3,12 +3,12 @@ use std::{cell::Cell, cmp, io, mem, os, os::fd::AsRawFd, rc::Rc, task::Poll};
 
 use ntex_bytes::{BufMut, BytePages};
 use ntex_io::{IoContext, IoTaskStatus};
-use ntex_rt::{Arbiter, syscall};
+use ntex_rt::Arbiter;
 use slab::Slab;
 use socket2::Socket;
 
 use super::{Event, Handler, Key, PollMode, Reactor, ReactorApi};
-use crate::helpers::{MSG_NOSIGNAL, Queue};
+use crate::helpers::{MSG_NOSIGNAL, Queue, syscall};
 
 const MAX_WRITE_SIZE: usize = 256 * 1024;
 const MAX_WRITE_ITEMS: usize = 32;
@@ -700,9 +700,11 @@ impl StreamCtl {
                 // SAFETY: the stream entry owns the fd until this handle is dropped
                 unsafe { crate::helpers::with_sock_ref(fd, crate::helpers::drain_socket) };
             }
-            crate::helpers::shutdown_result(
-                syscall!(libc::shutdown(fd, libc::SHUT_RDWR)).map(|_| ()),
-            )
+            let res = syscall!(
+                // SAFETY: the stream entry owns the fd until this handle is dropped
+                unsafe { libc::shutdown(fd, libc::SHUT_RDWR) }
+            );
+            crate::helpers::shutdown_result(res.map(|_| ()))
         })
     }
 
@@ -844,7 +846,11 @@ impl StreamItem {
 
                 // `recv` instead of `read`, it skips the generic file layer and is
                 // cheaper on macOS
-                let result = syscall!(break libc::recv(fd, chunk_ptr.cast(), chunk_len, 0));
+                let result = syscall!(
+                    // SAFETY: The stream owns the open socket. `chunk` is exclusively borrowed
+                    // spare capacity, writable for `chunk_len` bytes.
+                    break unsafe { libc::recv(fd, chunk_ptr.cast(), chunk_len, 0) }
+                );
                 #[cfg(feature = "trace")]
                 log::trace!("{tag}: {fd:?}-Rdt sz() = {result:?}");
 
@@ -921,7 +927,8 @@ fn lingers(_: os::fd::RawFd) -> bool {
     false
 }
 
-/// Writes up to `MAX_WRITE_ITEMS` pages or `MAX_WRITE_SIZE` bytes of `wrt`.
+/// Writes up to `MAX_WRITE_ITEMS` pages or `MAX_WRITE_SIZE` bytes of `wrt` to
+/// the open socket `fd`.
 ///
 /// Returns the written bytes and the size of the attempted write, both are
 /// zero if `wrt` is empty. A write that would block writes zero bytes. A write
@@ -937,9 +944,15 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
         };
         let size = chunk.len();
         let res = if let Some(flags) = MSG_NOSIGNAL {
-            syscall!(break libc::send(fd, chunk.as_ptr().cast(), size, flags))
+            syscall!(
+                // SAFETY: The caller keeps `fd` open, `chunk` is a slice of `size` bytes.
+                break unsafe { libc::send(fd, chunk.as_ptr().cast(), size, flags) }
+            )
         } else {
-            syscall!(break libc::write(fd, chunk.as_ptr().cast(), size))
+            syscall!(
+                // SAFETY: The caller keeps `fd` open, `chunk` is a slice of `size` bytes.
+                break unsafe { libc::write(fd, chunk.as_ptr().cast(), size) }
+            )
         };
         (res, size)
     } else {
@@ -957,12 +970,19 @@ fn write_pages(fd: os::fd::RawFd, _tag: &str, wrt: &mut BytePages) -> io::Result
         let res = if let Some(flags) = MSG_NOSIGNAL {
             // SAFETY: an all-zero `msghdr` is valid, without an address or control data
             let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-            // `IoSlice` is ABI compatible with `iovec`
             msg.msg_iov = bufs.as_mut_ptr().cast();
             msg.msg_iovlen = num as _;
-            syscall!(break libc::sendmsg(fd, &raw const msg, flags))
+            syscall!(
+                // SAFETY: The caller keeps `fd` open. `msg` refers to the first `num` slices of
+                // `bufs`, which borrow pages of `wrt`; `IoSlice` is ABI compatible with `iovec`.
+                break unsafe { libc::sendmsg(fd, &raw const msg, flags) }
+            )
         } else {
-            syscall!(break libc::writev(fd, bufs.as_ptr().cast(), num as i32))
+            syscall!(
+                // SAFETY: The caller keeps `fd` open. The first `num` slices of `bufs` borrow pages
+                // of `wrt`; `IoSlice` is ABI compatible with `iovec`.
+                break unsafe { libc::writev(fd, bufs.as_ptr().cast(), num as i32) }
+            )
         };
         (res, size)
     };
