@@ -6,7 +6,7 @@
 use std::cell::UnsafeCell;
 use std::sync::{Arc, atomic::AtomicU8, atomic::Ordering};
 use std::task::{Context, Poll, ready};
-use std::{future::Future, mem, pin::Pin};
+use std::{future::Future, mem, pin::Pin, ptr};
 
 use atomic_waker::AtomicWaker;
 
@@ -61,19 +61,29 @@ impl<F: Future> Job<F> {
 
     /// Drops the pinned future in place, then publishes the new stage even on unwind.
     fn finish(&self, stage: Stage<F>) {
-        struct Complete<'a, F: Future>(&'a Job<F>);
+        /// Stores the new stage over the dropped one, then publishes completion.
+        struct Complete<'a, F: Future> {
+            job: &'a Job<F>,
+            stage: Stage<F>,
+        }
 
         impl<F: Future> Drop for Complete<'_, F> {
             fn drop(&mut self) {
-                self.0.complete();
+                let stage = mem::replace(&mut self.stage, Stage::Empty);
+                // SAFETY: before DONE, only the owner (or unpublished submitter) accesses
+                // the stage. The old stage is already dropped, also if its destructor
+                // panicked, so it is overwritten without dropping it again.
+                unsafe { ptr::write(self.job.stage.get(), stage) };
+                self.job.complete();
             }
         }
 
-        let _complete = Complete(self);
-        // SAFETY: before DONE, only the owner (or unpublished submitter) accesses
-        // the stage. Assignment drops the future in place and installs the new
-        // stage even if its destructor panics, before the guard publishes DONE.
-        unsafe { *self.stage.get() = stage };
+        let complete = Complete { job: self, stage };
+        // SAFETY: before DONE, only the owner (or unpublished submitter) accesses the
+        // stage, and it is initialized. The future is dropped in place, as pinning
+        // requires. The guard replaces the dropped stage before publishing DONE, even
+        // if the destructor panics, so nothing reads or drops it again.
+        unsafe { ptr::drop_in_place(complete.job.stage.get()) };
     }
 
     fn complete(&self) {
