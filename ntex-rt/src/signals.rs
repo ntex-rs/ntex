@@ -333,15 +333,15 @@ pub(crate) fn enable_fatal_signals() {
             signal::SigSet::empty(),
         );
         // SAFETY: `sig_segv` has the signal-handler ABI and only uses signal-safe operations.
-        unsafe {
-            match signal::sigaction(signal::SIGSEGV, &sig_action) {
-                Ok(prev) => _ = PREV_SIGSEGV.set(prev),
-                Err(_) => log::error!("Cannot install signal handler for SIGSEGV"),
-            }
-            match signal::sigaction(signal::SIGABRT, &sig_action) {
-                Ok(prev) => _ = PREV_SIGABRT.set(prev),
-                Err(_) => log::error!("Cannot install signal handler for SIGABRT"),
-            }
+        // The previous action may hold an invalid handler, it is only saved and restored.
+        match unsafe { signal::sigaction(signal::SIGSEGV, &sig_action) } {
+            Ok(prev) => _ = PREV_SIGSEGV.set(prev),
+            Err(_) => log::error!("Cannot install signal handler for SIGSEGV"),
+        }
+        // SAFETY: The same handler is installed, and the previous action is used the same way.
+        match unsafe { signal::sigaction(signal::SIGABRT, &sig_action) } {
+            Ok(prev) => _ = PREV_SIGABRT.set(prev),
+            Err(_) => log::error!("Cannot install signal handler for SIGABRT"),
         }
     });
 }
