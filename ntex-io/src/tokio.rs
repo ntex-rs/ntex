@@ -42,6 +42,18 @@ fn poll_write<F>(io: &Io<F>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Resul
     Poll::Ready(Ok(buf.len()))
 }
 
+fn poll_write_vectored<F>(
+    io: &Io<F>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    if bufs.iter().all(|buf| buf.is_empty()) {
+        return Poll::Ready(Ok(0));
+    }
+    ready!(io.poll_flush(cx, false))?;
+    Poll::Ready(io.with_write_src(|dst| io::Write::write_vectored(dst, bufs))?)
+}
+
 /// Reads application data from the connection.
 ///
 /// Buffered input is returned first. The read waits for the transport only
@@ -65,9 +77,11 @@ impl<F> AsyncRead for Io<F> {
 /// Writes application data through the connection's filter chain.
 ///
 /// A write waits while write backpressure is active, then buffers the whole
-/// slice. [`poll_flush`](AsyncWrite::poll_flush) waits until all buffered
-/// output is written. [`poll_shutdown`](AsyncWrite::poll_shutdown) closes the
-/// whole connection gracefully, see [`Io::poll_shutdown`].
+/// slice. A vectored write buffers all slices at once.
+///
+/// [`poll_flush`](AsyncWrite::poll_flush) waits until all buffered output is
+/// written. [`poll_shutdown`](AsyncWrite::poll_shutdown) closes the whole
+/// connection gracefully, see [`Io::poll_shutdown`].
 ///
 /// Reads and writes share one task waker, so drive both from the same task.
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
@@ -78,6 +92,18 @@ impl<F> AsyncWrite for Io<F> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         poll_write(Pin::into_ref(self).get_ref(), cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_vectored(Pin::into_ref(self).get_ref(), cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -110,6 +136,18 @@ impl AsyncWrite for IoBoxed {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         poll_write(&Pin::into_ref(self).get_ref().0, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_vectored(&Pin::into_ref(self).get_ref().0, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -272,6 +310,64 @@ mod tests {
         let data = client.read_any();
         assert_eq!(data.len(), 129);
         assert_eq!(data[128], b'b');
+    }
+
+    /// STATEMENT: A vectored write buffers all slices in one call, for `Io` and `IoBoxed`.
+    ///
+    /// HOW:
+    /// - Check `is_write_vectored` is `true`.
+    /// - Write three slices, one of them empty, with one `write_vectored` call
+    ///   and check it returns their total length.
+    /// - Flush and check the peer receives the slices in order.
+    #[ntex::test]
+    async fn vectored_write_takes_all_slices() {
+        async fn check<T: AsyncWrite + Unpin>(client: IoTest, mut io: T) {
+            client.remote_buffer_cap(1024);
+            assert!(io.is_write_vectored());
+
+            let bufs = [&b"head "[..], b"", b"body"].map(io::IoSlice::new);
+            assert_eq!(io.write_vectored(&bufs).await.unwrap(), 9);
+            io.flush().await.unwrap();
+            assert_eq!(client.read_any(), b"head body".as_ref());
+        }
+
+        let (client, server) = IoTest::create();
+        check(client, Io::new(server, SharedCfg::new("SRV"))).await;
+        let (client, server) = IoTest::create();
+        check(client, Io::new(server, SharedCfg::new("SRV")).boxed()).await;
+    }
+
+    /// STATEMENT: A vectored write waits while write backpressure is active,
+    /// unless it has nothing to write.
+    ///
+    /// HOW:
+    /// - Activate write backpressure, as in `write_respects_backpressure`.
+    /// - Check a vectored write with no slices and one with only an empty slice
+    ///   are ready with `0` on the first poll.
+    /// - Check a vectored write with data stays pending.
+    /// - Unblock the peer, flush, and check only the first write arrived.
+    #[ntex::test]
+    async fn vectored_write_respects_backpressure() {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(0);
+        let cfg = SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(64));
+        let mut io = Io::new(server, cfg);
+        io.write_all(&[b'a'; 128]).await.unwrap();
+
+        for bufs in [&[][..], &[io::IoSlice::new(b"")]] {
+            let write =
+                poll_fn(|cx| Poll::Ready(Pin::new(&mut io).poll_write_vectored(cx, bufs))).await;
+            assert!(matches!(write, Poll::Ready(Ok(0))));
+        }
+
+        let bufs = [&b"b"[..], b"c"].map(io::IoSlice::new);
+        let write =
+            poll_fn(|cx| Poll::Ready(Pin::new(&mut io).poll_write_vectored(cx, &bufs))).await;
+        assert!(write.is_pending());
+
+        client.remote_buffer_cap(1024);
+        AsyncWriteExt::flush(&mut io).await.unwrap();
+        assert_eq!(client.read_any(), [b'a'; 128].as_ref());
     }
 
     /// STATEMENT: Tokio shutdown gracefully closes the connection.
