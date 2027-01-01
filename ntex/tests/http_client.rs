@@ -852,11 +852,10 @@ async fn test_client_timeout() {
 /// - Assert a successful status and the complete `welcome!` body.
 #[ntex::test]
 async fn client_read_until_eof() {
-    let addr = ntex::server::TestServer::unused_addr();
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
 
     std::thread::spawn(move || {
-        let lst = std::net::TcpListener::bind(addr).unwrap();
-
         for stream in lst.incoming() {
             if let Ok(mut stream) = stream {
                 let mut b = [0; 1000];
@@ -872,7 +871,6 @@ async fn client_read_until_eof() {
             }
         }
     });
-    sleep(Millis(250)).await;
 
     // client request
     let req = Client::builder()
@@ -888,8 +886,8 @@ async fn client_read_until_eof() {
 
 /// Starts a raw server that answers every request with `response`, then closes.
 fn raw_server(response: &'static [u8]) -> std::net::SocketAddr {
-    let addr = ntex::server::TestServer::unused_addr();
-    let lst = std::net::TcpListener::bind(addr).unwrap();
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
     std::thread::spawn(move || {
         for mut stream in lst.incoming().flatten() {
             let mut b = [0; 1000];
@@ -1005,8 +1003,8 @@ async fn client_payload_poll_after_eof() {
 /// - Assert `PAYLOAD_TOO_LARGE` and the complete `too big!` response body.
 #[ntex::test]
 async fn client_early_response() {
-    let addr = ntex::server::TestServer::unused_addr();
-    let lst = std::net::TcpListener::bind(addr).unwrap();
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
     std::thread::spawn(move || {
         for mut stream in lst.incoming().flatten() {
             let mut b = [0; 1024];
@@ -1423,8 +1421,8 @@ type Captured = Arc<std::sync::Mutex<Vec<(usize, String)>>>;
 /// A request ends after its head and its `Content-Length` bytes, or after the
 /// last chunk of a chunked body. Each request is answered with an empty `200`.
 fn capture_server() -> (net::SocketAddr, Captured) {
-    let addr = ntex::server::TestServer::unused_addr();
-    let lst = std::net::TcpListener::bind(addr).unwrap();
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
     std::thread::spawn(move || {

@@ -4,7 +4,7 @@
 //! connected with `ConnectEx`, which leaves them only partially connected
 //! unless the connect context is updated), so teardown has to be checked for
 //! them as well.
-use std::{io::ErrorKind, io::Read, net, thread, time::Duration};
+use std::{io::ErrorKind, io::Read, net, sync::mpsc, thread, time::Duration};
 
 use ntex_bytes::BytePageSize;
 use ntex_io::IoConfig;
@@ -14,7 +14,8 @@ use ntex_service::cfg::SharedCfg;
 /// the connection when it is torn down.
 const PAYLOAD: usize = 64 * 1024 * 1024;
 
-/// How long the peer waits before it starts reading, so output backs up.
+/// How long the peer waits after the teardown before it starts reading, so output
+/// backs up and the client has time to act.
 const STALL: Duration = Duration::from_millis(400);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,15 +37,20 @@ fn cfg() -> SharedCfg {
         .build()
 }
 
-/// Accepts one connection, stalls, then reads until it ends and reports the
-/// byte count and how it ended. The read timeout keeps a connection that is
-/// never closed from hanging the test; it shows up as `TimedOut`.
+/// Accepts one connection, waits for the test to signal that it has torn down the
+/// connection, stalls, then reads until it ends and reports the byte count and how
+/// it ended. The read timeout keeps a connection that is never closed from hanging
+/// the test; it shows up as `TimedOut`.
 ///
 /// Linux copies the timeout from the listener to the accepted socket, macOS
 /// does not, so it is set on both. Setting it on the accepted socket races the
 /// client: once the connection has been reset, Linux rejects `setsockopt` with
 /// `EINVAL`, so that error is ignored.
-fn peer() -> (net::SocketAddr, oneshot::Receiver<(usize, Outcome)>) {
+fn peer() -> (
+    net::SocketAddr,
+    mpsc::Sender<()>,
+    oneshot::Receiver<(usize, Outcome)>,
+) {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -53,9 +59,11 @@ fn peer() -> (net::SocketAddr, oneshot::Receiver<(usize, Outcome)>) {
         .unwrap();
     let addr = lst.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
+    let (closed, wait_closed) = mpsc::channel();
     thread::spawn(move || {
         let (mut sock, _) = lst.accept().unwrap();
         let _ = sock.set_read_timeout(Some(TIMEOUT));
+        let _ = wait_closed.recv();
         thread::sleep(STALL);
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0;
@@ -71,7 +79,7 @@ fn peer() -> (net::SocketAddr, oneshot::Receiver<(usize, Outcome)>) {
         };
         let _ = tx.send((total, outcome));
     });
-    (addr, rx)
+    (addr, closed, rx)
 }
 
 /// STATEMENT: A graceful client close delivers all output and ends with a `FIN`.
@@ -81,11 +89,12 @@ fn peer() -> (net::SocketAddr, oneshot::Receiver<(usize, Outcome)>) {
 /// - Expect the peer to read all `PAYLOAD` bytes, then EOF.
 #[ntex::test]
 async fn client_graceful_close_delivers_and_closes() {
-    let (addr, rx) = peer();
+    let (addr, closed, rx) = peer();
     let io = ntex_net::tcp_connect(addr, cfg()).await.unwrap();
 
     io.encode_slice(&vec![7u8; PAYLOAD]).unwrap();
     io.close();
+    closed.send(()).unwrap();
 
     let (total, outcome) = rx.await.unwrap();
     assert_eq!(outcome, Outcome::Eof, "delivered {total} bytes");
@@ -100,12 +109,13 @@ async fn client_graceful_close_delivers_and_closes() {
 /// - Expect the peer to read fewer than `PAYLOAD` bytes, then `ConnectionReset`.
 #[ntex::test]
 async fn client_force_close_resets_connection() {
-    let (addr, rx) = peer();
+    let (addr, closed, rx) = peer();
     let io = ntex_net::tcp_connect(addr, cfg()).await.unwrap();
 
     io.encode_slice(&vec![7u8; PAYLOAD]).unwrap();
     ntex::time::sleep(Duration::from_millis(100)).await;
     io.terminate();
+    closed.send(()).unwrap();
 
     let (total, outcome) = rx.await.unwrap();
     assert_eq!(
@@ -123,11 +133,12 @@ async fn client_force_close_resets_connection() {
 /// - Expect the peer to read no data, then `ConnectionReset`.
 #[ntex::test]
 async fn client_force_close_idle_resets_connection() {
-    let (addr, rx) = peer();
+    let (addr, closed, rx) = peer();
     let io = ntex_net::tcp_connect(addr, cfg()).await.unwrap();
 
     ntex::time::sleep(Duration::from_millis(50)).await;
     io.terminate();
+    closed.send(()).unwrap();
 
     let (total, outcome) = rx.await.unwrap();
     assert_eq!(outcome, Outcome::Err(ErrorKind::ConnectionReset));
@@ -141,12 +152,13 @@ async fn client_force_close_idle_resets_connection() {
 /// - Expect the peer read to end with `ConnectionReset`.
 #[ntex::test]
 async fn client_drop_with_queued_output_resets_connection() {
-    let (addr, rx) = peer();
+    let (addr, closed, rx) = peer();
     let io = ntex_net::tcp_connect(addr, cfg()).await.unwrap();
 
     io.encode_slice(&vec![7u8; PAYLOAD]).unwrap();
     ntex::time::sleep(Duration::from_millis(100)).await;
     drop(io);
+    closed.send(()).unwrap();
 
     let (total, outcome) = rx.await.unwrap();
     assert_eq!(

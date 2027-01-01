@@ -384,7 +384,8 @@ impl CertStore {
         Self::system(location | CERT_STORE_READONLY_FLAG, name)
     }
 
-    fn system(flags: u32, name: &str) -> io::Result<Self> {
+    /// Opens an existing system store. `flags` contain its location.
+    pub(crate) fn system(flags: u32, name: &str) -> io::Result<Self> {
         let name = wide(name, "certificate store name")?;
         // SAFETY: the system provider takes a NUL terminated wide store name.
         Self::from_handle(unsafe {

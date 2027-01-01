@@ -66,7 +66,7 @@ async fn test_run() {
     use ntex::client;
 
     let client = client::Client::with_config(
-        ntex::SharedCfg::new("DBG").add(IoConfig::new().set_connect_timeout(30)),
+        ntex::SharedCfg::new("DBG").add(IoConfig::new().set_connect_timeout(Seconds(30))),
     );
 
     let host = format!("http://{addr}");
@@ -107,7 +107,7 @@ async fn client() -> ntex::client::Client {
         .unwrap()
         .build(
             SharedCfg::new("TEST")
-                .add(IoConfig::new().set_connect_timeout(30))
+                .add(IoConfig::new().set_connect_timeout(Seconds(30)))
                 .add(ntex::client::ClientConfig::new().set_response_timeout(Seconds(30))),
         )
 }
@@ -349,7 +349,7 @@ async fn test_acceptors() {
     );
 
     let client = ntex::client::Client::with_config(
-        SharedCfg::new("DBG").add(IoConfig::new().set_connect_timeout(30)),
+        SharedCfg::new("DBG").add(IoConfig::new().set_connect_timeout(Seconds(30))),
     );
     for _ in 0..8 {
         let response = client.get(format!("http://{addr}")).send().await.unwrap();

@@ -1191,7 +1191,8 @@ async fn test_tls12_renegotiation() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut buf = [0u8; 64];
         // SAFETY: `ssl` is the live `SSL` of `stream`, used only on this thread.
-        while unsafe { SSL_renegotiate_pending(ssl) } != 0 {
+        let pending = || unsafe { SSL_renegotiate_pending(ssl) } != 0;
+        while pending() {
             assert!(Instant::now() < deadline, "renegotiation is not completed");
             match stream.read(&mut buf) {
                 Err(e)

@@ -27,6 +27,8 @@ struct Counters {
     terminate: Arc<AtomicUsize>,
     stop: Arc<AtomicUsize>,
     shutdown: Arc<AtomicUsize>,
+    /// Started calls that panic.
+    panics: Arc<AtomicUsize>,
     items: Arc<Mutex<Vec<usize>>>,
     threads: Arc<Mutex<Vec<(usize, String)>>>,
     /// Ends of the calls (`"call"`) and of the service shutdowns (`"shutdown"`), in order.
@@ -132,6 +134,7 @@ impl Service<(), usize> for Srv {
 
     async fn call(&self, item: usize, _: Ctx<'_, Self, ()>) -> Result<(), ()> {
         if self.cfg.panic_on == Some(item) {
+            self.cfg.c.panics.fetch_add(1, Relaxed);
             self.block(item);
             panic!("item {item}");
         }
@@ -552,8 +555,9 @@ fn sys_allowed_cpus() -> Option<Vec<usize>> {
 /// - For `IncomingCpu` and `LeastLoaded`, start 2 CPU-pinned workers and process 3 rounds
 ///   of one item per allowed CPU.
 /// - For `LeastLoaded` or platforms without incoming CPU, expect no hits or misses.
-/// - Otherwise expect every item counted, each CPU always hit or always missed, and hit
-///   items handled by a single worker.
+/// - Otherwise expect every item counted, some hits, and the hit items of each CPU handled
+///   by a single worker. A worker that gets no CPU time is skipped and its items are moved,
+///   so a CPU can also miss, and moved items are not checked.
 #[ntex::test]
 async fn pool_incoming_cpu() {
     let cpus = allowed_cpus();
@@ -571,12 +575,20 @@ async fn pool_incoming_cpu() {
         wait_for(|| c.created.load(Relaxed) == 2).await;
 
         let mut total = 0;
+        let mut local = Vec::new();
         for round in 0..3 {
             for &cpu in &cpus {
-                // idle workers, the worker on the CPU is not busier
-                process(&h, round * 1000 + cpu).await;
+                let item = round * 1000 + cpu;
+                let prev = srv.metrics();
+                process(&h, item).await;
                 total += 1;
                 wait_for(|| c.items().len() == total).await;
+                let m = srv.metrics();
+                // an item queued at a blocked worker is moved to the other one
+                if m.incoming_cpu_hits > prev.incoming_cpu_hits && m.rescheduled == prev.rescheduled
+                {
+                    local.push(item);
+                }
             }
         }
 
@@ -592,26 +604,17 @@ async fn pool_incoming_cpu() {
             assert_eq!((hits, misses), (0, 0));
         } else {
             assert_eq!(hits + misses, total as u64);
-            // each CPU is always hit or always missed
-            assert!(hits >= 3 && hits % 3 == 0, "{hits}");
+            assert!(!local.is_empty());
             let threads = c.threads();
-            let mut local = 0;
             for &cpu in &cpus {
-                let mut names: Vec<_> = threads
+                let workers: HashSet<_> = threads
                     .iter()
-                    .filter(|(item, _)| item % 1000 == cpu)
+                    .filter(|(item, _)| item % 1000 == cpu && local.contains(item))
                     .map(|(_, name)| name)
                     .collect();
-                names.dedup();
-                if names.len() == 1 {
-                    local += 3;
-                }
+                // with one CPU, both workers are placed on it
+                assert!(cpus.len() < 2 || workers.len() <= 1, "{cpu} {threads:?}");
             }
-            // with one CPU, both workers are placed on it
-            assert!(
-                cpus.len() < 2 || local >= hits,
-                "{local} {hits} {threads:?}"
-            );
         }
         srv.stop(false).await;
     }
@@ -1398,7 +1401,7 @@ async fn worker_stop_waits_for_call() {
 /// HOW:
 /// - Start a worker that blocks its thread for 200 ms on item 1, then panics, and wait
 ///   until it is `Available`.
-/// - Send item 1 and stop the worker with a 30 s timeout.
+/// - Send item 1, wait until its call has started and stop the worker with a 30 s timeout.
 /// - Expect `true` within 5 s, and no service shutdown.
 #[ntex::test]
 async fn worker_stop_during_panic() {
@@ -1410,6 +1413,7 @@ async fn worker_stop_during_panic() {
     let (mut wrk, h) = worker("wrk:panic", cfg);
     assert_eq!(wrk.wait_for_status().await, WorkerStatus::Available);
     assert!(h.send(&wrk, 1).is_ok());
+    wait_for(|| c.panics.load(Relaxed) == 1).await;
     let stopped = ntex::time::timeout(Millis(5000), wrk.stop(Millis(30_000))).await;
     assert_eq!(stopped, Ok(true));
     assert_eq!(c.shutdown.load(Relaxed), 0);

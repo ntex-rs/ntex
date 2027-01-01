@@ -459,6 +459,7 @@ fn panicking_arbiter_cleanup_aborts() {
     }
 
     if let Ok(case) = std::env::var(CHILD) {
+        crate::testing::disable_crash_reports();
         System::new("arb-panic", CatchRunner).block_on(async move {
             let mut arb = Arbiter::with_name("panics".to_string());
             let on_stop = case == "on_stop";

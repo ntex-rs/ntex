@@ -1,6 +1,6 @@
 # Changes
 
-## [4.12.0] - 2026-12-31
+## [4.12.0] - 2027-01-01
 
 * Add `IoContext::read_closed()` and `IoRef::is_read_closed()`. A transport can
   report that the peer closed its sending side while reads are paused

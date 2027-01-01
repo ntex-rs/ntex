@@ -521,11 +521,11 @@ async fn test_configure_error() {
         .await;
     assert_eq!(res.err().unwrap().to_string(), "config failed");
 
-    let addr = TestServer::unused_addr();
+    // keeps the address in use
+    let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
     let res = build()
         .configure(async move |cfg| {
-            let _lst = net::TcpListener::bind(addr)?;
-            // the address is in use
             cfg.bind("addr", addr)?;
             Ok(())
         })
@@ -2382,7 +2382,8 @@ async fn test_reuseport_pause_resume() {
 /// HOW:
 /// - Start one worker with `LoadBalancing::Reuseport` and
 ///   `max_connections(1)`.
-/// - Open a connection and check that it echoes.
+/// - Open a connection and check that it echoes; without worker-side accept,
+///   wait until the accept thread has paused the listener.
 /// - Open a second connection that sends a message, and check that it gets
 ///   no reply and is not accepted within 300 ms; with worker-side accept,
 ///   check that it waits in the kernel's accept queue.
@@ -2406,6 +2407,10 @@ async fn test_reuseport_max_connections() {
 
     let first = send_hello(addr).await;
     recv_hello(&first).await;
+    if !reuseport_active() {
+        // the worker's limit reaches the accept thread asynchronously
+        wait_for(|| srv.metrics().listeners[0].pauses == 1).await;
+    }
 
     let second = send_hello(addr).await;
     let res = ntex::time::timeout(Millis(300), second.recv(&BytesCodec)).await;
@@ -2722,9 +2727,9 @@ async fn test_reuseport_cbpf_steers_to_pinned_worker() {
         .unwrap()
         .run();
     wait_ready(&srv).await;
-
+    // the server is ready once one worker is
+    wait_for(|| started.lock().unwrap().len() == workers).await;
     let cpus = started.lock().unwrap().clone();
-    assert_eq!(cpus.len(), workers);
 
     let probe = |cpu: usize| {
         std::thread::spawn(move || {

@@ -468,6 +468,7 @@ fn spawn_notify_panic_aborts() {
     }
 
     if let Ok(case) = std::env::var(CHILD) {
+        crate::testing::disable_crash_reports();
         let rt = Runtime::new(Box::new(PanicNotify));
         if case == "remote" {
             let handle = rt.handle();
@@ -1341,6 +1342,7 @@ fn shutdown_second_panic_aborts() {
     }
 
     if let Ok(case) = std::env::var(CHILD) {
+        crate::testing::disable_crash_reports();
         let rt = new_rt();
         match case.as_str() {
             // two cleanup panics
@@ -2396,6 +2398,7 @@ fn id_exhaustion_aborts() {
     const CHILD: &str = "NTEX_RT_ID_EXHAUSTION_CHILD";
 
     if let Ok(case) = std::env::var(CHILD) {
+        crate::testing::disable_crash_reports();
         if case == "runtime" {
             crate::rt::wake::set_runtime_index(u16::MAX - 1);
             let _rt = new_rt();

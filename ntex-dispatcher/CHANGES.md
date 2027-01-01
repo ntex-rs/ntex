@@ -1,6 +1,6 @@
 # Changes
 
-## [4.8.0] - 2026-12-31
+## [4.8.0] - 2027-01-01
 
 * Stop a paused dispatcher if its service does not become ready within
   `IoConfig::read_closed_timeout()` after the peer closed its sending side. Such a

@@ -475,8 +475,7 @@ pub(crate) mod testing {
     #[cfg(windows)]
     struct Import {
         store: &'static str,
-        thumbprint: String,
-        delete_key: bool,
+        sha1: [u8; 20],
     }
 
     #[cfg(windows)]
@@ -509,8 +508,7 @@ pub(crate) mod testing {
                 std::fs::write(&path, pfx).unwrap();
                 installed.imports.push(Import {
                     store: "My",
-                    thumbprint: hex::encode_upper(cert.sha1()),
-                    delete_key: true,
+                    sha1: *cert.sha1(),
                 });
                 write!(
                     script,
@@ -525,8 +523,7 @@ pub(crate) mod testing {
                 std::fs::write(&path, cert.der()).unwrap();
                 installed.imports.push(Import {
                     store,
-                    thumbprint: hex::encode_upper(cert.sha1()),
-                    delete_key: false,
+                    sha1: *cert.sha1(),
                 });
                 write!(
                     script,
@@ -539,34 +536,79 @@ pub(crate) mod testing {
             assert!(powershell(&script));
             installed
         }
+    }
 
-        /// Removes `cert` on drop without deleting its key, for a key that is already gone.
-        pub(crate) fn key_deleted(&mut self, cert: &crate::x509::Certificate) {
-            let thumbprint = hex::encode_upper(cert.sha1());
-            for import in &mut self.imports {
-                if import.thumbprint == thumbprint {
-                    import.delete_key = false;
-                }
-            }
+    #[cfg(windows)]
+    impl Import {
+        /// Deletes the certificate and its key. Returns `true` if the store doesn't have the
+        /// certificate, so only a second call confirms the deletion.
+        fn remove(&self) -> bool {
+            use windows_sys::Win32::Security::Cryptography::{
+                CERT_SYSTEM_STORE_CURRENT_USER, CertDeleteCertificateFromStore,
+                CertDuplicateCertificateContext,
+            };
+
+            let store =
+                crate::win::CertStore::system(CERT_SYSTEM_STORE_CURRENT_USER, self.store).unwrap();
+            let Some(cert) = store.find_sha1(&self.sha1) else {
+                return true;
+            };
+            delete_key(&cert);
+            // SAFETY: the context is live, and the call releases the duplicate.
+            unsafe {
+                CertDeleteCertificateFromStore(CertDuplicateCertificateContext(cert.as_ptr()))
+            };
+            false
         }
+    }
+
+    /// Deletes the private key of a certificate in a user store. The key provider info stays
+    /// on the certificate. Returns `false` if there is no key.
+    #[cfg(windows)]
+    pub(crate) fn delete_key(cert: &crate::win::Cert) -> bool {
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG,
+            CryptAcquireCertificatePrivateKey, NCryptDeleteKey,
+        };
+
+        let (mut key, mut spec, mut free) = (0, 0, 0);
+        // SAFETY: the context is live and the out pointers are valid.
+        let ok = unsafe {
+            CryptAcquireCertificatePrivateKey(
+                cert.as_ptr(),
+                CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+                std::ptr::null(),
+                &raw mut key,
+                &raw mut spec,
+                &raw mut free,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        assert!(free != 0);
+        // SAFETY: the caller owns the key handle, and deleting the key frees it.
+        assert_eq!(unsafe { NCryptDeleteKey(key, 0) }, 0);
+        true
     }
 
     #[cfg(windows)]
     impl Drop for UserCerts {
         fn drop(&mut self) {
-            use std::fmt::Write;
-
-            let mut script = String::new();
-            for import in &self.imports {
-                let delete_key = if import.delete_key { " -DeleteKey" } else { "" };
-                let _ = write!(
-                    script,
-                    "Remove-Item Cert:\\CurrentUser\\{}\\{}{delete_key};",
-                    import.store, import.thumbprint
-                );
-            }
-            powershell(&script);
             let _ = std::fs::remove_dir_all(&self.dir);
+            // On CI a certificate was sometimes still in the store after a removal without an
+            // error, so repeat until a newly opened store doesn't have it.
+            for _ in 0..50 {
+                self.imports.retain(|import| !import.remove());
+                if self.imports.is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                std::thread::panicking(),
+                "certificates are still in the user's stores"
+            );
         }
     }
 

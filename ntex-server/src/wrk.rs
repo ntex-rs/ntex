@@ -1597,7 +1597,10 @@ pub(crate) mod tests {
 
         assert!(h[0].send(&wrk, CLOSE).is_ok());
         assert!(h[1].send(&wrk, 100 + CLOSE).is_ok());
-        assert_eq!((recv(&rx), recv(&rx)), (CLOSE, 100 + CLOSE));
+        // the endpoints are served in turn, either may be first
+        let mut items = [recv(&rx), recv(&rx)];
+        items.sort_unstable();
+        assert_eq!(items, [CLOSE, 100 + CLOSE]);
         wait_until(&mut wrk, |w| !w.is_key_ready(0) && !w.is_key_ready(1)).await;
         assert_eq!(wrk.status(), WorkerStatus::Available);
 

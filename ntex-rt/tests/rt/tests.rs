@@ -174,6 +174,7 @@ fn failed_scheduler_notification_aborts() {
             }
             fn flush(&self) {}
         }
+        crate::testing::disable_crash_reports();
         log::set_logger(&Logger).unwrap();
         log::set_max_level(log::LevelFilter::Error);
         let rt = Runtime::new(Box::new(FailNotify {
