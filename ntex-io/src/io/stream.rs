@@ -6,9 +6,7 @@ use ntex_util::future::Either;
 
 use crate::{Base, Decoded, DecodedItems, IoStatusUpdate, RecvError};
 
-use super::Io;
-#[cfg(doc)]
-use super::IoRef;
+use super::{Io, IoRef};
 
 impl<F> Io<F> {
     /// Reads and decodes the next item.
@@ -280,35 +278,7 @@ impl<F> Io<F> {
     ///   stays decodable through [`IoRef::decode`] and [`IoRef::with_read_dst`].
     /// - `Poll::Ready(Err(e))` with the connection error.
     pub fn poll_read_more(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
-        let st = self.st();
-
-        if st.flags.is_peer_gone() {
-            if let Some(err) = st.error() {
-                Poll::Ready(Err(err))
-            } else {
-                Poll::Ready(Ok(None))
-            }
-        } else {
-            let ready = st.flags.is_read_ready();
-
-            if st.flags.is_read_eof() && !ready {
-                return Poll::Ready(Ok(None));
-            }
-
-            // The caller asks for more input, so reads must not stay paused
-            if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
-                // Reported input is marked undecoded, not consumed: the
-                // caller has not decoded it, and `poll_read_notify` discards
-                // this result
-                st.restart_read_task();
-            }
-            if ready {
-                Poll::Ready(Ok(Some(())))
-            } else {
-                st.dispatch_task.register(cx.waker());
-                Poll::Pending
-            }
-        }
+        self.io_ref().poll_read_more(cx)
     }
 
     #[inline]
@@ -318,31 +288,7 @@ impl<F> Io<F> {
     /// reads are resumed through [`poll_read_more`](Self::poll_read_more),
     /// which also releases read backpressure.
     pub fn poll_read_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
-        let st = self.st();
-        if st.flags.is_peer_gone() {
-            if let Some(err) = st.error() {
-                Poll::Ready(Err(err))
-            } else {
-                Poll::Ready(Ok(None))
-            }
-        } else if st.flags.is_read_eof() {
-            let notified = st.flags.take_read_notified();
-            if notified && st.flags.is_read_ready() {
-                Poll::Ready(Ok(Some(())))
-            } else {
-                Poll::Ready(Ok(None))
-            }
-        } else if st.flags.take_read_notified() {
-            Poll::Ready(Ok(Some(())))
-        } else {
-            st.flags.set_read_notify();
-            // Resume paused reads. The result is ignored: buffered input
-            // does not complete this wait, and EOF and close are handled
-            // above.
-            let _ = self.poll_read_more(cx);
-            st.dispatch_task.register(cx.waker());
-            Poll::Pending
-        }
+        self.io_ref().poll_read_notify(cx)
     }
 
     #[inline]
@@ -405,42 +351,7 @@ impl<F> Io<F> {
     where
         U: Decoder,
     {
-        let st = self.st();
-        if !st.flags.is_recv_ready() {
-            // `decode_item` clears read readiness too; this is for the early
-            // returns, which do not decode, so the input is marked undecoded
-            st.flags.unset_read_ready_undecoded();
-
-            if !st.flags.is_peer_gone() {
-                if st.flags.check_dispatcher_timeout() {
-                    return Err(RecvError::Timeout);
-                } else if st.flags.is_wr_backpressure() {
-                    return Err(RecvError::WriteBackpressure);
-                }
-            }
-        }
-
-        let decoded = self
-            .decode_item(codec)
-            .map_err(|err| RecvError::Decoder(err))?;
-
-        if decoded.item.is_some() {
-            Ok(decoded)
-        } else if st.flags.is_peer_gone() {
-            Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
-        } else {
-            match self.poll_read_more(cx) {
-                Poll::Pending | Poll::Ready(Ok(Some(()))) => {
-                    #[cfg(feature = "trace")]
-                    if decoded.remains != 0 {
-                        log::trace!("{}: Not enough data to decode next frame", self.tag());
-                    }
-                    Ok(decoded)
-                }
-                Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
-                Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
-            }
-        }
+        self.io_ref().poll_recv_decode(codec, cx)
     }
 
     #[inline]
@@ -462,48 +373,7 @@ impl<F> Io<F> {
     where
         U: Decoder,
     {
-        let st = self.st();
-        if !st.flags.is_recv_ready() {
-            st.flags.unset_read_ready_undecoded();
-
-            if !st.flags.is_peer_gone() {
-                if st.flags.check_dispatcher_timeout() {
-                    return Err(RecvError::Timeout);
-                } else if st.flags.is_wr_backpressure() {
-                    return Err(RecvError::WriteBackpressure);
-                }
-            }
-        }
-
-        let decoded = self
-            .decode_items(codec, dst, max)
-            .map_err(|err| RecvError::Decoder(err))?;
-
-        if decoded.items != 0 {
-            Ok(decoded)
-        } else if st.flags.is_peer_gone() {
-            Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
-        } else {
-            match self.poll_read_more(cx) {
-                Poll::Pending | Poll::Ready(Ok(Some(()))) => Ok(decoded),
-                Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
-                Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
-            }
-        }
-    }
-
-    /// Returns an `UnexpectedEof` error if the peer sent EOF in the middle of
-    /// a frame.
-    fn truncated(&self) -> Option<io::Error> {
-        let st = self.st();
-        if st.flags.is_read_eof() && st.buffer.read_dst_size() != 0 {
-            Some(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "bytes remaining on stream",
-            ))
-        } else {
-            None
-        }
+        self.io_ref().poll_recv_decode_items(codec, dst, max, cx)
     }
 
     #[inline]
@@ -526,42 +396,7 @@ impl<F> Io<F> {
     /// A filter error while processing queued output fails the filter chain
     /// and ends the connection. The error is returned.
     pub fn poll_flush(&self, cx: &mut Context<'_>, full: bool) -> Poll<io::Result<()>> {
-        let st = self.st();
-
-        // A failed chain ends the connection, so `consolidate_write_state`
-        // returns the error
-        if let Err(e) = st.buffer.process_write_buf_force(self) {
-            self.fail_filters(e);
-        }
-        self.consolidate_write_state(false)?;
-
-        let len = st.write_outstanding();
-        if len > 0 {
-            if st.flags.is_peer_gone() {
-                return Poll::Ready(Err(st.error_or_disconnected()));
-            } else if full {
-                st.flags.set_wants_write_flush();
-                st.dispatch_task.register(cx.waker());
-                return Poll::Pending;
-            } else if st.flags.is_wr_backpressure() {
-                if !st.should_disable_wr_backpressure(len) {
-                    st.dispatch_task.register(cx.waker());
-                    return Poll::Pending;
-                }
-            } else if st.is_wr_backpressure_needed(len) {
-                st.set_wr_backpressure();
-                st.dispatch_task.register(cx.waker());
-                return Poll::Pending;
-            }
-        }
-        // The flush flag is still set only if all output was written before the
-        // connection ended, discarding output clears it
-        if st.flags.is_peer_gone() && !st.flags.is_write_flush() {
-            Poll::Ready(Err(st.error_or_disconnected()))
-        } else {
-            st.unset_wr_backpressure_and_flush();
-            Poll::Ready(Ok(()))
-        }
+        self.io_ref().poll_flush(cx, full)
     }
 
     #[inline]
@@ -570,37 +405,7 @@ impl<F> Io<F> {
     /// Returns `Poll::Ready` only after the transport has closed the
     /// connection, not when filter shutdown or flushing finishes.
     pub fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let st = self.st();
-
-        if st.flags.is_closed() {
-            if let Some(err) = st.error() {
-                Poll::Ready(Err(err))
-            } else {
-                Poll::Ready(Ok(()))
-            }
-        } else {
-            st.start_shutdown();
-            // Reads keep running during shutdown, so the transport can see a
-            // peer EOF and filters can finish their shutdown handshake.
-            // `BUF_R_READY` stays set: it marks input the dispatcher has not
-            // consumed yet.
-            //
-            // Only the pause is cleared. Backpressure means the read buffer is
-            // full, and shutdown must respect it. Clearing it on every poll
-            // would let a peer that keeps sending grow the buffer without
-            // bound. It would also hide the blocked shutdown that
-            // `poll_filters_shutdown` detects through this flag.
-            //
-            // The tasks are woken only when their state changes;
-            // `start_shutdown` wakes both. Waking them on every poll would let
-            // a caller that is polled spuriously keep the runtime busy, and
-            // compio would then never poll for I/O completions.
-            if st.flags.is_read_paused() {
-                st.resume_read_task();
-            }
-            st.dispatch_task.register(cx.waker());
-            Poll::Pending
-        }
+        self.io_ref().poll_shutdown(cx)
     }
 
     #[inline]
@@ -627,12 +432,7 @@ impl<F> Io<F> {
     /// [`IoRef::is_read_closed`] after every `Pending`, the peer may also have
     /// closed before the pause.
     pub fn poll_read_pause(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
-        let st = self.st();
-        if !st.flags.is_read_paused() {
-            st.wake_read_task();
-            st.flags.set_read_paused();
-        }
-        self.poll_status_update(cx)
+        self.io_ref().poll_read_pause(cx)
     }
 
     #[inline]
@@ -646,22 +446,7 @@ impl<F> Io<F> {
     ///   backpressure and returns `Pending`, the same threshold as
     ///   [`poll_flush`](Self::poll_flush).
     pub fn poll_status_update(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
-        let st = self.st();
-        st.dispatch_task.register(cx.waker());
-        if st.flags.is_peer_gone() {
-            Poll::Ready(IoStatusUpdate::PeerGone(st.error()))
-        } else if st.flags.check_dispatcher_timeout() {
-            Poll::Ready(IoStatusUpdate::Timeout)
-        } else if st.flags.is_wr_backpressure() {
-            if st.should_disable_wr_backpressure(st.write_outstanding()) {
-                st.unset_wr_backpressure();
-                Poll::Pending
-            } else {
-                Poll::Ready(IoStatusUpdate::WriteBackpressure)
-            }
-        } else {
-            Poll::Pending
-        }
+        self.io_ref().poll_status_update(cx)
     }
 
     #[inline]
@@ -695,7 +480,8 @@ where
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.io.poll_recv(self.codec, cx) {
-            Poll::Ready(Err(RecvError::WriteBackpressure)) => match self.io.recv_flush(cx) {
+            Poll::Ready(Err(RecvError::WriteBackpressure)) => match self.io.io_ref().recv_flush(cx)
+            {
                 Some(err) => Poll::Ready(Err(RecvError::PeerGone(Some(err)))),
                 None => Poll::Pending,
             },
@@ -737,7 +523,7 @@ where
         {
             Ok(decoded) if decoded.items == 0 => Poll::Pending,
             Ok(decoded) => Poll::Ready(Ok(decoded.items)),
-            Err(RecvError::WriteBackpressure) => match this.io.recv_flush(cx) {
+            Err(RecvError::WriteBackpressure) => match this.io.io_ref().recv_flush(cx) {
                 Some(err) => Poll::Ready(Err(RecvError::PeerGone(Some(err)))),
                 None => Poll::Pending,
             },
@@ -746,7 +532,273 @@ where
     }
 }
 
-impl<F> Io<F> {
+// The polling methods of `Io`. They do not depend on the filter type, keeping
+// them here avoids a copy for every filter.
+impl IoRef {
+    #[inline]
+    fn poll_read_more(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
+        let st = &self.0;
+
+        if st.flags.is_peer_gone() {
+            if let Some(err) = st.error() {
+                Poll::Ready(Err(err))
+            } else {
+                Poll::Ready(Ok(None))
+            }
+        } else {
+            let ready = st.flags.is_read_ready();
+
+            if st.flags.is_read_eof() && !ready {
+                return Poll::Ready(Ok(None));
+            }
+
+            // The caller asks for more input, so reads must not stay paused
+            if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
+                // Reported input is marked undecoded, not consumed: the
+                // caller has not decoded it, and `poll_read_notify` discards
+                // this result
+                st.restart_read_task();
+            }
+            if ready {
+                Poll::Ready(Ok(Some(())))
+            } else {
+                st.dispatch_task.register(cx.waker());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_read_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
+        let st = &self.0;
+        if st.flags.is_peer_gone() {
+            if let Some(err) = st.error() {
+                Poll::Ready(Err(err))
+            } else {
+                Poll::Ready(Ok(None))
+            }
+        } else if st.flags.is_read_eof() {
+            let notified = st.flags.take_read_notified();
+            if notified && st.flags.is_read_ready() {
+                Poll::Ready(Ok(Some(())))
+            } else {
+                Poll::Ready(Ok(None))
+            }
+        } else if st.flags.take_read_notified() {
+            Poll::Ready(Ok(Some(())))
+        } else {
+            st.flags.set_read_notify();
+            // Resume paused reads. The result is ignored: buffered input
+            // does not complete this wait, and EOF and close are handled
+            // above.
+            let _ = self.poll_read_more(cx);
+            st.dispatch_task.register(cx.waker());
+            Poll::Pending
+        }
+    }
+
+    fn poll_recv_decode<U>(
+        &self,
+        codec: &U,
+        cx: &mut Context<'_>,
+    ) -> Result<Decoded<U::Item>, RecvError<U>>
+    where
+        U: Decoder,
+    {
+        let st = &self.0;
+        if !st.flags.is_recv_ready() {
+            // `decode_item` clears read readiness too; this is for the early
+            // returns, which do not decode, so the input is marked undecoded
+            st.flags.unset_read_ready_undecoded();
+
+            if !st.flags.is_peer_gone() {
+                if st.flags.check_dispatcher_timeout() {
+                    return Err(RecvError::Timeout);
+                } else if st.flags.is_wr_backpressure() {
+                    return Err(RecvError::WriteBackpressure);
+                }
+            }
+        }
+
+        let decoded = self
+            .decode_item(codec)
+            .map_err(|err| RecvError::Decoder(err))?;
+
+        if decoded.item.is_some() {
+            Ok(decoded)
+        } else if st.flags.is_peer_gone() {
+            Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
+        } else {
+            match self.poll_read_more(cx) {
+                Poll::Pending | Poll::Ready(Ok(Some(()))) => {
+                    #[cfg(feature = "trace")]
+                    if decoded.remains != 0 {
+                        log::trace!("{}: Not enough data to decode next frame", self.tag());
+                    }
+                    Ok(decoded)
+                }
+                Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
+                Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
+            }
+        }
+    }
+
+    fn poll_recv_decode_items<U>(
+        &self,
+        codec: &U,
+        dst: &mut Vec<U::Item>,
+        max: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<DecodedItems, RecvError<U>>
+    where
+        U: Decoder,
+    {
+        let st = &self.0;
+        if !st.flags.is_recv_ready() {
+            st.flags.unset_read_ready_undecoded();
+
+            if !st.flags.is_peer_gone() {
+                if st.flags.check_dispatcher_timeout() {
+                    return Err(RecvError::Timeout);
+                } else if st.flags.is_wr_backpressure() {
+                    return Err(RecvError::WriteBackpressure);
+                }
+            }
+        }
+
+        let decoded = self
+            .decode_items(codec, dst, max)
+            .map_err(|err| RecvError::Decoder(err))?;
+
+        if decoded.items != 0 {
+            Ok(decoded)
+        } else if st.flags.is_peer_gone() {
+            Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
+        } else {
+            match self.poll_read_more(cx) {
+                Poll::Pending | Poll::Ready(Ok(Some(()))) => Ok(decoded),
+                Poll::Ready(Err(e)) => Err(RecvError::PeerGone(Some(e))),
+                Poll::Ready(Ok(None)) => Err(RecvError::PeerGone(self.truncated())),
+            }
+        }
+    }
+
+    /// Returns an `UnexpectedEof` error if the peer sent EOF in the middle of
+    /// a frame.
+    fn truncated(&self) -> Option<io::Error> {
+        let st = &self.0;
+        if st.flags.is_read_eof() && st.buffer.read_dst_size() != 0 {
+            Some(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "bytes remaining on stream",
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn poll_flush(&self, cx: &mut Context<'_>, full: bool) -> Poll<io::Result<()>> {
+        let st = &self.0;
+
+        // A failed chain ends the connection, so `consolidate_write_state`
+        // returns the error
+        if let Err(e) = st.buffer.process_write_buf_force(self) {
+            self.fail_filters(e);
+        }
+        self.consolidate_write_state(false)?;
+
+        let len = st.write_outstanding();
+        if len > 0 {
+            if st.flags.is_peer_gone() {
+                return Poll::Ready(Err(st.error_or_disconnected()));
+            } else if full {
+                st.flags.set_wants_write_flush();
+                st.dispatch_task.register(cx.waker());
+                return Poll::Pending;
+            } else if st.flags.is_wr_backpressure() {
+                if !st.should_disable_wr_backpressure(len) {
+                    st.dispatch_task.register(cx.waker());
+                    return Poll::Pending;
+                }
+            } else if st.is_wr_backpressure_needed(len) {
+                st.set_wr_backpressure();
+                st.dispatch_task.register(cx.waker());
+                return Poll::Pending;
+            }
+        }
+        // The flush flag is still set only if all output was written before the
+        // connection ended, discarding output clears it
+        if st.flags.is_peer_gone() && !st.flags.is_write_flush() {
+            Poll::Ready(Err(st.error_or_disconnected()))
+        } else {
+            st.unset_wr_backpressure_and_flush();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let st = &self.0;
+
+        if st.flags.is_closed() {
+            if let Some(err) = st.error() {
+                Poll::Ready(Err(err))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        } else {
+            st.start_shutdown();
+            // Reads keep running during shutdown, so the transport can see a
+            // peer EOF and filters can finish their shutdown handshake.
+            // `BUF_R_READY` stays set: it marks input the dispatcher has not
+            // consumed yet.
+            //
+            // Only the pause is cleared. Backpressure means the read buffer is
+            // full, and shutdown must respect it. Clearing it on every poll
+            // would let a peer that keeps sending grow the buffer without
+            // bound. It would also hide the blocked shutdown that
+            // `poll_filters_shutdown` detects through this flag.
+            //
+            // The tasks are woken only when their state changes;
+            // `start_shutdown` wakes both. Waking them on every poll would let
+            // a caller that is polled spuriously keep the runtime busy, and
+            // compio would then never poll for I/O completions.
+            if st.flags.is_read_paused() {
+                st.resume_read_task();
+            }
+            st.dispatch_task.register(cx.waker());
+            Poll::Pending
+        }
+    }
+
+    #[inline]
+    fn poll_read_pause(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
+        let st = &self.0;
+        if !st.flags.is_read_paused() {
+            st.wake_read_task();
+            st.flags.set_read_paused();
+        }
+        self.poll_status_update(cx)
+    }
+
+    #[inline]
+    fn poll_status_update(&self, cx: &mut Context<'_>) -> Poll<IoStatusUpdate> {
+        let st = &self.0;
+        st.dispatch_task.register(cx.waker());
+        if st.flags.is_peer_gone() {
+            Poll::Ready(IoStatusUpdate::PeerGone(st.error()))
+        } else if st.flags.check_dispatcher_timeout() {
+            Poll::Ready(IoStatusUpdate::Timeout)
+        } else if st.flags.is_wr_backpressure() {
+            if st.should_disable_wr_backpressure(st.write_outstanding()) {
+                st.unset_wr_backpressure();
+                Poll::Pending
+            } else {
+                Poll::Ready(IoStatusUpdate::WriteBackpressure)
+            }
+        } else {
+            Poll::Pending
+        }
+    }
+
     /// Polls a flush for [`RecvItem`] and [`RecvBatch`] under write
     /// backpressure, returning the flush error.
     ///
