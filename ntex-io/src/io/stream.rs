@@ -301,13 +301,8 @@ impl<F> Io<F> {
                 // caller has not decoded it, and `poll_read_notify` discards
                 // this result
                 st.restart_read_task();
-                if ready {
-                    Poll::Ready(Ok(Some(())))
-                } else {
-                    st.dispatch_task.register(cx.waker());
-                    Poll::Pending
-                }
-            } else if ready {
+            }
+            if ready {
                 Poll::Ready(Ok(Some(())))
             } else {
                 st.dispatch_task.register(cx.waker());
@@ -324,7 +319,7 @@ impl<F> Io<F> {
     /// which also releases read backpressure.
     pub fn poll_read_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<Option<()>>> {
         let st = self.st();
-        if st.flags.is_stopping_or_terminating() {
+        if st.flags.is_peer_gone() {
             if let Some(err) = st.error() {
                 Poll::Ready(Err(err))
             } else {
@@ -416,8 +411,7 @@ impl<F> Io<F> {
             // returns, which do not decode, so the input is marked undecoded
             st.flags.unset_read_ready_undecoded();
 
-            let closed = st.flags.is_stopping() || st.flags.is_terminating();
-            if !closed {
+            if !st.flags.is_peer_gone() {
                 if st.flags.check_dispatcher_timeout() {
                     return Err(RecvError::Timeout);
                 } else if st.flags.is_wr_backpressure() {
@@ -432,7 +426,7 @@ impl<F> Io<F> {
 
         if decoded.item.is_some() {
             Ok(decoded)
-        } else if st.flags.is_stopping() || st.flags.is_terminating() {
+        } else if st.flags.is_peer_gone() {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
@@ -472,7 +466,7 @@ impl<F> Io<F> {
         if !st.flags.is_recv_ready() {
             st.flags.unset_read_ready_undecoded();
 
-            if !st.flags.is_stopping_or_terminating() {
+            if !st.flags.is_peer_gone() {
                 if st.flags.check_dispatcher_timeout() {
                     return Err(RecvError::Timeout);
                 } else if st.flags.is_wr_backpressure() {
@@ -487,7 +481,7 @@ impl<F> Io<F> {
 
         if decoded.items != 0 {
             Ok(decoded)
-        } else if st.flags.is_stopping_or_terminating() {
+        } else if st.flags.is_peer_gone() {
             Err(RecvError::PeerGone(st.error().or_else(|| self.truncated())))
         } else {
             match self.poll_read_more(cx) {
@@ -585,9 +579,7 @@ impl<F> Io<F> {
                 Poll::Ready(Ok(()))
             }
         } else {
-            if !st.flags.is_terminating() && !st.flags.is_stopping_filters() {
-                st.start_shutdown();
-            }
+            st.start_shutdown();
             // Reads keep running during shutdown, so the transport can see a
             // peer EOF and filters can finish their shutdown handshake.
             // `BUF_R_READY` stays set: it marks input the dispatcher has not

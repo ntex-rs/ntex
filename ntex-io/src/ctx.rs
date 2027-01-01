@@ -603,13 +603,12 @@ impl IoContext {
         }
 
         let (result, before, after) = st.buffer.with_write_dst_sizes(&self.0, f);
+        st.track_wr_inflight(before, after);
         if st.is_output_discarded() {
             // `f` stopped or aborted the connection, pages it took are gone
-            st.track_wr_inflight(before, after);
             st.drop_inflight();
             st.sync_write_buffered();
         } else {
-            st.track_wr_inflight(before, after);
             st.sync_write_buffered_for(after + st.wr_inflight.get() as usize);
         }
 
@@ -624,7 +623,7 @@ impl IoContext {
     /// error terminates the connection. The returned [`IoTaskStatus`] tells
     /// the write task to continue, pause until woken, or stop.
     pub fn update_write_status(&self, status: io::Result<usize>) -> IoTaskStatus {
-        let st = &self.st();
+        let st = self.st();
 
         match status {
             Ok(written) => {
@@ -753,7 +752,7 @@ impl IoContext {
     /// [`poll_shutdown_deadline`](Self::poll_shutdown_deadline) sees it expired
     /// and one `shutdown_timeout` bounds both phases.
     fn poll_filters_shutdown(&self, cx: &mut Context<'_>) {
-        let st = &self.st();
+        let st = self.st();
         if !st.flags.is_shutting_down_filters() {
             return;
         }
@@ -833,7 +832,7 @@ impl IoContext {
     /// connection is terminated and output that has not reached the transport
     /// is lost.
     fn poll_shutdown_deadline(&self, cx: &mut Context<'_>) {
-        let st = &self.st();
+        let st = self.st();
         if !st.flags.is_stopping() {
             return;
         }
@@ -880,9 +879,7 @@ fn blocked_err() -> io::Error {
 /// error is set, `IoRef::consolidate_write_state()` returns early, which would
 /// stop the write buffer from draining.
 fn stop_filters(st: &IoState, err: Option<io::Error>) {
-    if let Some(err) = err {
-        st.set_shutdown_error(err);
-    }
+    st.set_error(err);
     st.filters_stopped();
 }
 
