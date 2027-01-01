@@ -745,6 +745,7 @@ impl IoRef {
                 Poll::Ready(Ok(()))
             }
         } else {
+            st.set_closed_locally();
             st.start_shutdown();
             // Reads keep running during shutdown, so the transport can see a
             // peer EOF and filters can finish their shutdown handshake.

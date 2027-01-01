@@ -1442,8 +1442,8 @@ async fn close_reason_metrics() {
 /// STATEMENT: A connection closed locally without a reason is not counted as closed by the peer.
 ///
 /// HOW:
-/// - Call `close()` or `terminate()`, then report `PeerGone` as a dispatcher does, and verify
-///   that no reason is recorded.
+/// - Call `close()` or `terminate()`, or start `Io::shutdown()`, then report `PeerGone` as a
+///   dispatcher does, and verify that no reason is recorded.
 /// - Report `Decoder` after a local close and verify it is recorded.
 /// - Set `Custom1` before a local close, and close a connection the peer has already closed,
 ///   and verify that `Custom1` and `PeerGone` are recorded.
@@ -1460,6 +1460,13 @@ async fn local_close_is_not_peer_gone() {
         io.set_close_reason(CloseReason::PeerGone);
         assert_eq!(io.close_reason(), None);
     }
+
+    let (_client, server) = IoTest::create();
+    let io = Io::from(server);
+    assert!(lazy(|cx| io.poll_shutdown(cx)).await.is_pending());
+    io.set_close_reason(CloseReason::PeerGone);
+    assert_eq!(io.close_reason(), None);
+    drop(io);
 
     let (_client, server) = IoTest::create();
     let io = Io::from(server);
@@ -1487,8 +1494,8 @@ async fn local_close_is_not_peer_gone() {
 
     sleep(Millis(10)).await;
     let c = metrics.snapshot().closed;
-    assert_eq!(c.total, 5);
-    assert_eq!(c.other, 2);
+    assert_eq!(c.total, 6);
+    assert_eq!(c.other, 3);
     assert_eq!(c.decoder, 1);
     assert_eq!(c.custom[0], 1);
     assert_eq!(c.peer_gone, 1);

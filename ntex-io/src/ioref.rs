@@ -205,9 +205,9 @@ impl IoRef {
     /// A connection closed without a reason counts as an I/O error if it ended
     /// with an error, and as `other` otherwise.
     ///
-    /// [`CloseReason::PeerGone`] is ignored after a local [`close`](Self::close)
-    /// or [`terminate`](Self::terminate), unless the peer closed the connection
-    /// first.
+    /// [`CloseReason::PeerGone`] is ignored after a local [`close`](Self::close),
+    /// [`terminate`](Self::terminate) or [`Io::shutdown`](crate::Io::shutdown),
+    /// unless the peer closed the connection first.
     pub fn set_close_reason(&self, reason: CloseReason) {
         match self.0.close.get() {
             Close::Local if reason == CloseReason::PeerGone => (),
