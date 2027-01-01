@@ -160,7 +160,7 @@ The next group controls how much work a connection handles at once. See
 | `set_max_send` | 16 | Outgoing QoS 1 and 2 publishes waiting for an ack on servers and MQTT 3.1.1 clients. An MQTT 5 server also applies the client's Receive Maximum |
 | `set_min_chunk_size` | 32 KiB | How much of a large payload to collect before handing a chunk to your handler |
 | `set_max_payload_buffer_size` | 32 KiB | Unread payload to buffer for a streaming publish before the connection stops reading |
-| `set_handle_qos_after_disconnect` | `None` | Highest QoS of received publishes that are still handed to the publish service after the connection starts closing. By default they are dropped |
+| `set_handle_qos_after_disconnect` | `None` | Highest QoS of received publishes that are still handled after the connection starts closing. Their handlers can run without a time limit, unless the payload is incomplete. By default, publishes still waiting are dropped and running handlers are cancelled |
 
 MQTT 5 clients announce their own incoming packet-size and receive limits
 through `Connect::max_packet_size()` and `Connect::max_receive()`, rather
@@ -1407,7 +1407,9 @@ let server = v5::MqttServer::new(async |p: v5::Publish| Ok::<_, ServerError>(p.a
 `Stop` arrives exactly once per accepted connection. Use it for cleanup,
 such as removing a client from a registry, publishing its presence or
 releasing resources. A graceful `DISCONNECT` from the client reaches the
-protocol service before the connection stops.
+protocol service before the connection stops. Running handlers are cancelled
+once `Stop` is handled, except for publishes allowed by
+`set_handle_qos_after_disconnect`.
 
 When an MQTT 5 connection closes because of a protocol error, ntex-mqtt
 sends the matching `DISCONNECT` reason code. You should usually return
