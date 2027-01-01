@@ -357,15 +357,16 @@ impl Runtime {
     /// # Safety
     ///
     /// All data borrowed by the future must remain valid until the future is
-    /// completed or destroyed, including on unwind. Any borrowed data in the
-    /// output must remain valid until that output is destroyed, even if its join
-    /// handle outlives this runtime. Requesting cancellation, including through
-    /// [`JoinHandle::cancel_on_drop`], does not wait for destruction and is not
-    /// sufficient to end these obligations. Forgetting a join handle does not
-    /// request cancellation.
+    /// destroyed, including on unwind. The future is destroyed once
+    /// [`JoinHandle::is_finished`] returns `true` or the handle resolves. Any
+    /// borrowed data in the output must remain valid until that output is
+    /// destroyed, even if its join handle outlives this runtime. Requesting
+    /// cancellation, including through [`JoinHandle::cancel_on_drop`], does not
+    /// wait for destruction and is not sufficient to end these obligations.
+    /// Forgetting a join handle does not request cancellation.
     #[track_caller]
     pub unsafe fn spawn_unchecked<F: Future>(&self, future: F) -> JoinHandle<F::Output> {
-        // SAFETY: The caller guarantees that borrowed future and output data outlive their use.
+        // SAFETY: The caller guarantees that borrowed data outlives the future and its output.
         unsafe { self.spawn_at(future, Location::caller()) }
     }
 
@@ -373,13 +374,15 @@ impl Runtime {
     ///
     /// # Safety
     ///
-    /// The caller should ensure the captured lifetime is long enough.
+    /// Data borrowed by the future and its output must remain valid as required by
+    /// [`spawn_unchecked`](Self::spawn_unchecked).
     pub(crate) unsafe fn spawn_at<F: Future>(
         &self,
         future: F,
         location: SpawnLocation,
     ) -> JoinHandle<F::Output> {
-        // SAFETY: `Runtime` is thread-confined, and the caller guarantees the captured lifetime.
+        // SAFETY: `Runtime` is thread-confined, and the caller guarantees the lifetime of
+        // borrowed data.
         unsafe { self.queue.spawn(future, location) }
     }
 
@@ -400,9 +403,11 @@ impl Runtime {
     ///
     /// # Safety
     ///
-    /// The caller should ensure the captured lifetime is long enough.
+    /// Data borrowed by the future and its output must remain valid as required by
+    /// [`spawn_unchecked`](Self::spawn_unchecked).
     pub(crate) unsafe fn spawn_detached_at<F: Future>(&self, future: F, location: SpawnLocation) {
-        // SAFETY: `Runtime` is thread-confined, and the caller guarantees the captured lifetime.
+        // SAFETY: `Runtime` is thread-confined, and the caller guarantees the lifetime of
+        // borrowed data.
         unsafe { self.queue.spawn_detached::<_, true>(future, location) }
     }
 
@@ -636,7 +641,8 @@ impl Runtime {
                 self.queue.notify();
             })))));
             let task = slot.0.clone();
-            // SAFETY: `slot` removes the borrowing future before this scope ends, including on unwind.
+            // SAFETY: `slot` destroys the borrowing future before this scope ends, including on
+            // unwind. The task can outlive the scope, but with an empty slot it borrows nothing.
             unsafe {
                 self.spawn_detached_at(
                     poll_fn(move |cx| {

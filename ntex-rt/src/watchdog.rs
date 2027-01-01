@@ -373,7 +373,10 @@ mod windows {
             if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
                 return Ok(0);
             }
-            // SAFETY: The owned handle is valid; `get_context` observes suspension before walking the stack.
+            // SAFETY: The owned handle has full access to the thread, which is suspended until
+            // `ResumeThread`. `CONTEXT` is valid when zeroed, and `AlignedContext` aligns it to
+            // 16 bytes. `unwind` runs only after `get_context` filled `ctx`, and `stack` has the
+            // limits of the stack of this thread.
             unsafe {
                 if SuspendThread(self.handle) == u32::MAX {
                     return Err(io::Error::last_os_error());
@@ -387,6 +390,12 @@ mod windows {
         }
     }
 
+    /// Reads the control and integer registers of a suspended thread to `ctx`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be valid and have `THREAD_GET_CONTEXT` access to a thread that
+    /// is suspended for the call. `ctx` must be aligned to 16 bytes.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn get_context(handle: HANDLE, ctx: &mut CONTEXT) -> io::Result<()> {
         use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
@@ -408,11 +417,21 @@ mod windows {
         }
     }
 
+    /// Fails on other architectures, without safety requirements.
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe fn get_context(_: HANDLE, _: &mut CONTEXT) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Writes the instruction pointers of the frames of a suspended thread to `ips`,
+    /// returns their number.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be aligned to 16 bytes and hold the registers that [`get_context`]
+    /// read from the thread. `stack` must be the low and high limits of its stack.
+    /// The thread must have been suspended since that read, and stay suspended for
+    /// the call.
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::cast_possible_truncation)]
     unsafe fn unwind(ctx: &mut CONTEXT, stack: (usize, usize), ips: &mut [usize]) -> usize {
@@ -462,6 +481,15 @@ mod windows {
         len
     }
 
+    /// Writes the instruction pointers of the frames of a suspended thread to `ips`,
+    /// returns their number.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be aligned to 16 bytes and hold the registers that [`get_context`]
+    /// read from the thread. `stack` must be the low and high limits of its stack.
+    /// The thread must have been suspended since that read, and stay suspended for
+    /// the call.
     #[cfg(target_arch = "aarch64")]
     #[allow(clippy::cast_possible_truncation)]
     unsafe fn unwind(ctx: &mut CONTEXT, stack: (usize, usize), ips: &mut [usize]) -> usize {
@@ -510,6 +538,7 @@ mod windows {
         len
     }
 
+    /// Finds no frames on other architectures, without safety requirements.
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe fn unwind(_: &mut CONTEXT, _: (usize, usize), _: &mut [usize]) -> usize {
         0

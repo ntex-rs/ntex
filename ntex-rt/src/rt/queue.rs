@@ -131,14 +131,13 @@ impl RunnableQueue {
     ///
     /// # Safety
     ///
-    /// The caller should ensure the captured lifetime is long enough.
-    /// The caller must be on the runtime thread.
+    /// The contract of [`task::spawn`] applies.
     pub(super) unsafe fn spawn<F: Future>(
         self: &Arc<Self>,
         future: F,
         location: SpawnLocation,
     ) -> JoinHandle<F::Output> {
-        // SAFETY: The caller guarantees owner-thread access and the captured data's required lifetime.
+        // SAFETY: The caller meets the contract of `task::spawn` for this queue.
         JoinHandle::new(unsafe { task::spawn(future, self, location) })
     }
 
@@ -146,15 +145,13 @@ impl RunnableQueue {
     ///
     /// # Safety
     ///
-    /// The caller should ensure the captured lifetime is long enough.
-    /// If `LOCAL` is true, the caller must be on the runtime thread.
-    /// Otherwise, the future must be `Send`.
+    /// The contract of [`task::spawn_detached`] applies.
     pub(super) unsafe fn spawn_detached<F: Future, const LOCAL: bool>(
         self: &Arc<Self>,
         future: F,
         location: SpawnLocation,
     ) {
-        // SAFETY: The caller guarantees the captured lifetime and owner locality or a `Send` submission.
+        // SAFETY: The caller meets the contract of `task::spawn_detached` for this queue.
         unsafe { task::spawn_detached::<_, LOCAL>(future, self, location) }
     }
 
