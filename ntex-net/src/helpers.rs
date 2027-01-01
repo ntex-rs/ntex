@@ -438,7 +438,7 @@ pub(crate) unsafe fn with_sock_ref<R>(
     f(&socket2::SockRef::from(&sock))
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Queue<T> {
     inner: UnsafeCell<VecDeque<T>>,
     _t: PhantomData<Rc<()>>,

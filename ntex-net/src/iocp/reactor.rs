@@ -47,6 +47,9 @@ pub(crate) trait Handler {
     /// Reactor turn is completed
     fn tick(&mut self) {}
 
+    /// The tasks of this turn have run, the reactor waits for completions next
+    fn before_wait(&mut self) {}
+
     /// The runtime has stopped: cancels the operations in flight, so that
     /// their completions are dispatched before `cleanup()`.
     ///
@@ -399,6 +402,7 @@ impl ntex_rt::Driver for Reactor {
                     PollResult::PollAgain => 0,
                     PollResult::Ready => break Ok(()),
                 };
+                self.before_wait();
 
                 let result = syscall!(
                     BOOL,
@@ -565,6 +569,12 @@ impl Reactor {
         TakenHandlers::new(&self.handlers).expect("IOCP handlers are in use, re-entrant dispatch")
     }
 
+    fn before_wait(&self) {
+        for hnd in self.taken().iter_mut() {
+            hnd.before_wait();
+        }
+    }
+
     /// Handle ring completions, forward changes to specific handler
     fn poll_completions(&self, events: &[OVERLAPPED_ENTRY]) {
         let mut handlers = self.taken();
@@ -626,6 +636,7 @@ impl Reactor {
 impl Reactor {
     /// Handles the queued completions, waiting up to `timeout` milliseconds.
     pub(crate) fn dispatch(&self, timeout: u32) {
+        self.before_wait();
         let mut events = [OVERLAPPED_ENTRY::default(); 64];
         let mut count = 0;
         let result = syscall!(
