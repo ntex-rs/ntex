@@ -332,6 +332,15 @@ mod windows {
     // SAFETY: Shared access only uses kernel thread APIs and immutable stack bounds; closing requires ownership.
     unsafe impl Sync for ThreadHandle {}
 
+    // The impls above turn off the compiler checks of all fields, this restores them for all but
+    // `handle`. The pattern has no `..`, a new field must be added here.
+    const _: fn(&ThreadHandle) = |thread| {
+        fn shared<T: Send + Sync>(_: &T) {}
+
+        let ThreadHandle { handle: _, stack } = thread;
+        shared(stack);
+    };
+
     impl Drop for ThreadHandle {
         fn drop(&mut self) {
             // SAFETY: By its invariant, `handle` is open and owned by this value. It is not used
