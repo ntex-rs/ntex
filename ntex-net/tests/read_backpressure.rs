@@ -10,7 +10,7 @@
 //! reorder a single byte. And input that never reaches the read buffer, as it
 //! is dropped by a filter, must not hold up the worker.
 
-use std::{io::Write, net, thread, time::Duration};
+use std::{io::Read, io::Write, net, thread, time::Duration};
 
 use ntex_bytes::BytePageSize;
 use ntex_io::IoConfig;
@@ -224,6 +224,68 @@ async fn unconsumed_buffer_merge_preserves_order() {
 
     assert_eq!(seen, TOTAL, "expected {TOTAL} bytes, observed {seen}");
     assert!(merges > 0, "no transport read was merged into a remainder");
+}
+
+/// Connects to a peer that stays open and leaves the last `rest` bytes of `HIGH` bytes
+/// of input in the read buffer, while the transport waits for more.
+async fn io_with_unread_input(rest: usize) -> ntex_io::Io {
+    let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lst.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut sock, _) = lst.accept().unwrap();
+        sock.write_all(&pattern(HIGH)).unwrap();
+        // hold the connection open until the other side closes it
+        let _ = sock.read_to_end(&mut Vec::new());
+    });
+
+    let io = ntex_net::tcp_connect(addr, cfg(PAGE)).await.unwrap();
+    // The transport has to pause first, otherwise its next read uses a buffer of its own
+    while !io.is_rd_backpressure() {
+        ntex::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Resumes the transport, which may take the read buffer over
+    let _ = io.with_read_dst(|b| b.split_to(HIGH - rest));
+    ntex::time::sleep(Duration::from_millis(30)).await;
+    io
+}
+
+/// STATEMENT: Unread input in the buffer of a pending read stays readable after a
+/// graceful shutdown.
+///
+/// HOW:
+/// - Receive input up to the watermark, consume all but 7 bytes and let the transport
+///   start the next read.
+/// - Shut the connection down; expect the 7 bytes in the read buffer.
+#[ntex::test]
+async fn unread_input_survives_shutdown() {
+    let io = io_with_unread_input(7).await;
+
+    io.shutdown().await.unwrap();
+    let rest = io.with_read_dst(|b| b.take());
+    assert_eq!(&rest[..], &pattern(HIGH)[HIGH - 7..]);
+}
+
+/// STATEMENT: Unread input in the buffer of a pending read stays readable after the
+/// connection is terminated.
+///
+/// HOW:
+/// - Receive input up to the watermark, consume all but 7 bytes and let the transport
+///   start the next read.
+/// - Terminate the connection and wait until it is closed, for at most 5 s; the peer
+///   does not close it.
+/// - Expect the 7 bytes in the read buffer and no connection error.
+#[ntex::test]
+async fn unread_input_survives_terminate() {
+    let io = io_with_unread_input(7).await;
+
+    io.terminate();
+    ntex::time::timeout(Duration::from_secs(5), io.on_disconnect())
+        .await
+        .expect("connection is not closed");
+    let rest = io.with_read_dst(|b| b.take());
+    assert_eq!(&rest[..], &pattern(HIGH)[HIGH - 7..]);
+    io.shutdown().await.unwrap();
 }
 
 // The tokio and compio streams read on while input is available

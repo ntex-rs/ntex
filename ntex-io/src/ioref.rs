@@ -640,7 +640,8 @@ impl IoRef {
     /// Input `f` leaves in the buffer counts as seen, like a partial frame
     /// after a decode attempt. A transport read may take the buffer over and
     /// extend it in place, so the input is unavailable until that read
-    /// completes. To inspect input that is decoded later, for example after an
+    /// completes or, if the connection closes first, until its shutdown has
+    /// finished. To inspect input that is decoded later, for example after an
     /// `.await`, use [`with_buf`](Self::with_buf), which keeps read readiness.
     ///
     /// The closure must not access this connection's application-facing read

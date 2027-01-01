@@ -6,6 +6,9 @@
   reads are paused, see `IoRef::is_read_closed()`. iocp needs Windows 11 or
   Server 2022, tokio supports it on Linux and Android only
 
+* io-uring, compio: Keep unread input when the connection closes. Input left in
+  the read buffer, such as a partial frame, was lost if a read was pending
+
 ## [4.15.3] - 2026-12-25
 
 * io-uring: Wait for completions with `IORING_ENTER_NO_IOWAIT` where the

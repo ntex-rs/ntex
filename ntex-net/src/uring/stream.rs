@@ -1,5 +1,6 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::{cell::Cell, fmt, io, mem, num::NonZeroU32, ptr, rc::Rc, sync::OnceLock, task::Poll};
+use std::{cell::Cell, fmt, io, mem, num::NonZeroU32, ptr, rc::Rc, sync::OnceLock};
+use std::{task::Context, task::Poll, task::Waker};
 
 use ntex_bytes::{BufMut, BytePage, BytePages, Bytes, BytesMut, info::PageKind};
 use ntex_io::{IoContext, IoTaskStatus};
@@ -121,7 +122,7 @@ bitflags::bitflags! {
         const NO_ZC        = 0b0000_0010_0000;
         const DROPPED_PRI  = 0b0000_0100_0000;
         const DROPPED_SEC  = 0b0000_1000_0000;
-        /// `Close` is submitted, descriptor belongs to the kernel
+        /// The stream is shut down or dropped, only its `Close` is still submitted
         const CLOSING      = 0b0001_0000_0000;
         /// The stream is dropped and its socket has a linger timeout, the
         /// descriptor is closed in the blocking pool once nothing else refers
@@ -138,6 +139,8 @@ bitflags::bitflags! {
         const RD_RESET     = 0b10_0000_0000_0000;
         /// The peer's close was reported, see `StreamOpsStorage::watch_close`
         const RD_CLOSED    = 0b100_0000_0000_0000;
+        /// The stream is dropped, its descriptor belongs to the kernel
+        const CLOSED       = 0b1000_0000_0000_0000;
     }
 }
 
@@ -206,6 +209,8 @@ struct StreamItem {
     wr_op: Option<NonZeroU32>,
     /// Poll for the peer's close, see `StreamOpsStorage::watch_close`
     poll_op: Option<NonZeroU32>,
+    /// Task that waits for unread input, see `StreamCtl::poll_input_returned`
+    waker: Option<Waker>,
     ctx: IoContext,
 }
 
@@ -640,7 +645,7 @@ impl FixedFiles {
 
     /// Counts a receive of `item`, the `FIXED_FILES_AFTER`th registers its socket.
     ///
-    /// A closing stream is not counted: its `Close` was submitted already, a slot
+    /// A closing stream is not counted: its `Close` may be submitted already, a slot
     /// assigned by a late ring completion would never be closed.
     fn count_recv(&mut self, api: &ReactorApi, item: &mut StreamItem) {
         if item.flags.contains(Flags::CLOSING) {
@@ -772,6 +777,7 @@ impl StreamOps {
                 rd_op: None,
                 wr_op: None,
                 poll_op: None,
+                waker: None,
             })
         });
         (
@@ -1001,7 +1007,7 @@ impl Handler for StreamOpsHandler {
                 if item.flags.contains(Flags::LINGER) {
                     // dropped, but nothing closed the descriptor yet
                     crate::helpers::close_in_pool(item.io.into());
-                } else if item.flags.intersects(Flags::DROPPED_PRI | Flags::CLOSING) {
+                } else if item.flags.intersects(Flags::DROPPED_PRI | Flags::CLOSED) {
                     // descriptor is closed or being closed by the kernel
                     mem::forget(item.io);
                 } else {
@@ -1171,6 +1177,9 @@ impl StreamOpsStorage {
 
             if let Some(buf) = buf {
                 let _ = item.ctx.release_read_buf(buf, Poll::Pending);
+                if let Some(waker) = item.waker.take() {
+                    waker.wake();
+                }
             }
             if item.flags.contains(Flags::RD_REISSUE) {
                 item.flags.remove(Flags::RD_REISSUE);
@@ -1194,6 +1203,13 @@ impl StreamOpsStorage {
                 item.ctx.tag(),
                 cqueue::sock_nonempty(flags)
             );
+
+            if item.flags.contains(Flags::CLOSING) {
+                // The completion won the race with the cancel. The connection
+                // is closing, so only the input `buf` held before is returned.
+                self.recv_canceled(id, Some(buf), api);
+                return;
+            }
 
             // a cancel that does not reissue the receive paused reading
             let paused =
@@ -1670,7 +1686,7 @@ impl StreamOpsStorage {
         };
         log::trace!("{}: Close ({:?})", item.tag(), item.fd());
 
-        item.flags.insert(Flags::CLOSING);
+        item.flags.insert(Flags::CLOSING | Flags::CLOSED);
 
         // `Close` only removes the descriptor or the slot from its table,
         // in-flight operations keep the socket open, so no FIN or RST is sent
@@ -1877,6 +1893,10 @@ impl StreamItem {
 }
 
 impl StreamCtl {
+    /// Shuts the connection down and cancels its receive.
+    ///
+    /// Nothing is submitted for the stream anymore. The `Close` that releases
+    /// the descriptor is submitted when this handle drops.
     pub(crate) fn shutdown(&self, terminate: bool) -> io::Result<()> {
         if terminate {
             // The connection was force-closed, so it is released without the
@@ -1888,6 +1908,7 @@ impl StreamCtl {
             self.inner.with(|storage| {
                 storage.pause_read(self.id, &self.inner.api);
                 let item = &mut storage.streams[self.id];
+                item.flags.insert(Flags::CLOSING);
                 // SAFETY: the stream entry owns the fd until this handle is dropped
                 let aborted = unsafe {
                     crate::helpers::with_sock_ref(item.fd().0, crate::helpers::abort_socket)
@@ -1907,7 +1928,8 @@ impl StreamCtl {
                 storage.streams[self.id].ctx.tag(),
                 self.id
             );
-            let item = &storage.streams[self.id];
+            let item = &mut storage.streams[self.id];
+            item.flags.insert(Flags::CLOSING);
             if item.flags.contains(Flags::RD_RESET) {
                 // the socket is closed, `shutdown(2)` would only return `ENOTCONN`
                 return Ok(());
@@ -1938,6 +1960,30 @@ impl StreamCtl {
                     }
                     crate::helpers::shutdown_result(sock.shutdown(std::net::Shutdown::Both))
                 })
+            }
+        })
+    }
+
+    /// Waits until the receive canceled by `shutdown()` returned unread input.
+    ///
+    /// A receive takes the connection's read buffer to extend it in place, so
+    /// input buffered before, such as a partial frame, is only readable again
+    /// once the kernel is done with the buffer. A receive that holds no such
+    /// input is not waited for.
+    pub(crate) fn poll_input_returned(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.inner.with(|storage| {
+            if let Some(item) = storage.streams.get_mut(self.id)
+                && let Some(op) = item.rd_op
+                && let Some(Some(Operation::Recv { buf, .. })) = storage.ops.get(op.get() as usize)
+                && !buf.is_empty()
+            {
+                match item.waker {
+                    Some(ref w) if w.will_wake(cx.waker()) => {}
+                    _ => item.waker = Some(cx.waker().clone()),
+                }
+                Poll::Pending
+            } else {
+                Poll::Ready(())
             }
         })
     }
@@ -2386,6 +2432,74 @@ mod tests {
         handler.cleanup();
 
         assert!(peer_closed(&mut peer));
+    }
+
+    /// STATEMENT: Cleanup at runtime stop closes the socket of a stream that was shut
+    /// down but not dropped yet, its `Close` was not submitted.
+    ///
+    /// HOW:
+    /// - Register a stream and force-close it, which does not shut the socket down.
+    /// - Run the handler cleanup while the control is alive.
+    /// - Read the peer with a 5 s timeout and expect eof.
+    #[ntex::test]
+    async fn cleanup_closes_shut_down_socket() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+
+        let (_io, ctl, mut peer) = register(&ops);
+        ctl.shutdown(true).unwrap();
+        handler.cleanup();
+
+        assert!(peer_closed(&mut peer));
+    }
+
+    /// STATEMENT: A receive that completes after the shutdown returns the input its
+    /// buffer held before and drops the input it received. Only a receive that holds
+    /// such input is waited for.
+    ///
+    /// HOW:
+    /// - Register a stream, submit a receive without buffered input, shut the stream
+    ///   down and check there is nothing to wait for.
+    /// - Register another stream with "ab" in the read buffer and submit a receive,
+    ///   which takes the buffer.
+    /// - Shut the stream down and check the wait is pending.
+    /// - Complete the receive with 3 bytes and more input queued: the wait is over, no
+    ///   other receive is submitted and the `Io` holds "ab".
+    #[ntex::test]
+    async fn receive_completed_after_shutdown_returns_unread_input() {
+        let Ok(reactor) = Reactor::new(64) else {
+            return;
+        };
+        let ops = StreamOps::get(&reactor);
+        let mut handler = StreamOpsHandler {
+            inner: ops.0.clone(),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (_io, ctl, _peer) = register(&ops);
+        ctl.resume_read();
+        ctl.shutdown(false).unwrap();
+        assert!(ctl.poll_input_returned(&mut cx).is_ready());
+
+        let (io, ctl, _peer) = register(&ops);
+        io.with_read_dst(|buf| buf.extend_from_slice(b"ab"));
+        ctl.resume_read();
+        assert_eq!(io.read_dst_size(), 0);
+        let rd_op = ops.0.with(|st| st.streams[ctl.id].rd_op.unwrap());
+
+        ctl.shutdown(false).unwrap();
+        assert!(ctl.poll_input_returned(&mut cx).is_pending());
+
+        // `IORING_CQE_F_SOCK_NONEMPTY`
+        handler.completed(rd_op.get() as usize, 1 << 2, Ok(3));
+        assert!(ctl.poll_input_returned(&mut cx).is_ready());
+        assert!(ops.0.with(|st| st.streams[ctl.id].rd_op.is_none()));
+        assert!(io.with_read_dst(|buf| buf[..] == b"ab"[..]));
     }
 
     /// STATEMENT: The descriptor of a dropped stream whose socket has a linger timeout
