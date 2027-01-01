@@ -52,8 +52,12 @@ const _: () = assert!(align_of::<RawWakerVTable>() > 1);
 /// ```
 #[repr(C)]
 pub struct LocalWaker {
+    // Safety invariant: if `metadata` is `NATIVE`, points to a native task that is not freed.
+    // This handle is on the owner thread of the task and owns one of its references. Otherwise,
+    // the data pointer of a standard waker that this handle owns.
     data: *const (),
-    // NATIVE on the owner thread, otherwise the original standard vtable.
+    // Safety invariant: `NATIVE`, or the `&'static RawWakerVTable` of the standard waker that
+    // `data` belongs to.
     metadata: NonNull<()>,
     _local: PhantomData<Rc<()>>,
 }
@@ -150,7 +154,7 @@ impl LocalWaker {
         if self.is_native() {
             wake::raw_waker(self.data)
         } else {
-            // SAFETY: Fallback metadata came from `Waker::vtable()`, a static reference.
+            // SAFETY: By its invariant, `metadata` is a `&'static RawWakerVTable` if not `NATIVE`.
             RawWaker::new(self.data, unsafe {
                 self.metadata.cast::<RawWakerVTable>().as_ref()
             })

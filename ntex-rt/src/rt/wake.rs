@@ -420,6 +420,13 @@ fn publish_admitted(
 /// On 64-bit targets, the operation occupies three alignment bits in the pointer.
 /// Only `header()` may recover a pointer for accessing task storage.
 pub(crate) struct WakeEntry {
+    // Safety invariant: the pointer of a task, on 64-bit targets with the operation in its low
+    // three bits. The task is not freed until this entry is processed or dropped:
+    // - `Spawn` owns what a `Remote` owns.
+    // - `Release` and `WakeAndRelease` own a reference that is counted in `refs`, or that an
+    //   earlier entry of the same queue adds.
+    // - `AddRef` and `Wake` borrow a reference that is not released before this entry is
+    //   processed.
     data: NonNull<Header>,
     #[cfg(not(target_pointer_width = "64"))]
     op: Operation,
@@ -445,7 +452,9 @@ pub(super) enum Operation {
     WakeAndRelease = 4,
 }
 
-// SAFETY: Entries transfer or borrow a protected task reference; only the owner accesses task state.
+// SAFETY: By the invariant of `data`, the task outlives the entry, and the future of a `Spawn`
+// entry that changes threads is `Send`. Only the owner thread processes entries, other threads
+// access only the atomic `remote_touched`.
 unsafe impl Send for WakeEntry {}
 
 impl WakeEntry {

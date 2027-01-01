@@ -320,7 +320,10 @@ mod windows {
 
     /// Handle of an arbiter thread, used to capture its backtrace.
     pub(crate) struct ThreadHandle {
+        // Safety invariant: an open handle with full access to a thread of this process. This
+        // value owns it.
         handle: HANDLE,
+        // Safety invariant: the low and high limits of the stack of that thread.
         stack: (usize, usize),
     }
 
@@ -331,7 +334,8 @@ mod windows {
 
     impl Drop for ThreadHandle {
         fn drop(&mut self) {
-            // SAFETY: `current` obtains one owned duplicated handle, closed only by this destructor.
+            // SAFETY: By its invariant, `handle` is open and owned by this value. It is not used
+            // after this.
             unsafe { CloseHandle(self.handle) };
         }
     }
