@@ -37,6 +37,9 @@
 * State is updated, and the caller's waker registered, before tasks are woken.
   Previously a waker that runs its task inline could lose input or a wake-up
 
+* `Io::map_filter()` runs filter callbacks once. Previously they ran twice if
+  output was queued for a filter, and could count the same bytes twice
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
