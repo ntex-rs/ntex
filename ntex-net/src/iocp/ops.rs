@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_wrap)]
-use std::{cmp, io, mem, os::windows::io::RawSocket, ptr, task::Poll};
+use std::{cmp, io, mem, os::windows::io::RawSocket, ptr, rc::Rc, task::Poll};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, GetLastError},
@@ -22,6 +22,7 @@ use ntex_rt::syscall;
 
 use super::reactor::{NotifyOn, RESUME_READ, RESUME_WRITE, Resumer};
 use super::{Op, Overlapped};
+use crate::helpers::Queue;
 
 pub(crate) const RD_OP: u32 = 1;
 pub(crate) const WR_OP: u32 = 2;
@@ -65,6 +66,8 @@ bitflags::bitflags! {
         const CLOSE_ONLY  = 0b0010_0000_0000;
         /// The peer's close was reported during a pause.
         const PEER_CLOSED = 0b0100_0000_0000;
+        /// The stream is queued for `before_wait()`, see `watch_close()`.
+        const QUEUED      = 0b1000_0000_0000;
     }
 }
 
@@ -146,6 +149,8 @@ pub(crate) struct ReadOperation {
     flags: Flags,
     /// Resumes reading after the budget, `None` reads without one
     resumer: Option<Resumer>,
+    /// Streams to call `before_wait()` for, set for a notified stream
+    paused: Option<Rc<Queue<usize>>>,
 }
 
 impl ReadOperation {
@@ -171,6 +176,7 @@ impl ReadOperation {
                 Flags::BLOCKING
             },
             resumer,
+            paused: None,
         }
     }
 
@@ -217,6 +223,7 @@ impl ReadOperation {
         unsafe {
             drop(ptr::read(&raw const (*this).ctx));
             drop(ptr::read(&raw const (*this).resumer));
+            drop(ptr::read(&raw const (*this).paused));
         }
     }
 
@@ -244,8 +251,12 @@ impl ReadOperation {
 
     /// Waits for input with socket state notifications instead of a zero-byte
     /// recv, the socket is registered for them.
-    pub(crate) fn use_notifications(&mut self) {
+    ///
+    /// [`before_wait()`](Self::before_wait) must be called for the streams in
+    /// `paused` before the reactor waits for completions.
+    pub(crate) fn use_notifications(&mut self, paused: Rc<Queue<usize>>) {
         self.flags.insert(Flags::NOTIFY);
+        self.paused = Some(paused);
     }
 
     /// Whether notifications report only the peer's close.
@@ -316,8 +327,24 @@ impl ReadOperation {
     /// A drained socket reports it already. With unread input the close may
     /// have been missed, see [`NotifyOn::Input`], so the notifications are
     /// changed until [`read`](Self::read) resumes.
+    ///
+    /// Each change is a syscall, and read backpressure mostly ends in the
+    /// reactor turn it started in. So this only queues the stream, and
+    /// [`before_wait()`](Self::before_wait) makes the change if it is still
+    /// needed.
     fn watch_close(&mut self) {
-        if self.flags.contains(Flags::NOTIFY)
+        if self.may_miss_close()
+            && !self.flags.contains(Flags::QUEUED)
+            && let Some(paused) = &self.paused
+        {
+            paused.push(self.id);
+            self.flags.insert(Flags::QUEUED);
+        }
+    }
+
+    /// Whether the peer's close may not be reported while reading is paused.
+    fn may_miss_close(&self) -> bool {
+        self.flags.contains(Flags::NOTIFY)
             && !self.flags.intersects(
                 Flags::DRAINED
                     | Flags::CLOSE_ONLY
@@ -325,6 +352,14 @@ impl ReadOperation {
                     | Flags::EOF
                     | Flags::CLOSING,
             )
+    }
+
+    /// Changes the notifications of a stream queued by
+    /// [`watch_close()`](Self::watch_close), unless reading resumed meanwhile.
+    pub(crate) fn before_wait(&mut self) {
+        self.flags.remove(Flags::QUEUED);
+        if self.flags.contains(Flags::PAUSED)
+            && self.may_miss_close()
             && self.ctx.is_active()
             && let Some(resumer) = &self.resumer
         {

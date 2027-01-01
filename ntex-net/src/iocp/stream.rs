@@ -265,6 +265,8 @@ struct StreamOpsInner {
     api: ReactorApi,
     storage: Cell<Option<Box<StreamOpsStorage>>>,
     delayed_feed: Queue<IdType>,
+    /// Streams paused with unread input, see `ReadOperation::watch_close()`
+    paused: Rc<Queue<usize>>,
     pool: pool::Pool<io::Result<()>>,
     /// The runtime has stopped, completions only finish their operations
     stopped: Cell<bool>,
@@ -289,6 +291,7 @@ impl StreamOps {
                             streams: Slab::new(),
                         }))),
                         delayed_feed: Queue::new(),
+                        paused: Rc::new(Queue::new()),
                         stopped: Cell::new(false),
                     });
                     inner = Some(ops.clone());
@@ -355,7 +358,7 @@ impl StreamOps {
             // recv, so it needs no kernel header.
             let rd_overlapped =
                 if notify && nonblocking && self.0.api.register_notify(sock as _, id) {
-                    rd_op.use_notifications();
+                    rd_op.use_notifications(self.0.paused.clone());
                     None
                 } else {
                     Some(self.0.api.overlapped(ops::RD_OP))
@@ -512,6 +515,21 @@ impl Handler for StreamOpsHandler {
         // once stopped, `cleanup()` releases the dropped streams
         if !self.inner.stopped.get() {
             self.inner.check_delayed_feed();
+        }
+    }
+
+    fn before_wait(&mut self) {
+        if !self.inner.paused.is_empty() {
+            self.inner.with(|st| {
+                // the stream may be closed or gone by now, and its slot reused
+                while let Some(id) = self.inner.paused.pop() {
+                    if let Some(item) = st.streams.get_mut(id)
+                        && !item.is_closing()
+                    {
+                        item.ops.read_mut().before_wait();
+                    }
+                }
+            });
         }
     }
 
@@ -3000,6 +3018,14 @@ mod tests {
                 .with(|st| st.streams[ctl.id].ops.read().is_close_only())
         }
 
+        /// Runs what the reactor does before it waits, without handling packets.
+        fn before_wait(ops: &StreamOps) {
+            StreamOpsHandler {
+                inner: ops.0.clone(),
+            }
+            .before_wait();
+        }
+
         /// Pauses reads as a dispatcher and the io task do, returns the waker of the
         /// dispatcher.
         fn pause(io: &Io, ctl: &StreamCtl) -> Arc<Woken> {
@@ -3047,7 +3073,7 @@ mod tests {
         ///   after the notification for 5000 bytes was delivered.
         /// - Dispatch until `is_read_closed()`. Expect a woken dispatcher and an active
         ///   `Io` without input or eof.
-        /// - Pause again and wait 20 ms, expect no further packet.
+        /// - Pause again, run `before_wait()` and wait 20 ms, expect no further packet.
         /// - Resume reads and expect the input followed by eof.
         #[ntex::test]
         async fn close_while_paused_is_reported() {
@@ -3077,6 +3103,7 @@ mod tests {
                         assert_eq!(io.read_dst_size(), 0, "read during a pause");
 
                         ctl.pause();
+                        before_wait(&ops);
                         std::thread::sleep(Duration::from_millis(20));
                         assert!(take_packets(&reactor).is_empty(), "reported again");
 
@@ -3162,8 +3189,9 @@ mod tests {
         /// `READ_BUDGET`, and the packet that would continue it does not read.
         ///
         /// HOW:
-        /// - Fill the socket with more than the budget and start a read, expect input left
-        ///   in the socket.
+        /// - Fill the socket with more than twice the budget and read, pause and read again,
+        ///   expect input left in the socket.
+        /// - Run `before_wait()`, expect the notifications unchanged, reads are not paused.
         /// - Pause, close the peer and dispatch until `is_read_closed()`, expect nothing
         ///   more read.
         /// - Resume reads and expect all input followed by eof.
@@ -3178,14 +3206,18 @@ mod tests {
             let reactor = Reactor::new().unwrap();
             let (sock, peer) = tcp_pair();
             let raw = sock.as_raw_socket() as WinSock::SOCKET;
-            let Some((io, ctl, _ops)) = register(&reactor, sock, cfg.into()) else {
+            let Some((io, ctl, ops)) = register(&reactor, sock, cfg.into()) else {
                 return;
             };
             let mut peer = peer.into();
             let sent = fill(raw, &mut peer, 4 * ops::READ_BUDGET);
             ctl.read();
+            ctl.pause();
+            ctl.read();
             let received = io.read_dst_size();
-            assert!(received >= ops::READ_BUDGET && received < sent);
+            assert!(received >= 2 * ops::READ_BUDGET && received < sent);
+            before_wait(&ops);
+            assert!(!is_close_only(&ops, &ctl), "changed while reads run");
 
             pause(&io, &ctl);
             drop(peer);
@@ -3288,12 +3320,12 @@ mod tests {
         /// new input is reported again once reads resume.
         ///
         /// HOW:
-        /// - Three times for a TCP and a Unix stream: drain the socket and pause, expect
-        ///   the notifications unchanged.
+        /// - Three times for a TCP and a Unix stream: drain the socket, pause and run
+        ///   `before_wait()`, expect the notifications unchanged.
         /// - Send a byte and dispatch until they report only the close.
         /// - Resume, expect the byte read and the notifications changed back.
         /// - Send another byte, expect it read by dispatching alone.
-        /// - Close the `Io` with unread input and pause, expect no change.
+        /// - Pause, close the `Io`, send a byte and dispatch it, expect no change.
         #[ntex::test]
         async fn notifications_change_only_with_unread_input() {
             let reactor = Reactor::new().unwrap();
@@ -3306,6 +3338,7 @@ mod tests {
                 for _ in 0..3 {
                     ctl.read();
                     ctl.pause();
+                    before_wait(&ops);
                     assert!(!is_close_only(&ops, &ctl), "changed without unread input");
 
                     peer.write_all(b"x").unwrap();
@@ -3326,7 +3359,69 @@ mod tests {
                 peer.write_all(b"z").unwrap();
                 std::thread::sleep(Duration::from_millis(20));
                 reactor.dispatch(0);
+                before_wait(&ops);
                 assert!(!is_close_only(&ops, &ctl), "changed for a closing stream");
+            }
+        }
+
+        /// STATEMENT: Reads that stop with unread input and resume before the reactor waits
+        /// do not change the notifications, a stop that lasts until then does.
+        ///
+        /// HOW:
+        /// - For a TCP and a Unix stream with 1 KiB of read backpressure, send 16 KiB. Take
+        ///   the input and read again until the socket is drained. Expect at least three
+        ///   stops with the notifications unchanged.
+        /// - Pause and run `before_wait()`, expect no change for the drained socket.
+        /// - Send 16 KiB and read until the first stop, expect a change by `before_wait()`
+        ///   only.
+        /// - Resume, stop again and free the stream, expect `before_wait()` to skip it.
+        #[ntex::test]
+        async fn notifications_change_only_before_wait() {
+            const SIZE: usize = 16 * 1024;
+
+            let reactor = Reactor::new().unwrap();
+            for pair in PAIRS {
+                let (sock, mut peer) = pair();
+                let Some((io, ctl, ops)) = register(&reactor, sock, small_reads()) else {
+                    return;
+                };
+
+                peer.write_all(&[b'x'; SIZE]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                let (mut received, mut stops) = (0, 0);
+                loop {
+                    ctl.read();
+                    assert!(!is_close_only(&ops, &ctl), "changed before the wait");
+                    let size = io.with_read_dst(|buf| buf.take().len());
+                    if size == 0 {
+                        break;
+                    }
+                    received += size;
+                    stops += 1;
+                }
+                assert_eq!(received, SIZE);
+                assert!(stops >= 3, "{stops}");
+                ctl.pause();
+                before_wait(&ops);
+                assert!(!is_close_only(&ops, &ctl), "changed without unread input");
+
+                peer.write_all(&[b'x'; SIZE]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                ctl.read();
+                assert!(!is_close_only(&ops, &ctl), "changed before the wait");
+                before_wait(&ops);
+                assert!(is_close_only(&ops, &ctl));
+
+                io.with_read_dst(BytesMut::take);
+                ctl.read();
+                assert!(!is_close_only(&ops, &ctl));
+                assert!(!ops.0.paused.is_empty());
+                let id = ctl.id;
+                drop(ctl);
+                drop(io);
+                assert!(ops.0.with(|st| st.streams.get(id).is_none()));
+                before_wait(&ops);
+                assert!(ops.0.paused.is_empty());
             }
         }
     }

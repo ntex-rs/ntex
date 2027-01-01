@@ -288,6 +288,64 @@ async fn unread_input_survives_terminate() {
     io.shutdown().await.unwrap();
 }
 
+/// `ProcessSocketNotifications` is missing before Windows build 20348, and no close is
+/// reported without it.
+#[cfg(all(windows, not(any(feature = "tokio", feature = "compio"))))]
+fn has_socket_notifications() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // SAFETY: both names are NUL-terminated, and the result is not called
+    unsafe {
+        let module = GetModuleHandleA(c"ws2_32.dll".as_ptr().cast());
+        GetProcAddress(module, c"ProcessSocketNotifications".as_ptr().cast()).is_some()
+    }
+}
+
+/// STATEMENT: The peer's close is reported while reads are paused with unread input in the
+/// socket, and that input can still be read.
+///
+/// HOW:
+/// - Write 32 KiB and close the peer before the other socket is registered, with an 8 KiB
+///   read watermark.
+/// - Consume nothing and wait up to 5 s for `is_read_closed()`, expect no eof.
+/// - Drain the rest; expect all data in order, followed by eof.
+// compio, and tokio on other systems, do not report a close while reads are paused
+#[cfg(any(
+    not(any(feature = "tokio", feature = "compio")),
+    all(feature = "tokio", any(target_os = "linux", target_os = "android"))
+))]
+#[ntex::test]
+async fn peer_close_is_reported_while_paused() {
+    const TOTAL: usize = 32 * 1024;
+
+    #[cfg(windows)]
+    if !has_socket_notifications() {
+        eprintln!("socket state notifications are not available, skipped");
+        return;
+    }
+
+    let lst = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = net::TcpStream::connect(lst.local_addr().unwrap()).unwrap();
+    let (sock, _) = lst.accept().unwrap();
+    peer.write_all(&pattern(TOTAL)).unwrap();
+    drop(peer);
+    thread::sleep(Duration::from_millis(20));
+
+    let io = ntex_net::from_tcp_stream(sock, cfg(PAGE)).unwrap();
+    ntex::time::timeout(Duration::from_secs(5), async {
+        while !io.is_read_closed() {
+            ntex::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("close is not reported");
+    assert!(!io.is_read_eof());
+    assert!(io.with_read_dst(|b| b.len()) < TOTAL);
+
+    drain_and_verify(&io, TOTAL, 4096).await;
+    assert!(io.read_more().await.unwrap().is_none());
+}
+
 // The tokio and compio streams read on while input is available
 #[cfg(not(any(feature = "tokio", feature = "compio")))]
 mod flood {
