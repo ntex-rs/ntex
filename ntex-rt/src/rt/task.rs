@@ -93,6 +93,7 @@ struct VTable {
 /// Owner-only header, initialized before transferring an unpolled submission.
 #[repr(C)]
 pub(super) struct Header {
+    // Safety invariant: `Fns::<F>::VTABLE`, where `F` is the future type of this task.
     vtable: &'static VTable,
     /// Owner-only; may dangle after shutdown, retaining no queue storage or driver.
     // Safety invariant: a pointer to the `RunnableQueue` of the runtime `routing.runtime`. The
@@ -114,20 +115,37 @@ pub(super) struct Header {
 pub(super) struct Core {
     header: Header,
     /// Local queue link.
+    // Safety invariant: while this task is in a `LocalQueue`, null if it is the last task in the
+    // queue, otherwise a pointer to the next one.
     next: Cell<*mut Header>,
     /// Owner-only references from runnables, joins and wake handles.
+    // Safety invariant: the number of references to this task that are not released, without the
+    // ones that queued `AddRef` entries add. Zero only if no reference is left.
     refs: Cell<u32>,
     /// Flags.
+    // Safety invariant:
+    // - While the task has a `Runnable`, it has only one, `SCHEDULED` or `FINISHED` is set and
+    //   `RUNNING` is not.
+    // - While neither `RUNNING` nor `FINISHED` is set, the stage of the task is `Running`. While
+    //   `FINISHED` is set, it is `Finished` or `Consumed`.
+    // - `LISTED` is set only while the task is in a `TaskList`, and always then.
     state: Cell<u8>,
-    /// Set before any remote waker publication; never cleared, even after draining.
+    /// Whether a remote waker has published an entry for this task.
+    // Safety invariant: set before a remote waker publishes an entry for this task, never cleared,
+    // even after draining.
     pub(super) remote_touched: AtomicBool,
+    // Safety invariant: the routing of this task, never modified after the task is allocated.
     pub(super) routing: wake::Routing,
     /// Consecutive self-wakes, saturating at `MAX_SELF_WAKES`.
     self_wakes: Cell<u16>,
     /// Start of the self-wake streak, milliseconds since the runtime epoch.
     streak_start: Cell<u32>,
     /// Non-owning task list links.
+    // Safety invariant: while this task is in a `TaskList`, null if it is the first task in the
+    // list, otherwise a pointer to the previous one.
     list_prev: Cell<*mut Header>,
+    // Safety invariant: while this task is in a `TaskList`, null if it is the last task in the
+    // list, otherwise a pointer to the next one.
     list_next: Cell<*mut Header>,
     _pin: PhantomPinned,
 }
@@ -155,6 +173,12 @@ enum Stage<F: Future> {
 #[repr(C)]
 struct TaskCore<F: Future> {
     core: Core,
+    // Safety invariant:
+    // - Until the task is freed, accessed only on the owner thread and by one call at a time. While
+    //   `FINISHED` is not set in `state`, by the call that set `RUNNING`. Afterwards, by the join
+    //   handle, or by the call that finished the task if it is detached.
+    // - Initialized, except while `drop_future` replaces it.
+    // - A `Running` future is pinned, it is never moved out and is dropped in place.
     stage: SharedCell<Stage<F>>,
     #[cfg(test)]
     _allocation: Arc<()>,
@@ -194,13 +218,13 @@ impl<F: Future> Fns<F> {
     /// The stage must be `Running`.
     unsafe fn poll(h: NonNull<Header>, cx: &mut Context<'_>) -> bool {
         let poll = |stage: *mut Stage<F>| {
-            // SAFETY: `stage` is the initialized stage of this live task, and the caller
+            // SAFETY: By its invariant, the stage of this live task is initialized. The caller
             // rules out overlapping access to it.
             let Stage::Running(fut) = (unsafe { &mut *stage }) else {
                 unreachable!()
             };
-            // SAFETY: A running future is pinned in the task allocation. It is never moved
-            // out, and is dropped in place.
+            // SAFETY: By the invariant of the stage, a running future is never moved out of the
+            // task allocation and is dropped in place.
             unsafe { Pin::new_unchecked(fut) }.poll(cx)
         };
         // SAFETY: The caller meets the same contract for `h`, and `poll` does not keep the
@@ -233,21 +257,27 @@ impl<F: Future> Fns<F> {
     /// owner thread, with no overlapping access to its stage.
     unsafe fn drop_future(h: NonNull<Header>) {
         // the future is pinned, it is dropped in place
-        struct Guard<F: Future>(*mut Stage<F>);
+        struct Guard<F: Future>(
+            // Safety invariant: a pointer to the stage of a task, valid for reads and writes until
+            // this value is dropped. Until then, the stage is accessed only through this pointer.
+            *mut Stage<F>,
+        );
 
         impl<F: Future> Drop for Guard<F> {
             /// Leaves no initialized stage behind after its destructor runs or panics.
             fn drop(&mut self) {
-                // SAFETY: The stage remains allocated and exclusively borrowed until this guard drops.
+                // SAFETY: By the invariant of the field, the stage is valid for writes and nothing
+                // else accesses it. It is already dropped, also if its destructor panicked, so it
+                // is overwritten without dropping it again.
                 unsafe { ptr::write(self.0, Stage::Consumed) };
             }
         }
 
         let drop_stage = |stage: *mut Stage<F>| {
             let guard = Guard(stage);
-            // SAFETY: `stage` is the initialized stage of this live task, without overlapping
-            // access. The pinned future is dropped in place, and the guard replaces the
-            // dropped stage, also on panic, so it is not dropped again.
+            // SAFETY: By its invariant, the stage of this live task is initialized. The caller
+            // rules out overlapping access to it. The pinned future is dropped in place, and the
+            // guard replaces the dropped stage, also on panic, so it is not dropped again.
             unsafe { ptr::drop_in_place(guard.0) };
         };
         // SAFETY: The caller meets the same contract for `h`. The guard holds the pointer, and
@@ -290,8 +320,8 @@ impl<F: Future> Fns<F> {
     /// owner thread, with no overlapping access to its stage.
     unsafe fn take_output_value(h: NonNull<Header>) -> Option<F::Output> {
         let take = |stage: *mut Stage<F>| {
-            // SAFETY: `stage` is the initialized stage of this live task, without overlapping
-            // access.
+            // SAFETY: By its invariant, the stage of this live task is initialized. The caller
+            // rules out overlapping access to it.
             if unsafe { matches!(*stage, Stage::Finished(_)) }
                 // SAFETY: As above, `stage` is valid for reads and writes. It holds the output,
                 // which is not pinned and can be moved; `Consumed` takes its place.
@@ -315,13 +345,18 @@ impl<F: Future> Fns<F> {
     /// not freed yet. The caller must be on the owner thread of the task, and no
     /// reference to the task may be left. The task must not be accessed afterwards.
     unsafe fn dealloc(h: NonNull<Header>) {
-        // SAFETY: The vtable matches the leaked `Box<TaskCore<F>>`, and the final reference is gone.
+        // SAFETY: The caller passes the pointer that `alloc` leaked from a `Box<TaskCore<F>>` and
+        // that is not freed yet. No reference to the task is left.
         drop(unsafe { Box::from_raw(h.cast::<TaskCore<F>>().as_ptr()) });
     }
 }
 
 /// Waker of the join handle.
-struct Awaiter(SharedCell<Option<crate::LocalWaker>>);
+struct Awaiter(
+    // Safety invariant: accessed only on the owner thread of the task, by one access at a time. No
+    // access runs user code.
+    SharedCell<Option<crate::LocalWaker>>,
+);
 
 impl Awaiter {
     /// Creates an empty owner-local join notification slot.
@@ -368,8 +403,8 @@ impl Awaiter {
 impl Drop for Awaiter {
     /// Releases a stored join waker after removing it from the slot.
     fn drop(&mut self) {
-        // SAFETY: `&mut self` excludes other access, and the `!Send` awaiter is on its
-        // owner thread.
+        // SAFETY: `&mut self` excludes other access. The awaiter is dropped with its task, which
+        // `Fns::dealloc` requires to be on the owner thread.
         drop(unsafe { self.take() });
     }
 }
@@ -391,7 +426,8 @@ pub(super) fn core<'a>(h: NonNull<Header>) -> &'a Core {
 /// Returns `true` on the owner thread of the task.
 #[inline]
 fn is_owner(h: NonNull<Header>) -> bool {
-    // SAFETY: The caller holds a task reference; only coallocated immutable routing is read.
+    // SAFETY: The caller holds a task reference. By its invariant, `routing` is not modified, so
+    // any thread can read it.
     Some(unsafe { (*h.cast::<Core>().as_ptr()).routing.owner }) == try_current_thread_id()
 }
 
@@ -563,7 +599,10 @@ fn last_ref(h: NonNull<Header>) {
     let local = core(h);
     let state = local.state.get();
     if state & FINISHED != 0 {
-        // SAFETY: The matching vtable owns this allocation; completion and zero references permit freeing it.
+        // SAFETY: By its invariant, `vtable` is for the future type of this task. This is the owner
+        // thread, and by the invariant of `refs` no reference is left. The task is not accessed
+        // after this, nothing links it: a `LocalQueue` owns a reference to each of its tasks, and
+        // the tasks in a `TaskList` are unfinished.
         unsafe { (header(h).vtable.dealloc)(h) };
         return;
     }
@@ -577,7 +616,11 @@ fn last_ref(h: NonNull<Header>) {
 /// a reference.
 fn close(h: NonNull<Header>) {
     // completes the task even if the drop of the future panics
-    struct Finish(NonNull<Header>);
+    struct Finish(
+        // Safety invariant: points to a task that is not freed. This value owns one of the
+        // references counted in its `refs`.
+        NonNull<Header>,
+    );
 
     impl Drop for Finish {
         /// Publishes cancellation, releases the close reference, and notifies the join.
@@ -594,7 +637,9 @@ fn close(h: NonNull<Header>) {
     let local = core(h);
     local.state.set(local.state.get() | RUNNING);
     let finish = Finish(h);
-    // SAFETY: The close reference keeps the matching task alive, and `RUNNING` prevents reentrant polling.
+    // SAFETY: By its invariant, `vtable` is for the future type of this task. This is the owner
+    // thread, and `finish` owns a reference to the task. The task is unfinished and this call set
+    // `RUNNING`, so by the invariant of `stage` nothing else accesses the stage.
     unsafe { (header(finish.0).vtable.drop_future)(finish.0) };
 }
 
@@ -634,14 +679,19 @@ fn complete(h: NonNull<Header>) -> Completed {
     }
     Completed {
         detached: state & DETACHED != 0,
-        // SAFETY: Completion runs on the owner and no awaiter access spans callbacks.
+        // SAFETY: This is the owner thread. By the invariant of the awaiter, no access runs user
+        // code, so no other access is in progress.
         awaiter: unsafe { header(h).awaiter.take() },
     }
 }
 
 /// Releases a reference after completion was published, also while
 /// unwinding from an output drop.
-struct Release(NonNull<Header>);
+struct Release(
+    // Safety invariant: points to a finished task that is not freed. This value owns one of the
+    // references counted in its `refs`.
+    NonNull<Header>,
+);
 
 impl Drop for Release {
     /// Releases the caller's reference even if dropping its output panics.
@@ -654,7 +704,10 @@ impl Drop for Release {
 /// reference of the caller.
 fn drop_output(h: NonNull<Header>) {
     let release = Release(h);
-    // SAFETY: The release guard retains the completed task while its matching vtable consumes the output.
+    // SAFETY: By its invariant, `vtable` is for the future type of this task. This is the owner
+    // thread, and `release` owns a reference to the task. The task is finished, and the caller is
+    // its join handle or has finished it detached, so by the invariant of `stage` nothing else
+    // accesses the stage.
     unsafe { (header(release.0).vtable.drop_output)(release.0) };
 }
 
@@ -818,7 +871,11 @@ impl Runnable {
 
     /// Runs the task, returns `true` if the task woke itself while polled.
     pub(crate) fn run(self) -> bool {
-        struct Guard(NonNull<Header>);
+        struct Guard(
+            // Safety invariant: points to a task that is not freed. This value owns one of the
+            // references counted in its `refs`.
+            NonNull<Header>,
+        );
 
         impl Drop for Guard {
             /// Cancels and completes the task when its poll unwinds.
@@ -855,8 +912,12 @@ impl Runnable {
 
         // a panic of the poll drops the future and completes the task
         let guard = Guard(h);
-        // SAFETY: The run reference protects this owner-local task; `RUNNING` excludes reentrant polling.
+        // SAFETY: By its invariant, `vtable` is for the future type of this task. This is the owner
+        // thread, and `guard` owns the run reference. The task is unfinished and had a `Runnable`,
+        // so by the invariant of `state` its stage is `Running`. This call set `RUNNING`, so by the
+        // invariant of `stage` nothing else accesses the stage.
         let ready = unsafe { (hdr.vtable.poll)(h, &mut cx) };
+        // takes the run reference back
         mem::forget(guard);
 
         if ready {
@@ -1029,7 +1090,10 @@ impl TaskStats for TaskRef {
 
 /// Intrusive FIFO of runnable tasks, used on the owner thread only.
 pub(crate) struct LocalQueue {
+    // Safety invariant: null if the queue is empty, otherwise a pointer to its first task. The
+    // tasks in the queue are not freed, the queue owns one reference to each of them.
     head: Cell<*mut Header>,
+    // Safety invariant: null if the queue is empty, otherwise a pointer to its last task.
     tail: Cell<*mut Header>,
 }
 
@@ -1082,6 +1146,8 @@ impl fmt::Debug for LocalQueue {
 /// A task waiting on a waker is in no queue, the runtime drops its future
 /// through the list when it is dropped. The list holds no references.
 pub(crate) struct TaskList {
+    // Safety invariant: null if the list is empty, otherwise a pointer to its first task. The
+    // tasks in the list are unfinished and not freed, the list owns no references to them.
     head: Cell<*mut Header>,
 }
 
@@ -1120,6 +1186,9 @@ impl TaskList {
 
     /// Drops the future of the first task, returns `false` if the list is
     /// empty.
+    ///
+    /// The caller must drain the local queue first, a queued task could be polled
+    /// while its future is dropped.
     pub(crate) fn close_first(&self) -> bool {
         let Some(h) = NonNull::new(self.head.get()) else {
             return false;
@@ -1132,7 +1201,7 @@ impl TaskList {
             local.state.set((state | CLOSE) & !LISTED);
             self.remove(h);
         } else {
-            // a reference for `close`, a queued task is finished when popped
+            // a reference for `close`, the local queue is drained and the task has no `Runnable`
             inc_local(h);
             close(h);
         }
@@ -1185,17 +1254,20 @@ impl<T> Task<T> {
         let local = core(self.h);
         if local.state.get() & FINISHED == 0 {
             // The waker callbacks may poll the runtime and complete the task.
-            // SAFETY: The join is owner-local, and awaiter cell access ends before any waker callback.
+            // SAFETY: The join handle is on the owner thread. By the invariant of the awaiter, no
+            // access runs user code, so no other access is in progress.
             drop(unsafe { hdr.awaiter.register(cx.waker()) });
             if local.state.get() & FINISHED == 0 {
                 return Poll::Pending;
             }
-            // SAFETY: Registration has returned, leaving exclusive owner access to the awaiter.
+            // SAFETY: As above, this is the owner thread and no other access is in progress.
             drop(unsafe { hdr.awaiter.take() });
         }
         let mut out = None;
         // SAFETY: By the invariant of `h`, this join retains the task and its output type is `T`.
-        // The task is finished, and `out` is an exclusive slot of that type.
+        // By its invariant, `vtable` is for the future type of this task. This is the owner thread
+        // and the task is finished, so by the invariant of `stage` only its join handle accesses
+        // the stage. `out` is an exclusive slot of the output type.
         unsafe { (header(self.h).vtable.take_output)(self.h, (&raw mut out).cast()) };
         Poll::Ready(out)
     }
@@ -1215,7 +1287,8 @@ impl<T> Drop for Task<T> {
         let cancel = state & CANCEL_ON_DROP != 0;
         // nothing waits for the output, the waker is dropped once the task is
         // consistent, its drop may run user code
-        // SAFETY: This owner-local join has exclusive awaiter access, with no callbacks inside `take`.
+        // SAFETY: The join handle is on the owner thread. By the invariant of the awaiter, no
+        // access runs user code, so no other access is in progress.
         let awaiter = unsafe { hdr.awaiter.take() };
         // the runner of a cancelled task drops the future, a running task may
         // still complete

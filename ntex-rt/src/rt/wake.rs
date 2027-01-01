@@ -173,7 +173,9 @@ pub(crate) fn unregister(id: RuntimeId) -> Shutdown {
 
 /// Coallocated immutable metadata, readable without borrowing the task header.
 pub(super) struct Routing {
+    // Safety invariant: the thread of the runtime `runtime`, the owner thread of the task.
     pub(super) owner: ThreadId,
+    // Safety invariant: the runtime that the task belongs to.
     pub(super) runtime: RuntimeId,
 }
 
@@ -183,7 +185,8 @@ pub(super) struct Routing {
 ///
 /// `data` must point to a native task allocation that remains valid for `'a`.
 unsafe fn routing<'a>(data: *const ()) -> &'a Routing {
-    // SAFETY: The caller guarantees a live task allocation; routing is an immutable `Core` field.
+    // SAFETY: The caller guarantees that the task is not freed for `'a`. By its invariant,
+    // `routing` is not modified, so any thread can borrow it.
     unsafe { &(*data.cast::<Core>()).routing }
 }
 
