@@ -83,8 +83,7 @@ extern "C" fn ntex_rt_interrupted_fn(running: &AtomicBool) {
 /// HOW:
 /// - Register the handler and arm the current thread, which spins in an exported function.
 /// - Deliver SIGUSR2 from another thread and take the backtrace there, as the watchdog does.
-/// - Resolve it, check it has the exported function and no frames of the handler. Skip the check
-///   where the unwinder does not get past the handler.
+/// - Resolve it, check it has the exported function and no frames of the handler.
 #[test]
 fn capture_from_signal_handler() {
     let _guard = CAPTURE_LOCK
@@ -128,11 +127,6 @@ fn capture_from_signal_handler() {
     let bt = ntex_error::Backtrace::from(bt.expect("backtrace captured in signal handler"));
     drop(bt.resolver().resolve());
     let bt = format!("{bt:?}");
-    if cfg!(all(target_env = "musl", target_arch = "x86_64")) {
-        // LLVM libunwind cannot step over the signal trampoline of musl on x86_64, there are
-        // no frames of the interrupted code
-        return;
-    }
     assert!(bt.contains("ntex_rt_interrupted_fn"), "{bt}");
     for frame in ["with_filename", "sig_usr2", "signal_hook", "__restore_rt"] {
         assert!(!bt.contains(frame), "{bt}");

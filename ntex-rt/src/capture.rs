@@ -10,13 +10,17 @@
 //! - glibc, any other libgcc: not safe. `dl_iterate_phdr` takes the loader lock,
 //!   and libgcc keeps its results in a list it updates without atomics.
 //! - static musl, the LLVM libunwind shipped with Rust: safe. There is a single
-//!   object, `dl_iterate_phdr` takes no lock.
+//!   object, `dl_iterate_phdr` takes no lock. Not used on `x86_64`, see below.
 //! - dynamic musl: not safe. `dl_iterate_phdr` takes a lock that `dlopen` holds.
 //! - static glibc: not known which of the two functions libgcc uses.
 //!
 //! Only `x86_64` and `aarch64` are supported, their unwind tables are valid at
 //! every instruction. Tables of 32-bit ARM are valid only at calls. Capture is
 //! off where the unwinder is not known to be safe.
+//!
+//! Capture is also off for static musl on `x86_64`. The function that returns from
+//! a signal handler has no unwind table in musl, and LLVM libunwind recognizes it
+//! by its code only on other architectures. The backtrace would end at the handler.
 //!
 //! One case remains. Unwind tables can be registered at run time with
 //! `__register_frame`, as JIT compilers do. Both unwinders may take a lock to
@@ -203,8 +207,10 @@ fn prepare_unwinder() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
 
     *READY.get_or_init(|| {
-        if !is_unwinder_signal_safe() {
-            log::warn!("Stall backtraces are disabled, the unwinder is not signal-safe");
+        if !is_unwinder_supported() {
+            log::warn!(
+                "Stall backtraces are disabled, the unwinder cannot be used in a signal handler"
+            );
             return false;
         }
         // The first unwind of a process initializes the unwinder and binds the
@@ -218,8 +224,9 @@ fn prepare_unwinder() -> bool {
     })
 }
 
-/// Returns `true` for the unwinders listed as safe in the module docs.
-fn is_unwinder_signal_safe() -> bool {
+/// Returns `true` for the unwinders that the module docs list as safe and that get
+/// past the signal handler.
+fn is_unwinder_supported() -> bool {
     let is_static = cfg!(target_feature = "crt-static");
 
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -227,7 +234,7 @@ fn is_unwinder_signal_safe() -> bool {
     } else if cfg!(target_env = "gnu") {
         !is_static && is_dl_find_object_used()
     } else {
-        cfg!(target_env = "musl") && is_static
+        cfg!(all(target_env = "musl", target_arch = "aarch64")) && is_static
     }
 }
 
