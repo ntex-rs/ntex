@@ -893,12 +893,6 @@ impl IoRef {
             }
         }
 
-        if !st.flags.is_active()
-            && let Some(err) = st.error()
-        {
-            return Err(err);
-        }
-
         // A direct write may have changed the amount of buffered data.
         // In-flight output counts too: it is not written yet.
         let mut outstanding = if wrote {
@@ -906,6 +900,14 @@ impl IoRef {
         } else {
             size + st.wr_inflight.get() as usize
         };
+
+        if !st.flags.is_active()
+            && let Some(err) = st.error()
+        {
+            st.sync_write_buffered_for(outstanding);
+            return Err(err);
+        }
+
         if st.enable_wr_backpressure_for(outstanding) {
             outstanding = st.write_outstanding();
         }
