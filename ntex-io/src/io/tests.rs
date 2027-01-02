@@ -55,7 +55,7 @@ async fn test_recv() {
     assert!(format!("{err:?}").contains("Timeout"));
 
     client.write(TEXT);
-    server.st().set_wr_backpressure();
+    server.st().set_write_backpressure();
     let item = server.recv(&BytesCodec).await.ok().unwrap().unwrap();
     assert_eq!(item, TEXT);
 }
@@ -123,13 +123,13 @@ async fn read_size_shrinks_after_small_batches() {
     assert_eq!(st.read_size(), BytePageSize::Size48);
 
     // fits in half of the smaller page, but not enough in a row
-    for _ in 0..RD_SHRINK_BATCHES - 1 {
+    for _ in 0..READ_SHRINK_BATCHES - 1 {
         st.track_read(100, false);
     }
     assert_eq!(st.read_size(), BytePageSize::Size48);
     // a batch that needs the larger page restarts the count
     st.track_read(20_000, false);
-    for _ in 0..RD_SHRINK_BATCHES - 1 {
+    for _ in 0..READ_SHRINK_BATCHES - 1 {
         st.track_read(100, false);
     }
     assert_eq!(st.read_size(), BytePageSize::Size48);
@@ -137,7 +137,7 @@ async fn read_size_shrinks_after_small_batches() {
     assert_eq!(st.read_size(), BytePageSize::Size32);
 
     // down to the min, not below
-    for _ in 0..RD_SHRINK_BATCHES * 10 {
+    for _ in 0..READ_SHRINK_BATCHES * 10 {
         st.track_read(100, false);
     }
     assert_eq!(st.read_size(), BytePageSize::Size8);
@@ -157,7 +157,7 @@ async fn read_size_fixed() {
         st.track_read(60_000, true);
     }
     assert_eq!(st.read_size(), BytePageSize::Size16);
-    for _ in 0..RD_SHRINK_BATCHES * 10 {
+    for _ in 0..READ_SHRINK_BATCHES * 10 {
         st.track_read(1, false);
     }
     assert_eq!(st.read_size(), BytePageSize::Size16);
@@ -212,7 +212,7 @@ async fn read_size_follows_transport_reads() {
     );
 
     // small messages shrink it back
-    for _ in 0..RD_SHRINK_BATCHES * 10 {
+    for _ in 0..READ_SHRINK_BATCHES * 10 {
         client.write(b"x");
         assert_eq!(io.recv(&BytesCodec).await.unwrap().unwrap(), &b"x"[..]);
     }
@@ -650,7 +650,7 @@ async fn read() {
     );
     assert!(io.st().read_task.is_set());
     assert!(!io.st().flags.is_read_ready());
-    assert!(!io.st().flags.is_rd_backpressure());
+    assert!(!io.st().flags.is_read_backpressure());
     assert!(!io.is_read_backpressure());
     assert!(!io.is_write_backpressure());
 
@@ -667,7 +667,7 @@ async fn read() {
     // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     // read backpressure is enabled
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
     assert!(io.is_read_backpressure());
     assert!(!io.is_write_backpressure());
     // read task paused
@@ -678,7 +678,7 @@ async fn read() {
     // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     // read backpressure is enabled
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
 
     // read task is set
     assert!(io.st().read_task.is_set());
@@ -686,11 +686,11 @@ async fn read() {
     // read one more byte
     assert_eq!(io.with_read_dst(|buf| buf.split_to(1)), &data[1..2]);
     // read backpressure is enabled
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
 
     // dropping below the high watermark does not release backpressure
     assert_eq!(io.with_read_dst(|buf| buf.split_to(1)), &data[2..3]);
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
     assert!(io.st().flags.is_read_paused());
 
     // reaching half of the high watermark releases backpressure
@@ -701,7 +701,7 @@ async fn read() {
     // read buffer is not ready
     assert!(!io.st().flags.is_read_ready());
     // read backpressure is disabled
-    assert!(!io.st().flags.is_rd_backpressure());
+    assert!(!io.st().flags.is_read_backpressure());
     // read task is woken
     assert!(!io.st().read_task.is_set());
     assert_eq!(
@@ -725,14 +725,14 @@ async fn read() {
     // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     // read backpressure is enabled
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
     // read task paused
     assert_eq!(lazy(|cx| ctx.poll_read_ready(cx)).await, Poll::Pending);
 
     // read half, buf size is half of high watermark
     assert_eq!(io.with_read_dst(|buf| buf.split_to(half)), &data[3 + n..]);
     // read backpressure is disabled
-    assert!(!io.st().flags.is_rd_backpressure());
+    assert!(!io.st().flags.is_read_backpressure());
 
     // register dispatcher task
     lazy(|cx| io.register_dispatch(cx)).await;
@@ -748,7 +748,7 @@ async fn read() {
     // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     // read backpressure is enabled
-    assert!(!io.st().flags.is_rd_backpressure());
+    assert!(!io.st().flags.is_read_backpressure());
     // read task ready
     assert_eq!(
         lazy(|cx| ctx.poll_read_ready(cx)).await,
@@ -1009,7 +1009,7 @@ async fn read_notify() {
     ctx.release_read_buf(BytesMut::copy_from_slice(b"1"), Poll::Ready(Ok(1)));
 
     assert!(!io.st().dispatch_task.is_set());
-    // rd buffer is ready
+    // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     assert!(io.st().flags.is_read_notify());
     // dispatcher is notified
@@ -1019,7 +1019,7 @@ async fn read_notify() {
 
     // dispatcher is not set
     assert!(!io.st().dispatch_task.is_set());
-    // rd buffer is ready
+    // read buffer is ready
     assert!(io.st().flags.is_read_ready());
 
     // == start notification process again
@@ -1040,9 +1040,9 @@ async fn read_notify() {
         Poll::Ready(Ok(len)),
     );
     // read backpressure is enabled
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
 
-    // rd buffer is ready
+    // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     assert!(io.st().flags.is_read_notify());
     // dispatcher is notified
@@ -1057,7 +1057,7 @@ async fn read_notify() {
     // == start notification process again
     assert!(lazy(|cx| io.poll_read_notify(cx)).await.is_pending());
     // read flags active
-    assert!(!io.st().flags.is_rd_backpressure());
+    assert!(!io.st().flags.is_read_backpressure());
     assert!(!io.st().flags.is_read_ready());
     assert!(!io.st().flags.is_read_paused());
     // read task is woken
@@ -1071,11 +1071,11 @@ async fn read_notify() {
     // incoming bytes
     ctx.release_read_buf(BytesMut::copy_from_slice(b"1"), Poll::Ready(Ok(1)));
     assert!(!io.st().dispatch_task.is_set());
-    // rd buffer is ready
+    // read buffer is ready
     assert!(io.st().flags.is_read_ready());
     assert!(io.st().flags.is_read_notify());
     assert!(io.st().flags.is_read_paused());
-    assert!(io.st().flags.is_rd_backpressure());
+    assert!(io.st().flags.is_read_backpressure());
     // dispatcher is notified
     assert!(io.st().flags.is_read_notified());
     assert!(matches!(
@@ -1138,14 +1138,14 @@ async fn read_backpressure() {
 
     send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_ready());
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     let _item = io.recv(&BytesCodec).await.ok().unwrap().unwrap();
     assert!(!io.flags().is_read_ready());
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
 
     send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_ready());
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     assert_eq!(io.read_more().await.unwrap(), Some(()));
 }
 
@@ -1172,7 +1172,7 @@ async fn read_backpressure_metrics() {
 
     let size = BytePageSize::Size4.capacity();
     send(&client, vec![b'x'; size]).await;
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure, 1);
     assert_eq!(m.read_backpressure_active, 1);
@@ -1181,7 +1181,7 @@ async fn read_backpressure_metrics() {
 
     sleep(Millis(50)).await;
     let _item = io.recv(&BytesCodec).await.ok().unwrap().unwrap();
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure, 1);
     assert_eq!(m.read_backpressure_active, 0);
@@ -1191,7 +1191,7 @@ async fn read_backpressure_metrics() {
 
     // drop under backpressure closes the period and clears gauges
     send(&client, vec![b'x'; size]).await;
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure, 2);
     assert_eq!(m.read_backpressure_active, 1);
@@ -1294,7 +1294,7 @@ async fn write_backpressure_metrics() {
     assert_eq!(m.write_buffered, 4);
 
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.write_backpressure, 1);
     assert_eq!(m.write_backpressure_active, 1);
@@ -1313,7 +1313,7 @@ async fn write_backpressure_metrics() {
         lazy(|cx| io.poll_flush(cx, false)).await,
         Poll::Ready(Ok(()))
     ));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.write_backpressure, 1);
     assert_eq!(m.write_backpressure_active, 0);
@@ -1324,7 +1324,7 @@ async fn write_backpressure_metrics() {
     client.remote_buffer_cap(0);
     io.encode_slice(BIN2).unwrap();
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     let m = metrics.snapshot();
     assert_eq!(m.write_backpressure, 2);
     assert_eq!(m.write_backpressure_active, 1);
@@ -1668,7 +1668,7 @@ async fn set_config_moves_metrics() {
     let io = Io::new(server, cfg);
     io.encode_slice(&[b'x'; 32]).unwrap();
     sleep(Millis(10)).await;
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     assert_eq!(m1.snapshot().write_backpressure_active, 1);
 
     // SAFETY: no reference returned by `io.cfg()` is retained.
@@ -1712,7 +1712,7 @@ async fn read_src_releases_read_backpressure() {
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
     send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
 
     // On a filterless Io the transport-facing source aliases the
     // application-facing read destination.
@@ -1722,7 +1722,7 @@ async fn read_src_releases_read_backpressure() {
         len
     });
     assert!(len > 0);
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
     assert!(!io.flags().is_read_paused());
 
     // reads resume
@@ -1750,7 +1750,7 @@ async fn with_buf_releases_read_backpressure() {
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
 
     send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
 
     let len = io
         .get_ref()
@@ -1763,7 +1763,7 @@ async fn with_buf_releases_read_backpressure() {
         })
         .unwrap();
     assert!(len > 0);
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
     assert!(!io.flags().is_read_paused());
 
     // reads resume
@@ -1785,7 +1785,7 @@ async fn cancelled_full_flush_keeps_partial_flush_wake() {
     let ctx = IoContext::new(io.get_ref());
 
     io.with_write_src(|buf| buf.put_slice(b"12345678")).unwrap();
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
     // full flush is polled and then dropped
     assert!(lazy(|cx| io.poll_flush(cx, true)).await.is_pending());
     assert!(io.st().flags.is_write_flush());
@@ -1814,7 +1814,7 @@ async fn write() {
     );
     assert!(lazy(|cx| io.poll_status_update(cx)).await.is_pending());
     assert!(io.st().dispatch_task.is_set());
-    assert!(io.st().flags.is_direct_wr_enabled());
+    assert!(io.st().flags.is_direct_write_enabled());
 
     let ctx = IoContext::new(io.get_ref());
 
@@ -1822,7 +1822,7 @@ async fn write() {
     assert_eq!(lazy(|cx| ctx.poll_write_ready(cx)).await, Poll::Pending);
     assert!(io.st().write_task.is_set());
     assert!(io.st().flags.is_write_paused());
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
 
     // write
     io.with_write_src(|buf| buf.put_slice(b"1234")).unwrap();
@@ -1830,16 +1830,16 @@ async fn write() {
     // write task is paused
     assert!(io.st().flags.is_write_paused());
     // send-buf op is scheduled
-    assert!(io.st().flags.is_wr_send_scheduled());
+    assert!(io.st().flags.is_write_send_scheduled());
     // back-pressure is not enabled
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
     // dispatch is not woken up
     assert!(io.st().dispatch_task.is_set());
 
-    // == enable wr backpressure
+    // == enable write backpressure
     io.with_write_src(|buf| buf.put_slice(b"5678")).unwrap();
     // back-pressure is enabled
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
     // dispatch is woken up
     assert!(!io.st().dispatch_task.is_set());
     // write task is set
@@ -1857,7 +1857,7 @@ async fn write() {
     // run send-buf ops
     Iops::run();
     // send-buf op is not scheduled
-    assert!(!io.st().flags.is_wr_send_scheduled());
+    assert!(!io.st().flags.is_write_send_scheduled());
     // write task is not paused
     assert!(!io.st().flags.is_write_paused());
     // write task has been woken up
@@ -1880,12 +1880,12 @@ async fn write() {
     // write task is not paused
     assert!(!io.st().flags.is_write_paused());
     // back-pressure is enabled
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
     // the write buf dropped below the release threshold, back-pressure is
     // released and no further WriteBackpressure is reported
     assert!(lazy(|cx| io.poll_status_update(cx)).await.is_pending());
     // back-pressure is disabled
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
     assert!(lazy(|cx| io.poll_status_update(cx)).await.is_pending());
     // write buffer is flushed
     assert!(matches!(
@@ -1899,13 +1899,13 @@ async fn write() {
     // full flush is enabled
     assert!(io.st().flags.is_write_flush());
     // back-pressure is enabled
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
 
     // wrote all data
     Iops::run();
     assert_eq!(ctx.with_write_dst(BytePages::freeze), b"56781234");
     // write task is not paused, so send-buf op is not scheduled
-    assert!(!io.st().flags.is_wr_send_scheduled());
+    assert!(!io.st().flags.is_write_send_scheduled());
     // update status, no more work
     assert_eq!(ctx.update_write_status(Ok(8)), IoTaskStatus::Pause);
     // write task is paused
@@ -1913,7 +1913,7 @@ async fn write() {
     // flush is still enabled
     assert!(io.st().flags.is_write_flush());
     // back-pressure is still enabled
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
     // dispatch is woken up
     assert!(!io.st().dispatch_task.is_set());
 
@@ -1925,7 +1925,7 @@ async fn write() {
     // full flush is disabled
     assert!(!io.st().flags.is_write_flush());
     // back-pressure is disabled
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
 
     // == Terminate
     io.terminate();
@@ -1979,13 +1979,13 @@ async fn set_config_updates_eager_write_support() {
         IoTest::create().0,
         SharedCfg::new("SRV").add(IoConfig::new().set_write_buf_threshold(0)),
     );
-    assert!(!io.st().flags.is_direct_wr_enabled());
+    assert!(!io.st().flags.is_direct_write_enabled());
 
     // SAFETY: no reference returned by `io.cfg()` is retained.
     unsafe {
         io.set_config(SharedCfg::new("SRV").add(IoConfig::new().set_write_buf_threshold(1024)));
     }
-    assert!(io.st().flags.is_direct_wr_enabled());
+    assert!(io.st().flags.is_direct_write_enabled());
     assert_eq!(io.cfg().write_buf_threshold(), 1024);
 
     // SAFETY: the previous `io.cfg()` reference was limited to the
@@ -1993,7 +1993,7 @@ async fn set_config_updates_eager_write_support() {
     unsafe {
         io.set_config(SharedCfg::new("SRV").add(IoConfig::new().set_write_buf_threshold(0)));
     }
-    assert!(!io.st().flags.is_direct_wr_enabled());
+    assert!(!io.st().flags.is_direct_write_enabled());
     assert_eq!(io.cfg().write_buf_threshold(), 0);
 }
 
@@ -2037,8 +2037,8 @@ async fn eager_write_uses_updated_buffer_size() {
 
     assert_eq!(io.st().buffer.write_buf_size(), 0);
     assert!(io.flags().is_write_paused());
-    assert!(!io.flags().is_wr_backpressure());
-    assert!(!io.st().flags.is_wr_send_scheduled());
+    assert!(!io.flags().is_write_backpressure());
+    assert!(!io.st().flags.is_write_send_scheduled());
 }
 
 /// STATEMENT: Eager encoding propagates transport write errors and starts termination.
@@ -2189,26 +2189,26 @@ async fn write_backpressure() {
     );
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
     assert!(io.flags().is_write_paused());
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     assert!(!io.is_write_backpressure());
 
     io.encode_slice(BIN2).unwrap();
     assert!(Iops::is_registered(&io));
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     client.remote_buffer_cap(1024);
     let item = client.read().await.unwrap();
     assert_eq!(item, BIN2);
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     // the write buf drained, back-pressure is released and no status
     // update is reported, same as poll_flush() below
     assert!(lazy(|cx| io.poll_status_update(cx)).await.is_pending());
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     assert!(matches!(
         lazy(|cx| io.poll_flush(cx, false)).await,
         Poll::Ready(Ok(()))
     ));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 }
 
 /// STATEMENT: Encoding behind a filter counts output the filter already passed
@@ -2238,10 +2238,10 @@ async fn encode_counts_output_passed_by_filter() {
     io.encode_slice(b"123456789012").unwrap();
     sleep(Millis(10)).await;
     assert_eq!(io.st().buffer.write_dst_size(), 12);
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     assert_eq!(metrics.snapshot().write_buffered, 20);
 }
 
@@ -2259,12 +2259,12 @@ async fn partial_flush_keeps_write_backpressure_until_half_watermark() {
     let ctx = IoContext::new(io.get_ref());
 
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     assert_eq!(ctx.with_write_dst(|buf| buf.split_to(1).len()), 1);
     assert_eq!(ctx.update_write_status(Ok(1)), IoTaskStatus::Io);
     assert!(lazy(|cx| io.poll_flush(cx, false)).await.is_pending());
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     assert_eq!(ctx.with_write_dst(|buf| buf.split_to(3).len()), 3);
     assert_eq!(ctx.update_write_status(Ok(3)), IoTaskStatus::Io);
@@ -2272,7 +2272,7 @@ async fn partial_flush_keeps_write_backpressure_until_half_watermark() {
         lazy(|cx| io.poll_flush(cx, false)).await,
         Poll::Ready(Ok(()))
     ));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 }
 
 /// STATEMENT: Write progress wakes all producers at the release threshold without dispatcher polling.
@@ -2292,7 +2292,7 @@ async fn write_ready_waits_for_release_threshold() {
     assert!(io.write_ready().await.is_ok());
 
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     // several producers wait at once
     let done = Rc::new(Cell::new(0));
@@ -2317,7 +2317,7 @@ async fn write_ready_waits_for_release_threshold() {
     assert_eq!(ctx.update_write_status(Ok(3)), IoTaskStatus::Io);
     sleep(Millis(10)).await;
     assert_eq!(done.get(), 2);
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     assert!(io.write_ready().await.is_ok());
 }
 
@@ -2367,7 +2367,7 @@ async fn write_ready_fails_on_disconnect() {
         SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(8)),
     );
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let res = Rc::new(Cell::new(None));
     let (io2, res2) = (io.get_ref(), res.clone());
@@ -2536,7 +2536,7 @@ async fn dropped_waiters_are_removed() {
     assert_eq!(ext.wakers_len(), 0);
 
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
     for _ in 0..4 {
         let mut fut = std::pin::pin!(io.write_ready());
         assert!(lazy(|cx| fut.as_mut().poll(cx)).await.is_pending());
@@ -2818,21 +2818,21 @@ async fn write_backpressure_counts_inflight_output() {
     let ctx = IoContext::new(io.get_ref());
 
     io.encode_slice(b"12345678").unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let page = ctx.with_write_dst(BytePages::take).unwrap();
     assert_eq!(io.st().buffer.write_buf_size(), 0);
 
     // nothing reached the peer yet, so back-pressure stays enabled
     assert!(lazy(|cx| io.poll_flush(cx, false)).await.is_pending());
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     assert_eq!(ctx.update_write_status(Ok(page.len())), IoTaskStatus::Pause);
     assert!(matches!(
         lazy(|cx| io.poll_flush(cx, false)).await,
         Poll::Ready(Ok(()))
     ));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 }
 
 /// STATEMENT: Transport shutdown waits for in-flight output before requesting closure.
@@ -2901,7 +2901,7 @@ async fn shutdown_flushes_write_buf_with_read_backpressure() {
     // read task gets paused with back-pressure enabled
     send(&client, vec![b'x'; BytePageSize::Size4.capacity()]).await;
     assert!(io.flags().is_read_paused());
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     assert_eq!(io.st().buffer.write_buf_size(), 13);
 
     // start graceful shutdown while the write buffer is not empty
@@ -3424,11 +3424,11 @@ async fn read_pauses_while_read_output_is_not_drained() {
 
     // the replies are below the high watermark
     assert_eq!(read(b"ping"), IoTaskStatus::Io);
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
 
     // the replies reach the high watermark, reads pause
     assert_eq!(read(b"ping"), IoTaskStatus::Pause);
-    assert!(io.st().flags.is_read_wr_backpressure());
+    assert!(io.st().flags.is_read_write_backpressure());
     assert_eq!(lazy(|cx| ctx.poll_read_ready(cx)).await, Poll::Pending);
     assert!(io.st().read_task.is_set());
 
@@ -3436,16 +3436,16 @@ async fn read_pauses_while_read_output_is_not_drained() {
     let _ = ctx.with_write_dst(|buf| buf.split_to(8));
     assert_eq!(io.st().write_outstanding(), 8);
     let _ = ctx.update_write_status(Ok(0));
-    assert!(io.st().flags.is_read_wr_backpressure());
+    assert!(io.st().flags.is_read_write_backpressure());
 
     // above half of the high watermark reads stay paused
     let _ = ctx.update_write_status(Ok(3));
-    assert!(io.st().flags.is_read_wr_backpressure());
+    assert!(io.st().flags.is_read_write_backpressure());
     assert!(io.st().read_task.is_set());
 
     // drained to half, reading resumes
     let _ = ctx.update_write_status(Ok(1));
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
     assert!(!io.st().read_task.is_set());
     assert_eq!(
         lazy(|cx| ctx.poll_read_ready(cx)).await,
@@ -3459,7 +3459,7 @@ async fn read_pauses_while_read_output_is_not_drained() {
         lazy(|cx| ctx.poll_read_ready(cx)).await,
         Poll::Ready(Readiness::Ready)
     );
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
 }
 
 /// STATEMENT: Held application output does not prolong a pause caused by read-generated handshake output.
@@ -3532,13 +3532,13 @@ async fn read_output_pause_ignores_held_back_output() {
 
     // the handshake reply reaches the high watermark, reads pause
     assert_eq!(read(b"hello"), IoTaskStatus::Pause);
-    assert!(io.st().flags.is_read_wr_backpressure());
+    assert!(io.st().flags.is_read_write_backpressure());
 
     // the reply drains, the held back output does not keep reads paused
     let _ = ctx.with_write_dst(|buf| buf.split_to(9));
     let _ = ctx.update_write_status(Ok(9));
     assert_eq!(io.st().write_outstanding(), 8);
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
     assert_eq!(
         lazy(|cx| ctx.poll_read_ready(cx)).await,
         Poll::Ready(Readiness::Ready)
@@ -3706,7 +3706,7 @@ impl FilterLayer for Expand {
 /// - Expand two small writes into 600-byte chunks around a 1,024-byte watermark.
 /// - Update write status and verify pressure is enabled only after expansion crosses the limit.
 #[ntex::test]
-async fn filter_expansion_enables_wr_backpressure() {
+async fn filter_expansion_enables_write_backpressure() {
     let cfg = SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(1024));
     let io = Io::new(ManualTransport, cfg).add_filter(Expand);
     let ctx = IoContext::new(io.get_ref());
@@ -3715,12 +3715,12 @@ async fn filter_expansion_enables_wr_backpressure() {
     io.encode_slice(b"a").unwrap();
     assert_eq!(ctx.with_write_dst(|buf| buf.len()), 600);
     assert_eq!(ctx.update_write_status(Ok(0)), IoTaskStatus::Io);
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
     io.encode_slice(b"b").unwrap();
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
     assert_eq!(ctx.with_write_dst(|buf| buf.len()), 1200);
     assert_eq!(ctx.update_write_status(Ok(0)), IoTaskStatus::Io);
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
     let mut ready = std::pin::pin!(io.write_ready());
     assert!(lazy(|cx| ready.as_mut().poll(cx)).await.is_pending());
 }
@@ -3731,7 +3731,7 @@ async fn filter_expansion_enables_wr_backpressure() {
 /// - Take one expanded page in-flight, queue another small write, and report no write progress.
 /// - Verify the second expansion raises outstanding bytes to 1,200 and enables pressure.
 #[ntex::test]
-async fn filter_expansion_after_write_enables_wr_backpressure() {
+async fn filter_expansion_after_write_enables_write_backpressure() {
     let cfg = SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(1024));
     let io = Io::new(ManualTransport, cfg).add_filter(Expand);
     let ctx = IoContext::new(io.get_ref());
@@ -3741,12 +3741,12 @@ async fn filter_expansion_after_write_enables_wr_backpressure() {
     let page = ctx.with_write_dst(BytePages::take).unwrap();
     assert_eq!(page.len(), 600);
     io.encode_slice(b"b").unwrap();
-    assert!(!io.st().flags.is_wr_backpressure());
+    assert!(!io.st().flags.is_write_backpressure());
 
     // the write completes without progress, the queued output expands
     assert_eq!(ctx.update_write_status(Ok(0)), IoTaskStatus::Io);
     assert_eq!(io.st().write_outstanding(), 1200);
-    assert!(io.st().flags.is_wr_backpressure());
+    assert!(io.st().flags.is_write_backpressure());
 }
 
 /// STATEMENT: Undrainable held output keeps shutdown pending until its deadline closes the connection.
@@ -3879,7 +3879,7 @@ async fn stop_while_write_buffer_in_use_discards_output() {
         buf.extend_from_slice(b"back");
     });
     assert_eq!(io.st().write_outstanding(), 0);
-    assert_eq!(io.st().wr_buffered.get(), 0);
+    assert_eq!(io.st().write_buffered.get(), 0);
 }
 
 /// STATEMENT: Output queued while terminating inside `IoRef::with_write_src` is
@@ -3888,7 +3888,7 @@ async fn stop_while_write_buffer_in_use_discards_output() {
 /// HOW:
 /// - Terminate from inside the closure, then append eight bytes, with a write
 ///   backpressure watermark of four.
-/// - Check the write buffer is empty, `wr_buffered` is zero, and write
+/// - Check the write buffer is empty, `write_buffered` is zero, and write
 ///   backpressure stays off.
 #[ntex::test]
 async fn terminate_inside_write_src_discards_output() {
@@ -3903,8 +3903,8 @@ async fn terminate_inside_write_src_discards_output() {
     .unwrap();
 
     assert_eq!(io.st().buffer.write_buf_size(), 0);
-    assert_eq!(io.st().wr_buffered.get(), 0);
-    assert!(!io.flags().is_wr_backpressure());
+    assert_eq!(io.st().write_buffered.get(), 0);
+    assert!(!io.flags().is_write_backpressure());
 }
 
 /// STATEMENT: Output discarded by a transport error inside
@@ -3920,7 +3920,7 @@ async fn stop_with_error_inside_write_src_clears_write_gauge() {
     let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
     let ctx = IoContext::new(io.get_ref());
     io.encode_slice(b"12345678").unwrap();
-    assert_eq!(io.st().wr_buffered.get(), 8);
+    assert_eq!(io.st().write_buffered.get(), 8);
 
     let err = io
         .with_write_src(|_| ctx.stopped(Some(io::Error::other("failed"))))
@@ -3928,7 +3928,7 @@ async fn stop_with_error_inside_write_src_clears_write_gauge() {
     assert_eq!(err.to_string(), "failed");
 
     assert_eq!(io.st().buffer.write_buf_size(), 0);
-    assert_eq!(io.st().wr_buffered.get(), 0);
+    assert_eq!(io.st().write_buffered.get(), 0);
 }
 
 /// STATEMENT: `IoRef::with_write_dst` updates the write gauge, also when it is
@@ -3946,17 +3946,17 @@ async fn with_write_dst_updates_write_gauge() {
     let io = Io::new(ManualTransport, SharedCfg::new("SRV")).add_filter(Passthrough);
 
     io.with_write_dst(|buf| buf.extend_from_slice(b"12345"));
-    assert_eq!(io.st().wr_buffered.get(), 5);
+    assert_eq!(io.st().write_buffered.get(), 5);
 
     io.with_write_src(|src| {
         src.extend_from_slice(b"ab");
         io.with_write_dst(|dst| dst.extend_from_slice(b"6789"));
     })
     .unwrap();
-    assert_eq!(io.st().wr_buffered.get(), 11);
+    assert_eq!(io.st().write_buffered.get(), 11);
 
     io.with_write_dst(BytePages::clear);
-    assert_eq!(io.st().wr_buffered.get(), 2);
+    assert_eq!(io.st().write_buffered.get(), 2);
 }
 
 /// STATEMENT: Output discarded by terminating inside `IoRef::with_write_dst` is
@@ -3970,12 +3970,12 @@ async fn with_write_dst_updates_write_gauge() {
 async fn terminate_inside_write_dst_clears_write_gauge() {
     let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
     io.encode_slice(b"12345678").unwrap();
-    assert_eq!(io.st().wr_buffered.get(), 8);
+    assert_eq!(io.st().write_buffered.get(), 8);
 
     io.with_write_dst(|_| io.terminate());
 
     assert_eq!(io.st().buffer.write_buf_size(), 0);
-    assert_eq!(io.st().wr_buffered.get(), 0);
+    assert_eq!(io.st().write_buffered.get(), 0);
 }
 
 /// STATEMENT: Explicit read-more and read-notification requests lift read-output backpressure pauses.
@@ -4035,7 +4035,7 @@ async fn read_more_lifts_read_output_pause() {
     assert_eq!(read(b"pingping"), IoTaskStatus::Pause);
     assert_eq!(lazy(|cx| ctx.poll_read_ready(cx)).await, Poll::Pending);
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
     assert!(!io.st().read_task.is_set());
     assert_eq!(
         lazy(|cx| ctx.poll_read_ready(cx)).await,
@@ -4046,7 +4046,7 @@ async fn read_more_lifts_read_output_pause() {
     assert_eq!(read(b"ping"), IoTaskStatus::Pause);
     assert_eq!(lazy(|cx| ctx.poll_read_ready(cx)).await, Poll::Pending);
     assert!(lazy(|cx| io.poll_read_notify(cx)).await.is_pending());
-    assert!(!io.st().flags.is_read_wr_backpressure());
+    assert!(!io.st().flags.is_read_write_backpressure());
     assert!(!io.st().read_task.is_set());
     assert_eq!(
         lazy(|cx| ctx.poll_read_ready(cx)).await,
@@ -4109,7 +4109,7 @@ async fn read_pause_on_read_output_does_not_block_filter_shutdown() {
     };
 
     assert_eq!(read(b"pingping"), IoTaskStatus::Pause);
-    assert!(io.st().flags.is_read_wr_backpressure());
+    assert!(io.st().flags.is_read_write_backpressure());
 
     // the filters are shutting down and may need input to complete
     assert!(lazy(|cx| io.poll_shutdown(cx)).await.is_pending());
@@ -4277,21 +4277,23 @@ async fn repeated_shutdown_polls_do_not_wake_tasks() {
     // Polling again without any state change must not wake the transport
     // tasks. A runtime that polls the caller spuriously, as compio does
     // for `block_on`, would otherwise be kept busy with wakeups.
-    let rd = Arc::new(WakeCounter::default());
-    let wr = Arc::new(WakeCounter::default());
-    io.st().read_task.register(&Waker::from(rd.clone()));
-    io.st().write_task.register(&Waker::from(wr.clone()));
+    let read_wakes = Arc::new(WakeCounter::default());
+    let write_wakes = Arc::new(WakeCounter::default());
+    io.st().read_task.register(&Waker::from(read_wakes.clone()));
+    io.st()
+        .write_task
+        .register(&Waker::from(write_wakes.clone()));
     for _ in 0..3 {
         assert!(io.poll_shutdown(&mut cx).is_pending());
     }
-    assert_eq!(rd.count(), 0);
-    assert_eq!(wr.count(), 0);
+    assert_eq!(read_wakes.count(), 0);
+    assert_eq!(write_wakes.count(), 0);
 
     // Paused reads are resumed, the filter may need the input.
     io.st().flags.set_read_paused();
     assert!(io.poll_shutdown(&mut cx).is_pending());
     assert!(!io.st().flags.is_read_paused());
-    assert_eq!(rd.count(), 1);
+    assert_eq!(read_wakes.count(), 1);
 }
 
 thread_local! {
@@ -4624,7 +4626,7 @@ async fn scheduled_write_keeps_pause_of_inline_write_task() {
     let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
     let ctx = IoContext::new(io.get_ref());
     io.encode_slice(b"1234").unwrap();
-    assert!(io.st().flags.is_wr_send_scheduled());
+    assert!(io.st().flags.is_write_send_scheduled());
 
     io.st().write_task.register(&inline_waker(move || {
         let page = ctx.with_write_dst(BytePages::take).unwrap();
@@ -4635,7 +4637,7 @@ async fn scheduled_write_keeps_pause_of_inline_write_task() {
     assert!(io.st().flags.is_write_paused());
 
     io.encode_slice(b"5").unwrap();
-    assert!(io.st().flags.is_wr_send_scheduled());
+    assert!(io.st().flags.is_write_send_scheduled());
 }
 
 /// STATEMENT: Pending filter shutdown does not allow unbounded input buffering.
@@ -5334,7 +5336,7 @@ async fn recv_reports_timeout_during_write_backpressure() {
         SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(16)),
     );
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let ioref = io.get_ref();
     let (res, ()) =
@@ -5348,7 +5350,7 @@ async fn recv_reports_timeout_during_write_backpressure() {
         panic!("expected a timeout error")
     };
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 }
 
 /// STATEMENT: `recv_item` outputs decoded items and reports a clean end of stream as `PeerGone(None)`.
@@ -5396,7 +5398,7 @@ async fn recv_item_waits_out_write_backpressure() {
     );
     let codec = FixedSize(4);
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     send(&client, "1234").await;
 
@@ -5408,7 +5410,7 @@ async fn recv_item_waits_out_write_backpressure() {
         .await
         .expect("recv_item was not woken when output drained");
     assert_eq!(item.unwrap(), Bytes::from_static(b"1234"));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     assert_eq!(client.read_any(), Bytes::from_static(BIN2));
 }
 
@@ -5432,7 +5434,7 @@ async fn recv_item_wakes_itself_after_clearing_backpressure() {
 
     let output = timeout(Millis(5_000), client.read_exact(BIN2.len())).await;
     assert_eq!(output.unwrap().unwrap(), BIN2);
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let wake = std::sync::Arc::new(WakeCounter::default());
     let waker = Waker::from(wake.clone());
@@ -5441,7 +5443,7 @@ async fn recv_item_wakes_itself_after_clearing_backpressure() {
     let mut fut = io.recv_item(&codec);
 
     assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     assert_eq!(wake.count(), 1);
 
     let Poll::Ready(item) = Pin::new(&mut fut).poll(&mut cx) else {
@@ -5464,7 +5466,7 @@ async fn recv_item_reports_timeout_during_write_backpressure() {
         SharedCfg::new("SRV").add(IoConfig::default().set_write_backpressure(16)),
     );
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let ioref = io.get_ref();
     let (res, ()) = ntex_util::future::join(
@@ -5478,7 +5480,7 @@ async fn recv_item_reports_timeout_during_write_backpressure() {
 
     let res = res.expect("recv_item ignored the timeout");
     assert!(matches!(res, Err(RecvError::Timeout)));
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 }
 
 /// Two-byte frames, a frame starting with `x` is invalid.
@@ -5662,7 +5664,7 @@ async fn recv_batch_waits_out_write_backpressure() {
     );
     let codec = FixedSize(4);
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     send(&client, "12345678").await;
 
@@ -5676,7 +5678,7 @@ async fn recv_batch_waits_out_write_backpressure() {
         .expect("recv_batch was not woken when output drained");
     assert_eq!(res.unwrap(), 2);
     assert_eq!(items, ["1234", "5678"]);
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
     assert_eq!(client.read_any(), Bytes::from_static(BIN2));
 }
 
@@ -5706,13 +5708,13 @@ async fn decode_items_updates_read_state() {
     let size = BytePageSize::Size4.capacity();
     send(&client, vec![b'x'; size]).await;
     assert!(io.flags().is_read_ready());
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
 
     let mut items = Vec::new();
     let decoded = io.decode_items(&FixedSize(size / 4), &mut items, 2);
     assert_eq!(decoded.unwrap().items, 2);
     assert!(!io.flags().is_read_ready());
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
     let m = metrics.snapshot();
     assert_eq!((m.read_buffered, m.read_buffer_capacity), (size / 2, size));
 
@@ -5770,7 +5772,7 @@ async fn write_timeout_bounds_output_waits() {
         ),
     );
     io.encode_slice(BIN2).unwrap();
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     let ioref = io.get_ref();
     let ((send, flush), ready) = timeout(
@@ -6320,7 +6322,7 @@ async fn input_behind_early_recv_return_stays_with_codec() {
         if timeout {
             io.st().notify_timeout();
         } else {
-            io.st().set_wr_backpressure();
+            io.st().set_write_backpressure();
         }
 
         let mut items = Vec::new();
@@ -6329,7 +6331,7 @@ async fn input_behind_early_recv_return_stays_with_codec() {
             assert!(matches!(res, Err(RecvError::Timeout)));
         } else {
             assert!(matches!(res, Err(RecvError::WriteBackpressure)));
-            io.st().unset_wr_backpressure();
+            io.st().unset_write_backpressure();
         }
 
         // the codec has not seen "123", a read in flight takes a buffer of its own
@@ -6551,14 +6553,14 @@ async fn added_filter_releases_read_backpressure() {
 
     client.write(vec![b'x'; 40 * 1024]);
     sleep(Millis(50)).await;
-    assert!(io.flags().is_rd_backpressure());
+    assert!(io.flags().is_read_backpressure());
     assert!(io.flags().is_read_paused());
     let size = io.read_dst_size();
     assert!(size < 40 * 1024);
 
     let io = io.add_filter(Shrink::default());
     assert_eq!(io.read_dst_size(), size / 8);
-    assert!(!io.flags().is_rd_backpressure());
+    assert!(!io.flags().is_read_backpressure());
     assert!(!io.flags().is_read_paused());
     let m = metrics.snapshot();
     assert_eq!(m.read_backpressure_active, 0);
@@ -6756,7 +6758,7 @@ async fn poll_recv_decode_reports_write_backpressure_before_decoding() {
     let io = Io::new(server, SharedCfg::new("SRV"));
 
     send(&client, "data").await;
-    io.st().set_wr_backpressure();
+    io.st().set_write_backpressure();
 
     let res = lazy(|cx| io.poll_recv_decode(&BytesCodec, cx)).await;
     assert!(matches!(res, Err(RecvError::WriteBackpressure)));
@@ -6784,7 +6786,7 @@ async fn poll_recv_decode_closing_decodes_buffered_input() {
     io.close();
     sleep(Millis(25)).await;
     io.st().notify_timeout();
-    io.st().set_wr_backpressure();
+    io.st().set_write_backpressure();
 
     let decoded = lazy(|cx| io.poll_recv_decode(&BytesCodec, cx))
         .await
@@ -6811,15 +6813,15 @@ async fn poll_flush_enables_write_backpressure() {
 
     // output buffered without a state update
     io.with_write_dst(|buf| buf.extend_from_slice(BIN2));
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 
     assert!(lazy(|cx| io.poll_flush(cx, false)).await.is_pending());
-    assert!(io.flags().is_wr_backpressure());
+    assert!(io.flags().is_write_backpressure());
 
     client.remote_buffer_cap(1024);
     assert_eq!(client.read().await.unwrap(), BIN2);
     io.flush(false).await.unwrap();
-    assert!(!io.flags().is_wr_backpressure());
+    assert!(!io.flags().is_write_backpressure());
 }
 
 #[derive(Default)]

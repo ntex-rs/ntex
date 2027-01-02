@@ -26,7 +26,7 @@ mod tests;
 
 /// Number of small read batches in a row after which the read page size
 /// shrinks, see [`IoState::track_read`].
-const RD_SHRINK_BATCHES: u8 = 4;
+const READ_SHRINK_BATCHES: u8 = 4;
 
 /// A connection with buffered, filterable I/O.
 ///
@@ -62,7 +62,7 @@ pub struct Io<F = Base>(UnsafeCell<IoRef>, marker::PhantomData<F>);
 #[derive(Clone)]
 pub struct IoRef(pub(super) Rc<IoState>);
 
-// `repr(C)` keeps `flags`, `wr_inflight`, and the head of `buffer` together
+// `repr(C)` keeps `flags`, `write_inflight`, and the head of `buffer` together
 // at the start. The four one-byte fields fill the alignment gap before `buffer`,
 // so the state and its `Rc` counters fit the 256-byte allocation size class.
 #[repr(C)]
@@ -75,15 +75,15 @@ pub(crate) struct IoState {
     /// as outstanding output.
     ///
     /// The count saturates at `u32::MAX`, see [`Io::poll_flush`].
-    pub(super) wr_inflight: Cell<u32>,
+    pub(super) write_inflight: Cell<u32>,
     pub(super) filter_kind: Cell<FilterKind>,
     /// Page size of new read buffers.
     ///
     /// It adapts to the input between the configured min and max read sizes,
     /// see [`IoState::track_read`].
-    rd_size: Cell<BytePageSize>,
+    read_size: Cell<BytePageSize>,
     /// Consecutive read batches small enough for a smaller page.
-    rd_small: Cell<u8>,
+    read_small: Cell<u8>,
     pub(super) close: Cell<Close>,
     pub(super) buffer: Stack,
     pub(super) read_task: LocalWaker,
@@ -103,19 +103,19 @@ pub(crate) struct IoState {
     /// Per-connection read buffer tracker, created on first use, see
     /// [`IoState::buf_tracker`].
     #[cfg(feature = "tracker")]
-    rd_tracker: UnsafeCell<Option<ntex_bytes::BytesTracker>>,
+    read_tracker: UnsafeCell<Option<ntex_bytes::BytesTracker>>,
     pub(super) timeout: Cell<TimerHandle>,
     /// Bytes written by the transport, wraps around, see [`IoRef::write_total`].
-    wr_total: Cell<u32>,
+    write_total: Cell<u32>,
     /// Input read since the last read that did not fill its buffer.
-    rd_batch: Cell<u32>,
+    read_batch: Cell<u32>,
     /// Read buffer size last reported to `metrics`, saturated at `u32::MAX`.
-    rd_buffered: Cell<u32>,
+    read_buffered: Cell<u32>,
     /// Read buffer capacity last reported to `metrics`, saturated at
     /// `u32::MAX`.
-    rd_capacity: Cell<u32>,
+    read_capacity: Cell<u32>,
     /// Write buffer size last reported to `metrics`, saturated at `u32::MAX`.
-    wr_buffered: Cell<u32>,
+    write_buffered: Cell<u32>,
 }
 
 /// Close reason of a connection, counted in `metrics` on drop.
@@ -151,18 +151,18 @@ impl Io {
             handle: Cell::new(None),
             timeout: Cell::new(TimerHandle::default()),
             shutdown_timeout: Cell::new(None),
-            wr_inflight: Cell::new(0),
-            wr_total: Cell::new(0),
-            rd_size: Cell::new(BytePageSize::Size4),
-            rd_batch: Cell::new(0),
-            rd_small: Cell::new(0),
+            write_inflight: Cell::new(0),
+            write_total: Cell::new(0),
+            read_size: Cell::new(BytePageSize::Size4),
+            read_batch: Cell::new(0),
+            read_small: Cell::new(0),
             #[cfg(feature = "tracker")]
-            rd_tracker: UnsafeCell::new(None),
+            read_tracker: UnsafeCell::new(None),
             extensions: Extensions::default(),
             metrics: UnsafeCell::new(metrics),
-            rd_buffered: Cell::new(0),
-            rd_capacity: Cell::new(0),
-            wr_buffered: Cell::new(0),
+            read_buffered: Cell::new(0),
+            read_capacity: Cell::new(0),
+            write_buffered: Cell::new(0),
             close: Cell::new(Close::Unset),
         });
         inner.reset_read_size();
@@ -203,18 +203,18 @@ impl IoRef {
             handle: Cell::new(None),
             timeout: Cell::new(TimerHandle::default()),
             shutdown_timeout: Cell::new(None),
-            wr_inflight: Cell::new(0),
-            wr_total: Cell::new(0),
-            rd_size: Cell::new(BytePageSize::Size4),
-            rd_batch: Cell::new(0),
-            rd_small: Cell::new(0),
+            write_inflight: Cell::new(0),
+            write_total: Cell::new(0),
+            read_size: Cell::new(BytePageSize::Size4),
+            read_batch: Cell::new(0),
+            read_small: Cell::new(0),
             #[cfg(feature = "tracker")]
-            rd_tracker: UnsafeCell::new(None),
+            read_tracker: UnsafeCell::new(None),
             extensions: Extensions::default(),
             metrics: UnsafeCell::new(IoMetrics::detached()),
-            rd_buffered: Cell::new(0),
-            rd_capacity: Cell::new(0),
-            wr_buffered: Cell::new(0),
+            read_buffered: Cell::new(0),
+            read_capacity: Cell::new(0),
+            write_buffered: Cell::new(0),
             close: Cell::new(Close::Uncounted),
         }))
     }
@@ -312,17 +312,17 @@ impl<F> Io<F> {
         }
         self.st()
             .flags
-            .set_direct_wr_enabled(cfg.write_buf_threshold() > 0);
+            .set_direct_write_enabled(cfg.write_buf_threshold() > 0);
         let st = self.st();
         let metrics = cfg.metrics();
         if !ptr::eq(st.metrics(), Arc::as_ptr(&metrics)) {
             st.metrics().move_to(
                 &metrics,
-                st.flags.is_rd_backpressure(),
-                st.flags.is_wr_backpressure(),
-                st.rd_buffered.get(),
-                st.rd_capacity.get(),
-                st.wr_buffered.get(),
+                st.flags.is_read_backpressure(),
+                st.flags.is_write_backpressure(),
+                st.read_buffered.get(),
+                st.read_capacity.get(),
+                st.write_buffered.get(),
             );
             // SAFETY: the caller guarantees no reference into the state is live
             unsafe {
@@ -418,7 +418,7 @@ impl<F: Filter> Io<F> {
                 }
                 // Read backpressure was enabled for the raw input. The
                 // filter's output may be much smaller, so check it again.
-                if st.flags.is_rd_backpressure() && st.should_disable_rd_backpressure(size) {
+                if st.flags.is_read_backpressure() && st.should_disable_read_backpressure(size) {
                     st.unset_read_backpressure();
                     if st.flags.is_read_paused() {
                         st.resume_read_task();

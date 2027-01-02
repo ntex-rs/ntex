@@ -127,7 +127,7 @@ impl IoRef {
     /// [`Io::poll_read_more`](crate::Io::poll_read_more), or the methods built
     /// on it, releases it right away.
     pub fn is_read_backpressure(&self) -> bool {
-        self.0.flags.is_rd_backpressure()
+        self.0.flags.is_read_backpressure()
     }
 
     #[inline]
@@ -148,7 +148,7 @@ impl IoRef {
     /// Encoding still succeeds while it is set, see [`encode`](Self::encode)
     /// and [`write_ready`](Self::write_ready).
     pub fn is_write_backpressure(&self) -> bool {
-        self.0.flags.is_wr_backpressure()
+        self.0.flags.is_write_backpressure()
     }
 
     #[inline]
@@ -589,7 +589,7 @@ impl IoRef {
             st.flags
         );
 
-        if st.flags.take_wr_send_scheduled() {
+        if st.flags.take_write_send_scheduled() {
             if st.flags.is_write_paused() {
                 // try an in-place write first, wake the write task only for
                 // output the transport left behind
@@ -775,7 +775,7 @@ impl IoRef {
         // `None` means this call is nested in an access to the
         // application-facing buffer, which updates the gauge when it ends
         if let Some(size) = st.buffer.try_write_buf_size() {
-            st.sync_write_buffered_for(size + st.wr_inflight.get() as usize);
+            st.sync_write_buffered_for(size + st.write_inflight.get() as usize);
         }
         result
     }
@@ -839,8 +839,8 @@ impl IoRef {
         let st = &self.0;
 
         if st.flags.is_active() && !self.is_write_needed(size, force) {
-            let outstanding = size + st.wr_inflight.get() as usize;
-            if st.flags.is_wr_backpressure() || !st.is_wr_backpressure_needed(outstanding) {
+            let outstanding = size + st.write_inflight.get() as usize;
+            if st.flags.is_write_backpressure() || !st.is_write_backpressure_needed(outstanding) {
                 st.sync_write_buffered_for(outstanding);
                 return Ok(());
             }
@@ -855,14 +855,14 @@ impl IoRef {
         let st = &self.0;
         size > 0
             && st.flags.is_write_paused()
-            && (!st.flags.is_wr_send_scheduled() || self.is_eager_write(size, force))
+            && (!st.flags.is_write_send_scheduled() || self.is_eager_write(size, force))
     }
 
     /// Checks whether `size` bytes of buffered output are written in-place.
     #[inline]
     fn is_eager_write(&self, size: usize, force: bool) -> bool {
         let st = &self.0;
-        st.flags.is_direct_wr_enabled() && (force || size >= st.cfg().write_buf_threshold())
+        st.flags.is_direct_write_enabled() && (force || size >= st.cfg().write_buf_threshold())
     }
 
     #[inline(never)]
@@ -892,18 +892,18 @@ impl IoRef {
                         st.buffer.write_buf_size(),
                         st.flags
                     );
-                    if !st.flags.is_wr_send_scheduled() {
-                        st.flags.set_wr_send_scheduled();
+                    if !st.flags.is_write_send_scheduled() {
+                        st.flags.set_write_send_scheduled();
                         Iops::schedule_write(st.id());
                     }
                 } else {
-                    st.flags.unset_wr_send_scheduled();
+                    st.flags.unset_write_send_scheduled();
                 }
-            } else if !st.flags.is_wr_send_scheduled() {
+            } else if !st.flags.is_write_send_scheduled() {
                 #[cfg(feature = "trace")]
                 log::trace!("{}: write-upd == schedule(too small)", st.tag());
                 st.metrics().scheduled_write();
-                st.flags.set_wr_send_scheduled();
+                st.flags.set_write_send_scheduled();
                 Iops::schedule_write(st.id());
             }
         }
@@ -913,7 +913,7 @@ impl IoRef {
         let mut outstanding = if wrote {
             st.write_outstanding()
         } else {
-            size + st.wr_inflight.get() as usize
+            size + st.write_inflight.get() as usize
         };
 
         if !st.flags.is_active()
@@ -923,7 +923,7 @@ impl IoRef {
             return Err(err);
         }
 
-        if st.enable_wr_backpressure_for(outstanding) {
+        if st.enable_write_backpressure_for(outstanding) {
             outstanding = st.write_outstanding();
         }
         st.sync_write_buffered_for(outstanding);
@@ -966,9 +966,9 @@ impl IoRef {
     fn update_read_destination_slow(&self, len: usize) {
         let st = &self.0;
 
-        if st.flags.is_rd_backpressure() {
+        if st.flags.is_read_backpressure() {
             // keep reads paused until enough buffered input is consumed
-            if !st.should_disable_rd_backpressure(len) {
+            if !st.should_disable_read_backpressure(len) {
                 return;
             }
             st.unset_read_ready_and_backpressure();
@@ -1021,8 +1021,8 @@ impl IoRef {
         let st = &self.0;
         let size = st.buffer.read_dst_size();
 
-        if st.flags.is_rd_backpressure() {
-            if !st.should_disable_rd_backpressure(size) {
+        if st.flags.is_read_backpressure() {
+            if !st.should_disable_read_backpressure(size) {
                 return;
             }
             st.unset_read_backpressure();
