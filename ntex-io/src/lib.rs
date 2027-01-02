@@ -161,6 +161,9 @@ pub trait FilterLayer: fmt::Debug + 'static {
     /// byte count. The default implementation is ready at once, so a layer
     /// that holds output back, for example until a handshake completes, must
     /// override it and return `Poll::Pending` until that output is processed.
+    ///
+    /// The layer gets no more input after a ready result. Input that still
+    /// arrives for it is discarded.
     fn shutdown(&self, buf: &FilterBuf<'_>) -> IoResult<Poll<()>> {
         Ok(Poll::Ready(()))
     }

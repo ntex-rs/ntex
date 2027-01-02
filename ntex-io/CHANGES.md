@@ -51,6 +51,13 @@
 * The `write_buffered` metric no longer counts discarded output if the transport
   fails during `IoRef::with_write_src()`
 
+* Filter shutdown no longer buffers input without limit for a layer that is
+  already done, for example WebSocket over TLS while the peer keeps sending
+  instead of closing TLS
+
+* Filter shutdown reads from the peer even if `Filter::poll_ready()` is pending.
+  Previously TLS could not receive `close_notify` and shutdown timed out
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`

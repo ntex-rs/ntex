@@ -427,8 +427,9 @@ whole chain, wrap it with a lower-level [`Filter`] through
 
 `Filter` handles buffer processing, queries, and shutdown. Its `poll_ready()`
 can also pause transport reads, for example to throttle input, until the
-filter wakes the read task. A pause does not stop writes. A wrapper can also
-observe buffer processing for metrics or accounting without changing bytes.
+filter wakes the read task. A pause does not stop writes, and it does not stop
+reads during filter shutdown. A wrapper can also observe buffer processing for
+metrics or accounting without changing bytes.
 
 A custom `Filter` normally stores the filter it wraps. Delegate each operation
 you do not intend to override. The `forward_ready!`, `forward_query!`, and
@@ -696,10 +697,11 @@ to finish, in two phases.
 During the first phase, both directions stay open. Each filter can emit
 closing data through [`FilterLayer::shutdown`], such as TLS `close_notify` or
 a WebSocket close frame. Reads continue, so the peer's closing data still
-reaches the filters. The phase ends once every filter is done and the
-transport has taken all buffered output. It ends early if a read or a filter
-fails, or if a filter still waits for the peer after the peer sent EOF or
-while unconsumed input keeps reads paused.
+reaches the filters. Input for a filter that is already done is discarded. The
+phase ends once every filter is done and the transport has taken all buffered
+output. It ends early if a read or a filter fails, or if a filter still waits
+for the peer after the peer sent EOF or while unconsumed input keeps reads
+paused.
 
 During the second phase, the transport drains any output that is left into
 the connection, then closes both directions. The filters are done, so reads

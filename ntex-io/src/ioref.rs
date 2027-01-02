@@ -236,7 +236,8 @@ impl IoRef {
     /// Transport reads stop until the chain is ready again, and the chain may
     /// hold back output meanwhile. The peer did not cause the pause, so read
     /// and write timeouts should not run during it. The dispatcher is woken
-    /// when the pause starts and when it ends.
+    /// when the pause starts and when it ends. Filter shutdown reads even
+    /// during a pause.
     pub fn is_filter_paused(&self) -> bool {
         self.0.flags.is_filter_paused()
     }

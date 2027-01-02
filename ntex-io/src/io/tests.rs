@@ -7176,6 +7176,113 @@ async fn shutdown_does_not_wait_for_filter_readiness() {
     assert!(client.is_closed());
 }
 
+/// STATEMENT: Filter shutdown receives the peer's closing message while the filter chain is not ready.
+///
+/// HOW:
+/// - Put a gate above `AckShutdown` and close the gate before the shutdown, then during it.
+/// - Answer `bye` with `ack` and verify shutdown succeeds well before its deadline.
+#[ntex::test]
+async fn filter_shutdown_reads_while_filters_are_not_ready() {
+    for blocked_before in [true, false] {
+        let (client, server) = IoTest::create();
+        client.remote_buffer_cap(1024);
+        let cfg = IoConfig::default().set_shutdown_timeout(ntex_util::time::Seconds(30));
+        let io = Io::new(server, SharedCfg::new("SRV").add(cfg));
+        let (gate, io) = gated(io.add_filter(AckShutdown::default()));
+        let ioref = io.get_ref();
+
+        gate.set(blocked_before);
+        sleep(Millis(50)).await;
+        assert_eq!(ioref.is_filter_paused(), blocked_before);
+
+        let done = ntex::rt::spawn(async move { io.shutdown().await });
+        sleep(Millis(50)).await;
+        assert_eq!(client.read_any(), Bytes::from_static(b"bye"));
+
+        gate.set(true);
+        sleep(Millis(50)).await;
+        assert!(ioref.is_filter_paused());
+
+        client.write("ack");
+        timeout(Millis(3000), done)
+            .await
+            .expect("filter shutdown did not get the input")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// STATEMENT: Filter shutdown tracks filter readiness without pausing the read task.
+///
+/// HOW:
+/// - Start shutdown above a filter that never finishes, close the gate, and verify the pause is reported while polls and reads ask for more input.
+/// - Reopen the gate and verify the pause ends and reading goes on.
+#[ntex::test]
+async fn filter_pause_does_not_pause_filter_shutdown() {
+    let io = Io::new(GateTransport, SharedCfg::default());
+    let (gate, io) = gated(io.add_filter(StuckShutdown(Cell::new(false))));
+    let ctx = IoContext::new(io.get_ref());
+    assert!(lazy(|cx| io.poll_shutdown(cx)).await.is_pending());
+
+    for blocked in [true, false] {
+        gate.set(blocked);
+        assert_eq!(
+            lazy(|cx| ctx.poll_read_ready(cx)).await,
+            Poll::Ready(Readiness::Ready)
+        );
+        assert_eq!(io.is_filter_paused(), blocked);
+        assert_eq!(
+            ctx.with_read_buf(|buf| {
+                buf.extend_from_slice(b"12");
+                Poll::Ready(Ok(2))
+            }),
+            IoTaskStatus::Io
+        );
+    }
+    assert_eq!(io.with_read_dst(BytesMut::take), b"1212");
+}
+
+/// STATEMENT: Input for a finished filter layer is discarded while an inner layer waits for the peer.
+///
+/// HOW:
+/// - Shut down a passthrough layer above `AckShutdown` with unread application input.
+/// - Send more than the read watermark and verify the buffer between the layers stays empty and the earlier input stays readable.
+/// - Send `ack` and verify shutdown succeeds.
+#[ntex::test]
+async fn input_for_finished_filter_layer_is_discarded() {
+    let (client, server) = IoTest::create();
+    client.remote_buffer_cap(1024);
+    let cfg = IoConfig::default().set_shutdown_timeout(ntex_util::time::Seconds(30));
+    let io = Io::new(server, SharedCfg::new("SRV").add(cfg))
+        .add_filter(AckShutdown::default())
+        .add_filter(Passthrough);
+    let ioref = io.get_ref();
+    client.write("12");
+    sleep(Millis(50)).await;
+
+    let done = ntex::rt::spawn(async move { io.shutdown().await });
+    sleep(Millis(50)).await;
+    assert_eq!(client.read_any(), Bytes::from_static(b"bye"));
+
+    for _ in 0..8 {
+        client.write("A".repeat(16 * 1024));
+        sleep(Millis(20)).await;
+        assert!(client.remote_buffer(|buf| buf.is_empty()));
+        let held = ioref
+            .with_buf(|buf| buf.with_read_src(|src| src.as_ref().map_or(0, BytesMut::len)))
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+    assert_eq!(ioref.with_read_dst(BytesMut::take), b"12");
+
+    client.write("ack");
+    timeout(Millis(3000), done)
+        .await
+        .expect("filter shutdown did not complete")
+        .unwrap()
+        .unwrap();
+}
+
 #[cfg(feature = "tracker")]
 mod buf_tracker {
     use ntex_bytes::BytesTracker;
