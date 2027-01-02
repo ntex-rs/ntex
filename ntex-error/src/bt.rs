@@ -76,7 +76,8 @@ pub struct BacktraceResolver {
 pub struct BacktraceRaw {
     id: u64,
     frames: [Option<RawFrame>; 80],
-    location: &'static str,
+    /// Source file that requested the backtrace, frames before it are not rendered.
+    location: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +182,34 @@ impl BacktraceRaw {
         BacktraceRaw {
             id,
             frames,
-            location,
+            location: Some(location),
+        }
+    }
+
+    #[doc(hidden)]
+    /// Removes the frames of a signal handler from a backtrace captured in it.
+    ///
+    /// `handler` is the address of the installed handler. Its frame is removed
+    /// together with the functions it called and the signal trampoline it returns
+    /// to, so the backtrace starts at the interrupted function. This does not need
+    /// symbols. All frames are kept if the handler is not among them, or if no
+    /// frame of the interrupted code follows.
+    pub fn skip_signal_handler(&mut self, handler: usize) {
+        // zero is `SIG_DFL`, and also the address of functions without unwind data
+        if handler == 0 {
+            return;
+        }
+        let pos = self.frames.iter().position(|frm| {
+            matches!(frm, Some(RawFrame::Frame(frm)) if frm.symbol_address() as usize == handler)
+        });
+        if let Some(pos) = pos {
+            // the frame after the handler is the trampoline
+            let start = pos + 2;
+            if self.frames.get(start).is_some_and(Option::is_some) {
+                self.frames[..start].fill(None);
+                // the handler requested the backtrace, its file is gone
+                self.location = None;
+            }
         }
     }
 
@@ -205,7 +233,7 @@ impl BacktraceRaw {
         BacktraceRaw {
             id,
             frames,
-            location,
+            location: Some(location),
         }
     }
 }
@@ -383,13 +411,14 @@ impl Drop for BacktraceResolver {
     }
 }
 
-fn find_loc(loc: &str, frames: &mut [Option<&ResolvedFrame>]) {
+fn find_loc(loc: Option<&str>, frames: &mut [Option<&ResolvedFrame>]) {
     let mut idx = 0;
 
     'outer: for (i, frm) in frames.iter().enumerate() {
         if let Some(f) = frm {
             for sym in &f.symbols {
-                if let Some(fname) = &sym.filename
+                if let Some(loc) = loc
+                    && let Some(fname) = &sym.filename
                     && fname.ends_with(loc)
                 {
                     idx = i;
@@ -579,5 +608,42 @@ mod tests {
         assert_eq!(START.get(), Some(&("first.rs", 1)));
         let alts: Vec<_> = START_ALT.iter().map_while(OnceLock::get).copied().collect();
         assert_eq!(alts, [("alt-a.rs", 0), ("alt-b.rs", 0), ("alt-c.rs", 0)]);
+    }
+
+    /// STATEMENT: Skipping a signal handler removes its frame, all frames before it and
+    /// the one after it. The backtrace does not change if that leaves no frames or if
+    /// the handler is not found.
+    ///
+    /// HOW:
+    /// - Capture a backtrace and use the function of its second frame as the handler,
+    ///   compare the remaining frames with the captured ones.
+    /// - Skip the null address, an unknown function and the function of the last frame.
+    #[test]
+    fn skip_signal_handler() {
+        let ips = |bt: &BacktraceRaw| {
+            let ips = bt.frames.iter().map(|frm| frm.as_ref().map(RawFrame::ip));
+            ips.collect::<Vec<_>>()
+        };
+        let address = |frm: &Option<RawFrame>| match frm {
+            Some(RawFrame::Frame(frm)) => frm.symbol_address() as usize,
+            _ => 0,
+        };
+        let mut bt = BacktraceRaw::with_current();
+        let captured = ips(&bt);
+        let len = captured.iter().flatten().count();
+
+        for handler in [0, 1, address(&bt.frames[len - 1])] {
+            bt.skip_signal_handler(handler);
+            assert_eq!(ips(&bt), captured);
+            assert!(bt.location.is_some());
+        }
+
+        let handler = address(&bt.frames[1]);
+        let pos = bt.frames.iter().position(|frm| address(frm) == handler);
+        let start = pos.unwrap() + 2;
+        bt.skip_signal_handler(handler);
+        assert_eq!(ips(&bt)[..start], vec![None; start]);
+        assert_eq!(ips(&bt)[start..], captured[start..]);
+        assert!(bt.location.is_none());
     }
 }

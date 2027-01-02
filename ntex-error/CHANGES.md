@@ -6,6 +6,9 @@
   The first `set_backtrace_start()` call now takes effect, and every distinct
   alternative start location is kept
 
+* Add `BacktraceRaw::skip_signal_handler()` for backtraces captured in a signal
+  handler
+
 ## [3.1.0] - 2026-10-16
 
 * Add BacktraceRaw::from_ips() for stacks walked outside of the backtrace crate

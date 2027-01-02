@@ -137,11 +137,13 @@ impl Capture {
         }
     }
 
+    /// Takes the backtrace captured for `tid`, without the frames of the signal handler.
     pub(crate) fn take(&self, tid: i32) -> Option<ntex_error::BacktraceRaw> {
         if self.state.load(Ordering::Acquire) == Self::state(tid, Self::READY) {
             // SAFETY: The arming watchdog alone consumes `READY`; acquire observes the handler's initialized slot.
-            let bt = unsafe { (*self.slot.get()).assume_init_read() };
+            let mut bt = unsafe { (*self.slot.get()).assume_init_read() };
             self.state.store(Self::IDLE, Ordering::Release);
+            bt.skip_signal_handler(installed_handler());
             Some(bt)
         } else {
             None
@@ -171,6 +173,20 @@ impl Capture {
             }
         }
     }
+}
+
+/// Returns the address of the function the kernel calls for `SIGUSR2`.
+///
+/// This is the handler of `signal-hook`, or of an application that replaced it and
+/// calls the previous handler. Returns zero if there is none.
+fn installed_handler() -> usize {
+    // SAFETY: All fields are integers except `sa_restorer`, an optional function pointer, zero is
+    // valid for all.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: `action` is writable and has the type the call expects. With a null new action the
+    // call only reads the current one.
+    unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &raw mut action) };
+    action.sa_sigaction
 }
 
 /// Prepares the unwinder for the signal handler, returns `false` if it must not
