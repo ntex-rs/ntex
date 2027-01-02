@@ -120,10 +120,10 @@ impl IoContext {
     ///
     /// This also drives filter shutdown and the filter chain readiness, see
     /// [`Filter::poll_ready`](crate::Filter::poll_ready). A chain that is not
-    /// ready pauses reads, see [`IoRef::is_filter_paused`]. The read task must
-    /// poll this again after every wake-up until it reports `Close` or
-    /// `Terminate`, also while reads are paused. Otherwise it misses the end
-    /// of a pause.
+    /// ready pauses reads, except during filter shutdown, see
+    /// [`IoRef::is_filter_paused`]. The read task must poll this again after
+    /// every wake-up until it reports `Close` or `Terminate`, also while reads
+    /// are paused. Otherwise it misses the end of a pause.
     pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<Readiness> {
         let st = self.st();
         if st.flags.is_force_closing() {
@@ -181,7 +181,12 @@ impl IoContext {
                     st.flags.set_filter_paused();
                     st.wake_dispatch_task();
                 }
-                Poll::Pending
+                // An inner filter may need input to finish its shutdown
+                if st.flags.is_stopping_filters() {
+                    res
+                } else {
+                    Poll::Pending
+                }
             }
         }
     }
@@ -578,8 +583,8 @@ impl IoContext {
         } else if st.flags.is_stopping()
             || st.flags.is_read_eof()
             || st.flags.is_read_paused_or_backpressure()
-            || st.flags.is_filter_paused()
-            || (st.flags.is_read_wr_backpressure() && !st.flags.is_stopping_filters())
+            || (!st.flags.is_stopping_filters()
+                && (st.flags.is_filter_paused() || st.flags.is_read_wr_backpressure()))
         {
             IoTaskStatus::Pause
         } else {

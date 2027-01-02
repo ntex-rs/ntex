@@ -90,10 +90,14 @@ pub trait Filter: 'static {
     /// the peer, for example during a TLS handshake, must not return `Pending`
     /// here, because that input would never be read.
     ///
-    /// Graceful shutdown and its deadline do not wait for the chain. An error
-    /// ends the connection like any filter error: the chain is not called
-    /// again and its shutdown is skipped. Output that reached the transport is
-    /// still delivered within the shutdown deadline.
+    /// Graceful shutdown and its deadline do not wait for the chain. Reads
+    /// continue during filter shutdown even if the chain is not ready, because
+    /// a filter may wait for the peer's closing message. The chain must accept
+    /// that input.
+    ///
+    /// An error ends the connection like any filter error: the chain is not
+    /// called again and its shutdown is skipped. Output that reached the
+    /// transport is still delivered within the shutdown deadline.
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
 
@@ -236,6 +240,9 @@ where
     fn process_read_buf(&self, ctx: &mut FilterCtx<'_>) -> io::Result<()> {
         ctx.with_next(|ctx| self.1.process_read_buf(ctx))?;
         if self.2.get() {
+            // Nothing reads the input of a finished layer. Without this it
+            // would grow while an inner layer waits for the peer.
+            ctx.with_buffer(|buf| buf.with_read_src(|src| *src = None));
             Ok(())
         } else {
             ctx.with_buffer(|buf| self.0.process_read_buf(buf))
