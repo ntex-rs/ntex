@@ -126,8 +126,15 @@ impl IoRef {
     /// to half the high watermark. Asking for more input through
     /// [`Io::poll_read_more`](crate::Io::poll_read_more), or the methods built
     /// on it, releases it right away.
-    pub fn is_rd_backpressure(&self) -> bool {
+    pub fn is_read_backpressure(&self) -> bool {
         self.0.flags.is_rd_backpressure()
+    }
+
+    #[inline]
+    #[deprecated(since = "4.12.0", note = "renamed to `is_read_backpressure()`")]
+    /// Use [`is_read_backpressure`](Self::is_read_backpressure) instead.
+    pub fn is_rd_backpressure(&self) -> bool {
+        self.is_read_backpressure()
     }
 
     #[inline]
@@ -140,15 +147,22 @@ impl IoRef {
     ///
     /// Encoding still succeeds while it is set, see [`encode`](Self::encode)
     /// and [`write_ready`](Self::write_ready).
-    pub fn is_wr_backpressure(&self) -> bool {
+    pub fn is_write_backpressure(&self) -> bool {
         self.0.flags.is_wr_backpressure()
+    }
+
+    #[inline]
+    #[deprecated(since = "4.12.0", note = "renamed to `is_write_backpressure()`")]
+    /// Use [`is_write_backpressure`](Self::is_write_backpressure) instead.
+    pub fn is_wr_backpressure(&self) -> bool {
+        self.is_write_backpressure()
     }
 
     /// Returns the size of outstanding output in bytes.
     ///
     /// Outstanding output is buffered data plus data the transport took but has
     /// not written yet. Write backpressure compares this size with its
-    /// watermark, see [`is_wr_backpressure`](Self::is_wr_backpressure).
+    /// watermark, see [`is_write_backpressure`](Self::is_write_backpressure).
     pub fn write_outstanding(&self) -> usize {
         self.0.write_outstanding()
     }
@@ -318,7 +332,7 @@ impl IoRef {
     /// reaches the configured high watermark, this enables write backpressure
     /// and wakes the dispatcher, but still buffers the item and returns `Ok`.
     /// A slow peer cannot slow the producer down by itself. A caller that keeps
-    /// encoding without checking [`is_wr_backpressure`](Self::is_wr_backpressure)
+    /// encoding without checking [`is_write_backpressure`](Self::is_write_backpressure)
     /// or awaiting [`write_ready`](Self::write_ready),
     /// [`Io::poll_status_update`](crate::Io::poll_status_update) or
     /// [`Io::poll_flush`](crate::Io::poll_flush) grows the write buffer without

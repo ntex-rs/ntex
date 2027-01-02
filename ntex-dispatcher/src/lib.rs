@@ -819,7 +819,7 @@ where
                                 // calls take frames from the end
                                 inner.items.reverse();
                                 next
-                            } else if inner.shared.io.is_wr_backpressure() {
+                            } else if inner.shared.io.is_write_backpressure() {
                                 // queued frames wait until the output drains
                                 inner.start_backpressure();
                                 Recv::Backpressure
@@ -865,7 +865,7 @@ where
                         // a paused service, at the in-flight limit or not ready,
                         // polls the io status, which releases backpressure
                         // without reporting it
-                        Poll::Pending if !inner.shared.io.is_wr_backpressure() => {
+                        Poll::Pending if !inner.shared.io.is_write_backpressure() => {
                             inner.stop_timer();
                             inner.st = DispatcherState::Processing;
                             continue;
@@ -1150,7 +1150,7 @@ where
     #[inline]
     fn is_output_full(&self) -> bool {
         let io = &self.shared.io;
-        io.is_wr_backpressure()
+        io.is_write_backpressure()
             && (!matches!(self.st, DispatcherState::Backpressure)
                 || io.write_outstanding() >= self.backpressure_limit)
     }
@@ -1598,7 +1598,7 @@ where
                 Err(Reason::ReadTimeout)
             }
             // backpressure was released before the timeout was reported
-            Timer::Write if !self.shared.io.is_wr_backpressure() => {
+            Timer::Write if !self.shared.io.is_write_backpressure() => {
                 self.timers.active = Timer::Stopped;
                 Ok(())
             }

@@ -734,7 +734,7 @@ where
             if !self.io.is_active() {
                 return Poll::Ready(self.ctl_closed(cx));
             }
-            if self.io.is_wr_backpressure() {
+            if self.io.is_write_backpressure() {
                 if let Err(err) = ready!(self.poll_flush_timed(cx)) {
                     return Poll::Ready(self.ctl_peer_gone(Some(err)));
                 }
@@ -771,7 +771,8 @@ where
                         // for its end, under write backpressure the output is
                         // flushed first
                         Ok(())
-                            if self.codec.is_body_complete() && !self.io.is_wr_backpressure() =>
+                            if self.codec.is_body_complete()
+                                && !self.io.is_write_backpressure() =>
                         {
                             self.response_done()
                         }
@@ -1178,7 +1179,7 @@ where
                         return Poll::Ready(Err(err));
                     }
                 }
-                Poll::Pending if !self.io.is_wr_backpressure() => (),
+                Poll::Pending if !self.io.is_write_backpressure() => (),
                 _ => return Poll::Pending,
             }
         }
@@ -1191,12 +1192,12 @@ where
     /// stops the timer.
     /// An expiry during a filter pause suspends the timer.
     fn write_timer_expired(&mut self) -> io::Result<()> {
-        if self.io.is_wr_backpressure() && self.io.is_filter_paused() {
+        if self.io.is_write_backpressure() && self.io.is_filter_paused() {
             // the filter chain paused before the dispatcher noticed
             self.timers
                 .start_write(&self.io, self.codec.cfg.write_timeout);
             Ok(())
-        } else if self.io.is_wr_backpressure() {
+        } else if self.io.is_write_backpressure() {
             log::trace!("{}: Write backpressure timeout", self.io.tag());
             self.io.set_close_reason(CloseReason::WriteTimeout);
             self.set_payload_error(PayloadError::Io(write_timeout_error()));
@@ -1209,7 +1210,7 @@ where
 
     /// Stops the write timer if write backpressure has been disabled.
     fn release_write_timer(&mut self) {
-        if self.timers.active.is_write() && !self.io.is_wr_backpressure() {
+        if self.timers.active.is_write() && !self.io.is_write_backpressure() {
             self.timers.stop_write(&self.io);
         }
     }
@@ -2672,13 +2673,13 @@ mod tests {
         )
         .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert_ne!(h1.inner.timers.active, Timer::Headers);
 
         client.remote_buffer_cap(1024);
         read_ok(&client).await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(!h1.inner.io.is_wr_backpressure());
+        assert!(!h1.inner.io.is_write_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Headers);
         assert_eq!(h1.inner.timers.progress.consumed, partial.len() as u32);
 
@@ -3290,7 +3291,7 @@ mod tests {
         )
         .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert!(calls.get() < REQUESTS, "{}", calls.get());
 
         client.remote_buffer_cap(1024 * 1024);
@@ -3998,7 +3999,7 @@ mod tests {
 
         send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);
 
         let res = timeout(Millis(5000), poll_fn(|cx| Pin::new(&mut h1).poll(cx))).await;
@@ -4023,7 +4024,7 @@ mod tests {
 
         send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);
         assert!(h1.inner.io.timer_handle().is_set());
     }
@@ -4170,7 +4171,7 @@ mod tests {
         .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::Payload);
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
 
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         assert_eq!(h1.inner.timers.active, Timer::PayloadPaused);
@@ -4229,12 +4230,12 @@ mod tests {
         )
         .await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
 
         send(&client, "ody").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
         sleep(Millis(50)).await;
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert_eq!(&body.borrow()[..], b"body");
 
         client.remote_buffer_cap(256 * 1024);
@@ -7881,15 +7882,15 @@ mod tests {
         // the filter holds the response, write backpressure is enabled
         gate.hold();
         client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        wait_until(Millis(2000), || io.is_wr_backpressure()).await;
-        assert!(io.is_wr_backpressure());
+        wait_until(Millis(2000), || io.is_write_backpressure()).await;
+        assert!(io.is_write_backpressure());
         gate.block(true);
         wait_until(Millis(2000), || {
-            io.is_filter_paused() && io.is_wr_backpressure() && !io.timer_handle().is_set()
+            io.is_filter_paused() && io.is_write_backpressure() && !io.timer_handle().is_set()
         })
         .await;
         assert!(io.is_filter_paused());
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
         // the write timer is not armed while the filter is paused
         assert!(!io.timer_handle().is_set());
 
@@ -7920,8 +7921,8 @@ mod tests {
 
         gate.hold();
         client.write("GET / HTTP/1.1\r\nhost: localhost\r\n\r\n");
-        wait_until(Millis(2000), || io.is_wr_backpressure()).await;
-        assert!(io.is_wr_backpressure());
+        wait_until(Millis(2000), || io.is_write_backpressure()).await;
+        assert!(io.is_write_backpressure());
         gate.block(true);
         wait_until(Millis(2000), || {
             io.is_filter_paused() && !io.timer_handle().is_set()
@@ -7964,7 +7965,7 @@ mod tests {
 
         send(&client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n").await;
         assert!(lazy(|cx| Pin::new(&mut h1).poll(cx)).await.is_pending());
-        assert!(h1.inner.io.is_wr_backpressure());
+        assert!(h1.inner.io.is_write_backpressure());
         assert_eq!(h1.inner.timers.active, Timer::Write);
 
         // a read event turns the io task, it notices the pause. The "G" stays

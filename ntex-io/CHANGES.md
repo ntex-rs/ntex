@@ -58,6 +58,9 @@
 * Filter shutdown reads from the peer even if `Filter::poll_ready()` is pending.
   Previously TLS could not receive `close_notify` and shutdown timed out
 
+* Add `IoRef::is_read_backpressure()` and `IoRef::is_write_backpressure()`.
+  `is_rd_backpressure()` and `is_wr_backpressure()` are deprecated
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`

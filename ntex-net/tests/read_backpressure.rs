@@ -96,7 +96,7 @@ async fn paused_reader_stays_bounded_and_loses_nothing() {
 
     let buffered = io.with_read_dst(|b| b.len());
     assert!(
-        io.is_rd_backpressure(),
+        io.is_read_backpressure(),
         "backpressure should be engaged, buffered={buffered}"
     );
     // The watermark triggers backpressure, it is not a hard cap: the check runs
@@ -240,7 +240,7 @@ async fn io_with_unread_input(rest: usize) -> ntex_io::Io {
 
     let io = ntex_net::tcp_connect(addr, cfg(PAGE)).await.unwrap();
     // The transport has to pause first, otherwise its next read uses a buffer of its own
-    while !io.is_rd_backpressure() {
+    while !io.is_read_backpressure() {
         ntex::time::sleep(Duration::from_millis(5)).await;
     }
 

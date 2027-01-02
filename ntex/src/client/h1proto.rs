@@ -239,9 +239,9 @@ pub(super) async fn send_body(
                 "{}: sending chunk, {} bytes, backpressure: {}",
                 io.tag(),
                 chunk_len,
-                io.is_wr_backpressure()
+                io.is_write_backpressure()
             );
-            if io.is_wr_backpressure() {
+            if io.is_write_backpressure() {
                 io.flush(false).await.into_error()?;
                 #[cfg(feature = "trace")]
                 log::trace!("{}: flushed", io.tag());

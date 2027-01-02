@@ -114,7 +114,10 @@ async fn stalled_peer_throttles_writer_and_loses_nothing() {
         "producer was not throttled: {stalled_at} then {} of {TOTAL}",
         progress.get()
     );
-    assert!(ioref.is_wr_backpressure(), "write backpressure not engaged");
+    assert!(
+        ioref.is_write_backpressure(),
+        "write backpressure not engaged"
+    );
 
     go.send(()).unwrap();
     ntex::time::timeout(Duration::from_secs(30), producer)
