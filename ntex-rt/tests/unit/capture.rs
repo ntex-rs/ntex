@@ -1,4 +1,4 @@
-use std::{ffi::c_int, sync::mpsc, thread, time::Duration};
+use std::{ffi::c_int, sync::atomic::AtomicBool, sync::mpsc, thread, time::Duration};
 
 use super::*;
 
@@ -66,11 +66,25 @@ fn capture_slot() {
     CAPTURE.disarm(tid);
 }
 
-/// STATEMENT: The watchdog signal handler captures a resolvable backtrace for the armed thread.
+/// Sets `running` and waits until it is cleared. Exported, so the symbol is resolved without
+/// debug info.
+#[inline(never)]
+#[unsafe(no_mangle)]
+extern "C" fn ntex_rt_interrupted_fn(running: &AtomicBool) {
+    running.store(true, Ordering::Release);
+    while running.load(Ordering::Acquire) {
+        std::hint::spin_loop();
+    }
+}
+
+/// STATEMENT: The watchdog signal handler captures a backtrace of the interrupted code, without
+/// its own frames. This does not need debug info.
 ///
 /// HOW:
-/// - Register the handler, arm the current thread, and deliver SIGUSR2 to that thread.
-/// - Take and resolve the captured backtrace after releasing the handler and slot.
+/// - Register the handler and arm the current thread, which spins in an exported function.
+/// - Deliver SIGUSR2 from another thread and take the backtrace there, as the watchdog does.
+/// - Resolve it, check it has the exported function and no frames of the handler. Skip the check
+///   where the unwinder does not get past the handler.
 #[test]
 fn capture_from_signal_handler() {
     let _guard = CAPTURE_LOCK
@@ -85,20 +99,44 @@ fn capture_from_signal_handler() {
             .unwrap()
     };
     let tid = gettid();
+    let running = AtomicBool::new(false);
 
     assert!(CAPTURE.arm(tid));
-    // SAFETY: `tgkill` takes plain integers and targets this thread, which handles `SIGUSR2`.
-    let res = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR2) };
-    assert_eq!(res, 0);
-    let bt = CAPTURE
-        .take(tid)
-        .expect("backtrace captured in signal handler");
+    let (res, bt) = thread::scope(|scope| {
+        let watchdog = scope.spawn(|| {
+            while !running.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // SAFETY: `tgkill` takes plain integers and targets the spinning thread, which handles
+            // `SIGUSR2`.
+            let res =
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR2) };
+            let bt = (0..10_000).find_map(|_| {
+                thread::sleep(Duration::from_millis(1));
+                CAPTURE.take(tid)
+            });
+            running.store(false, Ordering::Release);
+            (res, bt)
+        });
+        ntex_rt_interrupted_fn(&running);
+        watchdog.join().unwrap()
+    });
     CAPTURE.disarm(tid);
     signal_hook::low_level::unregister(id);
 
-    let bt = ntex_error::Backtrace::from(bt);
+    assert_eq!(res, 0);
+    let bt = ntex_error::Backtrace::from(bt.expect("backtrace captured in signal handler"));
     drop(bt.resolver().resolve());
-    assert!(bt.is_resolved());
+    let bt = format!("{bt:?}");
+    if cfg!(all(target_env = "musl", target_arch = "x86_64")) {
+        // LLVM libunwind cannot step over the signal trampoline of musl on x86_64, there are
+        // no frames of the interrupted code
+        return;
+    }
+    assert!(bt.contains("ntex_rt_interrupted_fn"), "{bt}");
+    for frame in ["with_filename", "sig_usr2", "signal_hook", "__restore_rt"] {
+        assert!(!bt.contains(frame), "{bt}");
+    }
 }
 
 /// STATEMENT: A capture does not wait for the loader lock.
