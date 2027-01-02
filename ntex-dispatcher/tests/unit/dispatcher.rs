@@ -2317,12 +2317,12 @@ async fn peer_closed_during_pause_and_write_backpressure() {
     sleep(Millis(25)).await;
     client.close().await;
     sleep(Millis(1500)).await;
-    assert!(ioref.is_wr_backpressure());
+    assert!(ioref.is_write_backpressure());
     assert_eq!(*events.borrow(), ["first", "second"]);
 
     client.remote_buffer_cap(65536);
     sleep(Millis(500)).await;
-    assert!(!ioref.is_wr_backpressure());
+    assert!(!ioref.is_write_backpressure());
     assert_eq!(*events.borrow(), ["first", "second"]);
     wait_until(Millis(1500), || events.borrow().len() == 3).await;
     assert_eq!(*events.borrow(), ["first", "second", "stop"]);
@@ -4010,7 +4010,7 @@ async fn stop_on_notify_timeout() {
 
         client.write(if name == "frame" { "1" } else { "12" });
         sleep(Millis(100)).await;
-        assert_eq!(ioref.is_wr_backpressure(), name == "backpressure");
+        assert_eq!(ioref.is_write_backpressure(), name == "backpressure");
 
         if notify {
             ioref.notify_timeout();
@@ -4566,10 +4566,10 @@ async fn paused_service_gets_current_write_backpressure() {
     for _ in 0..3 {
         fill();
         sleep(Millis(50)).await;
-        assert!(shared.io.is_wr_backpressure());
+        assert!(shared.io.is_write_backpressure());
         client.remote_buffer_cap(65536);
         sleep(Millis(50)).await;
-        assert!(!shared.io.is_wr_backpressure());
+        assert!(!shared.io.is_write_backpressure());
         assert_eq!(client.read_any().len(), 8192);
         client.remote_buffer_cap(0);
     }

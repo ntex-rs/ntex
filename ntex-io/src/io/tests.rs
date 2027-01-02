@@ -651,8 +651,8 @@ async fn read() {
     assert!(io.st().read_task.is_set());
     assert!(!io.st().flags.is_read_ready());
     assert!(!io.st().flags.is_rd_backpressure());
-    assert!(!io.is_rd_backpressure());
-    assert!(!io.is_wr_backpressure());
+    assert!(!io.is_read_backpressure());
+    assert!(!io.is_write_backpressure());
 
     // == Enable backpressure
     ctx.release_read_buf(
@@ -668,8 +668,8 @@ async fn read() {
     assert!(io.st().flags.is_read_ready());
     // read backpressure is enabled
     assert!(io.st().flags.is_rd_backpressure());
-    assert!(io.is_rd_backpressure());
-    assert!(!io.is_wr_backpressure());
+    assert!(io.is_read_backpressure());
+    assert!(!io.is_write_backpressure());
     // read task paused
     assert_eq!(lazy(|cx| ctx.poll_read_ready(cx)).await, Poll::Pending);
 
@@ -2190,7 +2190,7 @@ async fn write_backpressure() {
     assert!(lazy(|cx| io.poll_read_more(cx)).await.is_pending());
     assert!(io.flags().is_write_paused());
     assert!(!io.flags().is_wr_backpressure());
-    assert!(!io.is_wr_backpressure());
+    assert!(!io.is_write_backpressure());
 
     io.encode_slice(BIN2).unwrap();
     assert!(Iops::is_registered(&io));
@@ -4712,7 +4712,7 @@ async fn filter_shutdown_blocked_by_unconsumed_input() {
     client.write("A".repeat(4096));
     sleep(Millis(50)).await;
     assert!(
-        io.get_ref().is_rd_backpressure(),
+        io.get_ref().is_read_backpressure(),
         "read backpressure was not active before the shutdown"
     );
 

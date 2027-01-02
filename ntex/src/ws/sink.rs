@@ -155,7 +155,7 @@ mod tests {
         sink.send(ws::Message::Binary(vec![0; 128].into()))
             .await
             .unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
 
         // control messages are not delayed
         sink.send(ws::Message::Ping("p".into())).await.unwrap();
@@ -195,7 +195,7 @@ mod tests {
         sink.send(ws::Message::Binary(vec![0; 128].into()))
             .await
             .unwrap();
-        assert!(io.is_wr_backpressure());
+        assert!(io.is_write_backpressure());
 
         let (sink2, io2) = (sink.clone(), io.get_ref());
         rt::spawn(async move {
