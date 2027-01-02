@@ -421,7 +421,7 @@ impl IoContext {
 
         #[cfg(feature = "trace")]
         log::trace!(
-            "{}: rd-status = {status:?} orig:{orig:?} flags:{:?}",
+            "{}: read-status = {status:?} orig:{orig:?} flags:{:?}",
             st.tag(),
             st.flags
         );
@@ -531,9 +531,9 @@ impl IoContext {
                 // peer pings, must not grow without bound while the
                 // peer does not read. Reads pause until it drains or
                 // the dispatcher asks for more input.
-                if st.is_wr_backpressure_needed(st.transport_outstanding()) {
+                if st.is_write_backpressure_needed(st.transport_outstanding()) {
                     log::trace!("{}: Write buf is full, pause reading", st.tag());
-                    st.flags.set_read_wr_backpressure();
+                    st.flags.set_read_write_backpressure();
                 }
             } else if plain_size.is_none()
                 && st.flags.is_write_paused()
@@ -584,7 +584,7 @@ impl IoContext {
             || st.flags.is_read_eof()
             || st.flags.is_read_paused_or_backpressure()
             || (!st.flags.is_stopping_filters()
-                && (st.flags.is_filter_paused() || st.flags.is_read_wr_backpressure()))
+                && (st.flags.is_filter_paused() || st.flags.is_read_write_backpressure()))
         {
             IoTaskStatus::Pause
         } else {
@@ -615,13 +615,13 @@ impl IoContext {
         }
 
         let (result, before, after) = st.buffer.with_write_dst_sizes(&self.0, f);
-        st.track_wr_inflight(before, after);
+        st.track_write_inflight(before, after);
         if st.is_output_discarded() {
             // `f` stopped or aborted the connection, pages it took are gone
             st.drop_inflight();
             st.sync_write_buffered();
         } else {
-            st.sync_write_buffered_for(after + st.wr_inflight.get() as usize);
+            st.sync_write_buffered_for(after + st.write_inflight.get() as usize);
         }
 
         result
@@ -644,11 +644,11 @@ impl IoContext {
                     "{}: write-status == Ok({written}) buf:{} inflight:{} flags:{:?}",
                     st.tag(),
                     st.buffer.write_buf_size(),
-                    st.wr_inflight.get(),
+                    st.write_inflight.get(),
                     st.flags
                 );
 
-                st.wr_inflight_written(written);
+                st.write_inflight_written(written);
                 st.metrics().written(written);
 
                 // Output queued while the transport was writing has not been
@@ -664,10 +664,10 @@ impl IoContext {
                 // grown the output. Check it only after the write is accounted
                 // for, because an eager write may have drained it already.
                 let (mut len, mut dst) = st.buffer.write_sizes();
-                let mut outstanding = len + st.wr_inflight.get() as usize;
-                if st.enable_wr_backpressure_for(outstanding) {
+                let mut outstanding = len + st.write_inflight.get() as usize;
+                if st.enable_write_backpressure_for(outstanding) {
                     (len, dst) = st.buffer.write_sizes();
-                    outstanding = len + st.wr_inflight.get() as usize;
+                    outstanding = len + st.write_inflight.get() as usize;
                 }
                 st.sync_write_buffered_for(outstanding);
 
@@ -676,8 +676,8 @@ impl IoContext {
                 // outstanding output is below the threshold. Check both,
                 // because the flush flag stays set if a full flush is cancelled.
                 if (st.flags.is_write_flush() && outstanding == 0)
-                    || (st.flags.is_wr_backpressure()
-                        && st.should_disable_wr_backpressure(outstanding))
+                    || (st.flags.is_write_backpressure()
+                        && st.should_disable_write_backpressure(outstanding))
                 {
                     st.wake_dispatch_task();
                 }
@@ -685,15 +685,17 @@ impl IoContext {
                 // Wake producers waiting for write backpressure to end. The
                 // dispatcher clears the flag itself. Repeated calls until then
                 // are cheap, because waking consumes a waiter's waker.
-                if st.flags.is_wr_backpressure() && st.should_disable_wr_backpressure(outstanding) {
+                if st.flags.is_write_backpressure()
+                    && st.should_disable_write_backpressure(outstanding)
+                {
                     st.wake_write_waiters();
                 }
 
                 // Reads paused by their own output resume once it drains
-                if st.flags.is_read_wr_backpressure()
-                    && st.should_disable_wr_backpressure(st.transport_outstanding())
+                if st.flags.is_read_write_backpressure()
+                    && st.should_disable_write_backpressure(st.transport_outstanding())
                 {
-                    st.flags.unset_read_wr_backpressure();
+                    st.flags.unset_read_write_backpressure();
                     st.wake_read_task();
                 }
 
@@ -736,7 +738,7 @@ impl IoContext {
                 log::trace!(
                     "{}: write-status == Err({err:?}) inflight:{} flags:{:?}",
                     st.tag(),
-                    st.wr_inflight.get(),
+                    st.write_inflight.get(),
                     st.flags
                 );
 
@@ -782,11 +784,11 @@ impl IoContext {
         }
 
         // all pending output has reached the transport
-        let flushed = st.flags.is_write_paused() && !st.flags.is_wr_send_scheduled();
+        let flushed = st.flags.is_write_paused() && !st.flags.is_write_send_scheduled();
 
         #[cfg(feature = "trace")]
         log::trace!(
-            "{}: shutdown filters, done:{ready:?} flushed:{flushed:?} wr-buf:{:?}, flags:{:?}",
+            "{}: shutdown filters, done:{ready:?} flushed:{flushed:?} write-buf:{:?}, flags:{:?}",
             st.tag(),
             st.buffer.write_buf_size(),
             st.flags,
@@ -807,7 +809,7 @@ impl IoContext {
         // taken the buffered input: reads pause under it, so the transport
         // would never read the input the filter waits for.
         let blocked =
-            !ready && !eof && (st.flags.is_read_paused() || st.flags.is_rd_backpressure());
+            !ready && !eof && (st.flags.is_read_paused() || st.flags.is_read_backpressure());
 
         // Filter shutdown cannot complete. Move on to transport shutdown, which
         // drains the output produced so far and then closes the connection.

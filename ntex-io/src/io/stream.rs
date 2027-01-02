@@ -557,7 +557,7 @@ impl IoRef {
                 st.dispatch_task.register(cx.waker());
             }
             // The caller asks for more input, so reads must not stay paused
-            if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
+            if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_write_backpressure() {
                 // Reported input is marked undecoded, not consumed: the
                 // caller has not decoded it, and `poll_read_notify` discards
                 // this result
@@ -616,7 +616,7 @@ impl IoRef {
             if !st.flags.is_peer_gone() {
                 if st.flags.check_dispatcher_timeout() {
                     return Err(RecvError::Timeout);
-                } else if st.flags.is_wr_backpressure() {
+                } else if st.flags.is_write_backpressure() {
                     return Err(RecvError::WriteBackpressure);
                 }
             }
@@ -672,7 +672,7 @@ impl IoRef {
             if !st.flags.is_peer_gone() {
                 if st.flags.check_dispatcher_timeout() {
                     return Err(RecvError::Timeout);
-                } else if st.flags.is_wr_backpressure() {
+                } else if st.flags.is_write_backpressure() {
                     return Err(RecvError::WriteBackpressure);
                 }
             }
@@ -739,13 +739,13 @@ impl IoRef {
                 st.flags.set_wants_write_flush();
                 st.dispatch_task.register(cx.waker());
                 return Poll::Pending;
-            } else if st.flags.is_wr_backpressure() {
-                if !st.should_disable_wr_backpressure(len) {
+            } else if st.flags.is_write_backpressure() {
+                if !st.should_disable_write_backpressure(len) {
                     st.dispatch_task.register(cx.waker());
                     return Poll::Pending;
                 }
-            } else if st.is_wr_backpressure_needed(len) {
-                st.set_wr_backpressure();
+            } else if st.is_write_backpressure_needed(len) {
+                st.set_write_backpressure();
                 st.dispatch_task.register(cx.waker());
                 return Poll::Pending;
             }
@@ -755,7 +755,7 @@ impl IoRef {
         if st.flags.is_peer_gone() && !st.flags.is_write_flush() {
             Poll::Ready(Err(st.error_or_disconnected()))
         } else {
-            st.unset_wr_backpressure_and_flush();
+            st.unset_write_backpressure_and_flush();
             Poll::Ready(Ok(()))
         }
     }
@@ -776,7 +776,7 @@ impl IoRef {
             st.start_shutdown();
             // Reads keep running during shutdown, so the transport can see a
             // peer EOF and filters can finish their shutdown handshake.
-            // `BUF_R_READY` stays set: it marks input the dispatcher has not
+            // `BUF_READ_READY` stays set: it marks input the dispatcher has not
             // consumed yet.
             //
             // Only the pause is cleared. Backpressure means the read buffer is
@@ -814,9 +814,9 @@ impl IoRef {
             Poll::Ready(IoStatusUpdate::PeerGone(st.error()))
         } else if st.flags.check_dispatcher_timeout() {
             Poll::Ready(IoStatusUpdate::Timeout)
-        } else if st.flags.is_wr_backpressure() {
-            if st.should_disable_wr_backpressure(st.write_outstanding()) {
-                st.unset_wr_backpressure();
+        } else if st.flags.is_write_backpressure() {
+            if st.should_disable_write_backpressure(st.write_outstanding()) {
+                st.unset_write_backpressure();
                 Poll::Pending
             } else {
                 Poll::Ready(IoStatusUpdate::WriteBackpressure)

@@ -15,7 +15,7 @@ use crate::ops::Id;
 use crate::utils::{WriteDeadline, write_timed_out};
 use crate::waiters::{TAG_WRITE, WriteGuard};
 
-use super::{Close, IoState, RD_SHRINK_BATCHES};
+use super::{Close, IoState, READ_SHRINK_BATCHES};
 
 impl IoState {
     pub(crate) fn id(&self) -> Id {
@@ -186,8 +186,9 @@ impl IoState {
     ///
     /// The peer may have received this output, so it counts as written.
     pub(crate) fn drop_inflight(&self) -> bool {
-        let size = self.wr_inflight.replace(0);
-        self.wr_total.set(self.wr_total.get().wrapping_add(size));
+        let size = self.write_inflight.replace(0);
+        self.write_total
+            .set(self.write_total.get().wrapping_add(size));
         size != 0
     }
 
@@ -232,9 +233,9 @@ impl IoState {
     pub(crate) fn get_read_buf(&self) -> BytesMut {
         #[cfg(feature = "tracker")]
         if let Some(t) = self.buf_tracker() {
-            return BytesMut::with_page_size_in(self.rd_size.get(), t);
+            return BytesMut::with_page_size_in(self.read_size.get(), t);
         }
-        BytesMut::with_page_size(self.rd_size.get())
+        BytesMut::with_page_size(self.read_size.get())
     }
 
     /// Returns the tracker charged with new read buffers.
@@ -248,7 +249,7 @@ impl IoState {
             BufTracker::Disabled => None,
             BufTracker::Shared(t) => Some(t),
             BufTracker::PerConnection => {
-                let slot = self.rd_tracker.get();
+                let slot = self.read_tracker.get();
                 // SAFETY: the slot is written only while it is empty or by
                 // `set_config`, so no reference to its value is live
                 unsafe {
@@ -270,7 +271,7 @@ impl IoState {
     pub(super) fn update_buf_tracker(&self, cfg: &IoConfig) {
         // SAFETY: `set_config` requires that no reference obtained from
         // `buf_tracker` is live
-        let slot = unsafe { &mut *self.rd_tracker.get() };
+        let slot = unsafe { &mut *self.read_tracker.get() };
         match cfg.buf_tracker() {
             BufTracker::Disabled => *slot = None,
             BufTracker::Shared(t) => {
@@ -289,14 +290,14 @@ impl IoState {
     /// Returns the page size of new read buffers.
     #[cfg(test)]
     pub(crate) fn read_size(&self) -> BytePageSize {
-        self.rd_size.get()
+        self.read_size.get()
     }
 
     /// Resets the read page size to the configured min.
     pub(super) fn reset_read_size(&self) {
-        self.rd_size.set(self.cfg().read_size_min());
-        self.rd_batch.set(0);
-        self.rd_small.set(0);
+        self.read_size.set(self.cfg().read_size_min());
+        self.read_batch.set(0);
+        self.read_small.set(0);
     }
 
     /// Adapts the read page size to a transport read of `nbytes`.
@@ -305,42 +306,42 @@ impl IoState {
     /// forms one batch with the reads that follow, up to and including the
     /// first one that does not fill its buffer. A batch larger than the page
     /// grows the page size to fit it, up to the configured max. After
-    /// [`RD_SHRINK_BATCHES`] batches in a row that fit in half of the next
+    /// [`READ_SHRINK_BATCHES`] batches in a row that fit in half of the next
     /// smaller page, the page size shrinks by one step, down to the configured
     /// min.
     pub(crate) fn track_read(&self, nbytes: usize, full: bool) {
-        let batch = self.rd_batch.get().saturating_add(as_u32(nbytes));
-        let size = self.rd_size.get();
+        let batch = self.read_batch.get().saturating_add(as_u32(nbytes));
+        let size = self.read_size.get();
         if full {
-            self.rd_batch.set(batch);
+            self.read_batch.set(batch);
             if batch as usize > size.capacity() {
                 self.grow_read_size(batch as usize);
             }
             return;
         }
 
-        self.rd_batch.set(0);
+        self.read_batch.set(0);
         let batch = batch as usize;
         if batch == 0 {
             // nothing was read since the previous batch ended
         } else if batch > size.capacity() {
             self.grow_read_size(batch);
         } else if size != self.cfg().read_size_min() && batch < size.prev().capacity() / 2 {
-            let small = self.rd_small.get() + 1;
-            if small < RD_SHRINK_BATCHES {
-                self.rd_small.set(small);
+            let small = self.read_small.get() + 1;
+            if small < READ_SHRINK_BATCHES {
+                self.read_small.set(small);
             } else {
                 let min = self.cfg().read_size_min();
                 let prev = size.prev();
-                self.rd_size.set(if prev.capacity() < min.capacity() {
+                self.read_size.set(if prev.capacity() < min.capacity() {
                     min
                 } else {
                     prev
                 });
-                self.rd_small.set(0);
+                self.read_small.set(0);
             }
         } else {
-            self.rd_small.set(0);
+            self.read_small.set(0);
         }
     }
 
@@ -352,26 +353,26 @@ impl IoState {
         } else {
             size
         };
-        if size.capacity() > self.rd_size.get().capacity() {
-            self.rd_size.set(size);
+        if size.capacity() > self.read_size.get().capacity() {
+            self.read_size.set(size);
         }
-        self.rd_small.set(0);
+        self.read_small.set(0);
     }
 
-    pub(crate) fn is_rd_backpressure_needed(&self, size: usize) -> bool {
+    pub(crate) fn is_read_backpressure_needed(&self, size: usize) -> bool {
         size >= self.cfg().read_backpressure()
     }
 
     #[inline]
-    pub(crate) fn is_wr_backpressure_needed(&self, size: usize) -> bool {
+    pub(crate) fn is_write_backpressure_needed(&self, size: usize) -> bool {
         size >= self.cfg().write_backpressure()
     }
 
-    pub(crate) fn should_disable_rd_backpressure(&self, size: usize) -> bool {
+    pub(crate) fn should_disable_read_backpressure(&self, size: usize) -> bool {
         size <= self.cfg().read_half()
     }
 
-    pub(crate) fn should_disable_wr_backpressure(&self, size: usize) -> bool {
+    pub(crate) fn should_disable_write_backpressure(&self, size: usize) -> bool {
         size <= self.cfg().write_half()
     }
 
@@ -382,12 +383,12 @@ impl IoState {
     /// drain use this value: until it is zero, the peer has not seen
     /// everything.
     pub(crate) fn write_outstanding(&self) -> usize {
-        self.buffer.write_buf_size() + self.wr_inflight.get() as usize
+        self.buffer.write_buf_size() + self.write_inflight.get() as usize
     }
 
     /// Returns the number of bytes written by the transport, modulo 2^32.
     pub(crate) fn write_total(&self) -> u32 {
-        self.wr_total.get()
+        self.write_total.get()
     }
 
     /// Checks whether output waits for the transport.
@@ -395,7 +396,7 @@ impl IoState {
     /// The write task is paused until the transport leaves output behind, so
     /// output that is only scheduled to be written is excluded.
     pub(crate) fn is_write_blocked(&self) -> bool {
-        self.wr_inflight.get() != 0
+        self.write_inflight.get() != 0
             || (!self.flags.is_write_paused() && self.buffer.write_buf_size() != 0)
     }
 
@@ -405,7 +406,7 @@ impl IoState {
     /// renegotiation, is excluded. It cannot drain until more input is read,
     /// so it must not keep reads paused.
     pub(crate) fn transport_outstanding(&self) -> usize {
-        self.buffer.write_dst_size() + self.wr_inflight.get() as usize
+        self.buffer.write_dst_size() + self.write_inflight.get() as usize
     }
 
     /// Returns the connection's metrics.
@@ -418,30 +419,30 @@ impl IoState {
 
     /// Records output the transport took from the write buffer, or returned
     /// to it. `before` and `after` are the write buffer sizes.
-    pub(crate) fn track_wr_inflight(&self, before: usize, after: usize) {
-        let inflight = self.wr_inflight.get();
+    pub(crate) fn track_write_inflight(&self, before: usize, after: usize) {
+        let inflight = self.write_inflight.get();
         if after < before {
-            self.wr_inflight
+            self.write_inflight
                 .set(inflight.saturating_add(as_u32(before - after)));
         } else {
             // the transport returned unwritten output to the buffer
-            self.wr_inflight
+            self.write_inflight
                 .set(inflight.saturating_sub(as_u32(after - before)));
         }
     }
 
     /// Records output the transport has written.
-    pub(crate) fn wr_inflight_written(&self, written: usize) {
+    pub(crate) fn write_inflight_written(&self, written: usize) {
         #[allow(clippy::cast_possible_truncation)]
-        self.wr_total
-            .set(self.wr_total.get().wrapping_add(written as u32));
-        self.wr_inflight
-            .set(self.wr_inflight.get().saturating_sub(as_u32(written)));
+        self.write_total
+            .set(self.write_total.get().wrapping_add(written as u32));
+        self.write_inflight
+            .set(self.write_inflight.get().saturating_sub(as_u32(written)));
     }
 
-    pub(crate) fn set_wr_backpressure(&self) {
-        if self.flags.set_wr_backpressure() {
-            self.metrics().wr_backpressure_on();
+    pub(crate) fn set_write_backpressure(&self) {
+        if self.flags.set_write_backpressure() {
+            self.metrics().write_backpressure_on();
         }
     }
 
@@ -452,9 +453,9 @@ impl IoState {
     /// Returns `true` if the dispatcher was woken. Its waker may poll inline
     /// and queue more output, so values derived from the write buffer must be
     /// read again.
-    pub(crate) fn enable_wr_backpressure_for(&self, outstanding: usize) -> bool {
-        if !self.flags.is_wr_backpressure() && self.is_wr_backpressure_needed(outstanding) {
-            self.set_wr_backpressure();
+    pub(crate) fn enable_write_backpressure_for(&self, outstanding: usize) -> bool {
+        if !self.flags.is_write_backpressure() && self.is_write_backpressure_needed(outstanding) {
+            self.set_write_backpressure();
             self.wake_dispatch_task();
             true
         } else {
@@ -462,34 +463,34 @@ impl IoState {
         }
     }
 
-    pub(crate) fn unset_wr_backpressure(&self) {
-        if self.flags.unset_wr_backpressure() {
-            self.metrics().wr_backpressure_off();
+    pub(crate) fn unset_write_backpressure(&self) {
+        if self.flags.unset_write_backpressure() {
+            self.metrics().write_backpressure_off();
         }
     }
 
-    pub(crate) fn unset_wr_backpressure_and_flush(&self) {
-        if self.flags.unset_wr_backpressure_and_flush() {
-            self.metrics().wr_backpressure_off();
+    pub(crate) fn unset_write_backpressure_and_flush(&self) {
+        if self.flags.unset_write_backpressure_and_flush() {
+            self.metrics().write_backpressure_off();
         }
     }
 
     pub(crate) fn set_read_ready_and_backpressure(&self) {
         if self.flags.set_read_ready_and_backpressure() {
-            self.metrics().rd_backpressure_on();
+            self.metrics().read_backpressure_on();
         }
     }
 
     pub(crate) fn unset_read_ready_and_backpressure(&self) {
         if self.flags.unset_read_ready_and_backpressure() {
-            self.metrics().rd_backpressure_off();
+            self.metrics().read_backpressure_off();
         }
     }
 
     /// Releases read backpressure and keeps read readiness.
     pub(crate) fn unset_read_backpressure(&self) {
         if self.flags.unset_read_backpressure() {
-            self.metrics().rd_backpressure_off();
+            self.metrics().read_backpressure_off();
         }
     }
 
@@ -499,7 +500,7 @@ impl IoState {
     /// backpressure is enabled once it reaches the high watermark.
     #[inline]
     pub(crate) fn report_read_input(&self, size: usize) {
-        if self.is_rd_backpressure_needed(size) {
+        if self.is_read_backpressure_needed(size) {
             log::trace!("{}: Read buf({size}), enable back-pressure", self.tag());
             self.set_read_ready_and_backpressure();
         } else {
@@ -525,8 +526,8 @@ impl IoState {
     pub(crate) fn sync_read_buffered_for(&self, size: usize, cap: usize) {
         let size = u32::try_from(size).unwrap_or(u32::MAX);
         let cap = u32::try_from(cap).unwrap_or(u32::MAX);
-        let prev = self.rd_buffered.replace(size);
-        let prev_cap = self.rd_capacity.replace(cap);
+        let prev = self.read_buffered.replace(size);
+        let prev_cap = self.read_capacity.replace(cap);
         self.metrics()
             .update_read_buffered(prev, size, prev_cap, cap);
     }
@@ -542,7 +543,7 @@ impl IoState {
     #[inline]
     pub(crate) fn sync_write_buffered_for(&self, outstanding: usize) {
         let size = u32::try_from(outstanding).unwrap_or(u32::MAX);
-        let prev = self.wr_buffered.replace(size);
+        let prev = self.write_buffered.replace(size);
         self.metrics().update_write_buffered(prev, size);
     }
 
@@ -566,7 +567,7 @@ impl IoState {
     /// The flags are cleared first, see `resume_read_task()`.
     pub(crate) fn restart_read_task(&self) {
         if self.flags.restart_read() {
-            self.metrics().rd_backpressure_off();
+            self.metrics().read_backpressure_off();
         }
         self.wake_read_task();
     }
@@ -589,8 +590,8 @@ impl IoState {
     pub(crate) fn check_write_ready(&self) -> Option<io::Result<()>> {
         if self.flags.is_peer_gone() {
             Some(Err(self.error_or_disconnected()))
-        } else if !self.flags.is_wr_backpressure()
-            || self.should_disable_wr_backpressure(self.write_outstanding())
+        } else if !self.flags.is_write_backpressure()
+            || self.should_disable_write_backpressure(self.write_outstanding())
         {
             Some(Ok(()))
         } else {
@@ -637,16 +638,20 @@ impl IoState {
 impl Drop for IoState {
     fn drop(&mut self) {
         // the connection may go away under backpressure
-        if self.flags.is_rd_backpressure() {
-            self.metrics().rd_backpressure_off();
+        if self.flags.is_read_backpressure() {
+            self.metrics().read_backpressure_off();
         }
-        if self.flags.is_wr_backpressure() {
-            self.metrics().wr_backpressure_off();
+        if self.flags.is_write_backpressure() {
+            self.metrics().write_backpressure_off();
         }
+        self.metrics().update_read_buffered(
+            self.read_buffered.get(),
+            0,
+            self.read_capacity.get(),
+            0,
+        );
         self.metrics()
-            .update_read_buffered(self.rd_buffered.get(), 0, self.rd_capacity.get(), 0);
-        self.metrics()
-            .update_write_buffered(self.wr_buffered.get(), 0);
+            .update_write_buffered(self.write_buffered.get(), 0);
         match self.close.get() {
             Close::Unset | Close::Local => {
                 let io_error = self.error.get_mut().is_some();

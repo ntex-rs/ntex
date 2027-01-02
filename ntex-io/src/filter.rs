@@ -126,7 +126,7 @@ pub(crate) fn read_readiness(st: &IoState) -> Poll<Readiness> {
         // A filter may still need input to finish its shutdown, so keep
         // reading even if the application paused reads.
         Poll::Ready(Readiness::Ready)
-    } else if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_wr_backpressure() {
+    } else if st.flags.is_read_paused_or_backpressure() || st.flags.is_read_write_backpressure() {
         // the read buffer is full or not consumed by the dispatcher yet, or
         // output produced by reading has not drained
         Poll::Pending
@@ -154,7 +154,7 @@ pub(crate) fn write_readiness(st: &IoState) -> Poll<Readiness> {
             || (st.buffer.write_buf_size() != 0 && !st.flags.is_write_paused())
         {
             Poll::Ready(Readiness::Ready)
-        } else if st.buffer.write_buf_size() != 0 || st.wr_inflight.get() != 0 {
+        } else if st.buffer.write_buf_size() != 0 || st.write_inflight.get() != 0 {
             // output a filter holds back, or output the transport has not
             // written yet; its write completion wakes the write task
             Poll::Pending

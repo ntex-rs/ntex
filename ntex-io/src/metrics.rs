@@ -239,8 +239,8 @@ impl IoMetricsGroup {
 #[derive(Debug)]
 pub struct IoMetrics {
     base: Instant,
-    rd: Backpressure,
-    wr: Backpressure,
+    read_backpressure: Backpressure,
+    write_backpressure: Backpressure,
     read_buffered: AtomicUsize,
     /// `read_buffers_held` in the bits above `HELD_SHIFT`, and
     /// `read_buffer_capacity` below it, so both change with one update.
@@ -445,8 +445,8 @@ impl IoMetrics {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(IoMetrics {
             base: Instant::now(),
-            rd: Backpressure::default(),
-            wr: Backpressure::default(),
+            read_backpressure: Backpressure::default(),
+            write_backpressure: Backpressure::default(),
             read_buffered: AtomicUsize::new(0),
             read_buffers: AtomicU64::new(0),
             write_buffered: AtomicUsize::new(0),
@@ -469,9 +469,9 @@ impl IoMetrics {
     /// Returns a snapshot of the statistics.
     pub fn snapshot(&self) -> IoMetricsSnapshot {
         let (read_backpressure, read_backpressure_active, read_backpressure_time) =
-            self.rd.read(self.base);
+            self.read_backpressure.read(self.base);
         let (write_backpressure, write_backpressure_active, write_backpressure_time) =
-            self.wr.read(self.base);
+            self.write_backpressure.read(self.base);
         let read_buffers = self.read_buffers.load(Relaxed);
         IoMetricsSnapshot {
             read_backpressure,
@@ -525,20 +525,20 @@ impl IoMetrics {
         nanos(self.base, ntex_rt::now())
     }
 
-    pub(crate) fn rd_backpressure_on(&self) {
-        self.rd.on(self.now());
+    pub(crate) fn read_backpressure_on(&self) {
+        self.read_backpressure.on(self.now());
     }
 
-    pub(crate) fn rd_backpressure_off(&self) {
-        self.rd.off(self.now());
+    pub(crate) fn read_backpressure_off(&self) {
+        self.read_backpressure.off(self.now());
     }
 
-    pub(crate) fn wr_backpressure_on(&self) {
-        self.wr.on(self.now());
+    pub(crate) fn write_backpressure_on(&self) {
+        self.write_backpressure.on(self.now());
     }
 
-    pub(crate) fn wr_backpressure_off(&self) {
-        self.wr.off(self.now());
+    pub(crate) fn write_backpressure_off(&self) {
+        self.write_backpressure.off(self.now());
     }
 
     /// Moves a connection's gauges from `self` to `to`, for example after its
@@ -546,24 +546,24 @@ impl IoMetrics {
     pub(crate) fn move_to(
         &self,
         to: &IoMetrics,
-        rd_bp: bool,
-        wr_bp: bool,
-        rd: u32,
-        rd_cap: u32,
-        wr: u32,
+        read_backpressure: bool,
+        write_backpressure: bool,
+        read_buffered: u32,
+        read_capacity: u32,
+        write_buffered: u32,
     ) {
-        if rd_bp {
-            self.rd.off(self.now());
-            to.rd.resume(to.now());
+        if read_backpressure {
+            self.read_backpressure.off(self.now());
+            to.read_backpressure.resume(to.now());
         }
-        if wr_bp {
-            self.wr.off(self.now());
-            to.wr.resume(to.now());
+        if write_backpressure {
+            self.write_backpressure.off(self.now());
+            to.write_backpressure.resume(to.now());
         }
-        self.update_read_buffered(rd, 0, rd_cap, 0);
-        to.update_read_buffered(0, rd, 0, rd_cap);
-        self.update_write_buffered(wr, 0);
-        to.update_write_buffered(0, wr);
+        self.update_read_buffered(read_buffered, 0, read_capacity, 0);
+        to.update_read_buffered(0, read_buffered, 0, read_capacity);
+        self.update_write_buffered(write_buffered, 0);
+        to.update_write_buffered(0, write_buffered);
     }
 
     pub(crate) fn read(&self, n: usize) {
@@ -725,8 +725,8 @@ mod tests {
             let (m, stop) = (m.clone(), stop.clone());
             std::thread::spawn(move || {
                 while !stop.load(Relaxed) {
-                    m.rd.on(nanos(m.base, Instant::now()));
-                    m.rd.off(nanos(m.base, Instant::now()));
+                    m.read_backpressure.on(nanos(m.base, Instant::now()));
+                    m.read_backpressure.off(nanos(m.base, Instant::now()));
                 }
             })
         };

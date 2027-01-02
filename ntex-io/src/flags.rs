@@ -72,56 +72,56 @@ bitflags::bitflags! {
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
     pub struct FlagsKind: u32 {
         /// filter callbacks are running
-        const IN_CALLBACKS        = 1 << 0;
+        const IN_CALLBACKS            = 1 << 0;
         /// reads are paused
-        const RD_PAUSED           = 1 << 1;
+        const READ_PAUSED             = 1 << 1;
         /// read backpressure
-        const RD_BACKPRESSURE     = 1 << 2;
+        const READ_BACKPRESSURE       = 1 << 2;
         /// transport reads reached EOF, or failed during transport shutdown
-        const RD_EOF              = 1 << 3;
+        const READ_EOF                = 1 << 3;
         /// the transport reported that the peer closed its sending side, input
         /// may still be queued in the transport
-        const RD_CLOSED           = 1 << 19;
+        const READ_CLOSED             = 1 << 19;
 
         /// a `read_notify()` waiter wants to hear about the next transport read
-        const RD_NOTIFY           = 1 << 4;
-        /// a transport read completed while `RD_NOTIFY` was set
-        const RD_NOTIFIED         = 1 << 5;
+        const READ_NOTIFY             = 1 << 4;
+        /// a transport read completed while `READ_NOTIFY` was set
+        const READ_NOTIFIED           = 1 << 5;
 
         /// read paused, output a filter produced while reading filled the write buffer
-        const RD_WR_BACKPRESSURE  = 1 << 6;
+        const READ_WRITE_BACKPRESSURE = 1 << 6;
         /// read paused, the filter chain is not ready for more input
-        const FILTER_PAUSED       = 1 << 7;
+        const FILTER_PAUSED           = 1 << 7;
         /// the filter chain failed, its processing is skipped
-        const FILTER_FAILED       = 1 << 12;
+        const FILTER_FAILED           = 1 << 12;
 
         /// new input is available in the read buffer
-        const BUF_R_READY         = 1 << 8;
+        const BUF_READ_READY          = 1 << 8;
         /// the read buffer holds input the decoder was not called on, left
         /// behind a decoded item or not decoded at all
-        const BUF_R_UNDECODED     = 1 << 18;
+        const BUF_READ_UNDECODED      = 1 << 18;
 
         /// the dispatcher waits until buffered output is written
-        const WR_FLUSH            = 1 << 9;
+        const WRITE_FLUSH             = 1 << 9;
         /// the write task is paused
-        const WR_PAUSED           = 1 << 10;
+        const WRITE_PAUSED            = 1 << 10;
         /// a write op is scheduled
-        const WR_SEND_OP          = 1 << 11;
+        const WRITE_SEND_OP           = 1 << 11;
 
         /// a dispatcher timeout is pending
-        const DSP_TIMEOUT         = 1 << 13;
+        const DSP_TIMEOUT             = 1 << 13;
         /// write backpressure, the write buffer is full
-        const DSP_W_BACKPRESSURE  = 1 << 14;
+        const DSP_WRITE_BACKPRESSURE  = 1 << 14;
         /// direct writes are enabled
-        const DIRECT_WR_SUP       = 1 << 15;
+        const DIRECT_WRITE_SUP        = 1 << 15;
 
         /// the filter chain is the base filter and no filter callbacks are
         /// registered, filter processing is a no-op
-        const PLAIN_FILTER        = 1 << 16;
+        const PLAIN_FILTER            = 1 << 16;
 
         /// the registered dispatcher timer expired, until it is restarted or
         /// stopped
-        const DSP_TIMER_EXPIRED   = 1 << 17;
+        const DSP_TIMER_EXPIRED       = 1 << 17;
     }
 }
 
@@ -135,11 +135,11 @@ impl Clone for Flags {
 }
 
 impl Flags {
-    pub(crate) fn new(direct_wr: bool) -> Self {
-        let bits = if direct_wr {
-            FlagsKind::WR_PAUSED | FlagsKind::PLAIN_FILTER | FlagsKind::DIRECT_WR_SUP
+    pub(crate) fn new(direct_write: bool) -> Self {
+        let bits = if direct_write {
+            FlagsKind::WRITE_PAUSED | FlagsKind::PLAIN_FILTER | FlagsKind::DIRECT_WRITE_SUP
         } else {
-            FlagsKind::WR_PAUSED | FlagsKind::PLAIN_FILTER
+            FlagsKind::WRITE_PAUSED | FlagsKind::PLAIN_FILTER
         };
         Self {
             bits: Cell::new(bits),
@@ -248,7 +248,8 @@ impl Flags {
     /// first.
     #[inline]
     pub(crate) fn is_recv_ready(&self) -> bool {
-        self.is_active() && !self.intersects(FlagsKind::DSP_TIMEOUT | FlagsKind::DSP_W_BACKPRESSURE)
+        self.is_active()
+            && !self.intersects(FlagsKind::DSP_TIMEOUT | FlagsKind::DSP_WRITE_BACKPRESSURE)
     }
 
     pub(crate) fn is_stopping_filters(&self) -> bool {
@@ -256,7 +257,7 @@ impl Flags {
     }
 
     pub(crate) fn is_write_flush(&self) -> bool {
-        self.intersects(FlagsKind::WR_FLUSH)
+        self.intersects(FlagsKind::WRITE_FLUSH)
     }
 
     /// Checks whether the filter chain is shutting down gracefully right now.
@@ -268,78 +269,78 @@ impl Flags {
         self.phase.get() == Phase::FiltersStopping(Manner::Graceful)
     }
 
-    pub(crate) fn is_direct_wr_enabled(&self) -> bool {
-        self.contains(FlagsKind::DIRECT_WR_SUP)
+    pub(crate) fn is_direct_write_enabled(&self) -> bool {
+        self.contains(FlagsKind::DIRECT_WRITE_SUP)
     }
 
-    pub(crate) fn set_direct_wr_enabled(&self, enabled: bool) {
+    pub(crate) fn set_direct_write_enabled(&self, enabled: bool) {
         if enabled {
-            self.insert(FlagsKind::DIRECT_WR_SUP);
+            self.insert(FlagsKind::DIRECT_WRITE_SUP);
         } else {
-            self.remove(FlagsKind::DIRECT_WR_SUP);
+            self.remove(FlagsKind::DIRECT_WRITE_SUP);
         }
     }
 
     pub(crate) fn is_read_paused(&self) -> bool {
-        self.contains(FlagsKind::RD_PAUSED)
+        self.contains(FlagsKind::READ_PAUSED)
     }
 
     pub(crate) fn is_write_paused(&self) -> bool {
-        self.contains(FlagsKind::WR_PAUSED)
+        self.contains(FlagsKind::WRITE_PAUSED)
     }
 
     pub(crate) fn is_read_ready(&self) -> bool {
-        self.contains(FlagsKind::BUF_R_READY)
+        self.contains(FlagsKind::BUF_READ_READY)
     }
 
     /// Checks whether the read buffer may hold input the dispatcher has not
     /// consumed: input not reported yet, or input the decoder was not called
     /// on.
     pub(crate) fn is_read_unconsumed(&self) -> bool {
-        self.intersects(FlagsKind::BUF_R_READY | FlagsKind::BUF_R_UNDECODED)
+        self.intersects(FlagsKind::BUF_READ_READY | FlagsKind::BUF_READ_UNDECODED)
     }
 
     pub(crate) fn is_read_notify(&self) -> bool {
-        self.contains(FlagsKind::RD_NOTIFY)
+        self.contains(FlagsKind::READ_NOTIFY)
     }
 
     #[cfg(test)]
     pub(crate) fn is_read_notified(&self) -> bool {
-        self.contains(FlagsKind::RD_NOTIFIED)
+        self.contains(FlagsKind::READ_NOTIFIED)
     }
 
-    pub(crate) fn is_rd_backpressure(&self) -> bool {
-        self.contains(FlagsKind::RD_BACKPRESSURE)
+    pub(crate) fn is_read_backpressure(&self) -> bool {
+        self.contains(FlagsKind::READ_BACKPRESSURE)
     }
 
     pub(crate) fn is_read_eof(&self) -> bool {
-        self.contains(FlagsKind::RD_EOF)
+        self.contains(FlagsKind::READ_EOF)
     }
 
     /// Checks whether the peer closed its sending side, whether or not EOF was
     /// read already.
     pub(crate) fn is_read_closed(&self) -> bool {
-        self.intersects(FlagsKind::RD_CLOSED | FlagsKind::RD_EOF)
+        self.intersects(FlagsKind::READ_CLOSED | FlagsKind::READ_EOF)
     }
 
-    pub(crate) fn is_wr_backpressure(&self) -> bool {
-        self.contains(FlagsKind::DSP_W_BACKPRESSURE)
+    pub(crate) fn is_write_backpressure(&self) -> bool {
+        self.contains(FlagsKind::DSP_WRITE_BACKPRESSURE)
     }
 
-    pub(crate) fn is_wr_send_scheduled(&self) -> bool {
-        self.contains(FlagsKind::WR_SEND_OP)
+    pub(crate) fn is_write_send_scheduled(&self) -> bool {
+        self.contains(FlagsKind::WRITE_SEND_OP)
     }
 
-    pub(crate) fn is_read_wr_backpressure(&self) -> bool {
-        self.contains(FlagsKind::RD_WR_BACKPRESSURE)
+    pub(crate) fn is_read_write_backpressure(&self) -> bool {
+        self.contains(FlagsKind::READ_WRITE_BACKPRESSURE)
     }
 
-    pub(crate) fn set_read_wr_backpressure(&self) {
-        self.insert(FlagsKind::RD_WR_BACKPRESSURE);
+    pub(crate) fn set_read_write_backpressure(&self) {
+        self.insert(FlagsKind::READ_WRITE_BACKPRESSURE);
     }
 
-    pub(crate) fn unset_read_wr_backpressure(&self) {
-        self.remove(FlagsKind::RD_WR_BACKPRESSURE);
+    pub(crate) fn unset_read_write_backpressure(&self) {
+        self.remove(FlagsKind::READ_WRITE_BACKPRESSURE);
     }
 
     pub(crate) fn is_filter_paused(&self) -> bool {
@@ -396,26 +397,26 @@ impl Flags {
 
     #[inline]
     pub(crate) fn is_read_paused_or_backpressure(&self) -> bool {
-        self.intersects(FlagsKind::RD_PAUSED | FlagsKind::RD_BACKPRESSURE)
+        self.intersects(FlagsKind::READ_PAUSED | FlagsKind::READ_BACKPRESSURE)
     }
 
     pub(crate) fn set_read_paused(&self) {
-        self.insert(FlagsKind::RD_PAUSED);
+        self.insert(FlagsKind::READ_PAUSED);
     }
 
     pub(crate) fn set_write_paused(&self) {
-        self.insert(FlagsKind::WR_PAUSED);
+        self.insert(FlagsKind::WRITE_PAUSED);
     }
 
-    pub(crate) fn set_wr_send_scheduled(&self) {
-        self.insert(FlagsKind::WR_SEND_OP);
+    pub(crate) fn set_write_send_scheduled(&self) {
+        self.insert(FlagsKind::WRITE_SEND_OP);
     }
 
     /// Enables write backpressure, returns `true` if it was not enabled
     /// before.
-    pub(crate) fn set_wr_backpressure(&self) -> bool {
-        let enabled = !self.contains(FlagsKind::DSP_W_BACKPRESSURE);
-        self.insert(FlagsKind::DSP_W_BACKPRESSURE);
+    pub(crate) fn set_write_backpressure(&self) -> bool {
+        let enabled = !self.contains(FlagsKind::DSP_WRITE_BACKPRESSURE);
+        self.insert(FlagsKind::DSP_WRITE_BACKPRESSURE);
         enabled
     }
 
@@ -450,7 +451,7 @@ impl Flags {
         });
 
         if started {
-            self.insert(FlagsKind::BUF_R_READY);
+            self.insert(FlagsKind::BUF_READ_READY);
         }
         started
     }
@@ -461,42 +462,44 @@ impl Flags {
     }
 
     pub(crate) fn set_wants_write_flush(&self) {
-        self.insert(FlagsKind::WR_FLUSH);
+        self.insert(FlagsKind::WRITE_FLUSH);
     }
 
     pub(crate) fn unset_write_flush(&self) {
-        self.remove(FlagsKind::WR_FLUSH);
+        self.remove(FlagsKind::WRITE_FLUSH);
     }
 
     pub(crate) fn set_read_notify(&self) {
-        self.insert(FlagsKind::RD_NOTIFY);
+        self.insert(FlagsKind::READ_NOTIFY);
     }
 
     pub(crate) fn set_read_notified(&self) {
-        self.insert(FlagsKind::RD_NOTIFIED);
+        self.insert(FlagsKind::READ_NOTIFIED);
     }
 
     pub(crate) fn set_read_ready(&self) {
-        self.insert(FlagsKind::BUF_R_READY);
+        self.insert(FlagsKind::BUF_READ_READY);
     }
 
     /// Marks input as ready, pauses reads and enables read backpressure.
     /// Returns `true` if read backpressure was not enabled before.
     pub(crate) fn set_read_ready_and_backpressure(&self) -> bool {
-        let enabled = !self.contains(FlagsKind::RD_BACKPRESSURE);
-        self.insert(FlagsKind::RD_PAUSED | FlagsKind::BUF_R_READY | FlagsKind::RD_BACKPRESSURE);
+        let enabled = !self.contains(FlagsKind::READ_BACKPRESSURE);
+        self.insert(
+            FlagsKind::READ_PAUSED | FlagsKind::BUF_READ_READY | FlagsKind::READ_BACKPRESSURE,
+        );
         enabled
     }
 
     pub(crate) fn set_read_eof(&self) {
-        self.insert(FlagsKind::RD_EOF);
+        self.insert(FlagsKind::READ_EOF);
     }
 
     /// Records that the peer closed its sending side, returns `true` if that
     /// was not known before. The flag is never cleared.
     pub(crate) fn set_read_closed(&self) -> bool {
         let closed = !self.is_read_closed();
-        self.insert(FlagsKind::RD_CLOSED);
+        self.insert(FlagsKind::READ_CLOSED);
         closed
     }
 
@@ -510,17 +513,17 @@ impl Flags {
     }
 
     pub(crate) fn unset_write_paused(&self) {
-        self.remove(FlagsKind::WR_PAUSED);
+        self.remove(FlagsKind::WRITE_PAUSED);
     }
 
-    pub(crate) fn unset_wr_send_scheduled(&self) {
-        self.remove(FlagsKind::WR_SEND_OP);
+    pub(crate) fn unset_write_send_scheduled(&self) {
+        self.remove(FlagsKind::WRITE_SEND_OP);
     }
 
     /// Clears the scheduled write op, returns `true` if one was scheduled.
-    pub(crate) fn take_wr_send_scheduled(&self) -> bool {
-        if self.contains(FlagsKind::WR_SEND_OP) {
-            self.remove(FlagsKind::WR_SEND_OP);
+    pub(crate) fn take_write_send_scheduled(&self) -> bool {
+        if self.contains(FlagsKind::WRITE_SEND_OP) {
+            self.remove(FlagsKind::WRITE_SEND_OP);
             true
         } else {
             false
@@ -528,42 +531,42 @@ impl Flags {
     }
 
     /// Disables write backpressure, returns `true` if it was enabled.
-    pub(crate) fn unset_wr_backpressure(&self) -> bool {
-        let disabled = self.contains(FlagsKind::DSP_W_BACKPRESSURE);
-        self.remove(FlagsKind::DSP_W_BACKPRESSURE);
+    pub(crate) fn unset_write_backpressure(&self) -> bool {
+        let disabled = self.contains(FlagsKind::DSP_WRITE_BACKPRESSURE);
+        self.remove(FlagsKind::DSP_WRITE_BACKPRESSURE);
         disabled
     }
 
-    /// Disables write backpressure and clears `WR_FLUSH`, returns `true` if
+    /// Disables write backpressure and clears `WRITE_FLUSH`, returns `true` if
     /// write backpressure was enabled.
-    pub(crate) fn unset_wr_backpressure_and_flush(&self) -> bool {
-        let disabled = self.contains(FlagsKind::DSP_W_BACKPRESSURE);
-        self.remove(FlagsKind::DSP_W_BACKPRESSURE | FlagsKind::WR_FLUSH);
+    pub(crate) fn unset_write_backpressure_and_flush(&self) -> bool {
+        let disabled = self.contains(FlagsKind::DSP_WRITE_BACKPRESSURE);
+        self.remove(FlagsKind::DSP_WRITE_BACKPRESSURE | FlagsKind::WRITE_FLUSH);
         disabled
     }
 
     /// Clears read readiness and read backpressure, returns `true` if read
     /// backpressure was enabled.
     ///
-    /// `RD_PAUSED` stays set, even though `set_read_ready_and_backpressure()`
+    /// `READ_PAUSED` stays set, even though `set_read_ready_and_backpressure()`
     /// sets it. Callers detect the pause and wake the read task.
     pub(crate) fn unset_read_ready_and_backpressure(&self) -> bool {
-        let disabled = self.contains(FlagsKind::RD_BACKPRESSURE);
-        self.remove(FlagsKind::BUF_R_READY | FlagsKind::RD_BACKPRESSURE);
+        let disabled = self.contains(FlagsKind::READ_BACKPRESSURE);
+        self.remove(FlagsKind::BUF_READ_READY | FlagsKind::READ_BACKPRESSURE);
         disabled
     }
 
     /// Like `unset_read_ready_and_backpressure()`, but keeps read readiness.
     /// Returns `true` if read backpressure was enabled.
     pub(crate) fn unset_read_backpressure(&self) -> bool {
-        let disabled = self.contains(FlagsKind::RD_BACKPRESSURE);
-        self.remove(FlagsKind::RD_BACKPRESSURE);
+        let disabled = self.contains(FlagsKind::READ_BACKPRESSURE);
+        self.remove(FlagsKind::READ_BACKPRESSURE);
         disabled
     }
 
     #[inline]
     pub(crate) fn unset_read_ready(&self) {
-        self.remove(FlagsKind::BUF_R_READY);
+        self.remove(FlagsKind::BUF_READ_READY);
     }
 
     /// Clears read readiness after a decode attempt. `undecoded` tells
@@ -571,8 +574,8 @@ impl Flags {
     #[inline]
     pub(crate) fn set_read_decoded(&self, undecoded: bool) {
         let mut flags = self.bits.get();
-        flags.remove(FlagsKind::BUF_R_READY);
-        flags.set(FlagsKind::BUF_R_UNDECODED, undecoded);
+        flags.remove(FlagsKind::BUF_READ_READY);
+        flags.set(FlagsKind::BUF_READ_UNDECODED, undecoded);
         self.bits.set(flags);
     }
 
@@ -580,29 +583,29 @@ impl Flags {
     /// undecoded.
     pub(crate) fn unset_read_ready_undecoded(&self) {
         let mut flags = self.bits.get();
-        if flags.contains(FlagsKind::BUF_R_READY) {
-            flags.remove(FlagsKind::BUF_R_READY);
-            flags.insert(FlagsKind::BUF_R_UNDECODED);
+        if flags.contains(FlagsKind::BUF_READ_READY) {
+            flags.remove(FlagsKind::BUF_READ_READY);
+            flags.insert(FlagsKind::BUF_READ_UNDECODED);
             self.bits.set(flags);
         }
     }
 
     /// Clears read readiness without decoding, like
     /// `unset_read_ready_undecoded()`. Also clears read backpressure,
-    /// `RD_PAUSED` and `RD_WR_BACKPRESSURE`, but not `FILTER_PAUSED`.
+    /// `READ_PAUSED` and `READ_WRITE_BACKPRESSURE`, but not `FILTER_PAUSED`.
     ///
     /// Returns `true` if read backpressure was enabled.
     pub(crate) fn restart_read(&self) -> bool {
         let mut flags = self.bits.get();
-        let disabled = flags.contains(FlagsKind::RD_BACKPRESSURE);
-        if flags.contains(FlagsKind::BUF_R_READY) {
-            flags.insert(FlagsKind::BUF_R_UNDECODED);
+        let disabled = flags.contains(FlagsKind::READ_BACKPRESSURE);
+        if flags.contains(FlagsKind::BUF_READ_READY) {
+            flags.insert(FlagsKind::BUF_READ_UNDECODED);
         }
         flags.remove(
-            FlagsKind::BUF_R_READY
-                | FlagsKind::RD_BACKPRESSURE
-                | FlagsKind::RD_PAUSED
-                | FlagsKind::RD_WR_BACKPRESSURE,
+            FlagsKind::BUF_READ_READY
+                | FlagsKind::READ_BACKPRESSURE
+                | FlagsKind::READ_PAUSED
+                | FlagsKind::READ_WRITE_BACKPRESSURE,
         );
         self.bits.set(flags);
         disabled
@@ -612,26 +615,26 @@ impl Flags {
     /// called on.
     #[inline]
     pub(crate) fn unset_read_undecoded(&self) {
-        self.remove(FlagsKind::BUF_R_UNDECODED);
+        self.remove(FlagsKind::BUF_READ_UNDECODED);
     }
 
     /// Records that the read buffer holds no input the dispatcher has not
     /// consumed, see `is_read_unconsumed()`.
     #[inline]
     pub(crate) fn unset_read_unconsumed(&self) {
-        self.remove(FlagsKind::BUF_R_READY | FlagsKind::BUF_R_UNDECODED);
+        self.remove(FlagsKind::BUF_READ_READY | FlagsKind::BUF_READ_UNDECODED);
     }
 
     pub(crate) fn unset_read_paused(&self) {
-        self.remove(FlagsKind::RD_PAUSED);
+        self.remove(FlagsKind::READ_PAUSED);
     }
 
     /// Returns `true` if a transport read completed for the `read_notify()`
-    /// waiter, and then ends the wait by clearing `RD_NOTIFY` and
-    /// `RD_NOTIFIED`.
+    /// waiter, and then ends the wait by clearing `READ_NOTIFY` and
+    /// `READ_NOTIFIED`.
     pub(crate) fn take_read_notified(&self) -> bool {
-        if self.contains(FlagsKind::RD_NOTIFIED) {
-            self.remove(FlagsKind::RD_NOTIFY | FlagsKind::RD_NOTIFIED);
+        if self.contains(FlagsKind::READ_NOTIFIED) {
+            self.remove(FlagsKind::READ_NOTIFY | FlagsKind::READ_NOTIFIED);
             true
         } else {
             false
@@ -693,12 +696,12 @@ mod tests {
     ///
     /// HOW:
     /// - Format stopped and active `Flags`; expect `Stopped` and `Active`.
-    /// - Format `FlagsKind::RD_EOF`; expect the `RD_EOF` bit name.
+    /// - Format `FlagsKind::READ_EOF`; expect the `READ_EOF` bit name.
     #[test]
     fn flags() {
         assert!(format!("{:?}", Flags::new_stopped()).contains("Stopped"));
         assert!(format!("{:?}", Flags::new(false)).contains("Active"));
-        assert!(format!("{:?}", FlagsKind::RD_EOF).contains("RD_EOF"));
+        assert!(format!("{:?}", FlagsKind::READ_EOF).contains("READ_EOF"));
     }
 
     /// STATEMENT: Every `FlagsKind` occupies a distinct bit.
