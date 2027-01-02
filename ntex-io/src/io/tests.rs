@@ -3907,6 +3907,30 @@ async fn terminate_inside_write_src_discards_output() {
     assert!(!io.flags().is_wr_backpressure());
 }
 
+/// STATEMENT: Output discarded by a transport error inside
+/// `IoRef::with_write_src` is not reported as buffered.
+///
+/// HOW:
+/// - Queue eight bytes and check the gauge reports them.
+/// - Report the transport stopped with an error from inside the closure and
+///   check `with_write_src` returns that error.
+/// - Check the write buffer is empty and the gauge is zero.
+#[ntex::test]
+async fn stop_with_error_inside_write_src_clears_write_gauge() {
+    let io = Io::new(ManualTransport, SharedCfg::new("SRV"));
+    let ctx = IoContext::new(io.get_ref());
+    io.encode_slice(b"12345678").unwrap();
+    assert_eq!(io.st().wr_buffered.get(), 8);
+
+    let err = io
+        .with_write_src(|_| ctx.stopped(Some(io::Error::other("failed"))))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "failed");
+
+    assert_eq!(io.st().buffer.write_buf_size(), 0);
+    assert_eq!(io.st().wr_buffered.get(), 0);
+}
+
 /// STATEMENT: `IoRef::with_write_dst` updates the write gauge, also when it is
 /// called inside `IoRef::with_write_src`.
 ///

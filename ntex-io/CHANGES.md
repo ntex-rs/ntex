@@ -48,6 +48,9 @@
 
 * `IoRef::with_write_dst()` updates the `write_buffered` metric
 
+* The `write_buffered` metric no longer counts discarded output if the transport
+  fails during `IoRef::with_write_src()`
+
 ## [4.11.1] - 2026-12-28
 
 * Add `IoRef::write_outstanding()`
